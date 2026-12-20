@@ -489,7 +489,7 @@ async fn api_cloud_status(State(s): State<Arc<AppState>>) -> Json<Value> {
         "device_id": cfg.cloud.device_id,
         "push_sales": cfg.cloud.push_sales,
         "auto_update": cfg.cloud.auto_update,
-        "github_repo": cfg.cloud.github_repo,
+        "github_repo": crate::updater::GITHUB_REPO,
         "has_backup_passphrase": !cfg.cloud.backup_passphrase.is_empty(),
         "version": env!("CARGO_PKG_VERSION"),
         "status": s.cloud_status.read().unwrap().clone(),
@@ -541,8 +541,7 @@ async fn api_restore_latest(State(s): State<Arc<AppState>>, Json(req): Json<Rest
 }
 
 async fn api_update_check(State(s): State<Arc<AppState>>) -> Response {
-    let repo = s.cfg().cloud.github_repo.clone();
-    match crate::updater::check_latest(&s, &repo).await {
+    match crate::updater::check_latest(&s).await {
         Ok(Some(r)) => Json(json!({
             "current": env!("CARGO_PKG_VERSION"),
             "latest": r.tag, "asset": r.asset_name, "has_sha256": r.sha256.is_some(),
@@ -626,7 +625,7 @@ async fn api_cloud_get(State(s): State<Arc<AppState>>) -> Json<Value> {
         "device_id": c.cloud.device_id, "has_device_key": !c.cloud.device_key.is_empty(),
         "has_backup_passphrase": !c.cloud.backup_passphrase.is_empty(),
         "push_sales": c.cloud.push_sales, "auto_update": c.cloud.auto_update,
-        "github_repo": c.cloud.github_repo, "health_interval_secs": c.cloud.health_interval_secs,
+        "github_repo": crate::updater::GITHUB_REPO, "health_interval_secs": c.cloud.health_interval_secs,
     }))
 }
 
@@ -639,7 +638,6 @@ struct CloudPost {
     backup_passphrase: Option<String>,
     push_sales: Option<bool>,
     auto_update: Option<bool>,
-    github_repo: Option<String>,
     health_interval_secs: Option<u64>,
 }
 
@@ -652,7 +650,6 @@ async fn api_cloud_post(State(s): State<Arc<AppState>>, Json(req): Json<CloudPos
     if let Some(v) = req.backup_passphrase { if !v.is_empty() { patch["cloud"]["backup_passphrase"] = json!(v); } }
     if let Some(v) = req.push_sales { patch["cloud"]["push_sales"] = json!(v); }
     if let Some(v) = req.auto_update { patch["cloud"]["auto_update"] = json!(v); }
-    if let Some(v) = req.github_repo { patch["cloud"]["github_repo"] = json!(v); }
     if let Some(v) = req.health_interval_secs { patch["cloud"]["health_interval_secs"] = json!(v); }
     let mut cfg = s.config.write().unwrap();
     match cfg.save_overrides(&patch) {

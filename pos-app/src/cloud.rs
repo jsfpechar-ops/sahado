@@ -258,7 +258,7 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
             }
         }
 
-        if cfg.cloud.auto_update && !cfg.cloud.github_repo.is_empty() && now - last_update_check >= 6 * 3600 {
+        if cfg.cloud.auto_update && now - last_update_check >= 6 * 3600 {
             last_update_check = now;
             match crate::updater::maybe_auto_update(&state).await {
                 Ok(msg) => record_status(&state, "last_update_check", json!({"ok": true, "msg": msg})),

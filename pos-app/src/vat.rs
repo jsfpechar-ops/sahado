@@ -6,11 +6,17 @@
 //! Prices are entered VAT-inclusive; we compute top-down per §37 ZDPH:
 //!   DPH    = round_half_up(celkem * sazba / (100 + sazba))
 //!   Zaklad = celkem - DPH          (guarantees Zaklad + DPH == Celkem)
+//!
+//! The rate VALUES come from config (`[vat]` basic_rate / reduced_rate);
+//! this module only assumes rates are in 0..=99, which `VatRates::validate`
+//! enforces at config load. A VAT law change is a config edit, not a recompile.
+
+use crate::config::VatRates;
 
 /// Compute (zaklad, dph) in haléře for a VAT-inclusive amount at `rate` %.
-/// `rate` must be one of 21, 12, 0.
+/// `rate` is any value in 0..=99 (0 = osvobozeno, exempt).
 pub fn split_vat_inclusive(celkem_hale: i64, rate: u8) -> (i64, i64) {
-    assert!(matches!(rate, 0 | 12 | 21), "unsupported VAT rate {rate}");
+    assert!(rate <= 99, "unsupported VAT rate {rate}");
     if rate == 0 || celkem_hale == 0 {
         return (celkem_hale, 0);
     }
@@ -26,44 +32,82 @@ pub fn split_vat_inclusive(celkem_hale: i64, rate: u8) -> (i64, i64) {
     (zaklad, dph)
 }
 
-/// Aggregated VAT summary of a whole sale, in haléře.
+/// Aggregated VAT summary of a whole sale, in haléře. Fields are BUCKETS
+/// (basic / reduced / exempt), not rate values — the DB columns keep their
+/// historical names (zaklad21_hale …) but hold whatever rate config assigns
+/// to that bucket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VatSummary {
-    pub zaklad21: i64,
-    pub dph21: i64,
-    pub zaklad12: i64,
-    pub dph12: i64,
-    pub osvobozeno0: i64,
+    pub zaklad_basic: i64,
+    pub dph_basic: i64,
+    pub zaklad_reduced: i64,
+    pub dph_reduced: i64,
+    pub osvobozeno: i64,
     pub celkem: i64,
 }
 
 impl VatSummary {
-    /// Aggregate a list of (line_total_hale, vat_rate) pairs.
-    pub fn from_lines(lines: &[(i64, u8)]) -> VatSummary {
+    /// Aggregate a list of (line_total_hale, vat_rate) pairs. Every rate must
+    /// be one of the configured rates — an unknown rate is a config/code
+    /// mismatch and must fail loudly, never silently misstate tax.
+    pub fn from_lines(lines: &[(i64, u8)], rates: &VatRates) -> Result<VatSummary, String> {
         let mut s = VatSummary::default();
         for &(total, rate) in lines {
+            if !rates.is_allowed(rate) {
+                return Err(format!(
+                    "vat_rate {rate} is not one of the configured rates ({}, {}, {})",
+                    rates.basic, rates.reduced, rates.exempt
+                ));
+            }
             let (zaklad, dph) = split_vat_inclusive(total, rate);
-            match rate {
-                21 => {
-                    s.zaklad21 += zaklad;
-                    s.dph21 += dph;
-                }
-                12 => {
-                    s.zaklad12 += zaklad;
-                    s.dph12 += dph;
-                }
-                _ => s.osvobozeno0 += zaklad,
+            if rate == rates.basic {
+                s.zaklad_basic += zaklad;
+                s.dph_basic += dph;
+            } else if rate == rates.reduced {
+                s.zaklad_reduced += zaklad;
+                s.dph_reduced += dph;
+            } else {
+                s.osvobozeno += zaklad;
             }
             s.celkem += total;
         }
-        s
+        Ok(s)
     }
 
-    /// Invariant: Zaklad + DPH == Celkem, per rate and in total.
+    /// Invariant: Zaklad + DPH == Celkem, per bucket and in total.
     pub fn is_consistent(&self) -> bool {
-        self.zaklad21 + self.dph21 + self.zaklad12 + self.dph12 + self.osvobozeno0
+        self.zaklad_basic + self.dph_basic + self.zaklad_reduced + self.dph_reduced + self.osvobozeno
             == self.celkem
     }
+}
+
+/// Boot-time golden self-check against the CONFIGURED rates: proves the math
+/// still holds after any config edit, without hardcoding 21/12 in code.
+/// For rate r: (100+r) Kč incl. VAT must split into exactly r Kč DPH.
+pub fn self_check(rates: &VatRates) -> Result<(), String> {
+    rates.validate()?;
+    for r in [rates.basic, rates.reduced] {
+        let total = (100 + r as i64) * 100; // (100+r) Kč in haléře
+        let (z, d) = split_vat_inclusive(total, r);
+        if d != r as i64 * 100 || z + d != total {
+            return Err(format!(
+                "VAT self-check failed for rate {r}: {total} hale -> zaklad {z}, dph {d}"
+            ));
+        }
+    }
+    let (z, d) = split_vat_inclusive(12_345, rates.exempt);
+    if (z, d) != (12_345, 0) {
+        return Err("VAT self-check failed for exempt rate".into());
+    }
+    // Round-trip invariant on a mixed basket.
+    let s = VatSummary::from_lines(
+        &[(125_000, rates.basic), (11_200, rates.reduced), (999, rates.exempt)],
+        rates,
+    )?;
+    if !s.is_consistent() {
+        return Err("VAT self-check failed: summary inconsistent".into());
+    }
+    Ok(())
 }
 
 /// Format haléře as Czech koruna with decimal comma: 125000 -> "1250,00".
@@ -149,12 +193,38 @@ mod tests {
 
     #[test]
     fn summary_consistency_mixed_rates() {
-        let s = VatSummary::from_lines(&[(125_000, 21), (11_200, 12), (999, 0)]);
+        let rates = VatRates::default();
+        let s = VatSummary::from_lines(&[(125_000, 21), (11_200, 12), (999, 0)], &rates).unwrap();
         assert!(s.is_consistent());
         assert_eq!(s.celkem, 137_199);
-        assert_eq!(s.dph21, 21_694);
-        assert_eq!(s.dph12, 1_200);
-        assert_eq!(s.osvobozeno0, 999);
+        assert_eq!(s.dph_basic, 21_694);
+        assert_eq!(s.dph_reduced, 1_200);
+        assert_eq!(s.osvobozeno, 999);
+    }
+
+    #[test]
+    fn unknown_rate_rejected() {
+        let rates = VatRates::default();
+        assert!(VatSummary::from_lines(&[(100, 15)], &rates).is_err());
+    }
+
+    #[test]
+    fn self_check_passes_for_default_and_edited_rates() {
+        assert!(self_check(&VatRates::default()).is_ok());
+        // Simulated law change: basic 21 -> 22 must still pass the golden math.
+        let edited = VatRates { basic: 22, reduced: 12, exempt: 0 };
+        assert!(self_check(&edited).is_ok());
+        // 22% of 122 Kč incl. -> exactly 22 Kč DPH
+        let (z, d) = split_vat_inclusive(12_200, 22);
+        assert_eq!((z, d), (10_000, 2_200));
+    }
+
+    #[test]
+    fn rates_validation() {
+        assert!(VatRates { basic: 21, reduced: 12, exempt: 0 }.validate().is_ok());
+        assert!(VatRates { basic: 0, reduced: 12, exempt: 0 }.validate().is_err());
+        assert!(VatRates { basic: 21, reduced: 21, exempt: 0 }.validate().is_err());
+        assert!(VatRates { basic: 100, reduced: 12, exempt: 0 }.validate().is_err());
     }
 
     #[test]

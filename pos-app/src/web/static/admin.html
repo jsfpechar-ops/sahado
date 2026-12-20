@@ -89,7 +89,7 @@
     <label>Heslo k šifrovaným zálohám</label><input id="c-pass" type="password" placeholder="ponechte prázdné = beze změny">
     <label><input type="checkbox" id="c-sales"> Denní souhrn tržeb na cloud</label>
     <label><input type="checkbox" id="c-autoupdate"> Automatické aktualizace</label>
-    <label>GitHub repo pro aktualizace</label><input id="c-repo" placeholder="uzivatel/pos-releases">
+    <label>GitHub repo pro aktualizace (pevně dáno v binárce)</label><code id="c-repo"></code>
     <button id="btn-cloud-save" class="primary">Uložit cloud</button>
     <div id="cloudset-result"></div>
   </div>
@@ -157,7 +157,7 @@ async function refresh() {
   $("c-devid").value = cl.device_id || "";
   $("c-sales").checked = !!cl.push_sales;
   $("c-autoupdate").checked = !!cl.auto_update;
-  $("c-repo").value = cl.github_repo || "";
+  $("c-repo").textContent = cl.github_repo || "";
   const sh = await (await fetch("/api/admin/shop")).json();
   $("sh-name").value = sh.name || ""; $("sh-addr").value = sh.address || "";
   $("sh-ico").value = sh.ico || ""; $("sh-dic").value = sh.dic || "";
@@ -196,7 +196,7 @@ $("btn-cloud-save").onclick = async () => {
     body: JSON.stringify({ enabled: $("c-enabled").checked, worker_url: $("c-url").value.trim(),
       device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
       backup_passphrase: $("c-pass").value, push_sales: $("c-sales").checked,
-      auto_update: $("c-autoupdate").checked, github_repo: $("c-repo").value.trim() }) });
+      auto_update: $("c-autoupdate").checked }) });
   const d = await r.json();
   $("cloudset-result").textContent = r.ok ? "Cloud uložen." : `Chyba: ${d.error}`;
 };

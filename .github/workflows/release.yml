@@ -1,0 +1,65 @@
+# Release pipeline for the POS appliance.
+#
+# Push a tag like `v1.2.3` and this workflow builds pos.exe for Windows,
+# signs nothing (sha256 only), and publishes a full GitHub Release with:
+#   - pos.exe          (the updater picks the asset whose name contains "pos" and ends in .exe)
+#   - SHA256SUMS       (the updater reads the hash from here)
+#
+# The app (pos-app/src/updater.rs) IGNORES pre-releases and drafts, so to
+# test an update on the playground first, push a prerelease tag like
+# `v1.2.4-rc1` — the shop binaries will not see it. Promote to a full release
+# (tag without prerelease suffix) once the playground sale returns POK.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write   # needed to create the release + upload assets
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, MSVC target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build pos.exe (release)
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Stage artifacts
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/pos.exe"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $exe dist/pos.exe
+          # SHA256SUMS in the standard "<hash>  <filename>" format the updater parses
+          $hash = (Get-FileHash dist/pos.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  pos.exe" | Out-File -FilePath dist/SHA256SUMS -Encoding ascii
+          Write-Host "sha256: $hash"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = git describe --tags --exact-match HEAD
+          # Tags with a prerelease suffix (-rc1, -beta2, ...) become GitHub
+          # prereleases, which the app's updater deliberately ignores.
+          # Plain vX.Y.Z tags become full releases the shop offers.
+          $prerelease = if ($tag -match '-') { '--prerelease' } else { '' }
+          gh release create $tag dist/pos.exe dist/SHA256SUMS `
+            --title $tag `
+            --generate-notes `
+            $prerelease
+          Write-Host "Released $tag (prerelease=$($prerelease -ne '')) with pos.exe + SHA256SUMS"

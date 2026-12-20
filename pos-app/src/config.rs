@@ -8,10 +8,19 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("cannot parse config.toml: {0}")]
     Parse(#[from] toml::de::Error),
+    #[error("invalid configuration: {0}")]
+    Validate(String),
 }
+
+/// Bump when config.toml's shape changes; older binaries refuse newer configs.
+pub const SUPPORTED_CONFIG_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    /// Schema version of config.toml. A future change is a config upgrade
+    /// path, not a silent parse of unknown fields.
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
     pub server: ServerCfg,
     pub paths: PathsCfg,
     pub shop: ShopCfg,
@@ -19,6 +28,93 @@ pub struct Config {
     pub mail: MailCfg,
     #[serde(default)]
     pub cloud: CloudCfg,
+    #[serde(default)]
+    pub vat: VatCfg,
+    #[serde(default)]
+    pub ui: UiCfg,
+}
+
+fn default_config_version() -> u32 { SUPPORTED_CONFIG_VERSION }
+
+/// VAT rate values mapped onto the fixed report buckets (basic / reduced /
+/// exempt). EET v4 and Czech DPH reporting only ever have these three slots,
+/// so a change in VAT law means editing the NUMBERS here, not the code.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct VatCfg {
+    /// Základní sazba DPH (EET "zakladni") — default 21.
+    #[serde(default = "default_basic_rate")]
+    pub basic_rate: u8,
+    /// Snížená sazba DPH (EET "prvni snizena") — default 12.
+    #[serde(default = "default_reduced_rate")]
+    pub reduced_rate: u8,
+}
+
+fn default_basic_rate() -> u8 { 21 }
+fn default_reduced_rate() -> u8 { 12 }
+
+impl Default for VatCfg {
+    fn default() -> Self {
+        VatCfg { basic_rate: default_basic_rate(), reduced_rate: default_reduced_rate() }
+    }
+}
+
+/// The three rate values in effect, as a validated set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VatRates {
+    pub basic: u8,
+    pub reduced: u8,
+    pub exempt: u8, // always 0 — "osvobozeno" has no VAT by definition
+}
+
+impl VatRates {
+    pub fn from_cfg(cfg: &VatCfg) -> Result<VatRates, String> {
+        let r = VatRates { basic: cfg.basic_rate, reduced: cfg.reduced_rate, exempt: 0 };
+        r.validate()?;
+        Ok(r)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, v) in [("basic_rate", self.basic), ("reduced_rate", self.reduced)] {
+            if v == 0 || v > 99 {
+                return Err(format!("vat.{name} must be in 1..=99, got {v}"));
+            }
+        }
+        if self.basic == self.reduced {
+            return Err(format!(
+                "vat.basic_rate and vat.reduced_rate must differ (both {})",
+                self.basic
+            ));
+        }
+        Ok(())
+    }
+
+    /// Is `rate` one of the configured rates? Sales with any other rate are rejected.
+    pub fn is_allowed(&self, rate: u8) -> bool {
+        rate == self.basic || rate == self.reduced || rate == self.exempt
+    }
+}
+
+impl Default for VatRates {
+    fn default() -> Self {
+        VatRates { basic: 21, reduced: 12, exempt: 0 }
+    }
+}
+
+/// UI strings that live outside the binary. Code references stable keys;
+/// only the display text here changes.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UiCfg {
+    /// Prefix for seeded button labels: "Položka 01".."Položka 30".
+    #[serde(default = "default_button_label_prefix")]
+    pub button_label_prefix: String,
+}
+
+fn default_button_label_prefix() -> String { "Položka".into() }
+
+impl Default for UiCfg {
+    fn default() -> Self {
+        UiCfg { button_label_prefix: default_button_label_prefix() }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,9 +135,9 @@ pub struct CloudCfg {
     pub push_sales: bool,
     pub health_interval_secs: u64,
     /// Check GitHub Releases for a newer pos.exe and offer/apply it.
+    /// The repo itself is hardcoded (crate::updater::GITHUB_REPO) and is
+    /// deliberately NOT a config field — see updater.rs for why.
     pub auto_update: bool,
-    /// GitHub repo hosting releases, e.g. "josefp/pos-releases".
-    pub github_repo: String,
 }
 
 impl Default for CloudCfg {
@@ -55,7 +151,6 @@ impl Default for CloudCfg {
             push_sales: true,
             health_interval_secs: 300,
             auto_update: false,
-            github_repo: String::new(),
         }
     }
 }
@@ -123,19 +218,73 @@ pub struct MailCfg {
 }
 
 impl Config {
-    /// Load config.toml from the binary's directory (fallback: CWD).
+    /// Load config.toml from the binary's directory (fallback: CWD),
+    /// then apply environment-variable overrides (secrets never need to
+    /// live in the file). Precedence: TOML file < env vars < /admin overrides.
     pub fn load() -> Result<Config, ConfigError> {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("."));
+        let mut cfg: Option<Config> = None;
         for candidate in [exe_dir.join("config.toml"), PathBuf::from("config.toml")] {
             if candidate.exists() {
                 let text = std::fs::read_to_string(&candidate)?;
-                return Ok(toml::from_str(&text)?);
+                cfg = Some(toml::from_str(&text)?);
+                break;
             }
         }
-        Ok(toml::from_str(include_str!("../config.toml"))?)
+        let mut cfg = cfg.unwrap_or_else(|| toml::from_str(include_str!("../config.toml")).expect("embedded config.toml must parse"));
+        cfg.apply_env_overrides();
+        Ok(cfg)
+    }
+
+    /// Environment variables override file values — use these for secrets on
+    /// real appliances instead of editing config.toml (keep it chmod 600).
+    pub fn apply_env_overrides(&mut self) {
+        let env = |var: &str| std::env::var(var).ok().filter(|s| !s.is_empty());
+        if let Some(v) = env("POS_SERVER_MODE") { self.server.mode = v; }
+        if let Some(v) = env("POS_EET_CERT_PASSWORD") { self.eet.cert_password = v; }
+        if let Some(v) = env("POS_EET_CERT_PATH") { self.eet.cert_path = v; }
+        if let Some(v) = env("POS_MAIL_SMTP_PASSWORD") { self.mail.smtp_password = v; }
+        if let Some(v) = env("POS_CLOUD_DEVICE_KEY") { self.cloud.device_key = v; }
+        if let Some(v) = env("POS_CLOUD_BACKUP_PASSPHRASE") { self.cloud.backup_passphrase = v; }
+        if let Some(v) = env("POS_CLOUD_WORKER_URL") { self.cloud.worker_url = v; }
+    }
+
+    /// Fail-fast validation of everything the binary relies on. Called on
+    /// every load with overrides; a bad config must crash at boot, never
+    /// silently misbehave at checkout.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let v = |e: String| ConfigError::Validate(e);
+        if self.config_version > SUPPORTED_CONFIG_VERSION {
+            return Err(v(format!(
+                "config_version {} is newer than this binary supports ({})",
+                self.config_version, SUPPORTED_CONFIG_VERSION
+            )));
+        }
+        if !self.is_playground() && self.server.mode != "production" {
+            return Err(v(format!("server.mode must be \"playground\" or \"production\", got {:?}", self.server.mode)));
+        }
+        VatRates::from_cfg(&self.vat).map_err(v)?;
+        validate_shop_identity(&self.shop.ico, &self.shop.dic).map_err(v)?;
+        if !self.is_playground() {
+            if self.eet.production_url.is_empty() {
+                return Err(v("eet.production_url is empty in production mode".into()));
+            }
+            if self.eet.cert_path.is_empty() || self.eet.cert_password.is_empty() {
+                return Err(v(
+                    "eet.cert_path / eet.cert_password must be set in production mode (or via POS_EET_CERT_PATH / POS_EET_CERT_PASSWORD)".into(),
+                ));
+            }
+            if !std::path::Path::new(&self.eet.cert_path).exists() {
+                return Err(v(format!(
+                    "EET certificate not found at {:?} — upload via /admin or fix eet.cert_path",
+                    self.eet.cert_path
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn is_playground(&self) -> bool {
@@ -179,6 +328,7 @@ impl Config {
     pub fn load_with_overrides() -> Result<Config, ConfigError> {
         let mut cfg = Self::load()?;
         cfg.apply_overrides_file();
+        cfg.validate()?;
         Ok(cfg)
     }
 
@@ -244,7 +394,6 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
         (&mut cfg.cloud.device_id, "device_id"),
         (&mut cfg.cloud.device_key, "device_key"),
         (&mut cfg.cloud.backup_passphrase, "backup_passphrase"),
-        (&mut cfg.cloud.github_repo, "github_repo"),
     ] {
         if let Some(x) = get("mail", key).or_else(|| get("cloud", key)) {
             if let Some(s) = x.as_str() { *dst = s.into(); }
@@ -255,6 +404,9 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     if let Some(x) = get("cloud", "push_sales") { if let Some(b) = x.as_bool() { cfg.cloud.push_sales = b; } }
     if let Some(x) = get("cloud", "auto_update") { if let Some(b) = x.as_bool() { cfg.cloud.auto_update = b; } }
     if let Some(x) = get("cloud", "health_interval_secs") { if let Some(n) = x.as_u64() { cfg.cloud.health_interval_secs = n; } }
+    if let Some(x) = get("vat", "basic_rate") { if let Some(n) = x.as_u64() { if n <= 99 { cfg.vat.basic_rate = n as u8; } } }
+    if let Some(x) = get("vat", "reduced_rate") { if let Some(n) = x.as_u64() { if n <= 99 { cfg.vat.reduced_rate = n as u8; } } }
+    if let Some(x) = get("ui", "button_label_prefix") { if let Some(s) = x.as_str() { cfg.ui.button_label_prefix = s.into(); } }
     for (dst, key) in [
         (&mut cfg.shop.name, "name"),
         (&mut cfg.shop.address, "address"),

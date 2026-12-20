@@ -49,4 +49,4 @@ backup_passphrase = ""           # AES-256-GCM passphrase; R2 stores ciphertext 
 push_sales = true               # daily totals-only summary to D1
 health_interval_secs = 300
 auto_update = false              # OTA self-update from GitHub Releases
-github_repo = ""                 # e.g. "josefp/pos-releases"
+                                 # (repo is hardcoded in src/updater.rs as GITHUB_REPO)

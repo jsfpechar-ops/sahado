@@ -1,6 +1,7 @@
 //! SQLite storage: WAL mode, migrations, seeded 30-SKU grid,
 //! atomic sale + EET-outbox commits, and daily backups.
 
+use crate::config::VatRates;
 use crate::vat::VatSummary;
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::path::Path;
@@ -14,6 +15,8 @@ pub enum DbError {
     Sql(#[from] rusqlite::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("invalid input: {0}")]
+    Invalid(String),
 }
 
 pub type DbResult<T> = Result<T, DbError>;
@@ -37,7 +40,7 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
         CREATE TABLE IF NOT EXISTS buttons (
             position        INTEGER PRIMARY KEY CHECK (position BETWEEN 1 AND 30),
             label           TEXT NOT NULL,
-            vat_rate        INTEGER NOT NULL CHECK (vat_rate IN (0, 12, 21)),
+            vat_rate        INTEGER NOT NULL,   -- any rate from config [vat]; enforced app-side
             typical_max_czk INTEGER NOT NULL DEFAULT 5000,
             active          INTEGER NOT NULL DEFAULT 1
         );

@@ -21,6 +21,13 @@ use std::sync::Arc;
 
 const MARKER: &str = "update_pending.json";
 
+/// GitHub repo whose Releases feed the self-updater. Hardcoded on purpose:
+/// the repo must never be changeable at runtime (via /admin or
+/// settings_overrides.json), otherwise anyone with admin access could point
+/// the updater at a repo they control and ship a malicious "update" —
+/// the sha256 check would not help since they would also control SHA256SUMS.
+pub const GITHUB_REPO: &str = "jsfpechar-ops/sahado";
+
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub tag: String,
@@ -77,11 +84,8 @@ fn marker_path() -> PathBuf {
 
 /// Latest GitHub release: tag, best asset (prefers a pos*.exe), sha256 from
 /// the API `digest` field or a SHA256SUMS/checksums.txt asset.
-pub async fn check_latest(state: &AppState, repo: &str) -> Result<Option<ReleaseInfo>, String> {
-    if repo.trim().is_empty() {
-        return Err("cloud.github_repo is empty".into());
-    }
-    let url = format!("https://api.github.com/repos/{}/releases/latest", repo.trim());
+pub async fn check_latest(state: &AppState) -> Result<Option<ReleaseInfo>, String> {
+    let url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
     let resp = state
         .http_client()
         .get(&url)
@@ -153,8 +157,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Download + verify + stage + swap. Returns a human-readable result.
 pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
-    let cfg = state.cfg().clone();
-    let release = check_latest(state, &cfg.cloud.github_repo)
+    let release = check_latest(state)
         .await?
         .ok_or("no release assets found")?;
     if release.version <= current_version() {
@@ -249,8 +252,7 @@ pub fn rollback() -> Result<String, String> {
 /// Hourly auto-update hook used by the cloud loop. Never applies without a
 /// verified sha256; on any error the running binary is untouched.
 pub async fn maybe_auto_update(state: &Arc<AppState>) -> Result<String, String> {
-    let repo = state.cfg().cloud.github_repo.clone();
-    let release = match check_latest(state, &repo).await? {
+    let release = match check_latest(state).await? {
         Some(r) => r,
         None => return Ok("no release".into()),
     };
