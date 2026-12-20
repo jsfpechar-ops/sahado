@@ -4,3 +4,6 @@ pos-app/*.db
 pos-app/*.db-shm
 pos-app/*.db-wal
 .DS_Store
+pos-app/backups/
+pos-app/logs/
+pos-app/*.log
