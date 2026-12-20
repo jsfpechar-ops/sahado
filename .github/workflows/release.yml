@@ -69,7 +69,9 @@ jobs:
           # Tags with a prerelease suffix (-rc1, -beta2, ...) become GitHub
           # prereleases, which the app's updater deliberately ignores.
           # Plain vX.Y.Z tags become full releases the shop offers.
-          $cmd = @('release', 'create', $tag, 'dist/pos.exe', 'dist/SHA256SUMS', '--title', $tag, '--generate-notes')
+          # No --generate-notes: it shells out to git, but we build from a
+          # tarball (no .git) because runner git cannot read sha256 repos.
+          $cmd = @('release', 'create', $tag, 'dist/pos.exe', 'dist/SHA256SUMS', '--title', $tag, '--notes', "pos.exe + SHA256SUMS for $tag")
           if ($tag -match '-') { $cmd += '--prerelease' }
           gh @cmd
           Write-Host "Released $tag with pos.exe + SHA256SUMS"
