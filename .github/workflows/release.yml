@@ -25,6 +25,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Fetch the tag ref itself — on sha256-object repos, fetching by raw
+          # commit SHA (checkout's default for tag events) is rejected by the
+          # server ("couldn't find remote ref <sha>").
+          ref: ${{ github.ref }}
+          fetch-depth: 0
 
       - name: Install Rust (stable, MSVC target)
         uses: dtolnay/rust-toolchain@stable
@@ -53,7 +59,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          $tag = git describe --tags --exact-match HEAD
+          $tag = "${{ github.ref_name }}"
           # Tags with a prerelease suffix (-rc1, -beta2, ...) become GitHub
           # prereleases, which the app's updater deliberately ignores.
           # Plain vX.Y.Z tags become full releases the shop offers.
