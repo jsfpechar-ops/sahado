@@ -24,13 +24,20 @@ jobs:
   release:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          # Fetch the tag ref itself — on sha256-object repos, fetching by raw
-          # commit SHA (checkout's default for tag events) is rejected by the
-          # server ("couldn't find remote ref <sha>").
-          ref: ${{ github.ref }}
-          fetch-depth: 0
+      # NOTE: actions/checkout cannot be used here — this repo uses the
+      # sha256 object format and the stock runner git is sha1-only
+      # ("fatal: mismatched algorithms"). Download the source tarball via
+      # the API instead; cargo does not need a git checkout.
+      - name: Download source tarball
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          gh api "repos/${{ github.repository }}/tarball/${{ github.ref_name }}" --output src.tgz
+          tar -xzf src.tgz
+          $src = (Get-ChildItem -Directory | Select-Object -First 1).Name
+          Get-ChildItem $src | Move-Item -Destination . -Force
+          Remove-Item $src -Recurse -Force
 
       - name: Install Rust (stable, MSVC target)
         uses: dtolnay/rust-toolchain@stable
