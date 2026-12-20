@@ -1,12 +1,87 @@
-# POS Windows Service — install (brief 05). Run as Administrator from C:\POS.
+# POS Windows Service — install. Run as Administrator from C:\POS.
 # Instalace POS jako služby Windows. Spustit jako Administrátor z C:\POS.
-$exe = "C:\POS\pos.exe"
+#
+# Co skript udělá / What this script does:
+#   1. přidá jméno pokladna.local do hosts (127.0.0.1) — žádné "127.0.0.1:8080"
+#   2. zkontroluje port 80 v config.toml
+#   3. povolí službě LocalService zapisovat do C:\POS (databáze, zálohy, logy)
+#   4. nainstaluje službu POS se automatickým restartem při pádu
+#   5. vytvoří zástupce na ploše: "Pokladna" a "Pokladna – Admin"
+#      (Edge/Chrome v režimu --app = čisté okno bez adresního řádku)
+$ErrorActionPreference = "Stop"
+
+$exe      = "C:\POS\pos.exe"
+$hostname = "pokladna.local"
+$url      = "http://$hostname"
+$hosts    = "$env:WINDIR\System32\drivers\etc\hosts"
+
 if (-not (Test-Path $exe)) {
-    Write-Error "pos.exe not found at $exe — copy the handoff folder to C:\POS first."
+    Write-Error "pos.exe nenalezen v $exe — nejprve zkopírujte instalační složku do C:\POS."
     exit 1
 }
+
+# 1) Přátelské jméno místo 127.0.0.1 (idempotentní)
+if (-not (Select-String -Path $hosts -Pattern ([regex]::Escape($hostname)) -Quiet)) {
+    Add-Content -Path $hosts -Value "127.0.0.1 $hostname"
+    Write-Host "Hosts: přidáno 127.0.0.1 $hostname"
+} else {
+    Write-Host "Hosts: $hostname už existuje"
+}
+
+# 2) Kontrola portu — pro http://pokladna.local musí být v config.toml port = 80
+$cfg = "C:\POS\config.toml"
+if (Test-Path $cfg) {
+    $m = Select-String -Path $cfg -Pattern '^\s*port\s*=\s*(\d+)' | Select-Object -First 1
+    if ($m -and [int]$m.Matches[0].Groups[1].Value -ne 80) {
+        Write-Warning ("config.toml používá port {0} — adresa bude {1}:{0}. Pro {1} nastavte port = 80." -f $m.Matches[0].Groups[1].Value, $url)
+    } elseif (Get-NetTCPConnection -LocalPort 80 -State Listen -ErrorAction SilentlyContinue) {
+        Write-Warning "Port 80 už poslouchá jiná aplikace (IIS?) — POS se nespustí. Uvolněte port 80."
+    }
+}
+
+# 3) Služba LocalService potřebuje zapisovat do C:\POS (DB, zálohy, logy, update)
+icacls "C:\POS" /grant "NT AUTHORITY\LocalService:(OI)(CI)M" | Out-Null
+
+# 4) Služba + automatický restart při pádu
 sc.exe create POS binPath= "\"$exe\" --service" start= auto obj= "NT AUTHORITY\LocalService"
 sc.exe failure POS actions= "restart/60000/restart/60000/restart/60000" reset= 86400
 sc.exe start POS
 sc.exe query POS
-Write-Host "POS service installed and started. Open http://127.0.0.1:8080"
+
+# 5) Zástupci na ploše — rodiče kliknou na ikonu, žádné URL
+function New-AppShortcut([string]$Name, [string]$Link, [string]$Browser) {
+    $desktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
+    $path = Join-Path $desktop "$Name.lnk"
+    $ws = New-Object -ComObject WScript.Shell
+    $sc = $ws.CreateShortcut($path)
+    $sc.TargetPath = $Browser
+    $sc.Arguments = "--app=$Link --window-size=1280,800"
+    $sc.IconLocation = "$exe,0"
+    $sc.Description = "POS — místní pokladna"
+    $sc.Save()
+    Write-Host "Zástupce vytvořen: $path"
+}
+
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+if (-not (Test-Path $edge)) { $edge = "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe" }
+$chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+$browser = $null
+if (Test-Path $edge) { $browser = $edge }
+elseif (Test-Path $chrome) { $browser = $chrome }
+
+if ($browser) {
+    New-AppShortcut -Name "Pokladna"       -Link "$url/"      -Browser $browser
+    New-AppShortcut -Name "Pokladna – Admin" -Link "$url/admin" -Browser $browser
+} else {
+    $desktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
+    $ws = New-Object -ComObject WScript.Shell
+    foreach ($pair in @(@("Pokladna", "$url/"), @("Pokladna – Admin", "$url/admin"))) {
+        $sc = $ws.CreateShortcut((Join-Path $desktop ("{0}.url" -f $pair[0])))
+        $sc.TargetPath = $pair[1]
+        $sc.Save()
+    }
+    Write-Host "Edge/Chrome nenalezen — vytvořeny .url zástupce (výchozí prohlížeč)."
+}
+
+Write-Host ""
+Write-Host "Hotovo. Otevřete: $url  (nebo klikněte na ploše na 'Pokladna')"

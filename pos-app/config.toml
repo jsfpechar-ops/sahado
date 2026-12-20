@@ -19,6 +19,10 @@ config_version = 1
 [server]
 mode = "playground"            # "playground" | "production"
 bind = "127.0.0.1"
+# Dev default 8080. On the shop PC use port = 80 + the hosts entry added by
+# deploy/install.ps1 (127.0.0.1 pokladna.local) so the address is simply
+# http://pokladna.local — and the desktop shortcut opens it as an app window
+# with no URL bar at all.
 port = 8080
 mock_hardware = true            # false -> real serial printer / pole display / drawer
 
