@@ -155,14 +155,24 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-/// Download + verify + stage + swap. Returns a human-readable result.
-pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
-    let release = check_latest(state)
-        .await?
-        .ok_or("no release assets found")?;
-    if release.version <= current_version() {
-        return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
+/// Refuse the download unless the sha256 matches. Never skippable.
+fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), String> {
+    let actual = sha256_hex(bytes);
+    if actual != expected.to_lowercase() {
+        return Err(format!("sha256 mismatch: expected {expected}, got {actual}"));
     }
+    Ok(())
+}
+
+/// True when a previously downloaded + sha256-verified `<exe>.new` exists.
+pub fn has_staged() -> bool {
+    staged_path().exists()
+}
+
+/// Download the asset of `release`, verify its sha256, write it to
+/// `<exe>.new` and write the pending-update marker — WITHOUT swapping.
+/// Returns the release tag.
+async fn stage_release(state: &AppState, release: &ReleaseInfo) -> Result<String, String> {
     let sha = release.sha256.clone().ok_or(
         "release asset has no sha256 digest (add `digest` or a SHA256SUMS asset) — refusing to update",
     )?;
@@ -178,12 +188,14 @@ pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
         return Err(format!("download {}", resp.status()));
     }
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let actual = sha256_hex(&bytes);
-    if actual != sha.to_lowercase() {
-        return Err(format!("sha256 mismatch: expected {sha}, got {actual}"));
-    }
+    verify_sha256(&bytes, &sha)?;
     std::fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
     // marker BEFORE swapping so a crash mid-swap is detectable
+    write_marker(release, &staged)?;
+    Ok(release.tag.clone())
+}
+
+fn write_marker(release: &ReleaseInfo, staged: &Path) -> Result<(), String> {
     let marker = json!({
         "version": format!("{}.{}.{}", release.version.0, release.version.1, release.version.2),
         "tag": release.tag,
@@ -191,7 +203,17 @@ pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
         "staged": staged.display().to_string(),
         "old": old_path().display().to_string(),
     });
-    std::fs::write(marker_path(), serde_json::to_string_pretty(&marker).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(marker_path(), serde_json::to_string_pretty(&marker).unwrap()).map_err(|e| e.to_string())
+}
+
+/// Swap the staged `<exe>.new` over the running exe using the SAME marker +
+/// rename logic as apply_update (current -> .old, staged -> current).
+/// Returns a human-readable result.
+fn swap_staged(release: &ReleaseInfo) -> Result<String, String> {
+    let staged = staged_path();
+    if !staged.exists() {
+        return Err("no staged update (<exe>.new) found".into());
+    }
     let cur = exe_path();
     let old = old_path();
     if old.exists() {
@@ -207,6 +229,57 @@ pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
         "updated {} -> {} ({}); restart pos.exe to complete",
         env!("CARGO_PKG_VERSION"), release.tag, release.asset_name
     ))
+}
+
+/// Read the release info recorded in the pending-update marker (written when
+/// the update was staged). Needed by apply_staged so it swaps the exact
+/// verified artifact.
+fn marker_release() -> Result<ReleaseInfo, String> {
+    let text = std::fs::read_to_string(marker_path()).map_err(|e| format!("read marker: {e}"))?;
+    let m: Value = serde_json::from_str(&text).map_err(|e| format!("parse marker: {e}"))?;
+    let tag = m["tag"].as_str().unwrap_or("").to_string();
+    let version = parse_version(&tag).ok_or("marker tag unparseable")?;
+    Ok(ReleaseInfo {
+        tag,
+        version,
+        asset_name: m["asset"].as_str().unwrap_or("").to_string(),
+        asset_url: String::new(),
+        sha256: None,
+    })
+}
+
+/// Download + sha256-verify into `<exe>.new` WITHOUT swapping (brief 03).
+/// Returns Ok(tag) if a newer release was staged; Ok("up-to-date ...") when
+/// the running binary is already the latest.
+pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
+    let release = check_latest(state)
+        .await?
+        .ok_or("no release assets found")?;
+    if release.version <= current_version() {
+        return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
+    }
+    stage_release(state, &release).await
+}
+
+/// Swap a previously staged `<exe>.new` over the running exe. Caller must only
+/// invoke this inside the maintenance window (or via explicit /admin action).
+pub async fn apply_staged(_state: &Arc<AppState>) -> Result<String, String> {
+    let release = marker_release()?;
+    swap_staged(&release)
+}
+
+/// Download + verify + stage + swap. Returns a human-readable result.
+/// Refactored (brief 03) to reuse download_staged/apply_staged; external
+/// behavior and error strings unchanged.
+pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
+    let release = check_latest(state)
+        .await?
+        .ok_or("no release assets found")?;
+    if release.version <= current_version() {
+        return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
+    }
+    stage_release(state, &release).await?;
+    apply_staged(state).await
 }
 
 /// Called once at startup. If a pending update marker exists and the running
@@ -272,5 +345,17 @@ mod tests {
         assert_eq!(parse_version("1.0"), Some((1, 0, 0)));
         assert_eq!(parse_version("2.0.1-beta"), Some((2, 0, 1)));
         assert_eq!(parse_version("nonsense"), None);
+    }
+
+    #[test]
+    fn sha256_mismatch_refuses() {
+        let bytes = b"pos-binary-bytes";
+        let good = sha256_hex(bytes);
+        assert!(verify_sha256(bytes, &good).is_ok());
+        // uppercase expected digest must still match (case-insensitive)
+        assert!(verify_sha256(bytes, &good.to_uppercase()).is_ok());
+        let bad = sha256_hex(b"tampered");
+        let err = verify_sha256(bytes, &bad).unwrap_err();
+        assert!(err.contains("sha256 mismatch"), "unexpected error: {err}");
     }
 }

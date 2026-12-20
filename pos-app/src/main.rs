@@ -7,7 +7,9 @@ mod crypto;
 mod db;
 mod eet;
 mod hardware;
+mod logfile;
 mod mailer;
+mod ops;
 mod receipt;
 mod updater;
 mod vat;
@@ -85,10 +87,15 @@ fn build_http_client(cfg: &Config) -> reqwest::Client {
             }
         }
     }
-    builder
-        .connect_timeout(std::time::Duration::from_millis(cfg.eet.send_timeout_ms as u64))
-        .build()
-        .expect("http client")
+    builder = builder
+        .connect_timeout(std::time::Duration::from_millis(cfg.eet.send_timeout_ms as u64));
+    // Brief 06 (low-spec profile): fewer idle pooled sockets = less RAM.
+    if ops::lowspec() {
+        builder = builder
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Some(std::time::Duration::from_secs(10)));
+    }
+    builder.build().expect("http client")
 }
 
 fn exe_dir() -> std::path::PathBuf {
@@ -114,16 +121,61 @@ fn upsert_eet_config(conn: &Connection, cfg: &Config) {
     );
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
+fn main() {
+    // Brief 05: `--service` parsed before anything else — in service mode
+    // tracing goes to a rotating file instead of stdout.
+    let service_mode = std::env::args().any(|a| a == "--service");
+    let lowspec = ops::lowspec();
+    // Config loads first: service-mode file logging needs cfg log_dir.
     let config = Config::load_with_overrides().expect("config.toml must parse and validate");
+
+    let env_filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
+    };
+    if service_mode {
+        let log_dir = config.log_dir();
+        if let Err(e) = std::fs::create_dir_all(&log_dir) {
+            eprintln!("cannot create log dir {}: {e}", log_dir.display());
+        }
+        let log_path = log_dir.join("pos.log");
+        match logfile::RotatingWriter::new(
+            log_path.clone(),
+            logfile::default_max_bytes(),
+            logfile::default_keep(),
+        ) {
+            Ok(writer) => {
+                tracing_subscriber::fmt()
+                    .with_env_filter(env_filter())
+                    .with_writer(move || writer.clone())
+                    .init();
+                tracing::info!("service mode: file logging to {}", log_path.display());
+            }
+            Err(e) => {
+                // fall back to stdout so the service still logs somewhere
+                tracing_subscriber::fmt().with_env_filter(env_filter()).init();
+                tracing::warn!("cannot open log file {log_path:?}: {e}; logging to stdout");
+            }
+        }
+    } else {
+        tracing_subscriber::fmt().with_env_filter(env_filter()).init();
+    }
+
+    // Brief 06: manual runtime so POS_LOWSPEC=1 can cap worker threads at 2.
+    let workers = if lowspec {
+        2
+    } else {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async_main(lowspec, config));
+}
+
+async fn async_main(lowspec: bool, config: Config) {
+    let _ = lowspec; // consumed via ops::lowspec() where needed
     // Golden VAT self-check against the CONFIGURED rates: a config edit that
     // breaks the tax math crashes here at boot, never at checkout.
     let rates = config::VatRates::from_cfg(&config.vat).expect("VAT rates must validate");
@@ -142,9 +194,6 @@ async fn main() {
         .unwrap_or_else(|_| OffsetDateTime::now_utc())
         .format(&time::macros::format_description!("[year]-[month]-[day]"))
         .unwrap();
-    if let Err(e) = db::daily_backup(&conn, &config.backup_dir(), &today) {
-        tracing::warn!("daily backup failed: {e}");
-    }
 
     // --- hardware ---
     let hardware: Arc<dyn HardwareAdapter> = if config.server.mock_hardware {
@@ -164,6 +213,14 @@ async fn main() {
     });
     reload_signer(&state);
     updater::finalize_pending_update();
+    // Boot timestamp in ops_status: /admin derives "uptime" from this row's
+    // updated_at, so /api/admin/ops response shape stays unchanged (brief 02).
+    ops::set_status(&state, "boot", "ok", None, "pos.exe start");
+
+    if let Err(e) = db::daily_backup(&state.db.lock().unwrap(), &state.cfg().backup_dir(), &today) {
+        tracing::warn!("daily backup failed: {e}");
+        ops::record(&state, "error", ops::Code::DbBackupFail.as_str(), "db", &format!("denní záloha selhala: {e}"));
+    }
 
     // record cert expiry into eet_config for the admin page / alerts
     {
@@ -188,10 +245,16 @@ async fn main() {
         }
     }
 
+    // Brief 03: boot self-checks (db / cert / disk) — failures become
+    // ops_status rows + error codes, never a crash of the web server.
+    ops::boot_self_check(&state);
+
     // --- background workers ---
     tokio::spawn(eet::worker::run_outbox_worker(state.clone()));
     tokio::spawn(mailer::run_mail_scheduler(state.clone()));
     tokio::spawn(cloud::run_cloud_loop(state.clone()));
+    // Brief 03: consolidated ops loop (health refresh + maintenance-window updates).
+    tokio::spawn(ops::run_ops_loop(state.clone()));
 
     // --- web server ---
     let addr = format!("{}:{}", state.config.read().unwrap().server.bind, state.config.read().unwrap().server.port);

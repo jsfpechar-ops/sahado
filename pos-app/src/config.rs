@@ -32,6 +32,38 @@ pub struct Config {
     pub vat: VatCfg,
     #[serde(default)]
     pub ui: UiCfg,
+    #[serde(default)]
+    pub ops: OpsCfg,
+}
+
+/// Ops scheduler settings (brief 03). All fields have serde defaults so an
+/// existing config.toml without [ops] keeps working unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OpsCfg {
+    /// Maintenance window start, local time "HH:MM" — binary swaps happen
+    /// only inside [start, end).
+    #[serde(default = "default_window_start")]
+    pub maintenance_window_start: String,
+    /// Maintenance window end, local time "HH:MM" (exclusive).
+    #[serde(default = "default_window_end")]
+    pub maintenance_window_end: String,
+    /// How often the consolidated ops loop runs its checks, seconds.
+    #[serde(default = "default_check_interval_secs")]
+    pub check_interval_secs: u64,
+}
+
+fn default_window_start() -> String { "03:00".into() }
+fn default_window_end() -> String { "05:00".into() }
+fn default_check_interval_secs() -> u64 { 60 }
+
+impl Default for OpsCfg {
+    fn default() -> Self {
+        OpsCfg {
+            maintenance_window_start: default_window_start(),
+            maintenance_window_end: default_window_end(),
+            check_interval_secs: default_check_interval_secs(),
+        }
+    }
 }
 
 fn default_config_version() -> u32 { SUPPORTED_CONFIG_VERSION }
@@ -463,7 +495,76 @@ pub fn validate_shop_identity(ico: &str, dic: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_shop_identity;
+    use super::{validate_shop_identity, Config, OpsCfg};
+
+    #[test]
+    fn ops_section_defaults_when_missing() {
+        // A config.toml without [ops] must still parse with the defaults.
+        let text = r#"
+            [server]
+            mode = "playground"
+            bind = "127.0.0.1"
+            port = 8080
+            mock_hardware = true
+            [paths]
+            data_dir = "."
+            db_playground = "p.db"
+            db_production = "pr.db"
+            backup_dir = "backups"
+            log_dir = "logs"
+            cert_dir = "certs"
+            [shop]
+            name = "x"
+            address = "x"
+            ico = "00000019"
+            dic = "CZ00000019"
+            default_typical_max_czk = 5000
+            [eet]
+            playground_url = "u"
+            production_url = "u"
+            eic = "CZ00000019"
+            evidencni_jednotka = "181"
+            pokladni_zarizeni = "POS-01"
+            cert_path = "c"
+            cert_password = "p"
+            send_timeout_ms = 2000
+            [mail]
+            enabled = false
+            smtp_host = "h"
+            smtp_port = 465
+            smtp_user = ""
+            smtp_password = ""
+            accountant_email = ""
+            test_recipient_email = ""
+        "#;
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert_eq!(cfg.ops, OpsCfg::default());
+        assert_eq!(cfg.ops.maintenance_window_start, "03:00");
+        assert_eq!(cfg.ops.maintenance_window_end, "05:00");
+        assert_eq!(cfg.ops.check_interval_secs, 60);
+    }
+
+    #[test]
+    fn ops_section_parses_explicit_values() {
+        let text = r#"
+            maintenance_window_start = "23:00"
+            maintenance_window_end = "02:00"
+            check_interval_secs = 120
+        "#;
+        let parsed: OpsCfg = toml::from_str(text).unwrap();
+        assert_eq!(parsed.maintenance_window_start, "23:00");
+        assert_eq!(parsed.maintenance_window_end, "02:00");
+        assert_eq!(parsed.check_interval_secs, 120);
+    }
+
+    #[test]
+    fn embedded_config_toml_has_ops_defaults() {
+        let cfg: Config = toml::from_str(include_str!("../config.toml")).unwrap();
+        assert_eq!(cfg.ops.maintenance_window_start, "03:00");
+        assert_eq!(cfg.ops.maintenance_window_end, "05:00");
+        assert_eq!(cfg.ops.check_interval_secs, 60);
+    }
+
 
     #[test]
     fn valid_identity() {

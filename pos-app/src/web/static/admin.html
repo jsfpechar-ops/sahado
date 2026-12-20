@@ -11,6 +11,20 @@
 <div class="admin">
   <h1>POS Admin <small>(localhost)</small> <a href="/" class="ghost">← Pokladna</a></h1>
 
+  <div class="card" id="ops-card">
+    <h2>Provozní stav systému</h2>
+    <div id="ops-health" class="ops-health">načítám…</div>
+    <div id="ops-meta" class="muted"></div>
+    <h3>Subsystemy</h3>
+    <div id="ops-statuses">načítám…</div>
+    <h3>Chybové kódy za posledních 24 h</h3>
+    <div id="ops-counts">načítám…</div>
+    <h3>Události (posledních 200)</h3>
+    <label for="ops-filter">Filtr podle kódu</label>
+    <select id="ops-filter"><option value="">vše</option></select>
+    <div id="ops-log" class="ops-log">načítám…</div>
+  </div>
+
   <div class="card">
     <h2>EET 2.0 — stav fronty (outbox)</h2>
     <div id="outbox">načítám…</div>
@@ -118,7 +132,99 @@
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
+
+/* --- brief 02: ops card (health, statuses, 24h error counts, log viewer) --- */
+const OPS_KEY_LABELS = {
+  boot: "Start aplikace",
+  eet_signer: "EET podpis",
+  eet_pending: "EET fronta — čeká",
+  eet_retry: "EET fronta — opakování",
+  eet_waiting: "EET fronta — čeká na certifikát",
+  eet_cert_expiry: "EET certifikát — expirace",
+  last_backup: "Poslední záloha",
+  last_health: "Poslední health ping",
+  last_sales_push: "Poslední souhrn tržeb",
+  last_update_check: "Poslední kontrola aktualizace",
+  last_mail: "Poslední e-mail účetní",
+};
+const HEALTH_LABEL = { ok: ["OK", "ok"], warn: ["VAROVÁNÍ", "warn"], error: ["CHYBA", "err"] };
+let opsEventsCache = [];
+
+function relTime(ts) {
+  const t = new Date(ts).getTime();
+  if (isNaN(t)) return "?";
+  const s = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  if (s < 45) return "právě teď";
+  if (s < 90) return "před 1 min";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `před ${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `před ${h} h`;
+  return `před ${Math.floor(h / 24)} d`;
+}
+
+function fmtUptime(sec) {
+  if (sec < 60) return `${sec} s`;
+  const m = Math.floor(sec / 60);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h} h ${m % 60} min`;
+  return `${Math.floor(h / 24)} d ${h % 24} h`;
+}
+
+function renderOpsLog() {
+  const sel = $("ops-filter").value;
+  const shown = opsEventsCache.filter((e) => !sel || e.code === sel).slice(0, 200);
+  $("ops-log").textContent = shown.length
+    ? shown.map((e) => `${e.ts} ${e.level} [${e.code}] ${e.subsystem} — ${e.message}`).join("\n")
+    : "OK — žádné události";
+}
+
+async function refreshOps() {
+  const ops = await (await fetch("/api/admin/ops")).json();
+  const [hText, hCls] = HEALTH_LABEL[ops.health] || ["?", ""];
+  const statuses = ops.statuses || [];
+  const boot = statuses.find((s) => s.key === "boot");
+  const uptime = boot ? Math.max(0, Math.floor((Date.now() - new Date(boot.updated_at).getTime()) / 1000)) : null;
+  $("ops-health").innerHTML =
+    `<span class="ops-dot ${hCls}"></span> Zdraví systému: <b class="${hCls}">${hText}</b>`;
+  $("ops-meta").textContent =
+    `verze ${ops.version} · režim ${ops.mode}` + (uptime !== null ? ` · běží ${fmtUptime(uptime)}` : "");
+  $("ops-statuses").innerHTML = statuses.length
+    ? statuses.map((s) => {
+        const [lText, lCls] = s.level === "error" ? ["CHYBA", "err"] : s.level === "warn" ? ["VAROVÁNÍ", "warn"] : ["OK", "ok"];
+        const code = s.code ? ` (${s.code})` : "";
+        return `<div class="ops-row"><span class="ops-key">${OPS_KEY_LABELS[s.key] || s.key}</span>` +
+          `<b class="${lCls}">${lText}${code}</b>` +
+          `<span class="muted">${s.message || ""}</span>` +
+          `<span class="muted">${relTime(s.updated_at)}</span></div>`;
+      }).join("")
+    : "žádné subsystemy";
+  const ev = await (await fetch("/api/admin/ops/events?limit=2000")).json();
+  opsEventsCache = ev.events || [];
+  const cutoff = Date.now() - 24 * 3600 * 1000;
+  const counts = {};
+  for (const e of opsEventsCache) {
+    if (e.level === "error" && new Date(e.ts).getTime() >= cutoff) {
+      counts[e.code] = (counts[e.code] || 0) + 1;
+    }
+  }
+  const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  $("ops-counts").innerHTML = sorted.length
+    ? `<table class="ops-counts"><tr><th>kód</th><th>počet</th></tr>` +
+      sorted.map(([c, n]) => `<tr><td class="err">${c}</td><td>${n}</td></tr>`).join("") + `</table>`
+    : "žádné chyby za posledních 24 h";
+  const sel = $("ops-filter");
+  const cur = sel.value;
+  const codes = [...new Set(opsEventsCache.map((e) => e.code))].sort();
+  sel.innerHTML = `<option value="">vše</option>` + codes.map((c) => `<option value="${c}">${c}</option>`).join("");
+  sel.value = codes.includes(cur) ? cur : "";
+  renderOpsLog();
+}
+$("ops-filter").onchange = () => renderOpsLog();
+
 async function refresh() {
+  try { await refreshOps(); } catch (e) { /* ops card nesmí shodit zbytek adminu */ }
   const o = await (await fetch("/api/admin/outbox")).json();
   $("outbox").innerHTML =
     `Režim: <b>${o.mode}</b> → ${o.endpoint}<br>` +

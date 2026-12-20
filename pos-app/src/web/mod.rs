@@ -6,6 +6,7 @@ pub mod static_assets {
     pub const APP_JS: &str = include_str!("static/app.js");
     pub const STYLE_CSS: &str = include_str!("static/style.css");
     pub const ADMIN_HTML: &str = include_str!("static/admin.html");
+    pub const SETUP_HTML: &str = include_str!("static/setup.html");
 }
 
 use crate::db::{self, SaleInput, SaleItemInput};
@@ -14,9 +15,10 @@ use crate::receipt::render_receipt;
 use crate::vat::parse_czk;
 use crate::AppState;
 use axum::{
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, Query, State},
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
+    response::Redirect,
     routing::{get, post},
     Json, Router,
 };
@@ -30,6 +32,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
         .route("/admin", get(admin))
+        .route("/setup", get(setup_page))
+        .route("/api/setup/status", get(api_setup_status))
         .route("/api/config", get(api_config))
         .route("/api/buttons", get(api_buttons))
         .route("/api/sale", post(api_sale))
@@ -41,6 +45,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/test-sale", post(api_test_sale))
         .route("/api/admin/resend-month/{ym}", post(api_resend_month))
         .route("/api/admin/cloud", get(api_cloud_status))
+        .route("/api/admin/ops", get(api_ops))
+        .route("/api/admin/ops/events", get(api_ops_events))
         .route("/api/admin/backup-now", post(api_backup_now))
         .route("/api/admin/backups", get(api_backups_list))
         .route("/api/admin/restore-latest", post(api_restore_latest))
@@ -58,6 +64,63 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn index() -> Html<&'static str> {
     Html(static_assets::INDEX_HTML)
+}
+
+// --- brief 04: first-run bootstrap wizard (/setup) ---
+
+/// Brief 04: which of the four one-time secrets are configured.
+/// NEVER returns secret values — only *_ok booleans — so /api/setup/status is
+/// safe to expose to the browser.
+///
+/// complete = shop_identity_ok && eet_cert_ok && mail_ok.
+/// In playground, mail_ok accepts test_recipient_email as the recipient (via
+/// Config::mail_recipient()); in production the accountant address is required.
+/// Cloud is optional and never gates `complete`.
+pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> Value {
+    let shop_identity_ok =
+        crate::config::validate_shop_identity(&cfg.shop.ico, &cfg.shop.dic).is_ok();
+    let cert_file_present =
+        !cfg.eet.cert_path.is_empty() && std::path::Path::new(&cfg.eet.cert_path).exists();
+    let eet_cert_ok = signer_loaded || (cert_file_present && !cfg.eet.cert_password.is_empty());
+    let recipient_ok = cfg.mail_recipient().map(|r| !r.is_empty()).unwrap_or(false);
+    let mail_ok = cfg.mail.enabled
+        && !cfg.mail.smtp_user.is_empty()
+        && !cfg.mail.smtp_password.is_empty()
+        && recipient_ok;
+    let cloud_ok = cfg.cloud.enabled
+        && !cfg.cloud.worker_url.is_empty()
+        && !cfg.cloud.device_key.is_empty()
+        && !cfg.cloud.backup_passphrase.is_empty();
+    let cloud_ever_configured = cfg.cloud.enabled
+        || !cfg.cloud.worker_url.is_empty()
+        || !cfg.cloud.device_key.is_empty()
+        || !cfg.cloud.backup_passphrase.is_empty();
+    let complete = shop_identity_ok && eet_cert_ok && mail_ok;
+    json!({
+        "complete": complete,
+        "mode": cfg.server.mode,
+        "shop_identity_ok": shop_identity_ok,
+        "eet_cert_ok": eet_cert_ok,
+        "mail_ok": mail_ok,
+        "cloud_ok": cloud_ok,
+        "cloud_ever_configured": cloud_ever_configured,
+    })
+}
+
+/// GET /api/setup/status — completeness flags only, never secret values.
+async fn api_setup_status(State(s): State<Arc<AppState>>) -> Json<Value> {
+    let signer_loaded = s.signer.read().unwrap().is_some();
+    Json(setup_completeness(&s.cfg(), signer_loaded))
+}
+
+/// GET /setup — serve the wizard unless setup is already complete (then 302 /).
+async fn setup_page(State(s): State<Arc<AppState>>) -> Response {
+    let signer_loaded = s.signer.read().unwrap().is_some();
+    let status = setup_completeness(&s.cfg(), signer_loaded);
+    if status["complete"].as_bool().unwrap_or(false) {
+        return Redirect::to("/").into_response();
+    }
+    Html(static_assets::SETUP_HTML).into_response()
 }
 async fn app_js() -> Response {
     (
@@ -175,17 +238,24 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
     }
 
     let receipt = render_receipt(&s.cfg(), &sale);
-    // EET: sale is recorded electronically either way; paper print only when enabled
+    // EET: sale is recorded electronically either way; paper print only when enabled.
+    // Hardware failures are non-fatal (sale already committed) but recorded as HW_PRINT_FAIL.
     if s.cfg().server.printer_enabled {
-        let _ = s.hardware.print_receipt(&receipt);
+        if let Err(e) = s.hardware.print_receipt(&receipt) {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("tiskárna účtenky {}: {e}", sale.receipt_no));
+        }
     }
     if sale.payment_method == "cash" {
-        let _ = s.hardware.kick_drawer();
+        if let Err(e) = s.hardware.kick_drawer() {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("pokladní zásuvka účtenky {}: {e}", sale.receipt_no));
+        }
     }
-    let _ = s.hardware.pole_display(
+    if let Err(e) = s.hardware.pole_display(
         &format!("Účtenka {}", sale.receipt_no),
         &format!("{} Kč", crate::vat::fmt_czk_comma(sale.total_hale)),
-    );
+    ) {
+        crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no));
+    }
 
     let pok = {
         let db = s.db.lock().unwrap();
@@ -484,6 +554,28 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
 
 // --- cloud sidecar + OTA update admin endpoints ---
 
+/// GET /api/admin/ops — overall health + last-known status per subsystem.
+async fn api_ops(State(s): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "health": crate::ops::overall_health(&s),
+        "statuses": crate::ops::status_snapshot(&s),
+        "version": env!("CARGO_PKG_VERSION"),
+        "mode": s.cfg().server.mode,
+    }))
+}
+
+#[derive(Deserialize)]
+struct OpsEventsQuery {
+    limit: Option<usize>,
+    code: Option<String>,
+}
+
+/// GET /api/admin/ops/events?limit=200&code=EET_SEND_FAIL — recent events, newest first.
+async fn api_ops_events(State(s): State<Arc<AppState>>, Query(q): Query<OpsEventsQuery>) -> Json<Value> {
+    let limit = q.limit.unwrap_or(200);
+    Json(json!({ "events": crate::ops::events(&s, limit, q.code.as_deref()) }))
+}
+
 async fn api_cloud_status(State(s): State<Arc<AppState>>) -> Json<Value> {
     let cfg = s.cfg().clone();
     Json(json!({
@@ -749,5 +841,103 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
     match s.hardware.print_receipt(&receipt) {
         Ok(()) => Json(json!({"ok": true, "receipt_no": no})).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::setup_completeness;
+
+    fn dev_cfg() -> crate::config::Config {
+        toml::from_str(include_str!("../../config.toml")).expect("embedded config.toml must parse")
+    }
+
+    #[test]
+    fn setup_status_empty_config_is_incomplete() {
+        let mut cfg = dev_cfg();
+        cfg.shop.ico = String::new();
+        cfg.shop.dic = String::new();
+        cfg.eet.cert_path = "neexistuje/cert.p12".into();
+        cfg.eet.cert_password.clear();
+        let v = setup_completeness(&cfg, false);
+        assert_eq!(v["complete"], false);
+        assert_eq!(v["mode"], "playground");
+        assert_eq!(v["shop_identity_ok"], false);
+        assert_eq!(v["eet_cert_ok"], false);
+        assert_eq!(v["mail_ok"], false);
+        assert_eq!(v["cloud_ok"], false);
+        assert_eq!(v["cloud_ever_configured"], false);
+        // status must never leak secret values
+        let s = serde_json::to_string(&v).unwrap();
+        assert!(!s.contains("aaaa1111"), "status leaked cert password: {s}");
+    }
+
+    #[test]
+    fn setup_status_playground_complete_with_test_recipient_and_cert() {
+        let mut cfg = dev_cfg();
+        // dev config already has valid identity (00000019 / CZ00000019)
+        cfg.mail.enabled = true;
+        cfg.mail.smtp_user = "pos@seznam.cz".into();
+        cfg.mail.smtp_password = "heslo-pro-aplikace".into();
+        cfg.mail.test_recipient_email = "ucetni@example.cz".into();
+        // cert file deliberately missing, but signer loaded (cert uploaded earlier)
+        cfg.eet.cert_path = "neexistuje/cert.p12".into();
+        let v = setup_completeness(&cfg, true);
+        assert_eq!(v["shop_identity_ok"], true);
+        assert_eq!(v["eet_cert_ok"], true);
+        assert_eq!(v["mail_ok"], true); // playground recipient = test_recipient_email
+        assert_eq!(v["complete"], true);
+        let s = serde_json::to_string(&v).unwrap();
+        assert!(!s.contains("heslo-pro-aplikace"), "status leaked smtp password: {s}");
+    }
+
+    #[test]
+    fn setup_status_cert_file_plus_password_counts_without_signer() {
+        let mut cfg = dev_cfg();
+        // point at a file that exists in the package dir (tests run with cwd = pos-app)
+        cfg.eet.cert_path = "Cargo.toml".into();
+        cfg.eet.cert_password = "tajne-heslo".into();
+        let v = setup_completeness(&cfg, false);
+        assert_eq!(v["eet_cert_ok"], true);
+        // password alone without the file must NOT count
+        cfg.eet.cert_path = "neexistuje/cert.p12".into();
+        let v = setup_completeness(&cfg, false);
+        assert_eq!(v["eet_cert_ok"], false);
+    }
+
+    #[test]
+    fn setup_status_production_requires_accountant_email() {
+        let mut cfg = dev_cfg();
+        cfg.server.mode = "production".into();
+        cfg.mail.enabled = true;
+        cfg.mail.smtp_user = "pos@seznam.cz".into();
+        cfg.mail.smtp_password = "x".into();
+        cfg.mail.test_recipient_email = "test@example.cz".into();
+        cfg.mail.accountant_email = String::new();
+        let v = setup_completeness(&cfg, true);
+        assert_eq!(v["mail_ok"], false, "production must require accountant_email");
+        assert_eq!(v["complete"], false);
+        cfg.mail.accountant_email = "ucetni@example.cz".into();
+        let v = setup_completeness(&cfg, true);
+        assert_eq!(v["mail_ok"], true);
+        assert_eq!(v["complete"], true);
+    }
+
+    #[test]
+    fn setup_status_cloud_flags() {
+        let mut cfg = dev_cfg();
+        cfg.cloud.enabled = true;
+        cfg.cloud.worker_url = "https://w.example.workers.dev".into();
+        let v = setup_completeness(&cfg, false);
+        assert_eq!(v["cloud_ever_configured"], true);
+        assert_eq!(v["cloud_ok"], false, "missing device_key + passphrase");
+        cfg.cloud.device_key = "k".into();
+        cfg.cloud.backup_passphrase = "p".into();
+        let v = setup_completeness(&cfg, false);
+        assert_eq!(v["cloud_ok"], true);
+        // cloud alone never makes setup complete
+        assert_eq!(v["complete"], false);
+        let s = serde_json::to_string(&v).unwrap();
+        assert!(!s.contains("\"k\"") && !s.contains("\"p\""), "status leaked cloud secrets: {s}");
     }
 }

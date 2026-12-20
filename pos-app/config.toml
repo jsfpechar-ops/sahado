@@ -9,6 +9,13 @@
 # Bump on config shape changes; the binary refuses configs newer than itself.
 config_version = 1
 
+# Weak-hardware profile (brief 06): set env var POS_LOWSPEC=1 on the ~8 GB /
+# weak-Intel shop PC. Effect: tokio runs 2 worker threads, SQLite page cache is
+# capped at ~8 MB with more frequent WAL checkpoints, background poll intervals
+# are relaxed (eet 30 s, cloud 120 s, ops 300 s), and the HTTP connection pool
+# is trimmed. synchronous stays FULL — crash safety always wins.
+# POS_LOWSPEC=1
+
 [server]
 mode = "playground"            # "playground" | "production"
 bind = "127.0.0.1"
@@ -77,3 +84,13 @@ push_sales = true               # daily totals-only summary to D1
 health_interval_secs = 300
 auto_update = false              # OTA self-update from GitHub Releases
                                  # (repo is hardcoded in src/updater.rs as GITHUB_REPO)
+                                 # NEVER set true: the binary is swapped only inside
+                                 # the [ops] maintenance window or via explicit /admin action
+
+[ops]
+# Maintenance window (local time, HH:MM, end exclusive, overnight wrap allowed):
+# downloaded + sha256-verified updates are applied ONLY inside this window.
+maintenance_window_start = "03:00"
+maintenance_window_end   = "05:00"
+# How often the consolidated ops loop refreshes health/status, seconds.
+check_interval_secs = 60         # 300 under POS_LOWSPEC=1

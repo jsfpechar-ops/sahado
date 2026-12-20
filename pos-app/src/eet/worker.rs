@@ -71,6 +71,20 @@ pub async fn send_outbox_row(state: &AppState, outbox_id: i64) -> Result<bool, c
     };
     let Some(signer) = signer else {
         mark_status(state, outbox_id, "waiting_for_cert", 0, "no certificate loaded", None)?;
+        crate::ops::set_status(
+            state,
+            "eet_signer",
+            "error",
+            Some(crate::ops::Code::EetCertMissing.as_str()),
+            "nebyl načten žádný platný EET certifikát (waiting_for_cert)",
+        );
+        crate::ops::record(
+            state,
+            "error",
+            crate::ops::Code::EetCertMissing.as_str(),
+            "eet",
+            &format!("outbox #{outbox_id}: no valid signer loaded -> waiting_for_cert"),
+        );
         return Err(crate::eet::EetError::NoSigner);
     };
 
@@ -157,6 +171,13 @@ fn store_pok_on_sale(state: &AppState, sale_id: i64, pok: &str) -> Result<(), cr
 
 /// Mark a failed attempt with exponential backoff.
 pub fn mark_failed(state: &AppState, outbox_id: i64, error: &str) {
+    crate::ops::record(
+        state,
+        "error",
+        crate::ops::Code::EetSendFail.as_str(),
+        "eet",
+        &format!("outbox #{outbox_id} se nepodařilo odeslat (bude opakováno): {error}"),
+    );
     let _ = mark_status(state, outbox_id, "retry", 0, error, None);
 }
 
@@ -179,10 +200,36 @@ fn due_outbox_ids(state: &AppState) -> Vec<i64> {
     out
 }
 
-/// Background loop: drain due outbox rows every 5 s.
+/// Background loop: drain due outbox rows every 5 s (30 s under POS_LOWSPEC=1,
+/// brief 06 — weak-hardware profile relaxes the poll interval).
 pub async fn run_outbox_worker(state: std::sync::Arc<AppState>) {
+    let poll_secs = if crate::ops::lowspec() { 30 } else { 5 };
     loop {
         let due = due_outbox_ids(&state);
+        // ops_status counts every tick
+        {
+            let db = state.db.lock().unwrap();
+            let q = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+            let pending = q("SELECT COUNT(*) FROM eet_outbox WHERE status='pending'");
+            let retry = q("SELECT COUNT(*) FROM eet_outbox WHERE status='retry'");
+            let waiting = q("SELECT COUNT(*) FROM eet_outbox WHERE status='waiting_for_cert'");
+            drop(db);
+            crate::ops::set_status(&state, "eet_pending", "ok", None, &format!("{pending} čeká na odeslání"));
+            crate::ops::set_status(
+                &state,
+                "eet_retry",
+                if retry > 0 { "warn" } else { "ok" },
+                if retry > 0 { Some(crate::ops::Code::EetSendFail.as_str()) } else { None },
+                &format!("{retry} čeká na opakování"),
+            );
+            crate::ops::set_status(
+                &state,
+                "eet_waiting",
+                if waiting > 0 { "warn" } else { "ok" },
+                if waiting > 0 { Some(crate::ops::Code::EetCertMissing.as_str()) } else { None },
+                &format!("{waiting} čeká na certifikát"),
+            );
+        }
         for id in due {
             match send_outbox_row(&state, id).await {
                 Ok(true) => tracing::info!("EET sent: outbox #{id}"),
@@ -193,6 +240,6 @@ pub async fn run_outbox_worker(state: std::sync::Arc<AppState>) {
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(poll_secs)).await;
     }
 }

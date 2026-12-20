@@ -39,3 +39,7 @@ hex = "0.4"
 opt-level = 2
 lto = true
 codegen-units = 1
+# Brief 06 (weak-hardware profile): smaller binary. panic=abort is acceptable
+# because the Windows Service (brief 05) restarts the process on crash.
+strip = true
+panic = "abort"

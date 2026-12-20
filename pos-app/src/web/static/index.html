@@ -8,6 +8,17 @@
 </head>
 <body>
 <div id="banner" class="banner hidden">TEST REŽIM — EET PLAYGROUND (NEPRODUKČNÍ DATA)</div>
+<div id="setup-notice" class="modal hidden">
+  <div class="modal-box">
+    <h2>Nastavení není dokončeno</h2>
+    <p>Chybí některé povinné údaje (provozovatel, EET certifikát, e-mail účetní). Dokončete prosím prvotní nastavení.</p>
+    <div class="modal-actions">
+      <a href="/setup" class="primary">Přejít na nastavení</a>
+      <button id="setup-notice-dismiss" class="ghost">Pokračovat do pokladny</button>
+    </div>
+  </div>
+</div>
+<div id="ops-banner" class="banner ops-banner hidden">Systém potřebuje pozornost — <a href="/admin">Admin</a></div>
 <header>
   <h1 id="shop-name">POS</h1>
   <div class="header-actions">
@@ -105,5 +116,29 @@
 
 <div id="toast" class="toast hidden"></div>
 <script src="/app.js"></script>
+<script>
+/* Nezávadný provozní banner: při health != ok se nad pokladnou objeví varování
+   s odkazem do /admin. Nikdy neblokuje prodej. */
+async function checkOpsHealth() {
+  try {
+    const o = await (await fetch("/api/admin/ops")).json();
+    document.getElementById("ops-banner").classList.toggle("hidden", !o.health || o.health === "ok");
+  } catch (e) { /* výpadek sítě nesmí ovlivnit pokladnu */ }
+}
+checkOpsHealth();
+setInterval(checkOpsHealth, 10000);
+
+/* Brief 04: v produkci při nedokončeném nastavení se zobrazí upozornění
+   s odkazem na /setup. V playground režimu se nikdy nezobrazuje. */
+(async function checkSetup() {
+  try {
+    const st = await (await fetch("/api/setup/status")).json();
+    if (st.mode !== "production" || st.complete) return;
+    document.getElementById("setup-notice").classList.remove("hidden");
+  } catch (e) { /* výpadek nesmí ovlivnit pokladnu */ }
+})();
+document.getElementById("setup-notice-dismiss").onclick = () =>
+  document.getElementById("setup-notice").classList.add("hidden");
+</script>
 </body>
 </html>

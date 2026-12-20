@@ -81,6 +81,9 @@ or client — editing it never requires a recompile. Precedence:
   rates at boot and rejects sales with unlisted rates.
 - `[ui]` — display strings (button label prefix). Code references stable keys.
 - `[eet]` / `[mail]` / `[cloud]` — endpoints, cert path, SMTP and cloud settings.
+  `[mail] report_period = "monthly" | "quarterly"` sets the accountant package
+  cadence (match the shop's VAT zdaňové období); periods/days with **no sales
+  are never mailed** — the report is skipped and marked handled.
   Secrets should come from env vars (`POS_EET_CERT_PASSWORD`,
   `POS_MAIL_SMTP_PASSWORD`, `POS_CLOUD_DEVICE_KEY`, …) on real appliances;
   keep `config.toml` chmod 600 and never commit real credentials.

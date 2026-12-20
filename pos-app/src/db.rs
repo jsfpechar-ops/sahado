@@ -28,9 +28,16 @@ pub fn open(path: &Path) -> DbResult<Connection> {
     }
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    // Crash safety wins: synchronous NEVER goes below NORMAL (hard rule).
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // Brief 06 (POS_LOWSPEC=1, weak-hardware profile): bound the page cache
+    // (~8 MB) and checkpoint the WAL more often to smooth I/O spikes.
+    if crate::ops::lowspec() {
+        conn.pragma_update(None, "cache_size", -8000i64)?; // ≈8 MB cap (negative = KiB)
+        conn.pragma_update(None, "wal_autocheckpoint", 256)?;
+    }
     Ok(conn)
 }
 
@@ -123,6 +130,33 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             DROP TABLE buttons;
             ALTER TABLE buttons_v2 RENAME TO buttons;
             PRAGMA user_version = 2;
+            "#,
+        )?;
+    }
+
+    // Schema v3: structured ops diagnostics (brief 01) — last-known status per
+    // subsystem (ops_status) and a ring buffer of diagnostic events (ops_events).
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 3 {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS ops_status (
+                key        TEXT PRIMARY KEY,           -- e.g. "eet_outbox", "last_backup", "last_health"
+                level      TEXT NOT NULL,               -- ok | warn | error
+                code       TEXT,                        -- nullable structured error code
+                message    TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ops_events (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts         TEXT NOT NULL,
+                level      TEXT NOT NULL,               -- info | warn | error
+                code       TEXT NOT NULL,
+                subsystem  TEXT NOT NULL,
+                message    TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ops_events_ts ON ops_events(ts);
+            PRAGMA user_version = 3;
             "#,
         )?;
     }

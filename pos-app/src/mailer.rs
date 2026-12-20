@@ -298,6 +298,7 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!("daily csv failed: {e}");
+                    crate::ops::record(state, "error", crate::ops::Code::MailSendFail.as_str(), "mail", &format!("daily report {daily_key} selhal při sestavení CSV: {e}"));
                     return;
                 }
             }
@@ -323,7 +324,10 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
                 );
                 tracing::info!("daily report {daily_key} sent");
             }
-            Err(e) => tracing::warn!("daily report {daily_key} failed: {e}"),
+            Err(e) => {
+                tracing::warn!("daily report {daily_key} failed: {e}");
+                crate::ops::record(state, "error", crate::ops::Code::MailSendFail.as_str(), "mail", &format!("daily report {daily_key} failed: {e}"));
+            }
         }
         }
     }
@@ -362,6 +366,7 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
                     }
                     (Err(e), _) | (_, Err(e)) => {
                         tracing::error!("period csv failed: {e}");
+                        crate::ops::record(state, "error", crate::ops::Code::MailSendFail.as_str(), "mail", &format!("report {period_key} selhal při sestavení CSV: {e}"));
                         return;
                     }
                 }
@@ -389,7 +394,10 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
                 );
                 tracing::info!("periodic report {period_key} sent ({period_label})");
             }
-            Err(e) => tracing::warn!("periodic report {period_key} failed: {e}"),
+            Err(e) => {
+                tracing::warn!("periodic report {period_key} failed: {e}");
+                crate::ops::record(state, "error", crate::ops::Code::MailSendFail.as_str(), "mail", &format!("periodic report {period_key} failed: {e}"));
+            }
         }
     }
 }
@@ -435,14 +443,39 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
         return;
     }
     let subject = format!("POZOR: EET certifikát {eic} expiruje za {days_left} dní");
-    if send_report(&cfg, &subject, &subject, vec![]).await.is_ok() {
-        let db = state.db.lock().unwrap();
-        let nows = now.format(&Rfc3339).unwrap();
-        let recip = cfg.mail_recipient().unwrap_or("").to_string();
-        let _ = db.execute(
-            "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
-            params![alert_key, nows, recip],
-        );
+    crate::ops::record(
+        state,
+        "warn",
+        crate::ops::Code::EetCertExpiry.as_str(),
+        "eet",
+        &format!("EET certifikát {eic} expiruje za {days_left} dní"),
+    );
+    crate::ops::set_status(
+        state,
+        "eet_cert_expiry",
+        "warn",
+        Some(crate::ops::Code::EetCertExpiry.as_str()),
+        &format!("certifikát {eic} expiruje za {days_left} dní"),
+    );
+    match send_report(&cfg, &subject, &subject, vec![]).await {
+        Ok(()) => {
+            let db = state.db.lock().unwrap();
+            let nows = now.format(&Rfc3339).unwrap();
+            let recip = cfg.mail_recipient().unwrap_or("").to_string();
+            let _ = db.execute(
+                "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
+                params![alert_key, nows, recip],
+            );
+        }
+        Err(e) => {
+            crate::ops::record(
+                state,
+                "error",
+                crate::ops::Code::MailSendFail.as_str(),
+                "mail",
+                &format!("cert expiry alert ({days_left} dní) failed: {e}"),
+            );
+        }
     }
 }
 
@@ -468,17 +501,17 @@ pub async fn run_mail_scheduler(state: Arc<crate::AppState>) {
 mod tests {
     use super::*;
     use crate::config::VatRates;
-    use crate::db::{commit_sale, migrate, open, seed_buttons, SaleInput, SaleItemInput};
+    use crate::db::{commit_sale, migrate, seed_buttons, SaleInput, SaleItemInput};
     use time::macros::date;
 
     #[test]
     fn monthly_period_is_previous_month() {
-        let (key, months, label) = last_completed_period(date!(2026, 8, 15), false);
+        let (key, months, label) = last_completed_period(date!(2026 - 8 - 15), false);
         assert_eq!(key, "monthly_2026-07");
         assert_eq!(months, vec![(2026, 7)]);
         assert_eq!(label, "2026-07");
         // January -> December of previous year
-        let (key, months, _) = last_completed_period(date!(2026, 1, 1), false);
+        let (key, months, _) = last_completed_period(date!(2026 - 1 - 1), false);
         assert_eq!(key, "monthly_2025-12");
         assert_eq!(months, vec![(2025, 12)]);
     }
@@ -486,10 +519,10 @@ mod tests {
     #[test]
     fn quarterly_period_is_previous_quarter() {
         let cases = [
-            (date!(2026, 1, 10), "quarterly_2025-Q4", vec![(2025, 10), (2025, 11), (2025, 12)]),
-            (date!(2026, 4, 1), "quarterly_2026-Q1", vec![(2026, 1), (2026, 2), (2026, 3)]),
-            (date!(2026, 8, 15), "quarterly_2026-Q2", vec![(2026, 4), (2026, 5), (2026, 6)]),
-            (date!(2026, 12, 31), "quarterly_2026-Q3", vec![(2026, 7), (2026, 8), (2026, 9)]),
+            (date!(2026 - 1 - 10), "quarterly_2025-Q4", vec![(2025, 10), (2025, 11), (2025, 12)]),
+            (date!(2026 - 4 - 1), "quarterly_2026-Q1", vec![(2026, 1), (2026, 2), (2026, 3)]),
+            (date!(2026 - 8 - 15), "quarterly_2026-Q2", vec![(2026, 4), (2026, 5), (2026, 6)]),
+            (date!(2026 - 12 - 31), "quarterly_2026-Q3", vec![(2026, 7), (2026, 8), (2026, 9)]),
         ];
         for (today, want_key, want_months) in cases {
             let (key, months, _) = last_completed_period(today, true);

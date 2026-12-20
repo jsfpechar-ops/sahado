@@ -205,8 +205,10 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
     let mut last_daily = String::new();
     let mut last_update_check = 0i64;
     let mut was_enabled = false;
+    // Brief 06: 30 s tick normally, relaxed to 120 s under POS_LOWSPEC=1.
+    let tick_secs = if crate::ops::lowspec() { 120 } else { 30 };
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(tick_secs)).await;
         if !cloud_enabled(&state) {
             was_enabled = false;
             continue;
@@ -224,10 +226,15 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
         if now - last_health >= cfg.cloud.health_interval_secs as i64 {
             last_health = now;
             match push_health(&state).await {
-                Ok(()) => record_status(&state, "last_health", json!({"ok": true, "at": now})),
+                Ok(()) => {
+                    record_status(&state, "last_health", json!({"ok": true, "at": now}));
+                    crate::ops::set_status(&state, "last_health", "ok", None, "health ping OK");
+                }
                 Err(e) => {
                     tracing::warn!("health ping failed: {e}");
                     record_status(&state, "last_health", json!({"ok": false, "error": e}));
+                    crate::ops::record(&state, "error", crate::ops::Code::CloudHealthFail.as_str(), "cloud", &format!("health ping failed: {e}"));
+                    crate::ops::set_status(&state, "last_health", "error", Some(crate::ops::Code::CloudHealthFail.as_str()), &format!("health ping selhal: {e}"));
                 }
             }
         }
@@ -239,10 +246,15 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
                 let yesterday = OffsetDateTime::now_local()
                     .unwrap_or_else(|_| OffsetDateTime::now_utc()).date() - time::Duration::days(1);
                 match push_sales_summary(&state, &ymd(yesterday)).await {
-                    Ok(()) => record_status(&state, "last_sales_push", json!({"ok": true, "date": ymd(yesterday)})),
+                    Ok(()) => {
+                        record_status(&state, "last_sales_push", json!({"ok": true, "date": ymd(yesterday)}));
+                        crate::ops::set_status(&state, "last_sales_push", "ok", None, &format!("souhrn prodeje {yesterday} odeslán", yesterday = ymd(yesterday)));
+                    }
                     Err(e) => {
                         tracing::warn!("sales summary push failed: {e}");
                         record_status(&state, "last_sales_push", json!({"ok": false, "error": e}));
+                        crate::ops::record(&state, "error", crate::ops::Code::CloudSalesFail.as_str(), "cloud", &format!("sales summary push failed: {e}"));
+                        crate::ops::set_status(&state, "last_sales_push", "error", Some(crate::ops::Code::CloudSalesFail.as_str()), &format!("souhrn prodeje selhal: {e}"));
                     }
                 }
             }
@@ -250,10 +262,13 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
                 Ok(v) => {
                     tracing::info!("encrypted backup uploaded");
                     record_status(&state, "last_backup", json!({"ok": true, "name": v["uploaded"]}));
+                    crate::ops::set_status(&state, "last_backup", "ok", None, &format!("šifrovaná záloha nahrána: {}", v["uploaded"]));
                 }
                 Err(e) => {
                     tracing::warn!("backup upload failed: {e}");
                     record_status(&state, "last_backup", json!({"ok": false, "error": e}));
+                    crate::ops::record(&state, "error", crate::ops::Code::CloudBackupFail.as_str(), "cloud", &format!("backup upload failed: {e}"));
+                    crate::ops::set_status(&state, "last_backup", "error", Some(crate::ops::Code::CloudBackupFail.as_str()), &format!("záloha selhala: {e}"));
                 }
             }
         }
@@ -261,8 +276,15 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
         if cfg.cloud.auto_update && now - last_update_check >= 6 * 3600 {
             last_update_check = now;
             match crate::updater::maybe_auto_update(&state).await {
-                Ok(msg) => record_status(&state, "last_update_check", json!({"ok": true, "msg": msg})),
-                Err(e) => record_status(&state, "last_update_check", json!({"ok": false, "error": e})),
+                Ok(msg) => {
+                    record_status(&state, "last_update_check", json!({"ok": true, "msg": msg}));
+                    crate::ops::set_status(&state, "last_update_check", "ok", None, &msg);
+                }
+                Err(e) => {
+                    record_status(&state, "last_update_check", json!({"ok": false, "error": e}));
+                    crate::ops::record(&state, "error", crate::ops::Code::UpdateCheckFail.as_str(), "update", &format!("update check failed: {e}"));
+                    crate::ops::set_status(&state, "last_update_check", "error", Some(crate::ops::Code::UpdateCheckFail.as_str()), &format!("kontrola aktualizace selhala: {e}"));
+                }
             }
         }
     }
