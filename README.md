@@ -1,1 +1,71 @@
-# sahado
+# POS — local-first Czech retail appliance + free-tier cloud sidecar
+
+Migration of a legacy Windows XAMPP cash register to a **single-binary Rust + SQLite
+appliance** (`pos.exe`, fully offline-capable) with a **Cloudflare free-tier sidecar**
+for encrypted offsite backups, remote health/sales visibility, OTA updates and
+one-click rollback.
+
+```
+pos-app/            Rust crate — the pos.exe appliance (UI, §37 VAT, SQLite WAL,
+                    ESC/POS + drawer + pole display, EET 2.0 SOAP v4, encrypted
+                    backup/restore, self-update + rollback)
+cloud-helper/       Cloudflare Worker + D1 + R2 + Cron watchdog (free tier)
+reference_repos/    EET 2.0 v4 reference implementations (gobl.cz.eet, eet-2-0, eet-client)
+docs are inside pos-app/docs/eet2/   Official Finanční správa EET 2.0 specs & CA certs
+```
+
+## Hard rules
+
+- **Checkout never touches the cloud.** Sales, VAT, printing, drawer, EET signing
+  all run locally in `pos.exe`; cloud traffic happens only in a background task.
+- **Zero-knowledge backups.** The DB is encrypted locally (AES-256-GCM, Argon2id
+  key from `cloud.backup_passphrase`) before upload; R2 stores ciphertext only.
+- **Single portable folder.** On Windows everything lives in `C:\POS\` and all
+  paths resolve relative to the exe (safe as a Windows Service).
+- **Windows build** from macOS: `cargo xwin build --release --target x86_64-pc-windows-msvc`
+  (pure Rust: rustls, bundled SQLite — see `pos-app/WINDOWS_BUILD.md`).
+
+## UX rule (see docs/UX_REQUIREMENTS.md)
+
+The end users are not technical: **everything is either pre-configured by us in
+the backend or entered by the user through the /admin UI** — nobody edits
+`config.toml` or runs commands on the shop PC. `/admin` contains forms for:
+
+- **Provozovatel** — shop identity (název, adresa, IČO, DIČ, provozovatel,
+  číslo provozovny), format-validated; attached to every accountant e-mail
+  as `subjekt.txt` + body block (CSV stays machine-clean)
+- **Provozní režim** — playground vs production + mock hardware (restart applies)
+- **E-mail účetní** — Seznam address + "heslo pro aplikace" + recipients, with
+  "Otestovat odeslání" button
+- **Cloud** — worker URL, device id/key, backup passphrase; takes effect live
+- **EET** — outbox status, settings, safe cert swap, test sale, resend month
+- **Cloud operace** — backup now, remote backup list, restore, update, rollback
+
+All of these persist at runtime to `settings_overrides.json` (next to the db).
+
+## Update policy (CTO verdict)
+
+- `cloud.auto_update` stays **false** — the shop binary never changes mid-day on its own.
+- Release flow: build `pos.exe` + `SHA256SUMS` → GitHub **release** (pre-releases are
+  ignored by the app) → test on the **playground** (test sale must return POK)
+  → only then "Stáhnout aktualizaci" on the shop's `/admin` + restart.
+- The app verifies sha256 before swapping, keeps the old binary as `.exe.old`, and
+  `/admin → Rollback` restores it in one click. Drill the rollback once on the dev
+  machine per year.
+
+## Phase A vs Phase B
+
+- No `POS_Audit_TEMP/` present yet → this repo is the **Phase A pre-audit scaffold**
+  (mock hardware, playground EET, placeholder 30-SKU grid).
+- Once the shop-PC audit lands (`POS_Audit_TEMP/`), Phase B wires real SKU labels,
+  VAT rates, printer/drawer COM ports and the legacy HTML layout.
+
+## Quick start (playground)
+
+```bash
+cargo run -p pos          # serves http://127.0.0.1:8080 (cashier) and /admin
+cargo test -p pos         # 23 tests: VAT §37, EET v4 signing vs official samples, crypto, updater
+```
+
+Cloud sidecar deployment: see `cloud-helper/README.md`. Enable with the `[cloud]`
+section in `pos-app/config.toml`.

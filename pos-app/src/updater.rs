@@ -1,0 +1,274 @@
+//! Over-the-air self-update + one-click rollback via GitHub Releases.
+//!
+//! Flow:
+//!   1. check_latest() reads the latest release of the configured repo.
+//!   2. apply_update() downloads the asset to `<exe>.new`, verifies its
+//!      SHA-256, writes an `update_pending.json` marker, then swaps:
+//!      current exe -> `<exe>.old`, staged -> current exe. Restart required.
+//!   3. On next start finalize_pending_update() sees the marker: if the
+//!      running version matches, the update is confirmed and `<exe>.old` is
+//!      deleted. If not, the old binary is kept for manual rollback().
+//!   4. rollback() swaps `<exe>.old` back over the current exe (restart).
+//!
+//! The running Windows exe cannot be overwritten but CAN be renamed, which
+//! is why the swap uses two renames instead of a copy.
+
+use crate::AppState;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const MARKER: &str = "update_pending.json";
+
+#[derive(Debug, Clone)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub version: (u64, u64, u64),
+    pub asset_name: String,
+    pub asset_url: String,
+    pub sha256: Option<String>,
+}
+
+pub fn parse_version(tag: &str) -> Option<(u64, u64, u64)> {
+    let t = tag.trim().trim_start_matches(['v', 'V']);
+    let mut parts = t.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    let patch = parts
+        .next()
+        .unwrap_or("0")
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn current_version() -> (u64, u64, u64) {
+    parse_version(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0))
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn exe_path() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("pos.exe"))
+}
+
+fn staged_path() -> PathBuf {
+    let cur = exe_path();
+    cur.with_extension(if cfg!(windows) { "exe.new" } else { "new" })
+}
+
+fn old_path() -> PathBuf {
+    let cur = exe_path();
+    cur.with_extension(if cfg!(windows) { "exe.old" } else { "old" })
+}
+
+fn marker_path() -> PathBuf {
+    exe_dir().join(MARKER)
+}
+
+/// Latest GitHub release: tag, best asset (prefers a pos*.exe), sha256 from
+/// the API `digest` field or a SHA256SUMS/checksums.txt asset.
+pub async fn check_latest(state: &AppState, repo: &str) -> Result<Option<ReleaseInfo>, String> {
+    if repo.trim().is_empty() {
+        return Err("cloud.github_repo is empty".into());
+    }
+    let url = format!("https://api.github.com/repos/{}/releases/latest", repo.trim());
+    let resp = state
+        .http_client()
+        .get(&url)
+        .header("User-Agent", "pos-app-updater")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("github api {}", resp.status()));
+    }
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    // Policy (CTO verdict): pre-releases are never offered to the shop.
+    if v["prerelease"].as_bool().unwrap_or(false) || v["draft"].as_bool().unwrap_or(false) {
+        return Ok(None);
+    }
+    let tag = v["tag_name"].as_str().unwrap_or("").to_string();
+    let version = match parse_version(&tag) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let assets = v["assets"].as_array().cloned().unwrap_or_default();
+    if assets.is_empty() {
+        return Ok(None);
+    }
+    let pick = |name: &str| name.contains("pos") && name.ends_with(".exe");
+    let asset = assets
+        .iter()
+        .find(|a| a["name"].as_str().map(pick).unwrap_or(false))
+        .or_else(|| assets.first())
+        .cloned()
+        .ok_or("release has no assets")?;
+    let asset_name = asset["name"].as_str().unwrap_or("").to_string();
+    let asset_url = asset["browser_download_url"].as_str().unwrap_or("").to_string();
+    let mut sha256 = asset["digest"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(|s| s.to_string());
+    // fallback: fetch checksums asset if present
+    if sha256.is_none() {
+        if let Some(cs) = assets.iter().find(|a| {
+            matches!(a["name"].as_str(), Some(n) if n == "SHA256SUMS" || n == "checksums.txt")
+        }) {
+            if let Some(url) = cs["browser_download_url"].as_str() {
+                let txt = match state.http_client().get(url).send().await {
+                    Ok(r) if r.status().is_success() => r.text().await.ok(),
+                    _ => None,
+                };
+                if let Some(txt) = txt {
+                    for line in txt.lines() {
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() == 2 && parts[1].trim_matches('*') == asset_name {
+                            sha256 = Some(parts[0].to_lowercase());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(ReleaseInfo { tag, version, asset_name, asset_url, sha256 }))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+/// Download + verify + stage + swap. Returns a human-readable result.
+pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
+    let cfg = state.cfg().clone();
+    let release = check_latest(state, &cfg.cloud.github_repo)
+        .await?
+        .ok_or("no release assets found")?;
+    if release.version <= current_version() {
+        return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
+    }
+    let sha = release.sha256.clone().ok_or(
+        "release asset has no sha256 digest (add `digest` or a SHA256SUMS asset) — refusing to update",
+    )?;
+    let staged = staged_path();
+    let resp = state
+        .http_client()
+        .get(&release.asset_url)
+        .header("User-Agent", "pos-app-updater")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("download {}", resp.status()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let actual = sha256_hex(&bytes);
+    if actual != sha.to_lowercase() {
+        return Err(format!("sha256 mismatch: expected {sha}, got {actual}"));
+    }
+    std::fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
+    // marker BEFORE swapping so a crash mid-swap is detectable
+    let marker = json!({
+        "version": format!("{}.{}.{}", release.version.0, release.version.1, release.version.2),
+        "tag": release.tag,
+        "asset": release.asset_name,
+        "staged": staged.display().to_string(),
+        "old": old_path().display().to_string(),
+    });
+    std::fs::write(marker_path(), serde_json::to_string_pretty(&marker).unwrap()).map_err(|e| e.to_string())?;
+    let cur = exe_path();
+    let old = old_path();
+    if old.exists() {
+        let _ = std::fs::remove_file(&old);
+    }
+    std::fs::rename(&cur, &old).map_err(|e| format!("rename current exe: {e}"))?;
+    if let Err(e) = std::fs::rename(&staged, &cur) {
+        // swap failed — put the old binary back immediately
+        let _ = std::fs::rename(&old, &cur);
+        return Err(format!("rename staged exe: {e} (old binary restored)"));
+    }
+    Ok(format!(
+        "updated {} -> {} ({}); restart pos.exe to complete",
+        env!("CARGO_PKG_VERSION"), release.tag, release.asset_name
+    ))
+}
+
+/// Called once at startup. If a pending update marker exists and the running
+/// binary is the new version, confirm it (delete the .old). Otherwise keep
+/// the .old around for rollback.
+pub fn finalize_pending_update() {
+    let marker_file = marker_path();
+    let Ok(text) = std::fs::read_to_string(&marker_file) else { return };
+    let Ok(m) = serde_json::from_str::<Value>(&text) else { return };
+    let pending = m["version"].as_str().unwrap_or("");
+    if pending == env!("CARGO_PKG_VERSION") {
+        if let Some(old) = m["old"].as_str() {
+            let _ = std::fs::remove_file(Path::new(old));
+        }
+        let _ = std::fs::remove_file(&marker_file);
+        tracing::info!("pending update to {pending} confirmed; old binary removed");
+    } else {
+        tracing::warn!(
+            "update marker says {pending} but running {}; keeping old binary at {:?} for rollback",
+            env!("CARGO_PKG_VERSION"),
+            m["old"]
+        );
+    }
+}
+
+/// One-click rollback: swap the previous binary back over the current one.
+pub fn rollback() -> Result<String, String> {
+    let cur = exe_path();
+    let old = old_path();
+    if !old.exists() {
+        return Err("no previous binary (.old) found — nothing to roll back to".into());
+    }
+    let failed = cur.with_extension(if cfg!(windows) { "exe.failed" } else { "failed" });
+    std::fs::rename(&cur, &failed).map_err(|e| format!("rename current: {e}"))?;
+    if let Err(e) = std::fs::rename(&old, &cur) {
+        let _ = std::fs::rename(&failed, &cur);
+        return Err(format!("rename old back: {e} (current binary restored)"));
+    }
+    let _ = std::fs::remove_file(marker_path());
+    Ok(format!("rolled back; previous binary active after restart (failed copy: {})", failed.display()))
+}
+
+/// Hourly auto-update hook used by the cloud loop. Never applies without a
+/// verified sha256; on any error the running binary is untouched.
+pub async fn maybe_auto_update(state: &Arc<AppState>) -> Result<String, String> {
+    let repo = state.cfg().cloud.github_repo.clone();
+    let release = match check_latest(state, &repo).await? {
+        Some(r) => r,
+        None => return Ok("no release".into()),
+    };
+    if release.version <= current_version() {
+        return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
+    }
+    apply_update(state).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_parsing() {
+        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_version("1.0"), Some((1, 0, 0)));
+        assert_eq!(parse_version("2.0.1-beta"), Some((2, 0, 1)));
+        assert_eq!(parse_version("nonsense"), None);
+    }
+}

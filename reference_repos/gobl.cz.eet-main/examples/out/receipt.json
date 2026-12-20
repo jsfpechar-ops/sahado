@@ -1,0 +1,56 @@
+{
+	"$schema": "https://gobl.org/draft-0/envelope",
+	"head": {
+		"uuid": "8a51fd30-2a27-11ee-be56-0242ac120002",
+		"dig": {
+			"alg": "sha256",
+			"val": "e50384b1a96f7021e534dba672c3e646eaed143a545ea88947dcee308964a62b"
+		}
+	},
+	"doc": {
+		"$schema": "https://gobl.org/draft-0/bill/payment",
+		"$regime": "CZ",
+		"$addons": [
+			"cz-eet-v1"
+		],
+		"uuid": "019a5d2e-4c1b-7f3a-9e8d-2b6c0a1f4e57",
+		"type": "receipt",
+		"series": "PRG",
+		"code": "000135",
+		"issue_date": "2027-01-09",
+		"issue_time": "16:45:36",
+		"currency": "CZK",
+		"supplier": {
+			"name": "Kavárna u Mostu s.r.o.",
+			"tax_id": {
+				"country": "CZ",
+				"code": "25596641"
+			}
+		},
+		"ordering": {
+			"identities": [
+				{
+					"key": "cz-eet-unit",
+					"code": "303"
+				},
+				{
+					"key": "cz-eet-device",
+					"code": "POS-1"
+				}
+			]
+		},
+		"lines": [
+			{
+				"i": 1,
+				"amount": "205.00"
+			}
+		],
+		"methods": [
+			{
+				"key": "cash",
+				"amount": "205.00"
+			}
+		],
+		"total": "205.00"
+	}
+}

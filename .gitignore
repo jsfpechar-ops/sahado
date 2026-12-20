@@ -1,0 +1,6 @@
+/target
+pos-app/settings_overrides.json
+pos-app/*.db
+pos-app/*.db-shm
+pos-app/*.db-wal
+.DS_Store

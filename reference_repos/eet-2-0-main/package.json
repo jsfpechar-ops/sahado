@@ -1,0 +1,43 @@
+{
+  "name": "eet-gateway",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*"
+  ],
+  "packageManager": "bun@1.4.4",
+  "scripts": {
+    "lint": "biome ci .",
+    "format": "biome check --write .",
+    "typecheck": "tsc -p packages/core/tsconfig.json && tsc -p packages/ingest/tsconfig.json && tsc -p packages/queue/tsconfig.json && tsc -p packages/server/tsconfig.json && tsc -p packages/cli/tsconfig.json && tsc -p tsconfig.json",
+    "test": "bun test",
+    "check": "bun run lint && bun run typecheck && bun test",
+    "build": "bun scripts/build-packages.ts",
+    "build:core": "bun scripts/build-packages.ts core",
+    "compat:node": "bun run build:queue && node packages/core/test/compat/smoke.mjs && node packages/ingest/test/compat/smoke.mjs && node packages/queue/test/compat/smoke.mjs",
+    "spec:drift": "bun scripts/check-spec-drift.ts",
+    "certs:playground": "bun scripts/fetch-playground-certs.ts",
+    "playground:send": "bun scripts/playground-send.ts",
+    "test:live": "EET_TEST_LIVE=1 bun test packages/core/test/live packages/queue/test/live packages/server/test/live packages/cli/test/live",
+    "gen:trust-anchors": "bun scripts/gen-trust-anchors.ts",
+    "build:ingest": "bun scripts/build-packages.ts ingest",
+    "build:queue": "bun scripts/build-packages.ts queue",
+    "build:server": "bun scripts/build-packages.ts server",
+    "build:cli": "bun scripts/build-packages.ts cli",
+    "gen:openapi": "bun scripts/gen-openapi.ts",
+    "build:binaries": "bun scripts/build-binaries.ts",
+    "gen:sbom": "bun scripts/gen-sbom.ts",
+    "pack:packages": "bun scripts/pack-packages.ts",
+    "verify:packages": "bun scripts/verify-packages.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.3",
+    "@eet-gateway/core": "workspace:*",
+    "@eet-gateway/ingest": "workspace:*",
+    "@eet-gateway/queue": "workspace:*",
+    "@eet-gateway/server": "workspace:*",
+    "@types/bun": "1.4.4",
+    "typescript": "7.0.2"
+  }
+}

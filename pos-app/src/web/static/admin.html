@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>POS Admin</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="banner" class="banner hidden">TEST REŽIM — EET PLAYGROUND (NEPRODUKČNÍ DATA)</div>
+<div class="admin">
+  <h1>POS Admin <small>(localhost)</small> <a href="/" class="ghost">← Pokladna</a></h1>
+
+  <div class="card">
+    <h2>EET 2.0 — stav fronty (outbox)</h2>
+    <div id="outbox">načítám…</div>
+    <button id="btn-test" class="primary">Odeslat testovací účtenku (Playground)</button>
+    <div id="test-result"></div>
+  </div>
+
+  <div class="card">
+    <h2>EET nastavení</h2>
+    <label>EIČ (eic_popl)</label><input id="s-eic">
+    <label>Evidenční jednotka (id_jednotky)</label><input id="s-jednotka">
+    <label>Pokladní zařízení (id_pokl)</label><input id="s-zarizeni">
+    <label>Heslo certifikátu</label><input id="s-heslo" type="password">
+    <button id="btn-save-settings" class="primary">Uložit nastavení</button>
+  </div>
+
+  <div class="card">
+    <h2>Certifikát EET (.p12) — bezpečná výměna</h2>
+    <p>Nový certifikát se ověří (heslo, privátní klíč, platnost, EIČ) před nahrazením; starý zůstane jako <code>.p12.bak</code>.</p>
+    <input type="file" id="cert-file" accept=".p12">
+    <label>Heslo k .p12</label><input id="cert-pw" type="password">
+    <button id="btn-upload-cert" class="primary">Nahrát a ověřit certifikát</button>
+    <div id="cert-result"></div>
+  </div>
+
+  <div class="card">
+    <h2>Ruční odeslání měsíčního balíčku</h2>
+    <input id="resend-ym" placeholder="YYYY-MM">
+    <button id="btn-resend" class="primary">Odeslat měsíc</button>
+    <div id="resend-result"></div>
+  </div>
+
+  <div class="card">
+    <h2>Provozovatel (subjekt do reportů)</h2>
+    <p class="muted">Tyto údaje se přikládají ke každému e-mailu účetní (subjekt.txt + text mailu). IČO musí mít 8 číslic, DIČ formát CZ + 8–10 číslic.</p>
+    <label>Název firmy</label><input id="sh-name">
+    <label>Adresa provozovny</label><input id="sh-addr">
+    <label>IČO</label><input id="sh-ico">
+    <label>DIČ</label><input id="sh-dic">
+    <label>Provozovatel (jméno osoby u pokladny)</label><input id="sh-prov">
+    <label>Číslo provozovny</label><input id="sh-pc">
+    <button id="btn-shop-save" class="primary">Uložit provozovatele</button>
+    <div id="shop-result"></div>
+  </div>
+
+  <div class="card">
+    <h2>Provozní režim</h2>
+    <label>Režim</label>
+    <select id="m-mode"><option value="playground">Playground (test)</option><option value="production">Produkce (ostrý EET)</option></select>
+    <label><input type="checkbox" id="m-mock"> Mock hardware (bez tiskárny)</label>
+    <label><input type="checkbox" id="m-printer"> Automaticky tisknout účtenku po prodeji (jinak jen na požádání F9)</label>
+    <button id="btn-mode" class="primary">Uložit režim</button>
+    <div id="mode-result"></div>
+    <p class="muted">Režim se projeví až po restartu pos.exe.</p>
+  </div>
+
+  <div class="card">
+    <h2>E-mail účetní (Seznam.cz)</h2>
+    <p class="muted">SMTP: smtp.seznam.cz:465 (SSL). Heslo = <b>heslo pro aplikace</b> z ucet.seznam.cz, ne hlavní heslo.</p>
+    <label><input type="checkbox" id="mail-enabled"> Zapnout odesílání reportů</label>
+    <label>E-mail odesílatele (@seznam.cz)</label><input id="mail-user">
+    <label>Heslo pro aplikace</label><input id="mail-pass" type="password" placeholder="ponechte prázdné = beze změny">
+    <label>E-mail účetní</label><input id="mail-accountant">
+    <label>Testovací příjemce (v playground režimu)</label><input id="mail-testrcpt">
+    <button id="btn-mail-save" class="primary">Uložit e-mail</button>
+    <button id="btn-mail-test">Otestovat odeslání</button>
+    <div id="mail-result"></div>
+  </div>
+
+  <div class="card">
+    <h2>Cloud (zálohy do Cloudflare)</h2>
+    <label><input type="checkbox" id="c-enabled"> Zapnout cloud</label>
+    <label>Worker URL</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
+    <label>ID zařízení</label><input id="c-devid">
+    <label>Device key (tajné)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
+    <label>Heslo k šifrovaným zálohám</label><input id="c-pass" type="password" placeholder="ponechte prázdné = beze změny">
+    <label><input type="checkbox" id="c-sales"> Denní souhrn tržeb na cloud</label>
+    <label><input type="checkbox" id="c-autoupdate"> Automatické aktualizace</label>
+    <label>GitHub repo pro aktualizace</label><input id="c-repo" placeholder="uzivatel/pos-releases">
+    <button id="btn-cloud-save" class="primary">Uložit cloud</button>
+    <div id="cloudset-result"></div>
+  </div>
+
+  <div class="card">
+    <h2>Cloud sidecar — zálohy, zdraví, aktualizace</h2>
+    <div id="cloud-status">načítám…</div>
+    <button id="btn-backup">Odeslat šifrovanou zálohu nyní</button>
+    <button id="btn-backups">Seznam vzdálených záloh</button>
+    <div id="backups-list"></div>
+    <label>Heslo k záloze (pro obnovení)</label><input id="restore-pass" type="password">
+    <button id="btn-restore">Obnovit poslední zálohu (přepíše DB!)</button>
+    <div id="restore-result"></div>
+    <hr>
+    <div id="update-status"></div>
+    <button id="btn-update-check">Zkontrolovat aktualizaci</button>
+    <button id="btn-update-apply">Stáhnout a nainstalovat aktualizaci</button>
+    <button id="btn-rollback">Rollback na předchozí verzi</button>
+    <div id="update-result"></div>
+  </div>
+
+  <div class="card">
+    <h2>Hardwarová náhled (mock)</h2>
+    <pre class="preview" id="hw-preview">načítám…</pre>
+  </div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+async function refresh() {
+  const o = await (await fetch("/api/admin/outbox")).json();
+  $("outbox").innerHTML =
+    `Režim: <b>${o.mode}</b> → ${o.endpoint}<br>` +
+    `pending: ${o.pending} · retry: ${o.retry} · waiting_for_cert: ${o.waiting_for_cert}<br>` +
+    `poslední POK: ${o.last_pok || "—"}<br>` +
+    `EIČ: ${o.cert?.eic ?? "?"} · jednotka: ${o.cert?.evidencni_jednotka ?? "?"} · zařízení: ${o.cert?.pokladni_zarizeni ?? "?"}<br>` +
+    `certifikát do: ${o.cert?.cert_not_after ?? "?"} (zbývá ${o.cert_days_left ?? "?"} dní)`;
+  const cfg = await (await fetch("/api/config")).json();
+  if (cfg.playground) $("banner").classList.remove("hidden");
+  const s = await (await fetch("/api/admin/settings")).json();
+  if (s) { $("s-eic").value = s.eic; $("s-jednotka").value = s.evidencni_jednotka; $("s-zarizeni").value = s.pokladni_zarizeni; }
+  const hw = await (await fetch("/api/dev/hardware-preview")).json();
+  $("hw-preview").textContent =
+    `adaptér: ${hw.adapter}\n` +
+    `pokladna (poslední řádek): ${hw.pole_display?.join(" | ") ?? "—"}\n` +
+    `šuplík otevření: ${hw.drawer_kicks ?? 0}\n\n--- poslední účtenka ---\n${hw.last_receipt ?? "—"}\n\n--- log ---\n${hw.log_tail ?? ""}`;
+  const cs = await (await fetch("/api/admin/cloud")).json();
+  const st = cs.status || {};
+  $("cloud-status").innerHTML =
+    `cloud: <b>${cs.enabled ? "zapnuto" : "vypnuto"}</b> → ${cs.worker_url || "—"} (zařízení ${cs.device_id})<br>` +
+    `verze: ${cs.version} · záloha: ${cs.has_backup_passphrase ? "heslo nastaveno" : "<b>heslo chybí!</b>"}<br>` +
+    `poslední health: ${st.last_health ? (st.last_health.ok ? "OK" : "chyba: " + st.last_health.error) : "—"}<br>` +
+    `poslední záloha: ${st.last_backup ? (st.last_backup.ok ? String(st.last_backup.name) : "chyba: " + st.last_backup.error) : "—"}<br>` +
+    `poslední kontrola aktualizace: ${st.last_update_check ? (st.last_update_check.ok ? String(st.last_update_check.msg) : "chyba: " + st.last_update_check.error) : "—"}`;
+  $("update-status").textContent = `Aktuální verze: ${cs.version}`;
+  const ms = await (await fetch("/api/admin/modeset")).json();
+  $("m-mode").value = ms.mode; $("m-mock").checked = !!ms.mock_hardware; $("m-printer").checked = ms.printer_enabled !== false;
+  const ml = await (await fetch("/api/admin/mailset")).json();
+  $("mail-enabled").checked = !!ml.enabled;
+  $("mail-user").value = ml.smtp_user || "";
+  $("mail-accountant").value = ml.accountant_email || "";
+  $("mail-testrcpt").value = ml.test_recipient_email || "";
+  const cl = await (await fetch("/api/admin/cloudset")).json();
+  $("c-enabled").checked = !!cl.enabled;
+  $("c-url").value = cl.worker_url || "";
+  $("c-devid").value = cl.device_id || "";
+  $("c-sales").checked = !!cl.push_sales;
+  $("c-autoupdate").checked = !!cl.auto_update;
+  $("c-repo").value = cl.github_repo || "";
+  const sh = await (await fetch("/api/admin/shop")).json();
+  $("sh-name").value = sh.name || ""; $("sh-addr").value = sh.address || "";
+  $("sh-ico").value = sh.ico || ""; $("sh-dic").value = sh.dic || "";
+  $("sh-prov").value = sh.provozovatel || ""; $("sh-pc").value = sh.provozovna_cislo || "";
+}
+$("btn-shop-save").onclick = async () => {
+  const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ name: $("sh-name").value.trim(), address: $("sh-addr").value.trim(),
+      ico: $("sh-ico").value.trim(), dic: $("sh-dic").value.trim(),
+      provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) });
+  const d = await r.json();
+  $("shop-result").textContent = r.ok ? "Uloženo." : `Chyba: ${d.error}`;
+};
+$("btn-mode").onclick = async () => {
+  const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ mode: $("m-mode").value, mock_hardware: $("m-mock").checked, printer_enabled: $("m-printer").checked }) });
+  const d = await r.json();
+  $("mode-result").textContent = r.ok ? `Uloženo. ${d.note || ""}` : `Chyba: ${d.error}`;
+};
+$("btn-mail-save").onclick = async () => {
+  const r = await fetch("/api/admin/mailset", { method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ enabled: $("mail-enabled").checked, smtp_user: $("mail-user").value.trim(),
+      smtp_password: $("mail-pass").value, accountant_email: $("mail-accountant").value.trim(),
+      test_recipient_email: $("mail-testrcpt").value.trim() }) });
+  const d = await r.json();
+  $("mail-result").textContent = r.ok ? "E-mail uložen." : `Chyba: ${d.error}`;
+};
+$("btn-mail-test").onclick = async () => {
+  $("mail-result").textContent = "odesílám test…";
+  const r = await fetch("/api/admin/mail/test", { method: "POST" });
+  const d = await r.json();
+  $("mail-result").textContent = r.ok ? `OK — odesláno na ${d.recipient}` : `Chyba: ${d.error}`;
+};
+$("btn-cloud-save").onclick = async () => {
+  const r = await fetch("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ enabled: $("c-enabled").checked, worker_url: $("c-url").value.trim(),
+      device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
+      backup_passphrase: $("c-pass").value, push_sales: $("c-sales").checked,
+      auto_update: $("c-autoupdate").checked, github_repo: $("c-repo").value.trim() }) });
+  const d = await r.json();
+  $("cloudset-result").textContent = r.ok ? "Cloud uložen." : `Chyba: ${d.error}`;
+};
+$("btn-backup").onclick = async () => {
+  const r = await fetch("/api/admin/backup-now", { method: "POST" });
+  const d = await r.json();
+  alert(r.ok ? `Záloha odeslána: ${d.uploaded}` : `Chyba: ${d.error}`);
+  refresh();
+};
+$("btn-backups").onclick = async () => {
+  const r = await fetch("/api/admin/backups");
+  const d = await r.json();
+  $("backups-list").innerHTML = (d.backups || []).map(b => `${b.name} (${b.size ?? b.size_bytes} B, ${b.uploaded_at})`).join("<br>") || "žádné zálohy";
+};
+$("btn-restore").onclick = async () => {
+  if (!confirm("Opravdu obnovit poslední zálohu? Živá databáze bude přepsána!")) return;
+  const r = await fetch("/api/admin/restore-latest", { method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ passphrase: $("restore-pass").value, confirm: true }) });
+  const d = await r.json();
+  $("restore-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
+};
+$("btn-update-check").onclick = async () => {
+  const r = await fetch("/api/admin/update");
+  const d = await r.json();
+  $("update-status").textContent = r.ok
+    ? `Aktuální: ${d.current} · nejnovější: ${d.latest ?? "—"} (${d.asset ?? "—"}, sha256: ${d.has_sha256 ? "ano" : "NE"})`
+    : `Chyba: ${d.error}`;
+};
+$("btn-update-apply").onclick = async () => {
+  if (!confirm("Stáhnout a nainstalovat novou verzi? Po instalaci restartuj pos.exe.")) return;
+  const r = await fetch("/api/admin/update/apply", { method: "POST" });
+  const d = await r.json();
+  $("update-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
+};
+$("btn-rollback").onclick = async () => {
+  if (!confirm("Vrátit se k předchozí verzi pos.exe? Restartuj poté aplikaci.")) return;
+  const r = await fetch("/api/admin/rollback", { method: "POST" });
+  const d = await r.json();
+  $("update-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
+};
+$("btn-test").onclick = async () => {
+  $("test-result").textContent = "odesílám…";
+  const r = await fetch("/api/admin/test-sale", { method: "POST" });
+  const d = await r.json();
+  $("test-result").textContent = r.ok ? `OK — účtenka ${d.receipt_no}, POK: ${d.pok}` : `Zařazeno do fronty: ${d.error ?? d.receipt_no}`;
+  refresh();
+};
+$("btn-save-settings").onclick = async () => {
+  const r = await fetch("/api/admin/settings", { method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({ eic: $("s-eic").value, evidencni_jednotka: $("s-jednotka").value, pokladni_zarizeni: $("s-zarizeni").value, cert_password: $("s-heslo").value }) });
+  alert(r.ok ? "Uloženo" : "Chyba");
+};
+$("btn-upload-cert").onclick = async () => {
+  const f = $("cert-file").files[0];
+  if (!f) return alert("Vyber .p12");
+  const fd = new FormData();
+  fd.append("cert", f);
+  fd.append("password", $("cert-pw").value);
+  const r = await fetch("/api/admin/cert", { method: "POST", body: fd });
+  const d = await r.json();
+  $("cert-result").textContent = r.ok ? `OK — CN=${d.cn}, platnost do ${d.not_after}` : ` Zamítnuto: ${d.error}`;
+  refresh();
+};
+$("btn-resend").onclick = async () => {
+  const ym = $("resend-ym").value.trim();
+  const r = await fetch(`/api/admin/resend-month/${ym}`, { method: "POST" });
+  const d = await r.json();
+  $("resend-result").textContent = r.ok ? "Odesláno" : `Chyba: ${d.error}`;
+};
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>

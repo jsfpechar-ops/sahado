@@ -1,0 +1,53 @@
+{
+  "name": "@eet-gateway/core",
+  "version": "0.2.0",
+  "description": "Protocol core: EetTransport, signing and the EET 2.0 SOAP round trip.",
+  "keywords": [
+    "eet",
+    "eet-2.0",
+    "czech",
+    "czech-republic",
+    "fiscal",
+    "sales-registration",
+    "pos",
+    "cash-register",
+    "soap",
+    "signing",
+    "pkcs12"
+  ],
+  "homepage": "https://github.com/hospodskej-cz/eet-2-0#readme",
+  "bugs": {
+    "url": "https://github.com/hospodskej-cz/eet-2-0/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hospodskej-cz/eet-2-0.git",
+    "directory": "packages/core"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@finitoapp/eet-client": "0.4.0",
+    "zod": "4.6.7"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

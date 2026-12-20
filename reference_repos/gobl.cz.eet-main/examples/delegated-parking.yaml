@@ -1,0 +1,33 @@
+$schema: "https://gobl.org/draft-0/bill/payment"
+$addons:
+  - "cz-eet-v1"
+uuid: "019a5d2e-4c1b-7f3a-9e8d-2b6c0a1f4e5d"
+code: "22"
+issue_date: "2027-05-15"
+issue_time: "10:32:01"
+ext:
+  cz-eet-multiple-taxpayers: "true"
+
+supplier:
+  name: "Pozemky Kvído s.r.o."
+  tax_id:
+    country: "CZ"
+    code: "14142147"
+
+ordering:
+  identities:
+    - key: "cz-eet-unit"
+      code: "555002"
+    - key: "cz-eet-device"
+      code: "5/5583"
+  issuer:
+    name: "Parkuj v klidu s.r.o."
+    tax_id:
+      country: "CZ"
+      code: "16180330"
+
+lines:
+  - amount: "200.00"
+
+methods:
+  - key: "cash"

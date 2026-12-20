@@ -1,0 +1,85 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: "Segoe UI", Arial, sans-serif; background: #f4f5f7; color: #1c1c1c; }
+.hidden { display: none !important; }
+
+.banner {
+  background: #b00020; color: #fff; text-align: center;
+  font-weight: 700; padding: 8px; letter-spacing: .5px;
+}
+header {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 16px; background: #fff; border-bottom: 1px solid #ddd;
+}
+header h1 { font-size: 1.2rem; }
+.header-actions { display: flex; gap: 8px; }
+
+main { display: grid; grid-template-columns: 1fr 380px; gap: 12px; padding: 12px; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+
+.grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+.grid button {
+  aspect-ratio: 4/3; font-size: 1rem; font-weight: 600; cursor: pointer;
+  border: 2px solid #c9ced6; border-radius: 10px; background: #fff;
+}
+.grid button:hover { background: #eef3ff; border-color: #4a7dff; }
+.grid button.selected { background: #4a7dff; color: #fff; border-color: #4a7dff; }
+.grid button .vat { display: block; font-size: .65rem; opacity: .7; }
+
+.panel { background: #fff; border: 1px solid #ddd; border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.display { background: #111; color: #7fff9e; border-radius: 8px; padding: 10px; font-family: monospace; }
+#display-line1 { font-size: .9rem; }
+#display-line2 { font-size: 1.6rem; text-align: right; }
+
+.cart { min-height: 60px; max-height: 180px; overflow-y: auto; border-top: 1px dashed #ccc; padding-top: 6px; }
+.cart .row { display: flex; justify-content: space-between; font-size: .95rem; padding: 2px 0; }
+.cart .row button { border: none; background: none; color: #b00020; cursor: pointer; }
+
+.keypad { display: flex; flex-direction: column; gap: 8px; }
+#price-input { font-size: 1.4rem; text-align: right; padding: 8px; border: 2px solid #c9ced6; border-radius: 8px; }
+.keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.keys button { font-size: 1.3rem; padding: 12px; border: 1px solid #c9ced6; border-radius: 8px; background: #fafafa; cursor: pointer; }
+.keys button:active { background: #dfe6f5; }
+
+button.primary { background: #1a73e8; color: #fff; border: none; border-radius: 8px; padding: 12px; font-size: 1.05rem; font-weight: 700; cursor: pointer; }
+button.primary:disabled { background: #9db8e8; cursor: not-allowed; }
+button.ghost { background: none; border: 1px solid #c9ced6; border-radius: 8px; padding: 8px 14px; cursor: pointer; text-decoration: none; color: #1c1c1c; }
+
+.pay-row { display: flex; flex-direction: column; gap: 8px; }
+.b2b { font-size: .9rem; display: flex; gap: 6px; align-items: center; }
+#b2b-fields { display: flex; gap: 6px; }
+#b2b-fields input { flex: 1; padding: 8px; border: 1px solid #c9ced6; border-radius: 8px; }
+.pay-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+button.pay { border: none; border-radius: 8px; padding: 16px; font-size: 1.1rem; font-weight: 700; cursor: pointer; color: #fff; }
+button.pay:disabled { opacity: .4; cursor: not-allowed; }
+button.cash { background: #2e7d32; }
+button.card { background: #6a3fb5; }
+
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; z-index: 10; }
+.modal-box { background: #fff; border-radius: 12px; padding: 20px; width: min(420px, 90vw); display: flex; flex-direction: column; gap: 14px; }
+.modal-box input { padding: 10px; font-size: 1.1rem; border: 2px solid #c9ced6; border-radius: 8px; }
+.modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
+.toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #222; color: #fff; padding: 12px 20px; border-radius: 10px; z-index: 20; }
+.toast.err { background: #b00020; }
+
+.admin { max-width: 860px; margin: 16px auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+.card { background: #fff; border: 1px solid #ddd; border-radius: 12px; padding: 16px; }
+.card h2 { font-size: 1.05rem; margin-bottom: 10px; }
+.card label { display: block; font-size: .85rem; margin: 8px 0 2px; }
+.card input { width: 100%; padding: 8px; border: 1px solid #c9ced6; border-radius: 8px; }
+.card button { margin-top: 10px; }
+pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8px; max-height: 300px; overflow: auto; font-size: .8rem; white-space: pre-wrap; }
+
+/* --- payment modal (gokasa-style) --- */
+.pay-box { max-width: 560px; }
+.pay-total { font-size: 1.6rem; text-align: center; margin: 8px 0; }
+.pay-methods { display: flex; gap: 8px; justify-content: center; margin-bottom: 8px; }
+.pay-methods .pay.selected { outline: 3px solid #333; }
+.denoms { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 8px 0; }
+.denoms button { padding: 12px 4px; font-size: 1rem; }
+.change-row { text-align: center; font-size: 1.1rem; margin: 6px 0; }
+.done-box { max-width: 480px; }
+.receipt-preview {
+  background: #fff; border: 1px solid #ccc; max-height: 50vh; overflow: auto;
+  font-family: monospace; font-size: 12px; padding: 8px; white-space: pre-wrap; text-align: left;
+}

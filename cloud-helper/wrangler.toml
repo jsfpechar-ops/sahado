@@ -1,0 +1,24 @@
+# Cloudflare Worker config for pos-helper (free-tier sidecar of the local-first POS).
+name = "pos-helper"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+
+# D1 (SQLite) — holds devices, health, sales summaries, backups metadata, releases, alerts.
+# database_id is filled in by `wrangler d1 create pos-helper-db` (see README).
+[[d1_databases]]
+binding = "DB"
+database_name = "pos-helper-db"
+database_id = "REPLACE_WITH_OUTPUT_OF_wrangler_d1_create"
+
+# R2 — zero-knowledge encrypted backups (client-side AES-256-GCM ciphertext only).
+[[r2_buckets]]
+binding = "BACKUPS_BUCKET"
+bucket_name = "pos-backups"
+
+# Watchdog cron: raises stale / cert_expiring / outbox_stuck alerts.
+[triggers]
+crons = ["*/15 * * * *"]
+
+# Secrets (never committed to git):
+#   wrangler secret put DEVICE_KEY    # shared device key checked on every /api/* call
+# DEVICE_KEY is read in src/index.js as env.DEVICE_KEY.

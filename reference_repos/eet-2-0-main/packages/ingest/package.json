@@ -1,0 +1,57 @@
+{
+  "name": "@eet-gateway/ingest",
+  "version": "0.2.0",
+  "description": "Input parsers and normalization into canonical EET receipt data.",
+  "keywords": [
+    "eet",
+    "eet-2.0",
+    "czech",
+    "czech-republic",
+    "fiscal",
+    "sales-registration",
+    "pos",
+    "cash-register",
+    "csv",
+    "xml",
+    "json",
+    "parser"
+  ],
+  "homepage": "https://github.com/hospodskej-cz/eet-2-0#readme",
+  "bugs": {
+    "url": "https://github.com/hospodskej-cz/eet-2-0/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hospodskej-cz/eet-2-0.git",
+    "directory": "packages/ingest"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@eet-gateway/core": "workspace:*",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@finitoapp/eet-client": "0.4.0"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

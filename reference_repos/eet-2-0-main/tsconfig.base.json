@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "Preserve",
+    "moduleResolution": "bundler",
+    "moduleDetection": "force",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "paths": {
+      "@eet-gateway/core": ["./packages/core/src/index.ts"],
+      "@eet-gateway/ingest": ["./packages/ingest/src/index.ts"],
+      "@eet-gateway/queue": ["./packages/queue/src/index.ts"],
+      "@eet-gateway/server": ["./packages/server/src/index.ts"],
+      "@eet-gateway/server/serve": ["./packages/server/src/serve.ts"],
+      "@eet-gateway/cli": ["./packages/cli/src/index.ts"]
+    }
+  }
+}

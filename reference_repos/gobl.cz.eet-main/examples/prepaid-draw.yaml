@@ -1,0 +1,30 @@
+$schema: "https://gobl.org/draft-0/bill/payment"
+$addons:
+  - "cz-eet-v1"
+uuid: "019a5d2e-4c1b-7f3a-9e8d-2b6c0a1f4e59"
+series: "GYM"
+code: "003210"
+issue_date: "2027-06-21"
+issue_time: "20:00:45"
+
+supplier:
+  name: "Fitness Vltava s.r.o."
+  tax_id:
+    country: "CZ"
+    code: "27182819"
+
+ordering:
+  identities:
+    - key: "cz-eet-unit"
+      code: "1551"
+    - key: "cz-eet-device"
+      code: "0001"
+
+lines:
+  - amount: "290.00"
+
+methods:
+  - key: "card"
+    amount: "90.00"
+  - key: "other+prepaid"
+    amount: "200.00"

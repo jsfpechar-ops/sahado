@@ -1,0 +1,59 @@
+{
+	"$schema": "https://gobl.org/draft-0/envelope",
+	"head": {
+		"uuid": "8a51fd30-2a27-11ee-be56-0242ac120002",
+		"dig": {
+			"alg": "sha256",
+			"val": "9b78e5d8ffc7636b70b6048251db407394ca0115517057959cce89e18d57101e"
+		}
+	},
+	"doc": {
+		"$schema": "https://gobl.org/draft-0/bill/payment",
+		"$regime": "CZ",
+		"$addons": [
+			"cz-eet-v1"
+		],
+		"uuid": "019a5d2e-4c1b-7f3a-9e8d-2b6c0a1f4e5e",
+		"type": "receipt",
+		"series": "12252",
+		"code": "22",
+		"issue_date": "2027-03-22",
+		"issue_time": "15:39:01",
+		"currency": "CZK",
+		"ext": {
+			"cz-eet-multiple-taxpayers": "true"
+		},
+		"supplier": {
+			"name": "Kvído Brumlík",
+			"tax_id": {
+				"country": "CZ",
+				"code": "27182827"
+			}
+		},
+		"ordering": {
+			"identities": [
+				{
+					"key": "cz-eet-unit",
+					"code": "35871"
+				},
+				{
+					"key": "cz-eet-device",
+					"code": "3"
+				}
+			]
+		},
+		"lines": [
+			{
+				"i": 1,
+				"amount": "25000.00"
+			}
+		],
+		"methods": [
+			{
+				"key": "cash",
+				"amount": "25000.00"
+			}
+		],
+		"total": "25000.00"
+	}
+}

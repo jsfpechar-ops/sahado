@@ -1,0 +1,65 @@
+{
+	"$schema": "https://gobl.org/draft-0/envelope",
+	"head": {
+		"uuid": "8a51fd30-2a27-11ee-be56-0242ac120002",
+		"dig": {
+			"alg": "sha256",
+			"val": "47a34da73ce43f3a8e4d67ec5f7a0f389aaafdb036c5e017c26e76bdd173839e"
+		}
+	},
+	"doc": {
+		"$schema": "https://gobl.org/draft-0/bill/payment",
+		"$regime": "CZ",
+		"$addons": [
+			"cz-eet-v1"
+		],
+		"uuid": "019a5d2e-4c1b-7f3a-9e8d-2b6c0a1f4e5d",
+		"type": "receipt",
+		"code": "22",
+		"issue_date": "2027-05-15",
+		"issue_time": "10:32:01",
+		"currency": "CZK",
+		"ext": {
+			"cz-eet-multiple-taxpayers": "true"
+		},
+		"supplier": {
+			"name": "Pozemky Kvído s.r.o.",
+			"tax_id": {
+				"country": "CZ",
+				"code": "14142147"
+			}
+		},
+		"ordering": {
+			"identities": [
+				{
+					"key": "cz-eet-unit",
+					"code": "555002"
+				},
+				{
+					"key": "cz-eet-device",
+					"code": "5/5583"
+				}
+			],
+			"issuer": {
+				"name": "Parkuj v klidu s.r.o.",
+				"tax_id": {
+					"country": "CZ",
+					"code": "16180330"
+				}
+			}
+		},
+		"lines": [
+			{
+				"i": 1,
+				"amount": "200.00"
+			}
+		],
+		"methods": [
+			{
+				"key": "cash",
+				"amount": "200.00"
+			}
+		],
+		"total": "200.00"
+	}
+}

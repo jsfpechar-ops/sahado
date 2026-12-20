@@ -1,0 +1,65 @@
+-- D1 schema for pos-helper. Apply with:
+--   wrangler d1 execute pos-helper-db --file=schema.sql
+
+CREATE TABLE IF NOT EXISTS devices (
+  device_id  TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  last_seen  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS health (
+  device_id              TEXT PRIMARY KEY,
+  version                TEXT,
+  mode                   TEXT,
+  outbox_pending         INTEGER NOT NULL DEFAULT 0,
+  outbox_retry           INTEGER NOT NULL DEFAULT 0,
+  outbox_waiting_for_cert INTEGER NOT NULL DEFAULT 0,
+  last_pok               TEXT,
+  cert_days_left         INTEGER,
+  ts                     TEXT,
+  updated_at             TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sales_summary (
+  device_id  TEXT NOT NULL,
+  date       TEXT NOT NULL,
+  receipts   INTEGER NOT NULL DEFAULT 0,
+  gross_czk  INTEGER NOT NULL DEFAULT 0,
+  cash_czk   INTEGER NOT NULL DEFAULT 0,
+  card_czk   INTEGER NOT NULL DEFAULT 0,
+  storno_czk INTEGER NOT NULL DEFAULT 0,
+  vat_czk    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (device_id, date)
+);
+
+CREATE TABLE IF NOT EXISTS backups (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id   TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  size_bytes  INTEGER NOT NULL,
+  sha256      TEXT NOT NULL,
+  uploaded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS releases (
+  version      TEXT PRIMARY KEY,
+  tag          TEXT NOT NULL,
+  notes        TEXT,
+  asset_name   TEXT NOT NULL,
+  asset_url    TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  published_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id    TEXT NOT NULL,
+  kind         TEXT NOT NULL,          -- 'stale' | 'cert_expiring' | 'outbox_stuck'
+  detail       TEXT,
+  created_at   TEXT NOT NULL,
+  acknowledged INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_sales_summary_device_date ON sales_summary (device_id, date);
+CREATE INDEX IF NOT EXISTS idx_backups_device_uploaded ON backups (device_id, uploaded_at);
+CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts (created_at);

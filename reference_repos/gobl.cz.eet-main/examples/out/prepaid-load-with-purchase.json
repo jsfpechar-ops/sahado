@@ -1,0 +1,63 @@
+{
+	"$schema": "https://gobl.org/draft-0/envelope",
+	"head": {
+		"uuid": "8a51fd30-2a27-11ee-be56-0242ac120002",
+		"dig": {
+			"alg": "sha256",
+			"val": "4a7b924c4f0523d8d8c4600860642470e0241ae66a894f812be512dab82174d6"
+		}
+	},
+	"doc": {
+		"$schema": "https://gobl.org/draft-0/bill/payment",
+		"$regime": "CZ",
+		"$addons": [
+			"cz-eet-v1"
+		],
+		"uuid": "019a5d2e-4c1b-7f3a-9e8d-2b6c0a1f4e61",
+		"type": "receipt",
+		"series": "GYM",
+		"code": "003214",
+		"issue_date": "2027-06-01",
+		"issue_time": "18:04:12",
+		"currency": "CZK",
+		"supplier": {
+			"name": "Fitness Vltava s.r.o.",
+			"tax_id": {
+				"country": "CZ",
+				"code": "27182819"
+			}
+		},
+		"ordering": {
+			"identities": [
+				{
+					"key": "cz-eet-unit",
+					"code": "1551"
+				},
+				{
+					"key": "cz-eet-device",
+					"code": "0001"
+				}
+			]
+		},
+		"lines": [
+			{
+				"i": 1,
+				"amount": "1000.00",
+				"ext": {
+					"cz-eet-prepaid-load": "true"
+				}
+			},
+			{
+				"i": 2,
+				"amount": "50.00"
+			}
+		],
+		"methods": [
+			{
+				"key": "cash",
+				"amount": "1050.00"
+			}
+		],
+		"total": "1050.00"
+	}
+}

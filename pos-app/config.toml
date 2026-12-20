@@ -1,0 +1,52 @@
+# POS appliance configuration — Phase A defaults (PLAYGROUND / mock hardware)
+
+[server]
+mode = "playground"            # "playground" | "production"
+bind = "127.0.0.1"
+port = 8080
+mock_hardware = true            # false -> real serial printer / pole display / drawer
+
+[paths]
+data_dir = "."
+db_playground = "pos_playground.db"
+db_production = "pos.db"
+backup_dir = "backups"
+log_dir = "logs"
+cert_dir = "certs"
+
+[shop]
+name = "TEST PROVOZOVNA (PLAYGROUND)"
+address = "Testovaci 1, 100 00 Praha"
+ico = "00000019"
+dic = "CZ00000019"
+default_typical_max_czk = 5000
+
+[eet]
+playground_url = "https://pg.trzbyeet.gov.cz/eet/services/EETServiceSOAP/v4"
+production_url = "https://trzbyeet.gov.cz/eet/services/EETServiceSOAP/v4"
+eic = "CZ00000019"              # EIČ (playground test subjekt)
+evidencni_jednotka = "181"
+pokladni_zarizeni = "POS-01"
+cert_path = "certs/CA_EET-Playground-CZ00000019.p12"
+cert_password = "aaaa1111"
+send_timeout_ms = 2000          # bounded fast send at checkout; worker drains the rest
+
+[mail]
+enabled = false                 # set true + credentials for Seznam.cz accountant reports
+smtp_host = "smtp.seznam.cz"
+smtp_port = 465
+smtp_user = ""                  # full @seznam.cz address
+smtp_password = ""              # Seznam Heslo pro aplikace
+accountant_email = ""
+test_recipient_email = ""       # playground mode sends ONLY here
+
+[cloud]
+enabled = false                  # set true once the Cloudflare Worker is deployed
+worker_url = ""                  # https://<worker-name>.<account>.workers.dev
+device_id = "pos-01"
+device_key = ""                  # shared secret, also set as Worker secret DEVICE_KEY
+backup_passphrase = ""           # AES-256-GCM passphrase; R2 stores ciphertext only
+push_sales = true               # daily totals-only summary to D1
+health_interval_secs = 300
+auto_update = false              # OTA self-update from GitHub Releases
+github_repo = ""                 # e.g. "josefp/pos-releases"

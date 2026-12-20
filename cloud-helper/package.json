@@ -1,0 +1,15 @@
+{
+  "name": "pos-helper",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Free-tier Cloudflare Worker sidecar for the local-first Czech POS (health, sales summaries, zero-knowledge backups, update manifest).",
+  "scripts": {
+    "check": "node --check src/index.js",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
