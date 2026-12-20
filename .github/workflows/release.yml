@@ -71,7 +71,8 @@ jobs:
           # Plain vX.Y.Z tags become full releases the shop offers.
           # No --generate-notes: it shells out to git, but we build from a
           # tarball (no .git) because runner git cannot read sha256 repos.
-          $cmd = @('release', 'create', $tag, 'dist/pos.exe', 'dist/SHA256SUMS', '--title', $tag, '--notes', "pos.exe + SHA256SUMS for $tag")
+          # -R is required: without a .git checkout, gh cannot infer the repo.
+          $cmd = @('release', 'create', $tag, 'dist/pos.exe', 'dist/SHA256SUMS', '--title', $tag, '--notes', "pos.exe + SHA256SUMS for $tag", '-R', '${{ github.repository }}')
           if ($tag -match '-') { $cmd += '--prerelease' }
           gh @cmd
           Write-Host "Released $tag with pos.exe + SHA256SUMS"
