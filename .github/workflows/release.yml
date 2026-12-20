@@ -29,11 +29,10 @@ jobs:
       # ("fatal: mismatched algorithms"). Download the source tarball via
       # the API instead; cargo does not need a git checkout.
       - name: Download source tarball
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          gh api "repos/${{ github.repository }}/tarball/${{ github.ref_name }}" --output src.tgz
+          # codeload serves the source without git; repo is public so no auth.
+          curl -sL "https://codeload.github.com/${{ github.repository }}/tar.gz/${{ github.ref_name }}" -o src.tgz
           tar -xzf src.tgz
           $src = (Get-ChildItem -Directory | Select-Object -First 1).Name
           Get-ChildItem $src | Move-Item -Destination . -Force
