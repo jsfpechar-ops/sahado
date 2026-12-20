@@ -123,7 +123,12 @@ async fn main() {
         )
         .init();
 
-    let config = Config::load_with_overrides().expect("config.toml must parse");
+    let config = Config::load_with_overrides().expect("config.toml must parse and validate");
+    // Golden VAT self-check against the CONFIGURED rates: a config edit that
+    // breaks the tax math crashes here at boot, never at checkout.
+    let rates = config::VatRates::from_cfg(&config.vat).expect("VAT rates must validate");
+    vat::self_check(&rates).expect("VAT self-check failed");
+    tracing::info!("VAT self-check OK (basic={}%, reduced={}%, exempt=0%)", rates.basic, rates.reduced);
     let mode = if config.is_playground() { "PLAYGROUND" } else { "PRODUCTION" };
     tracing::info!("starting POS in {mode} mode, mock_hardware={}", config.server.mock_hardware);
 
@@ -131,7 +136,7 @@ async fn main() {
     let db_path = config.db_path();
     let conn = db::open(&db_path).expect("open db");
     db::migrate(&conn).expect("migrate");
-    db::seed_buttons(&conn, config.shop.default_typical_max_czk).expect("seed buttons");
+    db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk).expect("seed buttons");
     upsert_eet_config(&conn, &config);
     let today = OffsetDateTime::now_local()
         .unwrap_or_else(|_| OffsetDateTime::now_utc())

@@ -215,6 +215,19 @@ pub struct MailCfg {
     pub smtp_password: String,
     pub accountant_email: String,
     pub test_recipient_email: String,
+    /// How often the accountant package (DPH přehled + A.4 doklady) is sent:
+    /// "monthly" or "quarterly" — matches the VAT zdaňové období the shop
+    /// is on (quarterly is only valid for payers eligible for it under ZDPH).
+    #[serde(default = "default_report_period")]
+    pub report_period: String,
+}
+
+fn default_report_period() -> String { "monthly".into() }
+
+impl MailCfg {
+    pub fn is_quarterly(&self) -> bool {
+        self.report_period.eq_ignore_ascii_case("quarterly")
+    }
 }
 
 impl Config {
@@ -268,6 +281,15 @@ impl Config {
         }
         VatRates::from_cfg(&self.vat).map_err(v)?;
         validate_shop_identity(&self.shop.ico, &self.shop.dic).map_err(v)?;
+        if self.mail.enabled
+            && !self.mail.report_period.eq_ignore_ascii_case("monthly")
+            && !self.mail.report_period.eq_ignore_ascii_case("quarterly")
+        {
+            return Err(v(format!(
+                "mail.report_period must be \"monthly\" or \"quarterly\", got {:?}",
+                self.mail.report_period
+            )));
+        }
         if !self.is_playground() {
             if self.eet.production_url.is_empty() {
                 return Err(v("eet.production_url is empty in production mode".into()));
@@ -400,6 +422,7 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
         }
     }
     if let Some(x) = get("mail", "enabled") { if let Some(b) = x.as_bool() { cfg.mail.enabled = b; } }
+    if let Some(x) = get("mail", "report_period") { if let Some(s) = x.as_str() { cfg.mail.report_period = s.into(); } }
     if let Some(x) = get("cloud", "enabled") { if let Some(b) = x.as_bool() { cfg.cloud.enabled = b; } }
     if let Some(x) = get("cloud", "push_sales") { if let Some(b) = x.as_bool() { cfg.cloud.push_sales = b; } }
     if let Some(x) = get("cloud", "auto_update") { if let Some(b) = x.as_bool() { cfg.cloud.auto_update = b; } }

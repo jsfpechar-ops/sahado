@@ -153,7 +153,8 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
     };
     let sale = {
         let mut db = s.db.lock().unwrap();
-        match db::commit_sale(&mut db, &input) {
+        let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
+        match db::commit_sale(&mut db, &input, &rates) {
             Ok(s) => s,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
@@ -231,7 +232,8 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
     };
     let sale = {
         let mut db = s.db.lock().unwrap();
-        match db::commit_sale(&mut db, &input) {
+        let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
+        match db::commit_sale(&mut db, &input, &rates) {
             Ok(s) => s,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
@@ -408,7 +410,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
         items: vec![SaleItemInput {
             position: 1,
             label: "EET TEST".into(),
-            vat_rate: 21,
+            vat_rate: s.cfg().vat.basic_rate,
             qty: 1,
             line_hale: 100,
         }],
@@ -419,7 +421,8 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
     };
     let sale = {
         let mut db = s.db.lock().unwrap();
-        match db::commit_sale(&mut db, &input) {
+        let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
+        match db::commit_sale(&mut db, &input, &rates) {
             Ok(s) => s,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
@@ -577,6 +580,7 @@ async fn api_mail_get(State(s): State<Arc<AppState>>) -> Json<Value> {
         "has_password": !c.mail.smtp_password.is_empty(),
         "accountant_email": c.mail.accountant_email,
         "test_recipient_email": c.mail.test_recipient_email,
+        "report_period": c.mail.report_period,
         "playground": c.is_playground(),
     }))
 }
@@ -588,6 +592,7 @@ struct MailPost {
     smtp_password: Option<String>,
     accountant_email: Option<String>,
     test_recipient_email: Option<String>,
+    report_period: Option<String>,
 }
 
 async fn api_mail_post(State(s): State<Arc<AppState>>, Json(req): Json<MailPost>) -> Response {
@@ -597,6 +602,9 @@ async fn api_mail_post(State(s): State<Arc<AppState>>, Json(req): Json<MailPost>
     if let Some(v) = req.smtp_password { if !v.is_empty() { patch["mail"]["smtp_password"] = json!(v); } }
     if let Some(v) = req.accountant_email { patch["mail"]["accountant_email"] = json!(v); }
     if let Some(v) = req.test_recipient_email { patch["mail"]["test_recipient_email"] = json!(v); }
+    if let Some(v) = req.report_period {
+        if v == "monthly" || v == "quarterly" { patch["mail"]["report_period"] = json!(v); }
+    }
     let mut cfg = s.config.write().unwrap();
     match cfg.save_overrides(&patch) {
         Ok(()) => Json(json!({"ok": true})).into_response(),

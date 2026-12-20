@@ -45,19 +45,21 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     out.push_str(&line.clone());
     out.push('\n');
     out.push_str(&format!(
-        "Základ 21%: {}  DPH: {}\n",
-        fmt_czk_comma(sale.vat.zaklad21),
-        fmt_czk_comma(sale.vat.dph21)
+        "Základ {}%: {}  DPH: {}\n",
+        cfg.vat.basic_rate,
+        fmt_czk_comma(sale.vat.zaklad_basic),
+        fmt_czk_comma(sale.vat.dph_basic)
     ));
     out.push_str(&format!(
-        "Základ 12%: {}  DPH: {}\n",
-        fmt_czk_comma(sale.vat.zaklad12),
-        fmt_czk_comma(sale.vat.dph12)
+        "Základ {}%: {}  DPH: {}\n",
+        cfg.vat.reduced_rate,
+        fmt_czk_comma(sale.vat.zaklad_reduced),
+        fmt_czk_comma(sale.vat.dph_reduced)
     ));
-    if sale.vat.osvobozeno0 != 0 {
+    if sale.vat.osvobozeno != 0 {
         out.push_str(&format!(
             "Osvobozeno 0%: {}\n",
-            fmt_czk_comma(sale.vat.osvobozeno0)
+            fmt_czk_comma(sale.vat.osvobozeno)
         ));
     }
     out.push_str(&line.clone());

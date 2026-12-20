@@ -1,4 +1,13 @@
 # POS appliance configuration — Phase A defaults (PLAYGROUND / mock hardware)
+#
+# Everything that legitimately changes per deployment, per law change or per
+# client lives HERE, not in the compiled binary. Precedence:
+#   config.toml  <  environment variables (POS_*)  <  /admin overrides file
+# Secrets (cert/SMTP/cloud) should come from env vars on real appliances;
+# keep this file chmod 600 and never commit real credentials.
+
+# Bump on config shape changes; the binary refuses configs newer than itself.
+config_version = 1
 
 [server]
 mode = "playground"            # "playground" | "production"
@@ -21,18 +30,36 @@ ico = "00000019"
 dic = "CZ00000019"
 default_typical_max_czk = 5000
 
+# VAT rate VALUES mapped to the fixed report buckets. EET v4 and DPH reporting
+# only have basic / reduced / exempt slots, so a change in VAT law = edit the
+# numbers here, not the code. The binary runs a golden self-check on these at
+# boot and rejects any sale whose rate is not listed here.
+[vat]
+basic_rate = 21       # základní sazba (EET "zakladni")
+reduced_rate = 12     # snížená sazba (EET "prvni snizena"); exempt (0%) is implicit
+
+# UI strings keyed by stable IDs in code; only the display text lives here.
+[ui]
+button_label_prefix = "Položka"   # seeded buttons: "Položka 01" .. "Položka 30"
+
 [eet]
+# Endpoint per mode; cert path/password are overridable via
+# POS_EET_CERT_PATH / POS_EET_CERT_PASSWORD env vars (preferred in production).
 playground_url = "https://pg.trzbyeet.gov.cz/eet/services/EETServiceSOAP/v4"
 production_url = "https://trzbyeet.gov.cz/eet/services/EETServiceSOAP/v4"
 eic = "CZ00000019"              # EIČ (playground test subjekt)
 evidencni_jednotka = "181"
 pokladni_zarizeni = "POS-01"
 cert_path = "certs/CA_EET-Playground-CZ00000019.p12"
-cert_password = "aaaa1111"
+cert_password = "aaaa1111"      # playground only — never commit a real one
 send_timeout_ms = 2000          # bounded fast send at checkout; worker drains the rest
 
 [mail]
 enabled = false                 # set true + credentials for Seznam.cz accountant reports
+# Cadence of the accountant package: "monthly" or "quarterly" — should match
+# the shop's VAT zdaňové období (quarterly only if eligible under ZDPH).
+# Periods with no sales are never mailed (empty reports are skipped).
+report_period = "monthly"
 smtp_host = "smtp.seznam.cz"
 smtp_port = 465
 smtp_user = ""                  # full @seznam.cz address

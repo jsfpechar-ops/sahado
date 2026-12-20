@@ -64,8 +64,24 @@ All of these persist at runtime to `settings_overrides.json` (next to the db).
 
 ```bash
 cargo run -p pos          # serves http://127.0.0.1:8080 (cashier) and /admin
-cargo test -p pos         # 23 tests: VAT §37, EET v4 signing vs official samples, crypto, updater
+cargo test -p pos         # 28 tests: VAT §37 + config-driven rate self-check, EET v4 signing, crypto, updater
 ```
 
 Cloud sidecar deployment: see `cloud-helper/README.md`. Enable with the `[cloud]`
 section in `pos-app/config.toml`.
+
+## Configuration: what lives outside the binary
+
+`pos-app/config.toml` carries everything that changes per deployment, law change
+or client — editing it never requires a recompile. Precedence:
+**config.toml < `POS_*` env vars < `/admin` overrides file**.
+
+- `[vat]` — VAT rate values (basic/reduced; exempt 0% is implicit). A VAT law
+  change is a config edit; the binary runs a golden self-check on the configured
+  rates at boot and rejects sales with unlisted rates.
+- `[ui]` — display strings (button label prefix). Code references stable keys.
+- `[eet]` / `[mail]` / `[cloud]` — endpoints, cert path, SMTP and cloud settings.
+  Secrets should come from env vars (`POS_EET_CERT_PASSWORD`,
+  `POS_MAIL_SMTP_PASSWORD`, `POS_CLOUD_DEVICE_KEY`, …) on real appliances;
+  keep `config.toml` chmod 600 and never commit real credentials.
+- `config_version` — bumped on config shape changes; the binary refuses newer configs.

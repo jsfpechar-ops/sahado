@@ -105,27 +105,49 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
         );
         "#,
     )?;
+
+    // Schema v2: drop the legacy CHECK (vat_rate IN (0,12,21)) on buttons so
+    // VAT rates come from config instead of being hardcoded in the schema.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 2 {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE buttons_v2 (
+                position        INTEGER PRIMARY KEY CHECK (position BETWEEN 1 AND 30),
+                label           TEXT NOT NULL,
+                vat_rate        INTEGER NOT NULL,
+                typical_max_czk INTEGER NOT NULL DEFAULT 5000,
+                active          INTEGER NOT NULL DEFAULT 1
+            );
+            INSERT INTO buttons_v2 SELECT position, label, vat_rate, typical_max_czk, active FROM buttons;
+            DROP TABLE buttons;
+            ALTER TABLE buttons_v2 RENAME TO buttons;
+            PRAGMA user_version = 2;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
 /// Seed the 30-button grid with placeholder SKUs if the table is empty.
-/// Phase A placeholders: 1-20 at 21%, 21-25 at 12%, 26-30 exempt (0%).
-pub fn seed_buttons(conn: &Connection, default_max_czk: i64) -> DbResult<()> {
+/// Rates and the label prefix come from config ([vat] / [ui]) — placeholder
+/// layout: positions 1-20 basic rate, 21-25 reduced, 26-30 exempt (0%).
+pub fn seed_buttons(conn: &Connection, rates: &VatRates, label_prefix: &str, default_max_czk: i64) -> DbResult<()> {
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM buttons", [], |r| r.get(0))?;
     if count > 0 {
         return Ok(());
     }
-    for pos in 1..=30 {
+    for pos in 1..=30i64 {
         let vat = if pos <= 20 {
-            21
+            rates.basic
         } else if pos <= 25 {
-            12
+            rates.reduced
         } else {
-            0
+            rates.exempt
         };
         conn.execute(
             "INSERT INTO buttons (position, label, vat_rate, typical_max_czk, active) VALUES (?1,?2,?3,?4,1)",
-            params![pos, format!("Položka {pos:02}"), vat, default_max_czk],
+            params![pos, format!("{label_prefix} {pos:02}"), vat, default_max_czk],
         )?;
     }
     Ok(())
@@ -209,7 +231,9 @@ pub fn kh_section(total_hale: i64, buyer_ico: &Option<String>, is_storno: bool) 
 
 /// Commit a sale and its EET outbox row in ONE SQLite transaction.
 /// Receipt numbering is gap-free sequential per database (per mode).
-pub fn commit_sale(conn: &mut Connection, input: &SaleInput) -> DbResult<Sale> {
+/// `rates` are the configured VAT rates — an item with a rate outside the
+/// configured set is rejected before anything is written.
+pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -> DbResult<Sale> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     let receipt_no: i64 =
@@ -219,7 +243,7 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput) -> DbResult<Sale> {
     let ts = now_rfc3339();
 
     let lines: Vec<(i64, u8)> = input.items.iter().map(|i| (i.line_hale, i.vat_rate)).collect();
-    let vat = VatSummary::from_lines(&lines);
+    let vat = VatSummary::from_lines(&lines, rates).map_err(DbError::Invalid)?;
     assert!(vat.is_consistent());
     let total = vat.celkem;
     let kh = kh_section(total, &input.buyer_ico, input.is_storno);
@@ -235,11 +259,11 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput) -> DbResult<Sale> {
             ts,
             input.payment_method,
             total,
-            vat.zaklad21,
-            vat.dph21,
-            vat.zaklad12,
-            vat.dph12,
-            vat.osvobozeno0,
+            vat.zaklad_basic,
+            vat.dph_basic,
+            vat.zaklad_reduced,
+            vat.dph_reduced,
+            vat.osvobozeno,
             input.buyer_ico,
             input.buyer_dic,
             input.is_storno as i64,
@@ -312,11 +336,11 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
         payment_method: row.get(3)?,
         total_hale: row.get(4)?,
         vat: VatSummary {
-            zaklad21: row.get(5)?,
-            dph21: row.get(6)?,
-            zaklad12: row.get(7)?,
-            dph12: row.get(8)?,
-            osvobozeno0: row.get(9)?,
+            zaklad_basic: row.get(5)?,
+            dph_basic: row.get(6)?,
+            zaklad_reduced: row.get(7)?,
+            dph_reduced: row.get(8)?,
+            osvobozeno: row.get(9)?,
             celkem: row.get(4)?,
         },
         buyer_ico: row.get(10)?,
