@@ -731,7 +731,16 @@ async fn api_restore_latest(State(s): State<Arc<AppState>>, Json(req): Json<Rest
     }
     match crate::cloud::restore_latest(&s, &req.passphrase).await {
         Ok(msg) => Json(json!({"ok": true, "msg": msg})).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        Err(e) => {
+            crate::ops::record(
+                &s,
+                "error",
+                crate::ops::Code::CloudRestoreFail.as_str(),
+                "cloud",
+                &format!("restore failed: {e}"),
+            );
+            (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response()
+        }
     }
 }
 

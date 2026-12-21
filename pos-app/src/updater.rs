@@ -28,6 +28,16 @@ const MARKER: &str = "update_pending.json";
 /// the sha256 check would not help since they would also control SHA256SUMS.
 pub const GITHUB_REPO: &str = "jsfpechar-ops/sahado";
 
+fn apply_github_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match std::env::var("POS_GITHUB_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(tok) => req.header("Authorization", format!("Bearer {}", tok.trim())),
+        None => req,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub tag: String,
@@ -86,11 +96,12 @@ fn marker_path() -> PathBuf {
 /// the API `digest` field or a SHA256SUMS/checksums.txt asset.
 pub async fn check_latest(state: &AppState) -> Result<Option<ReleaseInfo>, String> {
     let url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
-    let resp = state
+    let req = state
         .http_client()
         .get(&url)
         .header("User-Agent", "pos-app-updater")
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github+json");
+    let resp = apply_github_auth(req)
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -112,12 +123,13 @@ pub async fn check_latest(state: &AppState) -> Result<Option<ReleaseInfo>, Strin
         return Ok(None);
     }
     let pick = |name: &str| name.contains("pos") && name.ends_with(".exe");
-    let asset = assets
+    let Some(asset) = assets
         .iter()
         .find(|a| a["name"].as_str().map(pick).unwrap_or(false))
-        .or_else(|| assets.first())
         .cloned()
-        .ok_or("release has no assets")?;
+    else {
+        return Ok(None);
+    };
     let asset_name = asset["name"].as_str().unwrap_or("").to_string();
     let asset_url = asset["browser_download_url"].as_str().unwrap_or("").to_string();
     let mut sha256 = asset["digest"]
@@ -130,7 +142,8 @@ pub async fn check_latest(state: &AppState) -> Result<Option<ReleaseInfo>, Strin
             matches!(a["name"].as_str(), Some(n) if n == "SHA256SUMS" || n == "checksums.txt")
         }) {
             if let Some(url) = cs["browser_download_url"].as_str() {
-                let txt = match state.http_client().get(url).send().await {
+                let req = state.http_client().get(url);
+                let txt = match apply_github_auth(req).send().await {
                     Ok(r) if r.status().is_success() => r.text().await.ok(),
                     _ => None,
                 };
@@ -177,10 +190,11 @@ async fn stage_release(state: &AppState, release: &ReleaseInfo) -> Result<String
         "release asset has no sha256 digest (add `digest` or a SHA256SUMS asset) — refusing to update",
     )?;
     let staged = staged_path();
-    let resp = state
+    let req = state
         .http_client()
         .get(&release.asset_url)
-        .header("User-Agent", "pos-app-updater")
+        .header("User-Agent", "pos-app-updater");
+    let resp = apply_github_auth(req)
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -190,6 +204,21 @@ async fn stage_release(state: &AppState, release: &ReleaseInfo) -> Result<String
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
     verify_sha256(&bytes, &sha)?;
     std::fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        let smoke = std::process::Command::new(&staged).arg("--version").output();
+        let valid = smoke
+            .as_ref()
+            .map(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).starts_with("pos ")
+            })
+            .unwrap_or(false);
+        if !valid {
+            let _ = std::fs::remove_file(&staged);
+            return Err("staged binary failed --version smoke test".into());
+        }
+    }
     // marker BEFORE swapping so a crash mid-swap is detectable
     write_marker(release, &staged)?;
     Ok(release.tag.clone())
@@ -263,8 +292,26 @@ pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
 
 /// Swap a previously staged `<exe>.new` over the running exe. Caller must only
 /// invoke this inside the maintenance window (or via explicit /admin action).
-pub async fn apply_staged(_state: &Arc<AppState>) -> Result<String, String> {
+pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
     let release = marker_release()?;
+    let safe_tag: String = release
+        .tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let db = state.db.lock().unwrap();
+    let _ = crate::db::daily_backup(
+        &db,
+        &state.cfg().backup_dir(),
+        &format!("pre_update_{safe_tag}"),
+    );
+    drop(db);
     swap_staged(&release)
 }
 
@@ -320,19 +367,6 @@ pub fn rollback() -> Result<String, String> {
     }
     let _ = std::fs::remove_file(marker_path());
     Ok(format!("rolled back; previous binary active after restart (failed copy: {})", failed.display()))
-}
-
-/// Hourly auto-update hook used by the cloud loop. Never applies without a
-/// verified sha256; on any error the running binary is untouched.
-pub async fn maybe_auto_update(state: &Arc<AppState>) -> Result<String, String> {
-    let release = match check_latest(state).await? {
-        Some(r) => r,
-        None => return Ok("no release".into()),
-    };
-    if release.version <= current_version() {
-        return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
-    }
-    apply_update(state).await
 }
 
 #[cfg(test)]

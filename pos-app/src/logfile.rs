@@ -94,22 +94,60 @@ impl RotatingWriter {
 
 impl Write for RotatingWriter {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
-        // Split the write at the size cap so pos.log never exceeds max_bytes.
         let total = buf.len();
+        if total == 0 {
+            return Ok(0);
+        }
         let mut st = self.state.lock().unwrap();
+        if st.max_bytes == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "max_bytes must be positive"));
+        }
         while !buf.is_empty() {
             let room = st.max_bytes.saturating_sub(st.written);
             if room == 0 {
                 st.rotate()?;
                 continue;
             }
-            let take = room.min(buf.len() as u64) as usize;
-            let n = st.file.as_mut().expect("file handle").write(&buf[..take])?;
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"));
+            let line_len = buf
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|i| i + 1)
+                .unwrap_or(buf.len());
+            if line_len as u64 <= st.max_bytes {
+                if line_len as u64 > room {
+                    st.rotate()?;
+                    continue;
+                }
+                st.file
+                    .as_mut()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "log file handle unavailable"))?
+                    .write_all(&buf[..line_len])?;
+                st.written += line_len as u64;
+                buf = &buf[line_len..];
+                continue;
             }
-            st.written += n as u64;
-            buf = &buf[n..];
+            if st.written > 0 {
+                st.rotate()?;
+                continue;
+            }
+            let mut take = room.min(buf.len() as u64) as usize;
+            if take < buf.len() {
+                while take > 0 && (buf[take] & 0xC0) == 0x80 {
+                    take -= 1;
+                }
+                if take == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "max_bytes is too small for a UTF-8 character",
+                    ));
+                }
+            }
+            st.file
+                .as_mut()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "log file handle unavailable"))?
+                .write_all(&buf[..take])?;
+            st.written += take as u64;
+            buf = &buf[take..];
         }
         Ok(total)
     }
@@ -164,6 +202,41 @@ mod tests {
         let main_size = std::fs::metadata(&log).unwrap().len();
         assert!(main_size <= 100);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn czech_utf8_rotation_preserves_lines_and_characters() {
+        let dir = temp_dir("czech_utf8");
+        let log = dir.join("pos.log");
+        let mut w = RotatingWriter::new(log, 60, 10).unwrap();
+        for i in 1..=10 {
+            let line = format!("Účtenka č. {i} — úspěch\n");
+            w.write_all(line.as_bytes()).unwrap();
+        }
+        w.flush().unwrap();
+
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        assert!(files.len() > 1, "Czech writes must exercise rotation");
+        let mut line_count = 0;
+        for path in files {
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{} is not valid UTF-8: {e}", path.display()));
+            assert!(content.ends_with('\n'), "{} ends mid-line", path.display());
+            assert!(std::fs::metadata(&path).unwrap().len() <= 60);
+            for line in content.split_inclusive('\n') {
+                assert!(line.ends_with('\n'));
+                let text = line.strip_suffix('\n').unwrap();
+                assert!(text.starts_with("Účtenka č. "), "split line: {text:?}");
+                assert!(text.ends_with(" — úspěch"), "split line: {text:?}");
+                line_count += 1;
+            }
+        }
+        assert_eq!(line_count, 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
