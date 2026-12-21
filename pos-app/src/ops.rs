@@ -13,11 +13,19 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use time::OffsetDateTime;
 
-/// True when the POS_LOWSPEC=1 env var is set (weak-hardware profile, brief 06).
+/// True when POS_LOWSPEC is a truthy value (weak-hardware profile, brief 06).
 /// Read once per process.
 pub fn lowspec() -> bool {
     static LOWSPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LOWSPEC.get_or_init(|| std::env::var("POS_LOWSPEC").is_ok())
+    *LOWSPEC.get_or_init(|| {
+        std::env::var("POS_LOWSPEC")
+            .map(|v| parse_truthy(&v))
+            .unwrap_or(false)
+    })
+}
+
+fn parse_truthy(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
 /// Parse "HH:MM" into minutes since midnight. Malformed input -> None.
@@ -49,35 +57,44 @@ pub fn in_maintenance_window(now_local: OffsetDateTime, start: &str, end: &str) 
     }
 }
 
-/// Free bytes on the volume holding `path`, or None when it cannot be
-/// determined without extra crates (unix: `df -k`, windows: fsutil).
+/// Free bytes on the volume holding `path`, or None when it cannot be determined.
+#[cfg(windows)]
+fn free_space_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            avail: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut avail = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    (ok != 0).then_some(avail)
+}
+
+#[cfg(not(windows))]
 fn free_space_bytes(path: &std::path::Path) -> Option<u64> {
     let path_str = path.to_string_lossy().to_string();
-    if cfg!(windows) {
-        let out = std::process::Command::new("fsutil")
-            .args(["volume", "diskfree", &path_str])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        // last number on the "Free bytes"/"Volné bajty" line
-        text.lines()
-            .find(|l| l.contains("bytes") || l.contains("bajt"))
-            .and_then(|l| {
-                l.split_whitespace()
-                    .find(|tok| tok.chars().all(|c| c.is_ascii_digit()))
-                    .and_then(|tok| tok.parse::<u64>().ok())
-            })
-    } else {
-        let out = std::process::Command::new("df")
-            .args(["-k", &path_str])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.lines().nth(1)?;
-        // df -k: Filesystem 1K-blocks Used Available Use% Mounted
-        let avail_kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
-        Some(avail_kb * 1024)
-    }
+    let out = std::process::Command::new("df")
+        .args(["-k", &path_str])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    // df -k: Filesystem 1K-blocks Used Available Use% Mounted
+    let avail_kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+    Some(avail_kb * 1024)
 }
 
 /// Boot self-checks (brief 03): DB integrity, EET cert present + expiry, free
@@ -136,8 +153,11 @@ pub fn boot_self_check(state: &Arc<AppState>) {
 
     // 3. Free disk space on the data_dir volume: warn below 500 MB.
     {
-        let data_dir = state.cfg().paths.data_dir.clone();
-        match free_space_bytes(std::path::Path::new(&data_dir)) {
+        let data_dir = {
+            let cfg = state.cfg();
+            cfg.resolve_path(&cfg.paths.data_dir)
+        };
+        match free_space_bytes(&data_dir) {
             Some(free) if free < 500 * 1024 * 1024 => {
                 let mb = free / (1024 * 1024);
                 let msg = format!("málo místa na disku: {mb} MB volných (< 500 MB)");
@@ -151,7 +171,7 @@ pub fn boot_self_check(state: &Arc<AppState>) {
                 set_status(state, "disk", "ok", None, &format!("{mb} MB volno"));
             }
             None => {
-                tracing::info!("boot self-check: free disk space unknown (df/fsutil unavailable) — skipped");
+                tracing::info!("boot self-check: free disk space unknown — skipped");
                 set_status(state, "disk", "ok", None, "volné místo nezjištěno (přeskočeno)");
             }
         }
@@ -168,17 +188,19 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     };
     tracing::info!("ops loop started (check interval {interval_secs}s)");
     let mut last_update_check = 0i64;
+    let mut first_tick = true;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
 
         // 1. refresh eet outbox counts into ops_status (shared implementation
         //    with the outbox worker — N-8, includes the eet_failed count)
         crate::eet::worker::refresh_outbox_ops_status(&state);
+        let auto_update = state.cfg().cloud.auto_update;
 
         // 2. update check every 6h: download + sha256-verify into <exe>.new
         //    (staging only — no swap outside the maintenance window).
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        if now - last_update_check >= 6 * 3600 {
+        if auto_update && now - last_update_check >= 6 * 3600 {
             last_update_check = now;
             match crate::updater::download_staged(&state).await {
                 Ok(tag) => {
@@ -199,29 +221,47 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             }
         }
 
-        // 3. inside the maintenance window only: apply the staged, verified
-        //    update. NEVER swap the binary outside the window.
-        let (start, end) = {
-            let cfg = state.cfg();
-            (cfg.ops.maintenance_window_start.clone(), cfg.ops.maintenance_window_end.clone())
-        };
-        let now_local = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-        if in_maintenance_window(now_local, &start, &end) && crate::updater::has_staged() {
-            tracing::info!("ops loop: inside maintenance window {start}-{end}, applying staged update");
-            match crate::updater::apply_staged(&state).await {
-                Ok(msg) => {
-                    record(&state, "info", "UPDATE_APPLIED", "update", &msg);
-                    set_status(&state, "update_staged", "ok", None, &format!("{msg} — restartuji proces"));
-                    tracing::info!("staged update applied ({msg}); exiting so the service restarts the new binary");
-                    std::process::exit(0);
-                }
-                Err(e) => {
-                    tracing::error!("ops loop: apply staged update failed: {e}");
-                    record(&state, "error", Code::UpdateApplyFail.as_str(), "update", &format!("aplikace aktualizace selhala: {e}"));
-                    set_status(&state, "update_staged", "error", Some(Code::UpdateApplyFail.as_str()), &e);
+        // 3. apply the staged, verified update inside the maintenance window,
+        //    or on the first tick when no sales exist yet today.
+        if auto_update && crate::updater::has_staged() {
+            let (start, end) = {
+                let cfg = state.cfg();
+                (cfg.ops.maintenance_window_start.clone(), cfg.ops.maintenance_window_end.clone())
+            };
+            let now_local = crate::db::prague_now();
+            let today_ymd = format!(
+                "{:04}-{:02}-{:02}",
+                now_local.year(),
+                now_local.month() as u8,
+                now_local.day()
+            );
+            let today_sales: i64 = {
+                let db = state.db.lock().unwrap();
+                db.query_row(
+                    "SELECT COUNT(*) FROM sales WHERE substr(ts,1,10)=?1",
+                    params![today_ymd],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1)
+            };
+            if in_maintenance_window(now_local, &start, &end) || (first_tick && today_sales == 0) {
+                tracing::info!("ops loop: applying staged update");
+                match crate::updater::apply_staged(&state).await {
+                    Ok(msg) => {
+                        record(&state, "info", "UPDATE_APPLIED", "update", &msg);
+                        set_status(&state, "update_staged", "ok", None, &format!("{msg} — restartuji proces"));
+                        tracing::info!("staged update applied ({msg}); exiting so the service restarts the new binary");
+                        std::process::exit(42);
+                    }
+                    Err(e) => {
+                        tracing::error!("ops loop: apply staged update failed: {e}");
+                        record(&state, "error", Code::UpdateApplyFail.as_str(), "update", &format!("aplikace aktualizace selhala: {e}"));
+                        set_status(&state, "update_staged", "error", Some(Code::UpdateApplyFail.as_str()), &e);
+                    }
                 }
             }
         }
+        first_tick = false;
     }
 }
 
@@ -414,6 +454,16 @@ mod tests {
             cloud_status: RwLock::new(json!({})),
             http: reqwest::Client::new(),
         })
+    }
+
+    #[test]
+    fn lowspec_parse_truthy_accepts_only_explicit_true_values() {
+        for value in ["1", "true", "YES"] {
+            assert!(parse_truthy(value), "{value} must enable lowspec");
+        }
+        for value in ["0", "false", ""] {
+            assert!(!parse_truthy(value), "{value} must not enable lowspec");
+        }
     }
 
     #[test]
