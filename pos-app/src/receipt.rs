@@ -21,17 +21,28 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     out.push_str(&line.clone());
     out.push('\n');
     if sale.is_storno {
-        out.push_str("STORNO ÚČTENKY\n");
+        out.push_str("Opravný daňový doklad (STORNO)\n");
+    } else if sale.total_hale.abs() > 1_000_000
+        || sale.buyer_ico.is_some()
+        || sale.buyer_dic.is_some()
+    {
+        out.push_str("Daňový doklad\n");
     } else {
         out.push_str("Zjednodušený daňový doklad\n");
     }
     out.push_str(&format!("Účtenka č.: {}\n", sale.receipt_no));
+    if sale.is_storno {
+        if let Some(orig) = sale.storno_of {
+            out.push_str(&format!("K účtence č.: {orig}\n"));
+        }
+    }
     out.push_str(&format!("Datum: {}\n", pretty_ts(&sale.ts)));
     out.push_str(&line.clone());
     out.push('\n');
     for it in &sale.items {
-        let name = if it.label.len() > 20 {
-            format!("{}…", &it.label[..20])
+        let name = if it.label.chars().count() > 20 {
+            let truncated: String = it.label.chars().take(17).collect();
+            format!("{truncated}...")
         } else {
             it.label.clone()
         };
@@ -91,18 +102,20 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
 }
 
 fn center(s: &str, w: usize) -> String {
-    if s.len() >= w {
+    let len = s.chars().count();
+    if len >= w {
         return s.to_string();
     }
-    let pad = (w - s.len()) / 2;
+    let pad = (w - len) / 2;
     format!("{}{}", " ".repeat(pad), s)
 }
 
-/// RFC3339 UTC -> "DD.MM.YYYY HH:MM:SS" (display only; storage stays UTC).
+/// RFC3339 instant -> "DD.MM.YYYY HH:MM:SS" in Europe/Prague local time
+/// (display only; storage keeps the RFC3339 instant).
 fn pretty_ts(rfc3339: &str) -> String {
     use time::format_description::well_known::Rfc3339;
     match time::OffsetDateTime::parse(rfc3339, &Rfc3339) {
-        Ok(dt) => dt
+        Ok(dt) => crate::db::to_prague(dt)
             .format(&time::macros::format_description!(
                 "[day].[month].[year] [hour]:[minute]:[second]"
             ))
@@ -114,9 +127,111 @@ fn pretty_ts(rfc3339: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{Sale, SaleItemInput};
+    use crate::vat::VatSummary;
+
+    fn test_cfg() -> Config {
+        toml::from_str(include_str!("../config.toml")).expect("embedded config.toml must parse")
+    }
+
+    fn test_sale(total_hale: i64) -> Sale {
+        Sale {
+            id: 1,
+            receipt_no: 1,
+            ts: "2026-07-15T10:00:00+02:00".into(),
+            payment_method: "cash".into(),
+            total_hale,
+            vat: VatSummary {
+                zaklad_basic: total_hale,
+                dph_basic: 0,
+                zaklad_reduced: 0,
+                dph_reduced: 0,
+                osvobozeno: 0,
+                celkem: total_hale,
+            },
+            buyer_ico: None,
+            buyer_dic: None,
+            is_storno: false,
+            kh_section: "A.5".into(),
+            pok_code: None,
+            storno_of: None,
+            items: vec![SaleItemInput {
+                position: 1,
+                label: "Položka 01".into(),
+                vat_rate: 21,
+                qty: 1,
+                line_hale: total_hale,
+            }],
+        }
+    }
 
     #[test]
     fn center_short_string() {
         assert_eq!(center("abc", 7), "  abc");
+    }
+
+    #[test]
+    fn center_pads_by_char_count_not_bytes() {
+        // "Účtenka" is 7 chars but 8 bytes (Ú is 2 bytes) — pad by chars.
+        assert_eq!(center("Účtenka", 11), "  Účtenka");
+    }
+
+    #[test]
+    fn long_czech_label_truncates_without_panic() {
+        let cfg = test_cfg();
+        let mut sale = test_sale(25_000);
+        sale.items[0].label = "Čerstvé pečivo slané velké".into();
+        let receipt = render_receipt(&cfg, &sale);
+        // 26 chars -> 17 chars + ASCII "..." (never a byte-slice panic, never "…").
+        assert!(receipt.contains("Čerstvé pečivo sl..."), "receipt: {receipt}");
+        assert!(!receipt.contains('…'), "receipt must not contain U+2026: {receipt}");
+    }
+
+    #[test]
+    fn title_over_10000_kc_is_full_tax_document() {
+        let cfg = test_cfg();
+        let receipt = render_receipt(&cfg, &test_sale(1_500_000));
+        assert!(receipt.contains("Daňový doklad\n"), "receipt: {receipt}");
+        assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
+    }
+
+    #[test]
+    fn title_small_consumer_sale_is_simplified() {
+        let cfg = test_cfg();
+        let receipt = render_receipt(&cfg, &test_sale(25_000));
+        assert!(receipt.contains("Zjednodušený daňový doklad"), "receipt: {receipt}");
+    }
+
+    #[test]
+    fn title_b2b_buyer_is_full_tax_document() {
+        let cfg = test_cfg();
+        let mut sale = test_sale(25_000);
+        sale.buyer_dic = Some("CZ12345678".into());
+        let receipt = render_receipt(&cfg, &sale);
+        assert!(receipt.contains("Daňový doklad\n"), "receipt: {receipt}");
+        assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
+    }
+
+    #[test]
+    fn title_storno_is_corrective_document_with_original_ref() {
+        let cfg = test_cfg();
+        let mut sale = test_sale(-25_000);
+        sale.is_storno = true;
+        sale.storno_of = Some(1);
+        sale.receipt_no = 2;
+        let receipt = render_receipt(&cfg, &sale);
+        assert!(receipt.contains("Opravný daňový doklad (STORNO)"), "receipt: {receipt}");
+        assert!(receipt.contains("K účtence č.: 1\n"), "receipt: {receipt}");
+        assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
+    }
+
+    #[test]
+    fn pretty_ts_renders_prague_local_time() {
+        // Winter: CET (+01:00)
+        assert_eq!(pretty_ts("2026-01-15T10:00:00Z"), "15.01.2026 11:00:00");
+        // Summer: CEST (+02:00)
+        assert_eq!(pretty_ts("2026-07-15T10:00:00Z"), "15.07.2026 12:00:00");
+        // Unparseable input passes through unchanged.
+        assert_eq!(pretty_ts("nonsense"), "nonsense");
     }
 }

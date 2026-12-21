@@ -13,11 +13,16 @@
 
 use crate::config::VatRates;
 
+/// Upper bound for any amount (strictly below the EET v4 `CastkaType`
+/// maxExclusive of 100 000 000 Kč; also prevents i64 overflow when summing).
+pub const MAX_AMOUNT_HALE: i64 = 99_999_999_99; // 99 999 999,99 Kč
+
 /// Compute (zaklad, dph) in haléře for a VAT-inclusive amount at `rate` %.
-/// `rate` is any value in 0..=99 (0 = osvobozeno, exempt).
+/// `rate` is any value in 0..=99 (0 = osvobozeno, exempt). Rates outside
+/// 1..=99 never panic — `VatSummary::from_lines` rejects them before this
+/// is ever called with a real sale.
 pub fn split_vat_inclusive(celkem_hale: i64, rate: u8) -> (i64, i64) {
-    assert!(rate <= 99, "unsupported VAT rate {rate}");
-    if rate == 0 || celkem_hale == 0 {
+    if rate == 0 || rate > 99 || celkem_hale == 0 {
         return (celkem_hale, 0);
     }
     let num = celkem_hale as i128 * rate as i128;
@@ -51,6 +56,7 @@ impl VatSummary {
     /// be one of the configured rates — an unknown rate is a config/code
     /// mismatch and must fail loudly, never silently misstate tax.
     pub fn from_lines(lines: &[(i64, u8)], rates: &VatRates) -> Result<VatSummary, String> {
+        const LIMIT_ERR: &str = "částka přesahuje povolený limit";
         let mut s = VatSummary::default();
         for &(total, rate) in lines {
             if !rates.is_allowed(rate) {
@@ -59,17 +65,23 @@ impl VatSummary {
                     rates.basic, rates.reduced, rates.exempt
                 ));
             }
+            if total.unsigned_abs() > MAX_AMOUNT_HALE as u64 {
+                return Err(LIMIT_ERR.into());
+            }
             let (zaklad, dph) = split_vat_inclusive(total, rate);
             if rate == rates.basic {
-                s.zaklad_basic += zaklad;
-                s.dph_basic += dph;
+                s.zaklad_basic = s.zaklad_basic.checked_add(zaklad).ok_or_else(|| LIMIT_ERR.to_string())?;
+                s.dph_basic = s.dph_basic.checked_add(dph).ok_or_else(|| LIMIT_ERR.to_string())?;
             } else if rate == rates.reduced {
-                s.zaklad_reduced += zaklad;
-                s.dph_reduced += dph;
+                s.zaklad_reduced = s.zaklad_reduced.checked_add(zaklad).ok_or_else(|| LIMIT_ERR.to_string())?;
+                s.dph_reduced = s.dph_reduced.checked_add(dph).ok_or_else(|| LIMIT_ERR.to_string())?;
             } else {
-                s.osvobozeno += zaklad;
+                s.osvobozeno = s.osvobozeno.checked_add(zaklad).ok_or_else(|| LIMIT_ERR.to_string())?;
             }
-            s.celkem += total;
+            s.celkem = s.celkem.checked_add(total).ok_or_else(|| LIMIT_ERR.to_string())?;
+            if s.celkem.unsigned_abs() > MAX_AMOUNT_HALE as u64 {
+                return Err(LIMIT_ERR.into());
+            }
         }
         Ok(s)
     }
@@ -145,6 +157,9 @@ pub fn parse_czk(input: &str) -> Option<i64> {
         return None;
     }
     let h: i64 = format!("{int_part}{frac}").parse().ok()?;
+    if h > MAX_AMOUNT_HALE {
+        return None;
+    }
     Some(h)
 }
 
@@ -242,5 +257,39 @@ mod tests {
         assert_eq!(parse_czk("0.05"), Some(5));
         assert_eq!(parse_czk("abc"), None);
         assert_eq!(parse_czk("1.234"), None);
+    }
+
+    #[test]
+    fn parse_czk_rejects_amounts_over_eet_limit() {
+        // 100 000 000 Kč hits the EET v4 CastkaType maxExclusive -> rejected.
+        assert_eq!(parse_czk("100000000"), None);
+        // 99 999 999,99 Kč is the largest accepted amount.
+        assert_eq!(parse_czk("99999999.99"), Some(9_999_999_999));
+        assert_eq!(parse_czk("99999999,99"), Some(9_999_999_999));
+    }
+
+    #[test]
+    fn split_vat_inclusive_never_panics_on_bad_rate() {
+        // rate > 99 must not abort the process (release builds use panic=abort).
+        assert_eq!(split_vat_inclusive(10_000, 100), (10_000, 0));
+        assert_eq!(split_vat_inclusive(10_000, 255), (10_000, 0));
+        assert_eq!(split_vat_inclusive(0, 21), (0, 0));
+    }
+
+    #[test]
+    fn from_lines_rejects_overflow_and_limit_breakers() {
+        let rates = VatRates::default();
+        // Single line over the limit.
+        assert!(VatSummary::from_lines(&[(MAX_AMOUNT_HALE + 1, 21)], &rates).is_err());
+        // Sum of two valid lines crossing the limit.
+        assert!(VatSummary::from_lines(
+            &[(MAX_AMOUNT_HALE, 21), (MAX_AMOUNT_HALE, 21)],
+            &rates
+        )
+        .is_err());
+        // i64 overflow attempt is a clean Err, never a panic.
+        assert!(VatSummary::from_lines(&[(i64::MAX, 21), (i64::MAX, 21)], &rates).is_err());
+        // Negative (storno) lines over the limit are rejected too.
+        assert!(VatSummary::from_lines(&[(-(MAX_AMOUNT_HALE + 1), 21)], &rates).is_err());
     }
 }
