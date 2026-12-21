@@ -228,12 +228,11 @@ pub struct Button {
     pub label: String,
     pub vat_rate: i64,
     pub typical_max_czk: i64,
-    pub active: bool,
 }
 
 pub fn list_buttons(conn: &Connection) -> DbResult<Vec<Button>> {
     let mut stmt = conn.prepare(
-        "SELECT position, label, vat_rate, typical_max_czk, active FROM buttons WHERE active=1 ORDER BY position",
+        "SELECT position, label, vat_rate, typical_max_czk FROM buttons WHERE active=1 ORDER BY position",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(Button {
@@ -241,7 +240,6 @@ pub fn list_buttons(conn: &Connection) -> DbResult<Vec<Button>> {
             label: r.get(1)?,
             vat_rate: r.get(2)?,
             typical_max_czk: r.get(3)?,
-            active: r.get::<_, i64>(4)? == 1,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

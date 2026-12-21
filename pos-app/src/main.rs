@@ -46,7 +46,7 @@ impl AppState {
 /// outbox switches to waiting_for_cert instead of crashing.
 pub fn reload_signer(state: &AppState) {
     let cfg = state.config.read().unwrap();
-    let path = std::path::PathBuf::from(&cfg.eet.cert_path);
+    let path = cfg.resolve_path(&cfg.eet.cert_path);
     let result = std::fs::read(&path)
         .map_err(|e| eet::EetError::Cert(e.to_string()))
         .and_then(|bytes| eet::signer::Signer::from_p12(&bytes, &cfg.eet.cert_password));
@@ -88,7 +88,8 @@ fn build_http_client(cfg: &Config) -> reqwest::Client {
         }
     }
     builder = builder
-        .connect_timeout(std::time::Duration::from_millis(cfg.eet.send_timeout_ms as u64));
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(30));
     // Brief 06 (low-spec profile): fewer idle pooled sockets = less RAM.
     if ops::lowspec() {
         builder = builder
@@ -110,7 +111,11 @@ fn upsert_eet_config(conn: &Connection, cfg: &Config) {
     let _ = conn.execute(
         r#"INSERT INTO eet_config (id, eic, evidencni_jednotka, pokladni_zarizeni, cert_path, cert_not_after, cert_updated_at)
            VALUES (1, ?1, ?2, ?3, ?4, NULL, ?5)
-           ON CONFLICT(id) DO NOTHING"#,
+           ON CONFLICT(id) DO UPDATE SET
+               eic = excluded.eic,
+               evidencni_jednotka = excluded.evidencni_jednotka,
+               pokladni_zarizeni = excluded.pokladni_zarizeni,
+               cert_path = excluded.cert_path"#,
         rusqlite::params![
             cfg.eet.eic,
             cfg.eet.evidencni_jednotka,
@@ -122,6 +127,19 @@ fn upsert_eet_config(conn: &Connection, cfg: &Config) {
 }
 
 fn main() {
+    // --version smoke test (used by the OTA updater before swapping binaries).
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("pos {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    // C-7: anchor the CWD to the executable's directory BEFORE loading config —
+    // Windows Scheduled Tasks / services start in C:\Windows\System32, which
+    // would break every relative data_dir / cert_path.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = std::env::set_current_dir(dir);
+        }
+    }
     // Brief 05: `--service` parsed before anything else — in service mode
     // tracing goes to a rotating file instead of stdout.
     let service_mode = std::env::args().any(|a| a == "--service");
@@ -190,17 +208,16 @@ async fn async_main(lowspec: bool, config: Config) {
     db::migrate(&conn).expect("migrate");
     db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk).expect("seed buttons");
     upsert_eet_config(&conn, &config);
-    let today = OffsetDateTime::now_local()
-        .unwrap_or_else(|_| OffsetDateTime::now_utc())
+    let today = db::prague_now()
         .format(&time::macros::format_description!("[year]-[month]-[day]"))
-        .unwrap();
+        .unwrap_or_default();
 
     // --- hardware ---
     let hardware: Arc<dyn HardwareAdapter> = if config.server.mock_hardware {
         Arc::new(hardware::mock::MockHardware::new(&config.log_dir()).expect("mock hw"))
     } else {
-        // Phase B: real serial ports come from config; placeholders here.
-        Arc::new(hardware::windows_shop::WindowsShopHardware::new("COM4", 9600, "COM3", 9600))
+        // Real serial ports come from [hardware] config (L-3).
+        Arc::new(hardware::windows_shop::WindowsShopHardware::new(&config.hardware))
     };
 
     let state = Arc::new(AppState {
@@ -226,22 +243,31 @@ async fn async_main(lowspec: bool, config: Config) {
     {
         let info = {
             let cfg = state.config.read().unwrap();
-            std::fs::read(&cfg.eet.cert_path).ok().and_then(|b| {
-                eet::p12val::inspect(&b, &cfg.eet.cert_password).ok()
-            })
+            let path = cfg.resolve_path(&cfg.eet.cert_path);
+            std::fs::read(&path)
+                .ok()
+                .and_then(|b| eet::p12val::inspect(&b, &cfg.eet.cert_password).ok())
         };
-        if let Some(info) = info {
-            let na = OffsetDateTime::from_unix_timestamp(info.not_after_unix)
-                .map(|d| d.format(&time::format_description::well_known::Rfc3339).unwrap())
-                .unwrap_or_default();
-            let db = state.db.lock().unwrap();
-            let now = db::now_rfc3339();
-            let _ = db.execute(
-                "UPDATE eet_config SET cert_not_after=?1, cert_updated_at=?2 WHERE id=1",
-                rusqlite::params![na, now],
-            );
-            let days_left = (info.not_after_unix - OffsetDateTime::now_utc().unix_timestamp()) / 86400;
-            tracing::info!("EET cert CN={:?} valid until {} ({} days left)", info.subject_cn, na, days_left);
+        match info {
+            Some(info) => {
+                let na = OffsetDateTime::from_unix_timestamp(info.not_after_unix)
+                    .map(|d| d.format(&time::format_description::well_known::Rfc3339).unwrap())
+                    .unwrap_or_default();
+                let db = state.db.lock().unwrap();
+                let now = db::now_rfc3339();
+                let _ = db.execute(
+                    "UPDATE eet_config SET cert_not_after=?1, cert_updated_at=?2 WHERE id=1",
+                    rusqlite::params![na, now],
+                );
+                let days_left = (info.not_after_unix - OffsetDateTime::now_utc().unix_timestamp()) / 86400;
+                tracing::info!("EET cert CN={:?} valid until {} ({} days left)", info.subject_cn, na, days_left);
+            }
+            None => {
+                // H-8b: no readable cert -> clear any stale expiry date so
+                // /admin never shows a dead certificate's validity.
+                let db = state.db.lock().unwrap();
+                let _ = db.execute("UPDATE eet_config SET cert_not_after = NULL WHERE id = 1", []);
+            }
         }
     }
 

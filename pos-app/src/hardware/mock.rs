@@ -29,6 +29,11 @@ impl MockHardware {
     }
 
     fn append(&self, line: &str) -> Result<(), HardwareError> {
+        // L-4: rotate the mock log before it grows without bound.
+        if std::fs::metadata(&self.log_path).map(|m| m.len()).unwrap_or(0) > 2 * 1024 * 1024 {
+            let bak = self.log_path.with_extension("1.log");
+            let _ = std::fs::rename(&self.log_path, &bak);
+        }
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
