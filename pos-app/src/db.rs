@@ -55,7 +55,7 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
         CREATE TABLE IF NOT EXISTS sales (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
             receipt_no      INTEGER NOT NULL UNIQUE,          -- gap-free sequential číselná řada
-            ts              TEXT NOT NULL,                    -- RFC3339 UTC
+            ts              TEXT NOT NULL,                    -- RFC3339 Europe/Prague (substr(ts,1,10) = Czech calendar date)
             payment_method  TEXT NOT NULL CHECK (payment_method IN ('cash','card')),
             total_hale      INTEGER NOT NULL,                 -- signed; negative for storno
             zaklad21_hale   INTEGER NOT NULL DEFAULT 0,
@@ -160,6 +160,41 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v4 (brief 07 Wave 1): storno linkage on sales + eet_outbox 'failed'
+    // status. storno_of is deliberately NOT in the CREATE TABLE block above —
+    // adding it here only, so fresh DBs never hit "duplicate column name".
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 4 {
+        conn.execute_batch(
+            r#"
+            ALTER TABLE sales ADD COLUMN storno_of INTEGER REFERENCES sales(receipt_no);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_storno_of
+                ON sales(storno_of) WHERE storno_of IS NOT NULL;
+            CREATE TABLE eet_outbox_v4 (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_uuid  TEXT NOT NULL UNIQUE,
+                sale_id       INTEGER NOT NULL REFERENCES sales(id),
+                status        TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','sent','retry','waiting_for_cert','failed')),
+                attempts      INTEGER NOT NULL DEFAULT 0,
+                next_retry_at TEXT NOT NULL,
+                last_error    TEXT,
+                pok_code      TEXT,
+                sent_at       TEXT,
+                created_at    TEXT NOT NULL
+            );
+            INSERT INTO eet_outbox_v4
+                (id, message_uuid, sale_id, status, attempts, next_retry_at, last_error, pok_code, sent_at, created_at)
+            SELECT id, message_uuid, sale_id, status, attempts, next_retry_at, last_error, pok_code, sent_at, created_at
+            FROM eet_outbox;
+            DROP TABLE eet_outbox;
+            ALTER TABLE eet_outbox_v4 RENAME TO eet_outbox;
+            CREATE INDEX IF NOT EXISTS idx_outbox_status ON eet_outbox(status, next_retry_at);
+            PRAGMA user_version = 4;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -228,6 +263,7 @@ pub struct SaleInput {
     pub buyer_ico: Option<String>,
     pub buyer_dic: Option<String>,
     pub is_storno: bool,
+    pub storno_of: Option<i64>, // receipt_no of the original sale (stornos only)
 }
 
 #[derive(Debug, Clone)]
@@ -243,20 +279,75 @@ pub struct Sale {
     pub is_storno: bool,
     pub kh_section: String,
     pub pok_code: Option<String>,
+    pub storno_of: Option<i64>,
     pub items: Vec<SaleItemInput>,
 }
 
-pub fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
+/// EU / Europe/Prague UTC offset for a given instant:
+/// CEST (+02:00) from last Sunday of March 01:00 UTC until last Sunday of October 01:00 UTC;
+/// otherwise CET (+01:00). Deterministic across all OSes and multi-threaded runtimes.
+pub fn prague_offset(dt: OffsetDateTime) -> time::UtcOffset {
+    let utc = dt.to_offset(time::UtcOffset::UTC);
+    let y = utc.year();
+    let last_sunday = |month: time::Month| -> OffsetDateTime {
+        let d31 = time::Date::from_calendar_date(y, month, 31).expect("March/October has 31 days");
+        let back = d31.weekday().number_days_from_sunday() as i64;
+        let sun = d31 - time::Duration::days(back);
+        sun.with_hms(1, 0, 0).expect("01:00:00 valid").assume_utc()
+    };
+    let cest_start = last_sunday(time::Month::March);
+    let cest_end = last_sunday(time::Month::October);
+    if utc >= cest_start && utc < cest_end {
+        time::UtcOffset::from_hms(2, 0, 0).expect("+02:00 valid")
+    } else {
+        time::UtcOffset::from_hms(1, 0, 0).expect("+01:00 valid")
+    }
+}
+
+pub fn to_prague(dt: OffsetDateTime) -> OffsetDateTime {
+    dt.to_offset(prague_offset(dt))
+}
+
+pub fn prague_now() -> OffsetDateTime {
+    to_prague(OffsetDateTime::now_utc())
+}
+
+/// Format an instant in Europe/Prague local time as RFC3339 (no subseconds),
+/// e.g. "2026-07-15T14:30:00+02:00". Guarantees substr(ts,1,10) is the Czech calendar date.
+pub fn format_prague_rfc3339(dt: OffsetDateTime) -> String {
+    to_prague(dt)
+        .format(&time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second][offset_hour sign:mandatory]:[offset_minute]"
+        ))
         .unwrap_or_default()
 }
 
-/// KH rule: > 10 000 Kč incl. VAT or explicit B2B (IČO given) => A.4, else A.5.
-pub fn kh_section(total_hale: i64, buyer_ico: &Option<String>, is_storno: bool) -> String {
-    if is_storno {
-        "storno".to_string()
-    } else if total_hale.abs() > 1_000_000 || buyer_ico.is_some() {
+pub fn now_rfc3339() -> String {
+    format_prague_rfc3339(OffsetDateTime::now_utc())
+}
+
+/// Fixed 20-char UTC ISO-8601 ("YYYY-MM-DDTHH:MM:SSZ") for monotonic SQLite
+/// string comparisons on eet_outbox.next_retry_at (immune to DST and mixed offsets).
+pub fn format_utc_iso(dt: OffsetDateTime) -> String {
+    dt.to_offset(time::UtcOffset::UTC)
+        .format(&time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+        ))
+        .unwrap_or_default()
+}
+
+pub fn now_utc_iso() -> String {
+    format_utc_iso(OffsetDateTime::now_utc())
+}
+
+/// KH rule (Czech Kontrolní hlášení): section A.4 requires BOTH > 10 000 Kč
+/// incl. VAT AND a non-empty buyer DIČ (dic_odb); everything else is A.5.
+pub fn kh_section(total_hale: i64, buyer_dic: &Option<String>) -> String {
+    let has_dic = buyer_dic
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if total_hale.abs() > 1_000_000 && has_dic {
         "A.4".to_string()
     } else {
         "A.5".to_string()
@@ -268,7 +359,44 @@ pub fn kh_section(total_hale: i64, buyer_ico: &Option<String>, is_storno: bool) 
 /// `rates` are the configured VAT rates — an item with a rate outside the
 /// configured set is rejected before anything is written.
 pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -> DbResult<Sale> {
+    if input.items.is_empty() {
+        return Err(DbError::Invalid("prázdný nákup".into()));
+    }
+    if input.payment_method != "cash" && input.payment_method != "card" {
+        return Err(DbError::Invalid("neplatný způsob platby".into()));
+    }
+
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    // Double-storno guard: the original must exist, must not itself be a
+    // storno, and must not already have been stornoed.
+    if input.is_storno {
+        let orig_no = input
+            .storno_of
+            .ok_or_else(|| DbError::Invalid("chybí číslo stornované účtenky".into()))?;
+        let orig_is_storno: Option<i64> = tx
+            .query_row(
+                "SELECT is_storno FROM sales WHERE receipt_no = ?1",
+                params![orig_no],
+                |r| r.get(0),
+            )
+            .ok();
+        match orig_is_storno {
+            None => return Err(DbError::Invalid("původní účtenka neexistuje".into())),
+            Some(v) if v != 0 => {
+                return Err(DbError::Invalid("nelze stornovat storno doklad".into()))
+            }
+            Some(_) => {}
+        }
+        let already: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sales WHERE storno_of = ?1",
+            params![orig_no],
+            |r| r.get(0),
+        )?;
+        if already > 0 {
+            return Err(DbError::Invalid("tato účtenka již byla stornována".into()));
+        }
+    }
 
     let receipt_no: i64 =
         tx.query_row("SELECT COALESCE(MAX(receipt_no), 0) + 1 FROM sales", [], |r| {
@@ -278,16 +406,18 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -
 
     let lines: Vec<(i64, u8)> = input.items.iter().map(|i| (i.line_hale, i.vat_rate)).collect();
     let vat = VatSummary::from_lines(&lines, rates).map_err(DbError::Invalid)?;
-    assert!(vat.is_consistent());
+    if !vat.is_consistent() {
+        return Err(DbError::Invalid("interní chyba výpočtu DPH".into()));
+    }
     let total = vat.celkem;
-    let kh = kh_section(total, &input.buyer_ico, input.is_storno);
+    let kh = kh_section(total, &input.buyer_dic);
 
     tx.execute(
         r#"INSERT INTO sales
            (receipt_no, ts, payment_method, total_hale,
             zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
-            buyer_ico, buyer_dic, is_storno, kh_section)
-           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"#,
+            buyer_ico, buyer_dic, is_storno, kh_section, storno_of)
+           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"#,
         params![
             receipt_no,
             ts,
@@ -302,6 +432,7 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -
             input.buyer_dic,
             input.is_storno as i64,
             kh,
+            input.storno_of,
         ],
     )?;
     let sale_id = tx.last_insert_rowid();
@@ -314,11 +445,15 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -
     }
 
     // EET 2.0 outbox row — same transaction, so a sale can never exist unsent-unqueued.
+    // next_retry_at is 10 s in the future (fixed UTC ISO format) so the background
+    // worker cannot race the api_sale/api_storno fast-path send.
     let uuid = Uuid::new_v4().to_string();
+    let created_at = now_utc_iso();
+    let next_retry_at = format_utc_iso(OffsetDateTime::now_utc() + time::Duration::seconds(10));
     tx.execute(
         r#"INSERT INTO eet_outbox (message_uuid, sale_id, status, attempts, next_retry_at, created_at)
            VALUES (?1, ?2, 'pending', 0, ?3, ?4)"#,
-        params![uuid, sale_id, ts, ts],
+        params![uuid, sale_id, next_retry_at, created_at],
     )?;
 
     tx.commit()?;
@@ -335,6 +470,7 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -
         is_storno: input.is_storno,
         kh_section: kh,
         pok_code: None,
+        storno_of: input.storno_of,
         items: input.items.clone(),
     })
 }
@@ -343,7 +479,7 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
     let mut stmt = conn.prepare(
         r#"SELECT id, receipt_no, ts, payment_method, total_hale,
                   zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
-                  buyer_ico, buyer_dic, is_storno, kh_section, pok_code
+                  buyer_ico, buyer_dic, is_storno, kh_section, pok_code, storno_of
            FROM sales WHERE receipt_no = ?1"#,
     )?;
     let mut rows = stmt.query(params![receipt_no])?;
@@ -382,6 +518,7 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
         is_storno: row.get::<_, i64>(12)? == 1,
         kh_section: row.get(13)?,
         pok_code: row.get(14)?,
+        storno_of: row.get(15)?,
         items,
     }))
 }
@@ -420,4 +557,293 @@ pub fn daily_backup(conn: &Connection, backup_dir: &Path, today: &str) -> DbResu
         let _ = std::fs::remove_file(backup_dir.join(old));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::format_description::well_known::Rfc3339;
+
+    fn utc(s: &str) -> OffsetDateTime {
+        OffsetDateTime::parse(s, &Rfc3339).unwrap()
+    }
+
+    #[test]
+    fn prague_offset_winter_and_summer() {
+        assert_eq!(
+            prague_offset(utc("2026-01-15T10:00:00Z")),
+            time::UtcOffset::from_hms(1, 0, 0).unwrap()
+        );
+        assert_eq!(
+            prague_offset(utc("2026-07-15T10:00:00Z")),
+            time::UtcOffset::from_hms(2, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn prague_offset_dst_boundaries() {
+        // CEST starts last Sunday of March at 01:00 UTC (2026-03-29).
+        assert_eq!(
+            prague_offset(utc("2026-03-29T00:59:59Z")),
+            time::UtcOffset::from_hms(1, 0, 0).unwrap()
+        );
+        assert_eq!(
+            prague_offset(utc("2026-03-29T01:00:00Z")),
+            time::UtcOffset::from_hms(2, 0, 0).unwrap()
+        );
+        // CEST ends last Sunday of October at 01:00 UTC (2026-10-25).
+        assert_eq!(
+            prague_offset(utc("2026-10-25T00:59:59Z")),
+            time::UtcOffset::from_hms(2, 0, 0).unwrap()
+        );
+        assert_eq!(
+            prague_offset(utc("2026-10-25T01:00:00Z")),
+            time::UtcOffset::from_hms(1, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn format_prague_rfc3339_gives_local_calendar_date() {
+        assert_eq!(
+            format_prague_rfc3339(utc("2026-01-15T10:00:00Z")),
+            "2026-01-15T11:00:00+01:00"
+        );
+        assert_eq!(
+            format_prague_rfc3339(utc("2026-07-15T10:00:00Z")),
+            "2026-07-15T12:00:00+02:00"
+        );
+        // Late-evening UTC rolls over to the next Prague calendar date.
+        let late = format_prague_rfc3339(utc("2026-07-15T22:30:00Z"));
+        let date_part: String = late.chars().take(10).collect();
+        assert_eq!(date_part, "2026-07-16");
+        assert!(late.ends_with("+02:00"));
+    }
+
+    #[test]
+    fn format_utc_iso_is_fixed_width() {
+        assert_eq!(
+            format_utc_iso(utc("2026-07-15T14:30:00+02:00")),
+            "2026-07-15T12:30:00Z"
+        );
+        assert_eq!(now_utc_iso().len(), 20);
+    }
+
+    fn test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn
+    }
+
+    fn sale_input(line_hale: i64) -> SaleInput {
+        SaleInput {
+            items: vec![SaleItemInput {
+                position: 1,
+                label: "Položka 01".into(),
+                vat_rate: 21,
+                qty: 1,
+                line_hale,
+            }],
+            payment_method: "cash".into(),
+            buyer_ico: None,
+            buyer_dic: None,
+            is_storno: false,
+            storno_of: None,
+        }
+    }
+
+    #[test]
+    fn commit_sale_rejects_empty_items() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let mut input = sale_input(12_100);
+        input.items.clear();
+        assert!(matches!(
+            commit_sale(&mut conn, &input, &rates),
+            Err(DbError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn commit_sale_rejects_bad_payment_method() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let mut input = sale_input(12_100);
+        input.payment_method = "voucher".into();
+        assert!(matches!(
+            commit_sale(&mut conn, &input, &rates),
+            Err(DbError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn storno_links_original_and_blocks_double_storno() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+
+        let s1 = commit_sale(&mut conn, &sale_input(121_000), &rates).unwrap();
+        assert_eq!(s1.receipt_no, 1);
+        assert_eq!(s1.storno_of, None);
+
+        // Storno of sale #1 creates #2 linked via storno_of.
+        let mut st = sale_input(-121_000);
+        st.is_storno = true;
+        st.storno_of = Some(1);
+        let s2 = commit_sale(&mut conn, &st, &rates).unwrap();
+        assert_eq!(s2.receipt_no, 2);
+        assert_eq!(s2.storno_of, Some(1));
+        assert!(s2.is_storno);
+        assert_eq!(s2.total_hale, -121_000);
+
+        // get_sale round-trips storno_of.
+        let fetched = get_sale(&conn, 2).unwrap().expect("sale 2 exists");
+        assert_eq!(fetched.storno_of, Some(1));
+        let orig = get_sale(&conn, 1).unwrap().expect("sale 1 exists");
+        assert_eq!(orig.storno_of, None);
+
+        // Second storno of #1 is rejected.
+        assert!(matches!(
+            commit_sale(&mut conn, &st, &rates),
+            Err(DbError::Invalid(_))
+        ));
+
+        // Storno of the storno #2 is rejected.
+        let mut st2 = sale_input(-121_000);
+        st2.is_storno = true;
+        st2.storno_of = Some(2);
+        assert!(matches!(
+            commit_sale(&mut conn, &st2, &rates),
+            Err(DbError::Invalid(_))
+        ));
+
+        // Storno of a nonexistent receipt is rejected.
+        let mut st3 = sale_input(-121_000);
+        st3.is_storno = true;
+        st3.storno_of = Some(99);
+        assert!(matches!(
+            commit_sale(&mut conn, &st3, &rates),
+            Err(DbError::Invalid(_))
+        ));
+
+        // Storno without storno_of is rejected.
+        let mut st4 = sale_input(-121_000);
+        st4.is_storno = true;
+        assert!(matches!(
+            commit_sale(&mut conn, &st4, &rates),
+            Err(DbError::Invalid(_))
+        ));
+
+        // Nothing but the two valid sales was written.
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn kh_section_requires_amount_and_dic() {
+        let dic = Some("CZ12345678".to_string());
+        assert_eq!(kh_section(1_500_000, &dic), "A.4");
+        assert_eq!(kh_section(1_500_000, &None), "A.5");
+        assert_eq!(kh_section(500_000, &dic), "A.5");
+        // Whitespace-only DIČ does not count.
+        let blank = Some("   ".to_string());
+        assert_eq!(kh_section(1_500_000, &blank), "A.5");
+        // Exactly 10 000 Kč is not over the limit.
+        assert_eq!(kh_section(1_000_000, &dic), "A.5");
+    }
+
+    #[test]
+    fn migration_v4_adds_storno_of_and_failed_status() {
+        // Fresh DB reaches user_version 4 with the storno_of column present.
+        let conn = test_conn();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        let cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cols, 1);
+        // 'failed' is now an allowed outbox status.
+        conn.execute(
+            "INSERT INTO sales (receipt_no, ts, payment_method, total_hale) VALUES (1, '2026-07-15T10:00:00+02:00', 'cash', 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO eet_outbox (message_uuid, sale_id, status, next_retry_at, created_at) VALUES ('u1', 1, 'failed', '2026-07-15T10:00:00Z', '2026-07-15T10:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_from_version_3_preserves_outbox_rows() {
+        // Simulate a v3 database: old-schema tables, user_version = 3.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sales (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                receipt_no      INTEGER NOT NULL UNIQUE,
+                ts              TEXT NOT NULL,
+                payment_method  TEXT NOT NULL CHECK (payment_method IN ('cash','card')),
+                total_hale      INTEGER NOT NULL,
+                zaklad21_hale   INTEGER NOT NULL DEFAULT 0,
+                dph21_hale      INTEGER NOT NULL DEFAULT 0,
+                zaklad12_hale   INTEGER NOT NULL DEFAULT 0,
+                dph12_hale      INTEGER NOT NULL DEFAULT 0,
+                osvobozeno0_hale INTEGER NOT NULL DEFAULT 0,
+                buyer_ico       TEXT,
+                buyer_dic       TEXT,
+                is_storno       INTEGER NOT NULL DEFAULT 0,
+                kh_section      TEXT NOT NULL DEFAULT 'A.5',
+                pok_code        TEXT
+            );
+            CREATE TABLE eet_outbox (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_uuid  TEXT NOT NULL UNIQUE,
+                sale_id       INTEGER NOT NULL REFERENCES sales(id),
+                status        TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','sent','retry','waiting_for_cert')),
+                attempts      INTEGER NOT NULL DEFAULT 0,
+                next_retry_at TEXT NOT NULL,
+                last_error    TEXT,
+                pok_code      TEXT,
+                sent_at       TEXT,
+                created_at    TEXT NOT NULL
+            );
+            INSERT INTO sales (receipt_no, ts, payment_method, total_hale) VALUES (1, '2026-07-15T10:00:00+02:00', 'cash', 100);
+            INSERT INTO eet_outbox (message_uuid, sale_id, status, next_retry_at, created_at)
+                VALUES ('uuid-1', 1, 'pending', '2026-07-15T10:00:00Z', '2026-07-15T10:00:00Z');
+            PRAGMA user_version = 3;
+            "#,
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        // Outbox row survived the rebuild with its id and payload intact.
+        let (id, uuid, status): (i64, String, String) = conn
+            .query_row(
+                "SELECT id, message_uuid, status FROM eet_outbox",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((id, uuid.as_str(), status.as_str()), (1, "uuid-1", "pending"));
+        // storno_of column exists and is NULL for the pre-existing sale.
+        let storno_of: Option<i64> = conn
+            .query_row("SELECT storno_of FROM sales WHERE receipt_no=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(storno_of, None);
+    }
 }

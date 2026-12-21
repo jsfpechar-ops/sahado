@@ -213,6 +213,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         buyer_ico: req.buyer_ico.filter(|v| !v.is_empty()),
         buyer_dic: req.buyer_dic.filter(|v| !v.is_empty()),
         is_storno: false,
+        storno_of: None,
     };
     let sale = {
         let mut db = s.db.lock().unwrap();
@@ -299,12 +300,16 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         buyer_ico: original.buyer_ico.clone(),
         buyer_dic: original.buyer_dic.clone(),
         is_storno: true,
+        storno_of: Some(original.receipt_no),
     };
     let sale = {
         let mut db = s.db.lock().unwrap();
         let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
         match db::commit_sale(&mut db, &input, &rates) {
             Ok(s) => s,
+            Err(db::DbError::Invalid(msg)) => {
+                return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response()
+            }
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };
@@ -488,6 +493,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
         buyer_ico: None,
         buyer_dic: None,
         is_storno: false,
+        storno_of: None,
     };
     let sale = {
         let mut db = s.db.lock().unwrap();

@@ -22,17 +22,22 @@ fn csv_hale(h: i64) -> String {
 /// Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet
 pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResult<String> {
     let month_prefix = format!("{year:04}-{month:02}");
+    // One query over ALL sales (stornos included as negative amounts), so
+    // stornos deduct from cash/card/VAT bases/VAT/total and storno-only days
+    // still appear as their own row.
     let mut stmt = conn.prepare(
         r#"SELECT substr(ts,1,10) AS den,
                   MIN(receipt_no), MAX(receipt_no), COUNT(*),
-                  COALESCE(SUM(CASE WHEN payment_method='cash' THEN total_hale END),0),
-                  COALESCE(SUM(CASE WHEN payment_method='card' THEN total_hale END),0),
-                  SUM(zaklad21_hale), SUM(dph21_hale),
-                  SUM(zaklad12_hale), SUM(dph12_hale), SUM(osvobozeno0_hale),
-                  COALESCE(SUM(CASE WHEN is_storno=1 THEN total_hale ELSE 0 END),0),
-                  SUM(total_hale),
-                  SUM(CASE WHEN kh_section='A.4' THEN 1 ELSE 0 END)
-           FROM sales WHERE substr(ts,1,7)=?1 AND is_storno=0
+                  COALESCE(SUM(CASE WHEN payment_method='cash' THEN total_hale ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN payment_method='card' THEN total_hale ELSE 0 END), 0),
+                  COALESCE(SUM(zaklad21_hale), 0), COALESCE(SUM(dph21_hale), 0),
+                  COALESCE(SUM(zaklad12_hale), 0), COALESCE(SUM(dph12_hale), 0),
+                  COALESCE(SUM(osvobozeno0_hale), 0),
+                  COALESCE(SUM(CASE WHEN is_storno=1 THEN total_hale ELSE 0 END), 0),
+                  COALESCE(SUM(total_hale), 0),
+                  COALESCE(SUM(CASE WHEN kh_section='A.4' THEN 1 ELSE 0 END), 0)
+           FROM sales
+           WHERE substr(ts,1,7) = ?1
            GROUP BY den ORDER BY den"#,
     )?;
     let mut out = String::from(BOM);
@@ -55,22 +60,14 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
             r.get::<_, i64>(13)?,
         ))
     })?;
-    // also storno totals per day
-    let mut storno_stmt = conn.prepare(
-        "SELECT substr(ts,1,10), COALESCE(SUM(total_hale),0) FROM sales WHERE substr(ts,1,7)=?1 AND is_storno=1 GROUP BY 1",
-    )?;
-    let storno_map: std::collections::HashMap<String, i64> = storno_stmt
-        .query_map(params![month_prefix], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
 
-    let mut tot = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+    let mut tot = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
     for row in rows {
-        let (den, od, do_, pocet, hot, kar, z21, d21, z12, d12, o0, _st, celk, nad) =
+        let (den, od, do_, pocet, hot, kar, z21, d21, z12, d12, o0, storno, celk, nad) =
             row?;
-        let storno = *storno_map.get(&den).unwrap_or(&0);
+        // Exactly 13 columns (12 semicolons) — no trailing semicolon.
         out.push_str(&format!(
-            "{den};{od}-{do_};{pocet};{};{};{};{};{};{};{};{};{};{};\r\n",
+            "{den};{od}-{do_};{pocet};{};{};{};{};{};{};{};{};{};{}\r\n",
             csv_hale(hot), csv_hale(kar), csv_hale(z21), csv_hale(d21), csv_hale(z12),
             csv_hale(d12), csv_hale(o0), csv_hale(storno), csv_hale(celk), nad,
         ));
@@ -78,29 +75,32 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
         tot.5 += z12; tot.6 += d12; tot.7 += o0; tot.8 += storno; tot.9 += celk; tot.10 += nad;
     }
     out.push_str(&format!(
-        "CELKEM_MESIC;;{};{};{};{};{};{};{};{};{};{};{};\r\n",
+        "CELKEM_MESIC;;{};{};{};{};{};{};{};{};{};{};{}\r\n",
         tot.0, csv_hale(tot.1), csv_hale(tot.2), csv_hale(tot.3), csv_hale(tot.4),
         csv_hale(tot.5), csv_hale(tot.6), csv_hale(tot.7), csv_hale(tot.8), csv_hale(tot.9), tot.10,
     ));
     Ok(out)
 }
 
-/// Attachment 2: individual KH A.4 (B2B / >10 000 Kč) and storno documents.
+/// Attachment 2: individual KH section A.4/A.5 documents (>10 000 Kč incl. VAT,
+/// B2B with IČO/DIČ) and all storno documents.
 /// Columns: Cislo_dokladu;Datum_cas;Odberatel_ICO;Odberatel_DIC;Zpusob_platby;
-/// Zaklad_21;DPH_21;Zaklad_12;DPH_12;Celkem_s_DPH;Typ_dokladu
+/// Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Celkem_s_DPH;KH_sekce;Typ_dokladu;Puvodni_doklad
 pub fn build_doklady_a4_csv(conn: &Connection, year: i32, month: u8) -> DbResult<String> {
     let month_prefix = format!("{year:04}-{month:02}");
     let mut stmt = conn.prepare(
         r#"SELECT receipt_no, ts, COALESCE(buyer_ico,''), COALESCE(buyer_dic,''),
                   payment_method, zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale,
-                  total_hale,
-                  CASE WHEN is_storno=1 THEN 'STORNO' ELSE 'A.4' END
+                  osvobozeno0_hale, total_hale, kh_section,
+                  CASE WHEN is_storno=1 THEN 'STORNO' ELSE 'PRODEJ' END,
+                  COALESCE(CAST(storno_of AS TEXT), '')
            FROM sales
-           WHERE substr(ts,1,7)=?1 AND (kh_section='A.4' OR is_storno=1)
+           WHERE substr(ts,1,7)=?1
+             AND (ABS(total_hale) > 1000000 OR COALESCE(buyer_ico,'') != '' OR COALESCE(buyer_dic,'') != '' OR is_storno = 1)
            ORDER BY receipt_no"#,
     )?;
     let mut out = String::from(BOM);
-    out.push_str("Cislo_dokladu;Datum_cas;Odberatel_ICO;Odberatel_DIC;Zpusob_platby;Zaklad_21;DPH_21;Zaklad_12;DPH_12;Celkem_s_DPH;Typ_dokladu\r\n");
+    out.push_str("Cislo_dokladu;Datum_cas;Odberatel_ICO;Odberatel_DIC;Zpusob_platby;Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Celkem_s_DPH;KH_sekce;Typ_dokladu;Puvodni_doklad\r\n");
     let rows = stmt.query_map(params![month_prefix], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -113,15 +113,18 @@ pub fn build_doklady_a4_csv(conn: &Connection, year: i32, month: u8) -> DbResult
             r.get::<_, i64>(7)?,
             r.get::<_, i64>(8)?,
             r.get::<_, i64>(9)?,
-            r.get::<_, String>(10)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, String>(11)?,
+            r.get::<_, String>(12)?,
+            r.get::<_, String>(13)?,
         ))
     })?;
     for row in rows {
-        let (cislo, ts, ico, dic, pay, z21, d21, z12, d12, celk, typ) = row?;
+        let (cislo, ts, ico, dic, pay, z21, d21, z12, d12, o0, celk, kh, typ, puvodni) = row?;
         let pay_cz = if pay == "card" { "karta" } else { "hotovost" };
         out.push_str(&format!(
-            "{cislo};{ts};{ico};{dic};{pay_cz};{};{};{};{};{};{typ}\r\n",
-            csv_hale(z21), csv_hale(d21), csv_hale(z12), csv_hale(d12), csv_hale(celk)
+            "{cislo};{ts};{ico};{dic};{pay_cz};{};{};{};{};{};{};{kh};{typ};{puvodni}\r\n",
+            csv_hale(z21), csv_hale(d21), csv_hale(z12), csv_hale(d12), csv_hale(o0), csv_hale(celk)
         ));
     }
     Ok(out)
@@ -137,6 +140,7 @@ fn build_transport(
         .map_err(|e| e.to_string())?
         .port(cfg.mail.smtp_port)
         .credentials(creds)
+        .timeout(Some(Duration::from_secs(20)))
         .build();
     Ok(t)
 }
@@ -263,7 +267,7 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
     if !cfg.mail.enabled {
         return;
     }
-    let today = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc()).date();
+    let today = crate::db::prague_now().date();
     let yesterday = today - time::Duration::days(1);
     let daily_key = format!("daily_{}", ymd(yesterday));
 
@@ -426,10 +430,18 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
     };
     let now = OffsetDateTime::now_utc();
     let days_left = (na - now).whole_days();
-    if ![30, 14, 3].contains(&days_left) {
+    // Threshold buckets (not exact-day matching): the alert fires on the first
+    // check at/inside each bucket, so a powered-off PC never skips a warning.
+    let bucket = if days_left <= 3 {
+        3
+    } else if days_left <= 14 {
+        14
+    } else if days_left <= 30 {
+        30
+    } else {
         return;
-    }
-    let alert_key = format!("cert_alert_{days_left}_{}", ymd(now.date()));
+    };
+    let alert_key = format!("cert_alert_{eic}_{not_after}_{bucket}d");
     let already = {
         let db = state.db.lock().unwrap();
         db.query_row(
@@ -485,9 +497,7 @@ pub async fn run_mail_scheduler(state: Arc<crate::AppState>) {
     let mut last_cert_check = String::new();
     loop {
         catch_up(&state).await;
-        let today = OffsetDateTime::now_local()
-            .unwrap_or_else(|_| OffsetDateTime::now_utc())
-            .date();
+        let today = crate::db::prague_now().date();
         let t = ymd(today);
         if last_cert_check != t {
             last_cert_check = t.clone();
@@ -535,7 +545,7 @@ mod tests {
     fn period_has_sales_detects_empty_and_nonempty() {
         let mut conn = test_db();
         assert!(!period_has_sales(&conn, &[(2026, 7)]).unwrap());
-        add_sale(&mut conn, 125_000, "cash", false);
+        add_sale(&mut conn, 125_000, "cash", false, None, None);
         conn.execute("UPDATE sales SET ts='2026-07-15T10:00:00+00:00' WHERE receipt_no=1", []).unwrap();
         assert!(period_has_sales(&conn, &[(2026, 7)]).unwrap());
         // different month still empty
@@ -554,7 +564,14 @@ mod tests {
         conn
     }
 
-    fn add_sale(conn: &mut Connection, price_hale: i64, pay: &str, storno: bool) {
+    fn add_sale(
+        conn: &mut Connection,
+        price_hale: i64,
+        pay: &str,
+        storno: bool,
+        buyer_dic: Option<&str>,
+        storno_of: Option<i64>,
+    ) {
         let rates = VatRates::default();
         commit_sale(
             conn,
@@ -568,8 +585,9 @@ mod tests {
                 }],
                 payment_method: pay.into(),
                 buyer_ico: None,
-                buyer_dic: None,
+                buyer_dic: buyer_dic.map(|d| d.to_string()),
                 is_storno: storno,
+                storno_of,
             },
             &rates,
         )
@@ -579,8 +597,8 @@ mod tests {
     #[test]
     fn daily_csv_has_bom_semicolons_and_decimal_comma() {
         let mut conn = test_db();
-        add_sale(&mut conn, 125_000, "cash", false);
-        add_sale(&mut conn, 50_000, "card", false);
+        add_sale(&mut conn, 125_000, "cash", false, None, None);
+        add_sale(&mut conn, 50_000, "card", false, None, None);
         conn.execute(
             "UPDATE sales SET ts='2026-07-15T10:00:00+00:00' WHERE receipt_no IN (1,2)",
             [],
@@ -598,19 +616,101 @@ mod tests {
     #[test]
     fn a4_csv_lists_only_b2b_and_storno() {
         let mut conn = test_db();
-        add_sale(&mut conn, 125_000, "cash", false); // A.5 — excluded
+        // (a) small consumer sale — excluded from the A.4/A.5 document list.
+        add_sale(&mut conn, 125_000, "cash", false, None, None);
         conn.execute("UPDATE sales SET ts='2026-07-15T10:00:00+00:00' WHERE receipt_no=1", []).unwrap();
-        add_sale(&mut conn, 1_500_000, "card", false); // >10000 -> A.4
+        // (b) >10 000 Kč WITH buyer DIČ — included, KH_sekce = A.4.
+        add_sale(&mut conn, 1_500_000, "card", false, Some("CZ12345678"), None);
         conn.execute("UPDATE sales SET ts='2026-07-15T11:00:00+00:00' WHERE receipt_no=2", []).unwrap();
-        add_sale(&mut conn, 125_000, "cash", true); // storno
-        conn.execute("UPDATE sales SET ts='2026-07-15T12:00:00+00:00' WHERE receipt_no=3", []).unwrap();
+        // (c) >10 000 Kč WITHOUT buyer DIČ — included, KH_sekce = A.5.
+        add_sale(&mut conn, 1_500_000, "card", false, None, None);
+        conn.execute("UPDATE sales SET ts='2026-07-15T11:30:00+00:00' WHERE receipt_no=3", []).unwrap();
+        // (d) storno of #1 — included with Typ_dokladu = STORNO, Puvodni_doklad = 1.
+        add_sale(&mut conn, 125_000, "cash", true, None, Some(1));
+        conn.execute("UPDATE sales SET ts='2026-07-15T12:00:00+00:00' WHERE receipt_no=4", []).unwrap();
+
         let csv = build_doklady_a4_csv(&conn, 2026, 7).unwrap();
         assert!(csv.starts_with(BOM));
         assert!(csv.contains("Typ_dokladu"));
+        assert!(csv.contains("Puvodni_doklad"));
+        assert!(csv.contains("Osvobozeno_0"));
         let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(lines.len(), 3); // header + 2 rows
-        assert!(csv.contains("A.4"));
-        assert!(csv.contains("STORNO"));
-        assert!(csv.contains("-1250,00"));
+        assert_eq!(lines.len(), 4, "header + 3 rows (b, c, d); csv: {csv}");
+        // every row has exactly 14 columns (13 semicolons)
+        for line in &lines {
+            assert_eq!(line.split(';').count(), 14, "line: {line}");
+        }
+        // (b) A.4 row with DIČ
+        let row_b = lines.iter().find(|l| l.starts_with("2;")).expect("row for receipt 2");
+        assert!(row_b.contains("CZ12345678"), "row_b: {row_b}");
+        assert!(row_b.contains(";A.4;PRODEJ;"), "row_b: {row_b}");
+        // (c) A.5 row without DIČ
+        let row_c = lines.iter().find(|l| l.starts_with("3;")).expect("row for receipt 3");
+        assert!(row_c.contains(";A.5;PRODEJ;"), "row_c: {row_c}");
+        // (d) storno row links the original document
+        let row_d = lines.iter().find(|l| l.starts_with("4;")).expect("row for receipt 4");
+        assert!(row_d.contains(";STORNO;1"), "row_d: {row_d}");
+        assert!(row_d.contains("-1250,00"), "row_d: {row_d}");
+        // (a) consumer sale #1 is NOT listed
+        assert!(!lines.iter().any(|l| l.starts_with("1;")), "csv: {csv}");
+    }
+
+    #[test]
+    fn prehled_dph_csv_storno_deducts_and_rows_have_13_columns() {
+        let mut conn = test_db();
+        // Sale 1210,00 Kč (21 % VAT) and its full storno on the same day.
+        add_sale(&mut conn, 121_000, "cash", false, None, None);
+        add_sale(&mut conn, 121_000, "cash", true, None, Some(1));
+        conn.execute(
+            "UPDATE sales SET ts='2026-07-15T10:00:00+02:00' WHERE receipt_no IN (1,2)",
+            [],
+        )
+        .unwrap();
+
+        let csv = build_prehled_dph_csv(&conn, 2026, 7).unwrap();
+        // Every non-empty line has exactly 13 columns (12 semicolons).
+        for line in csv.lines().filter(|l| !l.is_empty()) {
+            assert_eq!(line.split(';').count(), 13, "line: {line}");
+        }
+        let total_line = csv
+            .lines()
+            .find(|l| l.starts_with("CELKEM_MESIC"))
+            .expect("CELKEM_MESIC row present");
+        let cols: Vec<&str> = total_line.split(';').collect();
+        assert_eq!(cols.len(), 13, "CELKEM_MESIC: {total_line}");
+        assert_eq!(cols[2], "2", "two documents in the month");
+        assert_eq!(cols[5], "0,00", "Zaklad_21 cancels out: {total_line}");
+        assert_eq!(cols[6], "0,00", "DPH_21 cancels out: {total_line}");
+        assert_eq!(cols[10], "-1210,00", "Storna_celkem: {total_line}");
+        assert_eq!(cols[11], "0,00", "Trzba_celkem_s_DPH cancels out: {total_line}");
+    }
+
+    #[test]
+    fn prehled_dph_csv_storno_only_day_gets_own_row() {
+        let mut conn = test_db();
+        // Sale on 2026-07-15, storno of that sale on 2026-07-16.
+        add_sale(&mut conn, 121_000, "cash", false, None, None);
+        conn.execute("UPDATE sales SET ts='2026-07-15T10:00:00+02:00' WHERE receipt_no=1", []).unwrap();
+        add_sale(&mut conn, 121_000, "cash", true, None, Some(1));
+        conn.execute("UPDATE sales SET ts='2026-07-16T09:00:00+02:00' WHERE receipt_no=2", []).unwrap();
+
+        let csv = build_prehled_dph_csv(&conn, 2026, 7).unwrap();
+        // The storno-only day appears as its own row.
+        let storno_day = csv
+            .lines()
+            .find(|l| l.starts_with("2026-07-16;"))
+            .expect("storno-only day row present");
+        let cols: Vec<&str> = storno_day.split(';').collect();
+        assert_eq!(cols.len(), 13, "storno day row: {storno_day}");
+        assert_eq!(cols[10], "-1210,00", "Storna_celkem on 2026-07-16: {storno_day}");
+        assert_eq!(cols[11], "-1210,00", "Trzba_celkem_s_DPH on 2026-07-16: {storno_day}");
+        // ... and deducts from the month total (1210,00 - 1210,00 = 0,00).
+        let total_line = csv
+            .lines()
+            .find(|l| l.starts_with("CELKEM_MESIC"))
+            .expect("CELKEM_MESIC row present");
+        let tcols: Vec<&str> = total_line.split(';').collect();
+        assert_eq!(tcols[10], "-1210,00", "month Storna_celkem: {total_line}");
+        assert_eq!(tcols[11], "0,00", "month Trzba_celkem_s_DPH: {total_line}");
     }
 }
