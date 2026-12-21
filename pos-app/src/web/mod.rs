@@ -59,7 +59,52 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/modeset", get(api_mode_get).post(api_mode_post))
         .route("/api/admin/shop", get(api_shop_get).post(api_shop_post))
         .route("/api/print/{receipt_no}", post(api_print_receipt))
+        .layer(axum::middleware::from_fn(csrf_guard))
         .with_state(state)
+}
+
+/// H-10: CSRF guard on every `POST /api/*`. The cashier/admin UI is served from
+/// this same origin and always sends `X-Requested-With: pos-ui`; a cross-site
+/// form/fetch cannot set that header without a CORS preflight, which we never
+/// grant. Deliberately NO admin PIN — localhost + this header keeps checkout
+/// zero-friction for non-technical shopkeepers.
+async fn csrf_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.method() == axum::http::Method::POST && req.uri().path().starts_with("/api/") {
+        let ok = req
+            .headers()
+            .get("x-requested-with")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("pos-ui"))
+            .unwrap_or(false);
+        if !ok {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "chybí hlavička X-Requested-With: pos-ui"})),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// M-7/N-9: trim + validate an optional buyer identifier (IČO/DIČ). Whitespace-
+/// only input becomes `None`; anything outside `[A-Za-z0-9]` (CSV `;`/newline
+/// injection) or longer than 20 chars is rejected with a Czech message.
+fn sanitize_alnum_opt(raw: Option<String>, field: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.unwrap_or_default().trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(format!("{field} může obsahovat jen písmena a číslice"));
+    }
+    if trimmed.len() > 20 {
+        return Err(format!("{field} je příliš dlouhé"));
+    }
+    Ok(Some(trimmed))
 }
 
 async fn index() -> Html<&'static str> {
@@ -207,11 +252,20 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "prázdný nákup" }))).into_response();
     }
 
+    let buyer_ico = match sanitize_alnum_opt(req.buyer_ico.clone(), "IČO odběratele") {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
+    let buyer_dic = match sanitize_alnum_opt(req.buyer_dic.clone(), "DIČ odběratele") {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
+
     let input = SaleInput {
         items,
         payment_method: req.payment_method.clone(),
-        buyer_ico: req.buyer_ico.filter(|v| !v.is_empty()),
-        buyer_dic: req.buyer_dic.filter(|v| !v.is_empty()),
+        buyer_ico,
+        buyer_dic,
         is_storno: false,
         storno_of: None,
     };
@@ -579,6 +633,15 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
 }
 
 async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
+    // H-10: a test sale in production would pollute the live DB and Finanční
+    // správa — refuse outside playground mode.
+    if !s.cfg().is_playground() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Testovací prodej lze spustit pouze v režimu PLAYGROUND"})),
+        )
+            .into_response();
+    }
     // Queue a 1 Kč test sale and try to send it immediately (Playground).
     let input = SaleInput {
         items: vec![SaleItemInput {
@@ -624,6 +687,10 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
     let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u8>()) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "use YYYY-MM"}))).into_response();
     };
+    // M-7: validate the range before touching the DB/mailer.
+    if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "neplatný měsíc — použijte YYYY-MM"}))).into_response();
+    }
     let (csv1, csv2) = {
         let db = s.db.lock().unwrap();
         let a = crate::mailer::build_prehled_dph_csv(&db, y, m);
@@ -956,7 +1023,33 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
 
 #[cfg(test)]
 mod tests {
-    use super::setup_completeness;
+    use super::{sanitize_alnum_opt, setup_completeness};
+
+    #[test]
+    fn sanitize_alnum_opt_whitespace_is_none() {
+        assert_eq!(sanitize_alnum_opt(Some("  ".into()), "IČO"), Ok(None));
+        assert_eq!(sanitize_alnum_opt(None, "IČO"), Ok(None));
+        assert_eq!(sanitize_alnum_opt(Some(String::new()), "IČO"), Ok(None));
+    }
+
+    #[test]
+    fn sanitize_alnum_opt_rejects_injection_and_length() {
+        assert!(sanitize_alnum_opt(Some("1234;evil".into()), "IČO").is_err());
+        assert!(sanitize_alnum_opt(Some("12\n34".into()), "IČO").is_err());
+        assert!(sanitize_alnum_opt(Some("A".repeat(21)), "DIČ").is_err());
+    }
+
+    #[test]
+    fn sanitize_alnum_opt_accepts_valid_values() {
+        assert_eq!(
+            sanitize_alnum_opt(Some("CZ12345678".into()), "DIČ"),
+            Ok(Some("CZ12345678".into()))
+        );
+        assert_eq!(
+            sanitize_alnum_opt(Some(" 12345678 ".into()), "IČO"),
+            Ok(Some("12345678".into()))
+        );
+    }
 
     fn dev_cfg() -> crate::config::Config {
         toml::from_str(include_str!("../../config.toml")).expect("embedded config.toml must parse")

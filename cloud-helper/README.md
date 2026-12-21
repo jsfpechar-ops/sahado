@@ -5,30 +5,33 @@ Plain ES-module JavaScript (`src/index.js`), no build step, no dependencies.
 
 It provides, for each registered POS device:
 
-- **Health pings** — version, mode, EET outbox counters, certificate days left.
-- **Totals-only sales summaries** — daily aggregates (receipts, gross/cash/card/storno/VAT in CZK), never line items or buyer data.
-- **Zero-knowledge encrypted backups** — the client encrypts a consistent SQLite snapshot with AES-256-GCM (`crypto.rs`) *before* upload; the Worker and R2 only ever see ciphertext.
-- **Update manifest** — latest published release served from D1, pointing at a GitHub Releases asset with its sha256.
-- **Watchdog cron + dashboard** — alerts for stale devices / expiring EET certificates / stuck outboxes, plus a read-only HTML dashboard at `/`.
+- **Health pings** — version, mode, EET outbox counters, certificate days left. Recovered alerts (stale / outbox_stuck / cert_expiring) are auto-acknowledged on the next healthy ping.
+- **Totals-only sales summaries** — daily aggregates (receipts, gross/cash/card/storno/VAT in CZK), never line items or buyer data. Accepts exact `*_hale` fields (converted to CZK) or whole-koruna `*_czk` fields.
+- **Zero-knowledge encrypted backups** — the client encrypts a consistent SQLite snapshot with AES-256-GCM (`crypto.rs`) *before* upload; the Worker and R2 only ever see ciphertext. Uploads are capped at 50 MB and only the newest 60 backups per device are kept (older R2 objects + D1 rows are pruned).
+- **Watchdog cron + dashboard** — alerts for stale devices (default 18 h, see `STALE_HOURS`) / expiring EET certificates / stuck outboxes, plus a read-only HTML dashboard at `/` protected by HTTP Basic Auth.
 
 ## API contract (used by `pos-app/src/cloud.rs`)
 
 Every `/api/*` request must carry headers `X-Device-Id` and `X-Device-Key`
 (compared against the `DEVICE_KEY` secret with a timing-safe comparison).
+`X-Device-Id` must match `^[A-Za-z0-9._-]+$` and be at most 64 characters.
 Unknown device ids are registered in D1 on first sight.
 
 | Method & path | Body / params | Response |
 |---|---|---|
-| `POST /api/health` | `{version, mode, outbox_pending, outbox_retry, outbox_waiting_for_cert, last_pok, cert_days_left, ts}` | `{ok:true}` |
-| `POST /api/sales/summary` | `{date, receipts, gross_czk, cash_czk, card_czk, storno_czk, vat_czk}` | `{ok:true}` |
+| `POST /api/health` | `{version, mode, outbox_pending, outbox_retry, outbox_waiting_for_cert, outbox_failed, last_pok, cert_days_left, ts}` | `{ok:true}` |
+| `POST /api/sales/summary` | `{date, receipts, gross_hale, cash_hale, card_hale, storno_hale, vat_hale, gross_czk, ...}` | `{ok:true}` |
 | `GET /api/sales?from=YYYY-MM-DD&to=YYYY-MM-DD` | — | `{rows:[...]}` |
-| `POST /api/backup?name=<object-name>` | raw ciphertext (`application/octet-stream`) | `{ok:true, name, size}` |
-| `GET /api/backup/latest` | — | raw bytes + `X-Backup-Name` header |
+| `POST /api/backup?name=<object-name>` | raw ciphertext (`application/octet-stream`, max 50 MB) | `{ok:true, name, size}` |
+| `GET /api/backup/latest` | — | raw bytes + `X-Backup-Name` + `X-Backup-Sha256` headers (latest row from D1) |
 | `GET /api/backups` | — | `{backups:[{name,size,uploaded_at}]}` |
-| `GET /api/update/manifest` | — | `{version, notes, assets:[{name,url,sha256}]}` or 404 `{"error":"no release published"}` |
-| `GET /` | — | read-only HTML dashboard |
+| `GET /` | `Authorization: Basic <b64(user:password)>` or `X-Device-Key` | read-only HTML dashboard (401 without valid credentials) |
 
 `OPTIONS` on any path returns `204`.
+
+> **Removed:** `GET /api/update/manifest` no longer exists. OTA updates are
+> resolved by `pos-app/src/updater.rs` directly against GitHub Releases
+> (`jsfpechar-ops/sahado`); the Worker no longer serves release metadata.
 
 ## Deploy
 
@@ -41,24 +44,36 @@ wrangler d1 create pos-helper-db          # copy the printed database_id into wr
 wrangler d1 execute pos-helper-db --file=schema.sql
 wrangler r2 bucket create pos-backups
 wrangler secret put DEVICE_KEY           # the shared device key pos-app sends as X-Device-Key
+wrangler secret put DASHBOARD_KEY        # optional: dashboard login; falls back to DEVICE_KEY when unset
 wrangler deploy
 ```
 
 Local development: `npm run dev` (or `wrangler dev`).
 
-## Publish a release (pos.exe over-the-air update)
+### Dashboard access (`GET /`)
 
-Insert one row into D1 — the worker serves the newest row by `published_at`:
+The dashboard fails **closed**: without `DASHBOARD_KEY` (or `DEVICE_KEY`) set it
+returns `401` for everyone. Sign in with HTTP Basic Auth — any username, password
+= `DASHBOARD_KEY` — or send the `X-Device-Key` header.
 
-```sh
-wrangler d1 execute pos-helper-db --command "
-INSERT OR REPLACE INTO releases (version, tag, notes, asset_name, asset_url, sha256, published_at)
-VALUES ('1.2.3', 'v1.2.3', 'Bug fixes', 'pos.exe',
-        'https://github.com/<org>/<repo>/releases/download/v1.2.3/pos.exe',
-        '<sha256-of-pos.exe>', datetime('now'));"
+### Watchdog tuning (`STALE_HOURS`)
+
+The cron watchdog raises a `stale` alert when a device has not pinged for
+`STALE_HOURS` hours (default **18**, minimum 1) — long enough that an overnight
+PC shutdown does not fire. Set it as a plain variable in `wrangler.toml`:
+
+```toml
+[vars]
+STALE_HOURS = "18"
 ```
 
-`pos-app` verifies the downloaded asset against `sha256` before swapping binaries (`updater.rs`), so the digest must be correct.
+## Publish a release (pos.exe over-the-air update)
+
+Releases are published as **GitHub Releases** on `jsfpechar-ops/sahado` with a
+`pos*.exe` asset plus `SHA256SUMS`. `pos-app` (`updater.rs`) queries the GitHub
+API directly, verifies the downloaded asset against its sha256, runs a
+`--version` smoke test, and only then swaps binaries. The Worker does not serve
+release metadata anymore (`GET /api/update/manifest` was removed).
 
 ## Restore procedure
 

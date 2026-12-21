@@ -2,12 +2,12 @@
 //
 // Plain ES-module JavaScript, zero dependencies. Contract matches pos-app/src/cloud.rs:
 //   auth   : every /api/* request carries X-Device-Id + X-Device-Key (timing-safe vs env.DEVICE_KEY)
-//   health : POST /api/health               -> upsert health row, touch devices.last_seen
+//   health : POST /api/health               -> upsert health row, touch devices.last_seen, auto-ack recovered alerts
 //   sales  : POST /api/sales/summary, GET /api/sales?from=&to=
-//   backup : POST /api/backup?name=, GET /api/backup/latest, GET /api/backups
-//   update : GET /api/update/manifest      -> latest row of `releases`
-//   dash   : GET /                         -> read-only inline-HTML dashboard
-//   cron   : scheduled() watchdog           -> alerts for stale / cert_expiring / outbox_stuck
+//   backup : POST /api/backup?name= (50 MB cap, keeps newest 60 per device),
+//            GET /api/backup/latest (D1 lookup), GET /api/backups
+//   dash   : GET /                         -> read-only inline-HTML dashboard behind HTTP Basic Auth
+//   cron   : scheduled() watchdog           -> alerts for stale (STALE_HOURS, default 18h) / cert_expiring / outbox_stuck
 //
 // Zero-knowledge: backup bodies are AES-256-GCM ciphertext produced client-side;
 // this Worker only ever stores/forwards ciphertext and records its sha256.
@@ -16,6 +16,8 @@ const JSON_CT = "application/json; charset=utf-8";
 const OCTET_CT = "application/octet-stream";
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SAFE_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const MAX_BACKUP_BYTES = 50 * 1024 * 1024;
+const BACKUPS_KEPT = 60;
 
 // ---------- helpers ----------
 
@@ -54,17 +56,56 @@ async function timingSafeEqualStr(a, b) {
   return diff === 0;
 }
 
-// Authenticate a /api/* request. Returns { deviceId } or { response } (401).
+// Authenticate a /api/* request. Returns { deviceId } or { response } (401/400).
 async function authenticate(request, env) {
   const deviceId = request.headers.get("X-Device-Id");
   const deviceKey = request.headers.get("X-Device-Key");
   if (!deviceId || !deviceKey) {
     return { response: err(401, "missing X-Device-Id or X-Device-Key header") };
   }
+  // M-8: device id must be a safe name of at most 64 chars (it lands in R2 keys
+  // and D1 rows, so reject path tricks and oversized input up front).
+  if (!SAFE_NAME_RE.test(deviceId) || deviceId.length > 64) {
+    return { response: err(400, "invalid X-Device-Id") };
+  }
   if (!env.DEVICE_KEY || !(await timingSafeEqualStr(deviceKey, env.DEVICE_KEY))) {
     return { response: err(401, "invalid device key") };
   }
   return { deviceId };
+}
+
+// H-12: the GET / dashboard exposes revenue and device health — fail closed.
+// Accepts either X-Device-Key or HTTP Basic Auth (password = dashboard secret).
+// Returns null when authenticated, otherwise a 401 Response.
+async function authenticateDashboard(request, env) {
+  const unauthorized = () =>
+    new Response("Unauthorized", {
+      status: 401,
+      headers: { "WWW-Authenticate": 'Basic realm="POS Helper", charset="UTF-8"' },
+    });
+  const expected = env.DASHBOARD_KEY || env.DEVICE_KEY;
+  if (!expected) {
+    return unauthorized();
+  }
+  const deviceKey = request.headers.get("X-Device-Key");
+  if (deviceKey && (await timingSafeEqualStr(deviceKey, expected))) {
+    return null;
+  }
+  const authz = request.headers.get("Authorization") || "";
+  if (authz.startsWith("Basic ")) {
+    let decoded = "";
+    try {
+      decoded = atob(authz.slice("Basic ".length).trim());
+    } catch {
+      return unauthorized();
+    }
+    const idx = decoded.indexOf(":");
+    const pw = idx >= 0 ? decoded.slice(idx + 1) : decoded;
+    if (await timingSafeEqualStr(pw, expected)) {
+      return null;
+    }
+  }
+  return unauthorized();
 }
 
 // First sight of a device_id: insert into devices (idempotent).
@@ -110,6 +151,22 @@ async function handleHealth(request, env, deviceId) {
   ).run();
   await env.DB.prepare("UPDATE devices SET last_seen = ? WHERE device_id = ?")
     .bind(now, deviceId).run();
+  // M-9: auto-acknowledge alerts that have recovered — a healthy heartbeat
+  // clears 'stale'; a drained outbox clears 'outbox_stuck'; a comfortable
+  // certificate runway clears 'cert_expiring'.
+  await env.DB.prepare(
+    "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'stale' AND acknowledged = 0"
+  ).bind(deviceId).run();
+  if ((body.outbox_retry ?? 0) === 0 && (body.outbox_failed ?? 0) === 0) {
+    await env.DB.prepare(
+      "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'outbox_stuck' AND acknowledged = 0"
+    ).bind(deviceId).run();
+  }
+  if (typeof body.cert_days_left === "number" && body.cert_days_left >= 14) {
+    await env.DB.prepare(
+      "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'cert_expiring' AND acknowledged = 0"
+    ).bind(deviceId).run();
+  }
   return json({ ok: true });
 }
 
@@ -124,14 +181,22 @@ async function handleSalesSummaryPost(request, env, deviceId) {
   if (typeof date !== "string" || !DATE_RE.test(date)) {
     return err(400, "date must be YYYY-MM-DD");
   }
+  // H-13: pos-app sends exact haléře in *_hale AND whole korunas in *_czk.
+  // Prefer *_hale (converted) so old 100×-inflated payloads can't poison totals.
+  const toCzk = (hale, czk) =>
+    typeof hale === "number" ? Math.round(hale / 100) : (typeof czk === "number" ? Math.round(czk) : 0);
   await env.DB.prepare(
     `INSERT OR REPLACE INTO sales_summary
        (device_id, date, receipts, gross_czk, cash_czk, card_czk, storno_czk, vat_czk)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(
     deviceId, date,
-    body.receipts ?? 0, body.gross_czk ?? 0, body.cash_czk ?? 0,
-    body.card_czk ?? 0, body.storno_czk ?? 0, body.vat_czk ?? 0
+    body.receipts ?? 0,
+    toCzk(body.gross_hale, body.gross_czk),
+    toCzk(body.cash_hale, body.cash_czk),
+    toCzk(body.card_hale, body.card_czk),
+    toCzk(body.storno_hale, body.storno_czk),
+    toCzk(body.vat_hale, body.vat_czk)
   ).run();
   return json({ ok: true });
 }
@@ -156,34 +221,61 @@ async function handleBackupPost(request, url, env, deviceId) {
   if (!name || !SAFE_NAME_RE.test(name)) {
     return err(400, "query param name must be a non-empty object name ([A-Za-z0-9._-]+)");
   }
+  // L-5: reject oversized backups BEFORE buffering the body into memory.
+  const cl = request.headers.get("Content-Length");
+  if (cl !== null && Number(cl) > MAX_BACKUP_BYTES) {
+    return err(413, "backup exceeds 50 MB limit");
+  }
   const ciphertext = await request.arrayBuffer();
+  if (ciphertext.byteLength === 0) {
+    return err(400, "empty backup");
+  }
+  if (ciphertext.byteLength > MAX_BACKUP_BYTES) {
+    return err(413, "backup exceeds 50 MB limit");
+  }
   const sha256 = await sha256Hex(ciphertext);
   const key = `${deviceId}/${name}`;
   await env.BACKUPS_BUCKET.put(key, ciphertext);
   await env.DB.prepare(
     "INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at) VALUES (?, ?, ?, ?, ?)"
   ).bind(deviceId, name, ciphertext.byteLength, sha256, nowIso()).run();
+  // H-14: prune beyond the newest 60 backups for this device — delete the R2
+  // object only when no kept row shares its name, then drop the D1 row.
+  const { results: rows } = await env.DB.prepare(
+    "SELECT id, name FROM backups WHERE device_id = ? ORDER BY id DESC"
+  ).bind(deviceId).all();
+  const all = rows ?? [];
+  const kept = all.slice(0, BACKUPS_KEPT);
+  const stale = all.slice(BACKUPS_KEPT);
+  const keptNames = new Set(kept.map((r) => r.name));
+  for (const row of stale) {
+    if (!keptNames.has(row.name)) {
+      await env.BACKUPS_BUCKET.delete(`${deviceId}/${row.name}`);
+    }
+    await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
+  }
   return json({ ok: true, name, size: ciphertext.byteLength });
 }
 
 async function handleBackupLatest(env, deviceId) {
-  const prefix = `${deviceId}/`;
-  const listed = await env.BACKUPS_BUCKET.list({ prefix });
-  const objects = listed.objects ?? [];
-  if (objects.length === 0) {
+  // H-14: ask D1 (paginated, authoritative) instead of an unpaginated R2 list.
+  const row = await env.DB.prepare(
+    "SELECT name, sha256 FROM backups WHERE device_id = ? ORDER BY id DESC LIMIT 1"
+  ).bind(deviceId).first();
+  if (!row) {
     return err(404, "no backups for this device");
   }
-  // list() returns keys in lexicographic order; backup names start with the
-  // device id + date, so the last entry is the newest.
-  const last = objects[objects.length - 1];
-  const object = await env.BACKUPS_BUCKET.get(last.key);
+  const object = await env.BACKUPS_BUCKET.get(`${deviceId}/${row.name}`);
   if (!object) {
     return err(404, "backup object missing in R2");
   }
-  const name = last.key.slice(prefix.length);
   return new Response(object.body, {
     status: 200,
-    headers: { "Content-Type": OCTET_CT, "X-Backup-Name": name },
+    headers: {
+      "Content-Type": OCTET_CT,
+      "X-Backup-Name": row.name,
+      "X-Backup-Sha256": row.sha256,
+    },
   });
 }
 
@@ -192,21 +284,6 @@ async function handleBackupsList(env, deviceId) {
     "SELECT name, size_bytes AS size, uploaded_at FROM backups WHERE device_id = ? ORDER BY uploaded_at DESC"
   ).bind(deviceId).all();
   return json({ backups: results ?? [] });
-}
-
-async function handleUpdateManifest(env) {
-  const row = await env.DB.prepare(
-    `SELECT version, notes, asset_name, asset_url, sha256
-     FROM releases ORDER BY published_at DESC LIMIT 1`
-  ).first();
-  if (!row) {
-    return err(404, "no release published");
-  }
-  return json({
-    version: row.version,
-    notes: row.notes ?? "",
-    assets: [{ name: row.asset_name, url: row.asset_url, sha256: row.sha256 }],
-  });
 }
 
 // ---------- dashboard (GET /) ----------
@@ -290,6 +367,8 @@ export default {
     }
 
     if (path === "/" && method === "GET") {
+      const authResp = await authenticateDashboard(request, env);
+      if (authResp) return authResp;
       try {
         return await handleDashboard(env);
       } catch (e) {
@@ -316,8 +395,6 @@ export default {
             return await handleBackupLatest(env, deviceId);
           case "GET /api/backups":
             return await handleBackupsList(env, deviceId);
-          case "GET /api/update/manifest":
-            return await handleUpdateManifest(env);
           default:
             return err(404, "not found");
         }
@@ -351,10 +428,15 @@ export default {
         ).bind(deviceId, kind, detail, nowStr, deviceId, kind).run();
       };
 
+      // M-9: shops power off the PC in the evening — 30 min was far too
+      // eager. Default to 18 h (overnight shutdown must not page anyone).
+      const staleHours = Math.max(1, Number(env.STALE_HOURS || 18));
+      const staleMs = staleHours * 60 * 60 * 1000;
+
       for (const r of rows ?? []) {
         const lastSeenMs = r.last_seen ? Date.parse(r.last_seen) : NaN;
-        if (Number.isNaN(lastSeenMs) || now - lastSeenMs > 30 * 60 * 1000) {
-          await raise(r.device_id, "stale", `last_seen ${r.last_seen ?? "never"} (>30 min ago)`);
+        if (Number.isNaN(lastSeenMs) || now - lastSeenMs > staleMs) {
+          await raise(r.device_id, "stale", `last_seen ${r.last_seen ?? "never"} (> ${staleHours}h ago)`);
         }
         if (r.cert_days_left != null && r.cert_days_left < 14) {
           await raise(r.device_id, "cert_expiring", `EET certificate expires in ${r.cert_days_left} days (<14)`);

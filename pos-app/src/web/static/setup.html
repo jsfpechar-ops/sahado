@@ -54,7 +54,7 @@
   </div>
 
   <div class="card">
-    <h2>4. E-mail účetní (Seznam.cz)</h2>
+    <h2>4. E-mail účetní (Seznam.cz) — volitelné</h2>
     <p class="muted">SMTP: smtp.seznam.cz:465 (SSL). Heslo = <b>heslo pro aplikace</b> z ucet.seznam.cz, ne hlavní heslo. V playground režimu se odesílá jen na testovacího příjemce.</p>
     <label><input type="checkbox" id="mail-enabled"> Zapnout odesílání reportů</label>
     <label>E-mail odesílatele (@seznam.cz)</label><input id="mail-user">
@@ -69,7 +69,7 @@
   </div>
 
   <div class="card">
-    <h2>5. Cloud (šifrované zálohy)</h2>
+    <h2>5. Cloud (šifrované zálohy) — volitelné</h2>
     <p class="muted">Zálohy jsou šifrované AES-256-GCM heslem níže — cloud ukládá jen šifrovaný text.</p>
     <label><input type="checkbox" id="c-enabled"> Zapnout cloud</label>
     <label>Worker URL</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
@@ -92,8 +92,8 @@ const $ = (id) => document.getElementById(id);
 const CHECK_ITEMS = [
   ["shop_identity_ok", "Provozovatel (IČO/DIČ platné)"],
   ["eet_cert_ok", "EET certifikát + heslo"],
-  ["mail_ok", "E-mail účetní"],
-  ["cloud_ok", "Cloud zálohy (volitelné)"],
+  ["mail_ok", "E-mail účetní (volitelné — lze nastavit kdykoliv později)"],
+  ["cloud_ok", "Cloud zálohy (volitelné — lze nastavit kdykoliv později)"],
 ];
 
 async function refreshStatus() {
@@ -138,7 +138,7 @@ async function loadCurrent() {
 $("m-mode").onchange = () => { $("m-mode").dataset.touched = "1"; };
 
 $("btn-mode").onclick = async () => {
-  const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json"},
+  const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ mode: $("m-mode").value }) });
   const d = await r.json();
   $("mode-result").textContent = r.ok ? `Uloženo. ${d.note || ""}` : `Chyba: ${d.error}`;
@@ -146,7 +146,7 @@ $("btn-mode").onclick = async () => {
 };
 
 $("btn-shop-save").onclick = async () => {
-  const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json"},
+  const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ name: $("sh-name").value.trim(), address: $("sh-addr").value.trim(),
       ico: $("sh-ico").value.trim(), dic: $("sh-dic").value.trim(),
       provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) });
@@ -156,7 +156,7 @@ $("btn-shop-save").onclick = async () => {
 };
 
 $("btn-save-settings").onclick = async () => {
-  const r = await fetch("/api/admin/settings", { method: "POST", headers: {"Content-Type":"application/json"},
+  const r = await fetch("/api/admin/settings", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ eic: $("s-eic").value.trim(), evidencni_jednotka: $("s-jednotka").value.trim(),
       pokladni_zarizeni: $("s-zarizeni").value.trim(), cert_password: $("s-heslo").value }) });
   const d = await r.json();
@@ -170,14 +170,17 @@ $("btn-upload-cert").onclick = async () => {
   const fd = new FormData();
   fd.append("cert", f);
   fd.append("password", $("cert-pw").value);
-  const r = await fetch("/api/admin/cert", { method: "POST", body: fd });
+  const eic = $("s-eic").value.trim();
+  if (eic) fd.append("eic", eic);
+  // FormData: browser sets the multipart Content-Type itself — only the CSRF header here!
+  const r = await fetch("/api/admin/cert", { method: "POST", headers: {"X-Requested-With":"pos-ui"}, body: fd });
   const d = await r.json();
   $("cert-result").textContent = r.ok ? `OK — CN=${d.cn}, platnost do ${d.not_after}` : `Zamítnuto: ${d.error}`;
   refreshStatus();
 };
 
 $("btn-mail-save").onclick = async () => {
-  const r = await fetch("/api/admin/mailset", { method: "POST", headers: {"Content-Type":"application/json"},
+  const r = await fetch("/api/admin/mailset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ enabled: $("mail-enabled").checked, smtp_user: $("mail-user").value.trim(),
       smtp_password: $("mail-pass").value, accountant_email: $("mail-accountant").value.trim(),
       test_recipient_email: $("mail-testrcpt").value.trim(), report_period: $("mail-period").value }) });
@@ -188,13 +191,13 @@ $("btn-mail-save").onclick = async () => {
 
 $("btn-mail-test").onclick = async () => {
   $("mail-result").textContent = "odesílám test…";
-  const r = await fetch("/api/admin/mail/test", { method: "POST" });
+  const r = await fetch("/api/admin/mail/test", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
   $("mail-result").textContent = r.ok ? `OK — odesláno na ${d.recipient}` : `Chyba: ${d.error}`;
 };
 
 $("btn-cloud-save").onclick = async () => {
-  const r = await fetch("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json"},
+  const r = await fetch("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ enabled: $("c-enabled").checked, worker_url: $("c-url").value.trim(),
       device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
       backup_passphrase: $("c-pass").value }) });
@@ -209,7 +212,8 @@ $("btn-finish").onclick = async () => {
     $("finish-result").innerHTML = '<span class="ok">Nastavení je dokončeno — přecházím do pokladny…</span>';
     location.href = "/";
   } else {
-    const missing = CHECK_ITEMS.filter(([k]) => k !== "cloud_ok" && !st[k]).map(([, l]) => l);
+    // M-11: mail and cloud are OPTIONAL — they never block finishing setup.
+    const missing = CHECK_ITEMS.filter(([k]) => k !== "cloud_ok" && k !== "mail_ok" && !st[k]).map(([, l]) => l);
     $("finish-result").innerHTML = '<span class="err">Ještě chybí: ' + (missing.join(", ") || "—") + "</span>";
   }
 };
