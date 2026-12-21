@@ -1,11 +1,12 @@
-# POS Windows Service — install. Run as Administrator from C:\POS.
-# Instalace POS jako služby Windows. Spustit jako Administrátor z C:\POS.
+# POS Windows Scheduled Task — install. Run as Administrator from C:\POS.
+# Instalace POS jako naplánované úlohy Windows. Spustit jako Administrátor z C:\POS.
 #
 # Co skript udělá / What this script does:
 #   1. přidá jméno pokladna.local do hosts (127.0.0.1) — žádné "127.0.0.1:8080"
 #   2. zkontroluje port 80 v config.toml
-#   3. povolí službě LocalService zapisovat do C:\POS (databáze, zálohy, logy)
-#   4. nainstaluje službu POS se automatickým restartem při pádu
+#   3. povolí zápis do C:\POS (databáze, zálohy, logy)
+#   4. zaregistruje naplánovanou úlohu POS (start při bootu + automatický
+#      restart při pádu) a uklidí případnou starou sc.exe službu
 #   5. vytvoří zástupce na ploše: "Pokladna" a "Pokladna – Admin"
 #      (Edge/Chrome v režimu --app = čisté okno bez adresního řádku)
 $ErrorActionPreference = "Stop"
@@ -39,14 +40,30 @@ if (Test-Path $cfg) {
     }
 }
 
-# 3) Služba LocalService potřebuje zapisovat do C:\POS (DB, zálohy, logy, update)
+# 3) Úloha běží jako SYSTEM; pojistka pro případ ručního spuštění jiným účtem
 icacls "C:\POS" /grant "NT AUTHORITY\LocalService:(OI)(CI)M" | Out-Null
 
-# 4) Služba + automatický restart při pádu
-sc.exe create POS binPath= "\"$exe\" --service" start= auto obj= "NT AUTHORITY\LocalService"
-sc.exe failure POS actions= "restart/60000/restart/60000/restart/60000" reset= 86400
-sc.exe start POS
-sc.exe query POS
+# 4) Naplánovaná úloha POS se automatickým restartem při pádu.
+#    NEPOUŽÍVÁME sc.exe create — pos.exe --service nemá SCM dispatcher
+#    a Windows SCM by ho po 30 s ukončil chybou 1053.
+#    Nejprve uklidíme případnou starou sc.exe službu i starou úlohu.
+sc.exe stop POS 2>$null | Out-Null
+sc.exe delete POS 2>$null | Out-Null
+Unregister-ScheduledTask -TaskName "POS" -Confirm:$false -ErrorAction SilentlyContinue
+
+$action    = New-ScheduledTaskAction -Execute $exe -Argument "--service" -WorkingDirectory "C:\POS"
+$trigger   = New-ScheduledTaskTrigger -AtStartup
+$principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+$settings  = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+    -RestartCount 999 `
+    -RestartInterval (New-TimeSpan -Minutes 1) `
+    -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "POS" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "POS místní pokladna" | Out-Null
+Start-ScheduledTask -TaskName "POS"
+Get-ScheduledTask -TaskName "POS" | Select-Object TaskName, State
 
 # 5) Zástupci na ploše — rodiče kliknou na ikonu, žádné URL
 function New-AppShortcut([string]$Name, [string]$Link, [string]$Browser) {

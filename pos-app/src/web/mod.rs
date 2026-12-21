@@ -72,15 +72,15 @@ async fn index() -> Html<&'static str> {
 /// NEVER returns secret values — only *_ok booleans — so /api/setup/status is
 /// safe to expose to the browser.
 ///
-/// complete = shop_identity_ok && eet_cert_ok && mail_ok.
+/// complete = shop_identity_ok && eet_cert_ok (M-11: mail and cloud are
+/// OPTIONAL — a cashier can sell before SMTP/cloud is ever set up).
 /// In playground, mail_ok accepts test_recipient_email as the recipient (via
 /// Config::mail_recipient()); in production the accountant address is required.
-/// Cloud is optional and never gates `complete`.
 pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> Value {
     let shop_identity_ok =
         crate::config::validate_shop_identity(&cfg.shop.ico, &cfg.shop.dic).is_ok();
-    let cert_file_present =
-        !cfg.eet.cert_path.is_empty() && std::path::Path::new(&cfg.eet.cert_path).exists();
+    let cert_file_present = !cfg.eet.cert_path.is_empty()
+        && cfg.resolve_path(&cfg.eet.cert_path).exists();
     let eet_cert_ok = signer_loaded || (cert_file_present && !cfg.eet.cert_password.is_empty());
     let recipient_ok = cfg.mail_recipient().map(|r| !r.is_empty()).unwrap_or(false);
     let mail_ok = cfg.mail.enabled
@@ -95,7 +95,7 @@ pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> V
         || !cfg.cloud.worker_url.is_empty()
         || !cfg.cloud.device_key.is_empty()
         || !cfg.cloud.backup_passphrase.is_empty();
-    let complete = shop_identity_ok && eet_cert_ok && mail_ok;
+    let complete = shop_identity_ok && eet_cert_ok;
     json!({
         "complete": complete,
         "mode": cfg.server.mode,
@@ -215,7 +215,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         is_storno: false,
         storno_of: None,
     };
-    let sale = {
+    let mut sale = {
         let mut db = s.db.lock().unwrap();
         let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
         match db::commit_sale(&mut db, &input, &rates) {
@@ -225,6 +225,8 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
     };
 
     // Fast bounded EET send attempt (non-blocking checkout), then hardware.
+    // C-8a: populate sale.pok_code BEFORE rendering the receipt, so an online
+    // sale never prints "offline fronta".
     let outbox_id = {
         let db = s.db.lock().unwrap();
         db.query_row(
@@ -235,7 +237,9 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         .unwrap_or(0)
     };
     if outbox_id > 0 {
-        let _ = eet_worker::send_outbox_row(&s, outbox_id).await;
+        if let Ok(pok) = eet_worker::send_outbox_row(&s, outbox_id).await {
+            sale.pok_code = Some(pok);
+        }
     }
 
     let receipt = render_receipt(&s.cfg(), &sale);
@@ -258,10 +262,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no));
     }
 
-    let pok = {
-        let db = s.db.lock().unwrap();
-        db.query_row("SELECT pok_code FROM sales WHERE id=?1", rusqlite::params![sale.id], |r| r.get::<_, Option<String>>(0)).unwrap_or(None)
-    };
+    let pok = sale.pok_code.clone();
     Json(json!({
         "ok": true, "receipt_no": sale.receipt_no, "total_hale": sale.total_hale,
         "kh_section": sale.kh_section, "pok": pok, "playground": s.cfg().is_playground(),
@@ -302,7 +303,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         is_storno: true,
         storno_of: Some(original.receipt_no),
     };
-    let sale = {
+    let mut sale = {
         let mut db = s.db.lock().unwrap();
         let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
         match db::commit_sale(&mut db, &input, &rates) {
@@ -322,15 +323,29 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         )
         .unwrap_or(0)
     };
+    // C-8a: POK before rendering (a storno now returns its real pok, not null).
     if outbox_id > 0 {
-        let _ = eet_worker::send_outbox_row(&s, outbox_id).await;
+        if let Ok(pok) = eet_worker::send_outbox_row(&s, outbox_id).await {
+            sale.pok_code = Some(pok);
+        }
     }
     let receipt = render_receipt(&s.cfg(), &sale);
-    let _ = s.hardware.print_receipt(&receipt);
+    // N-6: respect printer_enabled, log failures, update the pole display.
+    if s.cfg().server.printer_enabled {
+        if let Err(e) = s.hardware.print_receipt(&receipt) {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("tiskárna účtenky {}: {e}", sale.receipt_no));
+        }
+    }
+    if let Err(e) = s.hardware.pole_display(
+        &format!("Storno {}", sale.receipt_no),
+        &format!("{} Kč", crate::vat::fmt_czk_comma(sale.total_hale)),
+    ) {
+        crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no));
+    }
     Json(json!({
         "ok": true, "storno_of": req.receipt_no, "receipt_no": sale.receipt_no,
         "total_hale": sale.total_hale, "kh_section": sale.kh_section,
-        "pok": sale.pok_code,
+        "pok": sale.pok_code, "receipt": receipt,
     }))
     .into_response()
 }
@@ -349,6 +364,9 @@ async fn api_outbox(State(s): State<Arc<AppState>>) -> Json<Value> {
         .unwrap_or(0);
     let waiting = db
         .query_row("SELECT COUNT(*) FROM eet_outbox WHERE status='waiting_for_cert'", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0);
+    let failed = db
+        .query_row("SELECT COUNT(*) FROM eet_outbox WHERE status='failed'", [], |r| r.get::<_, i64>(0))
         .unwrap_or(0);
     let last_pok: Option<String> = db
         .query_row("SELECT pok_code FROM eet_outbox WHERE status='sent' ORDER BY sent_at DESC LIMIT 1", [], |r| r.get(0))
@@ -374,7 +392,7 @@ async fn api_outbox(State(s): State<Arc<AppState>>) -> Json<Value> {
         None => None,
     };
     Json(json!({
-        "pending": pending, "retry": retry, "waiting_for_cert": waiting,
+        "pending": pending, "retry": retry, "waiting_for_cert": waiting, "failed": failed,
         "last_pok": last_pok, "cert": cert, "cert_days_left": days_left,
         "mode": s.cfg().server.mode, "endpoint": s.cfg().eet_endpoint(),
     }))
@@ -388,43 +406,82 @@ struct SettingsPost {
     cert_password: Option<String>,
 }
 
+/// Map a save_overrides failure to HTTP: validation errors are the user's
+/// fault (400), I/O errors are server failures (500).
+fn save_err_response(e: crate::config::ConfigError) -> Response {
+    match e {
+        crate::config::ConfigError::Validate(msg) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+        }
+        other => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": other.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_get_settings(State(s): State<Arc<AppState>>) -> Json<Value> {
-    let db = s.db.lock().unwrap();
-    let row = db.query_row(
-        "SELECT eic, evidencni_jednotka, pokladni_zarizeni, cert_path, cert_not_after FROM eet_config WHERE id=1",
-        [],
-        |r| {
-            Ok(json!({
-                "eic": r.get::<_, String>(0)?,
-                "evidencni_jednotka": r.get::<_, String>(1)?,
-                "pokladni_zarizeni": r.get::<_, String>(2)?,
-                "cert_path": r.get::<_, String>(3)?,
-                "cert_not_after": r.get::<_, Option<String>>(4)?,
-            }))
-        },
-    );
-    Json(row.unwrap_or(json!(null)))
+    // C-9: identity comes from the unified config (the same values the
+    // signer/worker read); only cert_not_after lives in SQLite.
+    let cert_not_after = {
+        let db = s.db.lock().unwrap();
+        db.query_row(
+            "SELECT cert_not_after FROM eet_config WHERE id=1",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .unwrap_or(None)
+    };
+    let cfg = s.cfg();
+    Json(json!({
+        "eic": cfg.eet.eic,
+        "evidencni_jednotka": cfg.eet.evidencni_jednotka,
+        "pokladni_zarizeni": cfg.eet.pokladni_zarizeni,
+        "cert_path": cfg.eet.cert_path,
+        "cert_not_after": cert_not_after,
+    }))
 }
 
 async fn api_post_settings(State(s): State<Arc<AppState>>, Json(req): Json<SettingsPost>) -> Response {
+    let eic = req.eic.trim().to_string();
+    let ej = req.evidencni_jednotka.trim().to_string();
+    let pz = req.pokladni_zarizeni.trim().to_string();
+    if let Err(e) = crate::config::validate_eic(&eic) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+    let mut eet_patch = json!({
+        "eic": eic,
+        "evidencni_jednotka": ej,
+        "pokladni_zarizeni": pz,
+    });
+    if let Some(pw) = req.cert_password.as_deref().filter(|p| !p.is_empty()) {
+        eet_patch["cert_password"] = json!(pw);
+    }
+    // Persist to the overrides file FIRST (validated atomically inside
+    // save_overrides), then mirror to SQLite — never the other way round (C-9).
     {
+        let mut cfg = s.config.write().unwrap();
+        if let Err(e) = cfg.save_overrides(&json!({"eet": eet_patch})) {
+            return save_err_response(e);
+        }
+    }
+    {
+        let cfg = s.cfg();
         let db = s.db.lock().unwrap();
-        if let Err(e) = db.execute(
+        let _ = db.execute(
             r#"INSERT INTO eet_config (id, eic, evidencni_jednotka, pokladni_zarizeni, cert_path, cert_not_after, cert_updated_at)
-               VALUES (1, ?1, ?2, ?3, '', NULL, '')
-               ON CONFLICT(id) DO UPDATE SET eic=?1, evidencni_jednotka=?2, pokladni_zarizeni=?3"#,
-            rusqlite::params![req.eic, req.evidencni_jednotka, req.pokladni_zarizeni],
-        ) {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response();
-        }
+               VALUES (1, ?1, ?2, ?3, ?4, NULL, ?5)
+               ON CONFLICT(id) DO UPDATE SET eic=?1, evidencni_jednotka=?2, pokladni_zarizeni=?3, cert_path=?4"#,
+            rusqlite::params![
+                cfg.eet.eic,
+                cfg.eet.evidencni_jednotka,
+                cfg.eet.pokladni_zarizeni,
+                cfg.eet.cert_path,
+                db::now_rfc3339()
+            ],
+        );
     }
-    if let Some(pw) = req.cert_password {
-        if !pw.is_empty() {
-            let mut cfg = s.config.write().unwrap();
-            cfg.eet.cert_password = pw;
-        }
-    }
-    // reload signer with current cert
     crate::reload_signer(&s);
     Json(json!({"ok": true})).into_response()
 }
@@ -432,51 +489,93 @@ async fn api_post_settings(State(s): State<Arc<AppState>>, Json(req): Json<Setti
 async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> Response {
     let mut p12_bytes: Option<Vec<u8>> = None;
     let mut password: Option<String> = None;
+    let mut req_eic: Option<String> = None;
     while let Ok(Some(field)) = mp.next_field().await {
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "cert" => p12_bytes = field.bytes().await.ok().map(|b| b.to_vec()),
             "password" => password = field.text().await.ok(),
+            "eic" => req_eic = field.text().await.ok(),
             _ => {}
         }
     }
     let (Some(bytes), Some(pw)) = (p12_bytes, password) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "chybí cert nebo heslo"}))).into_response();
     };
+    // EIČ doubles as the safe filename component, so validate its format.
+    let eic = req_eic
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| s.cfg().eet.eic.clone())
+        .trim()
+        .to_string();
+    if let Err(e) = crate::config::validate_eic(&eic) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let eic = s.cfg().eet.eic.clone();
-    match crate::eet::p12val::validate_for_swap(&bytes, &pw, &eic, now) {
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
-        Ok(info) => {
-            // keep previous working cert as .bak rollback, then swap
-            let cert_path = std::path::PathBuf::from(&s.cfg().eet.cert_path);
-            if let Some(parent) = cert_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if cert_path.exists() {
-                let _ = std::fs::copy(&cert_path, cert_path.with_extension("p12.bak"));
-            }
-            if let Err(e) = std::fs::write(&cert_path, &bytes) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
-            }
-            let na = time::OffsetDateTime::from_unix_timestamp(info.not_after_unix)
-                .map(|d| d.format(&time::format_description::well_known::Rfc3339).unwrap())
-                .unwrap_or_default();
-            {
-                let db = s.db.lock().unwrap();
-                let nows = db::now_rfc3339();
-                let _ = db.execute(
-                    "UPDATE eet_config SET cert_path=?1, cert_not_after=?2, cert_updated_at=?3 WHERE id=1",
-                    rusqlite::params![cert_path.to_string_lossy(), na, nows],
-                );
-            }
-            let mut cfg = s.config.write().unwrap();
-            cfg.eet.cert_password = pw;
-            drop(cfg);
-            crate::reload_signer(&s);
-            Json(json!({"ok": true, "not_after": na, "cn": info.subject_cn})).into_response()
+    let info = match crate::eet::p12val::validate_for_swap(&bytes, &pw, &eic, now) {
+        Ok(info) => info,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response()
+        }
+    };
+    // Store under cert_dir with an EIČ-derived name; resolve against base_dir.
+    let rel_cert = format!(
+        "{}/eet_{}.p12",
+        s.cfg().paths.cert_dir.trim_end_matches(['/', '\\']),
+        eic
+    );
+    let cert_path = s.cfg().resolve_path(&rel_cert);
+    // keep previous working cert as .bak rollback, then swap
+    if let Some(parent) = cert_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if cert_path.exists() {
+        let _ = std::fs::copy(&cert_path, cert_path.with_extension("p12.bak"));
+    }
+    if let Err(e) = std::fs::write(&cert_path, &bytes) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
+    }
+    // Persist eic + cert_path + password to the overrides file (survives
+    // restart — C-9) AFTER the file exists so validation sees it.
+    {
+        let mut cfg = s.config.write().unwrap();
+        if let Err(e) =
+            cfg.save_overrides(&json!({"eet": {"eic": eic, "cert_path": rel_cert, "cert_password": pw}}))
+        {
+            return save_err_response(e);
         }
     }
+    let na = time::OffsetDateTime::from_unix_timestamp(info.not_after_unix)
+        .map(|d| d.format(&time::format_description::well_known::Rfc3339).unwrap())
+        .unwrap_or_default();
+    {
+        let (ej, pz) = {
+            let cfg = s.cfg();
+            (
+                cfg.eet.evidencni_jednotka.clone(),
+                cfg.eet.pokladni_zarizeni.clone(),
+            )
+        };
+        let db = s.db.lock().unwrap();
+        let nows = db::now_rfc3339();
+        let _ = db.execute(
+            r#"INSERT INTO eet_config (id, eic, evidencni_jednotka, pokladni_zarizeni, cert_path, cert_not_after, cert_updated_at)
+               VALUES (1, ?1, ?5, ?6, ?2, ?3, ?4)
+               ON CONFLICT(id) DO UPDATE SET eic=?1, cert_path=?2, cert_not_after=?3, cert_updated_at=?4"#,
+            rusqlite::params![eic, rel_cert, na, nows, ej, pz],
+        );
+    }
+    crate::reload_signer(&s);
+    // Reset queued waiting_for_cert rows so they send immediately.
+    {
+        let db = s.db.lock().unwrap();
+        let _ = db.execute(
+            "UPDATE eet_outbox SET status='pending', next_retry_at=?1 WHERE status='waiting_for_cert'",
+            rusqlite::params![db::now_utc_iso()],
+        );
+    }
+    crate::ops::set_status(&s, "eet_signer", "ok", None, "certifikát nahrán a načten");
+    Json(json!({"ok": true, "not_after": na, "cn": info.subject_cn})).into_response()
 }
 
 async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
@@ -509,14 +608,9 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
     };
     let result = eet_worker::send_outbox_row(&s, outbox_id).await;
     match result {
-        Ok(true) => {
-            let pok = {
-                let db = s.db.lock().unwrap();
-                db.query_row("SELECT pok_code FROM sales WHERE id=?1", rusqlite::params![sale.id], |r| r.get::<_, Option<String>>(0)).unwrap_or(None)
-            };
+        Ok(pok) => {
             Json(json!({"ok": true, "receipt_no": sale.receipt_no, "pok": pok, "endpoint": s.cfg().eet_endpoint()})).into_response()
         }
-        Ok(false) => (StatusCode::NO_CONTENT, Json(json!({"queued": true}))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string(), "receipt_no": sale.receipt_no, "queued": true}))).into_response(),
     }
 }
@@ -706,7 +800,7 @@ async fn api_mail_post(State(s): State<Arc<AppState>>, Json(req): Json<MailPost>
     let mut cfg = s.config.write().unwrap();
     match cfg.save_overrides(&patch) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => save_err_response(e),
     }
 }
 
@@ -760,7 +854,7 @@ async fn api_cloud_post(State(s): State<Arc<AppState>>, Json(req): Json<CloudPos
     let mut cfg = s.config.write().unwrap();
     match cfg.save_overrides(&patch) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => save_err_response(e),
     }
 }
 
@@ -790,7 +884,7 @@ async fn api_mode_post(State(s): State<Arc<AppState>>, Json(req): Json<ModePost>
     match cfg.save_overrides(&patch) {
         Ok(()) => Json(json!({"ok": true, "restart_required": true,
             "note": "Režim a hardware se projeví až po restartu pos.exe (jiná databáze/endpoint)."})).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => save_err_response(e),
     }
 }
 
@@ -828,7 +922,7 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
     let mut cfg = s.config.write().unwrap();
     match cfg.save_overrides(&patch) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => save_err_response(e),
     }
 }
 
@@ -837,7 +931,8 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
 async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) -> Response {
     let sale = {
         let db = s.db.lock().unwrap();
-        match db::get_sale_by_id(&db, no) {
+        // C-11c: {receipt_no} is the public receipt number, not the row id.
+        match db::get_sale(&db, no) {
             Ok(Some(s)) => s,
             Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "účtenka nenalezena"}))).into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
@@ -922,7 +1017,10 @@ mod tests {
         cfg.mail.accountant_email = String::new();
         let v = setup_completeness(&cfg, true);
         assert_eq!(v["mail_ok"], false, "production must require accountant_email");
-        assert_eq!(v["complete"], false);
+        // M-11: mail is OPTIONAL — complete needs only shop identity + EET cert.
+        assert_eq!(v["shop_identity_ok"], true);
+        assert_eq!(v["eet_cert_ok"], true);
+        assert_eq!(v["complete"], true);
         cfg.mail.accountant_email = "ucetni@example.cz".into();
         let v = setup_completeness(&cfg, true);
         assert_eq!(v["mail_ok"], true);
@@ -932,6 +1030,10 @@ mod tests {
     #[test]
     fn setup_status_cloud_flags() {
         let mut cfg = dev_cfg();
+        // Shop identity deliberately invalid so `complete` stays false and we
+        // can assert cloud flags never gate it (M-11: complete = shop && eet).
+        cfg.shop.ico = String::new();
+        cfg.shop.dic = String::new();
         cfg.cloud.enabled = true;
         cfg.cloud.worker_url = "https://w.example.workers.dev".into();
         let v = setup_completeness(&cfg, false);

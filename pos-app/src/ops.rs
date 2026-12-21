@@ -171,30 +171,9 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
 
-        // 1. refresh eet outbox counts into ops_status
-        {
-            let db = state.db.lock().unwrap();
-            let q = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
-            let pending = q("SELECT COUNT(*) FROM eet_outbox WHERE status='pending'");
-            let retry = q("SELECT COUNT(*) FROM eet_outbox WHERE status='retry'");
-            let waiting = q("SELECT COUNT(*) FROM eet_outbox WHERE status='waiting_for_cert'");
-            drop(db);
-            set_status(&state, "eet_pending", "ok", None, &format!("{pending} čeká na odeslání"));
-            set_status(
-                &state,
-                "eet_retry",
-                if retry > 0 { "warn" } else { "ok" },
-                if retry > 0 { Some(Code::EetSendFail.as_str()) } else { None },
-                &format!("{retry} čeká na opakování"),
-            );
-            set_status(
-                &state,
-                "eet_waiting",
-                if waiting > 0 { "warn" } else { "ok" },
-                if waiting > 0 { Some(Code::EetCertMissing.as_str()) } else { None },
-                &format!("{waiting} čeká na certifikát"),
-            );
-        }
+        // 1. refresh eet outbox counts into ops_status (shared implementation
+        //    with the outbox worker — N-8, includes the eet_failed count)
+        crate::eet::worker::refresh_outbox_ops_status(&state);
 
         // 2. update check every 6h: download + sha256-verify into <exe>.new
         //    (staging only — no swap outside the maintenance window).

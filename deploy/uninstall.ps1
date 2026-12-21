@@ -1,10 +1,13 @@
-# POS Windows Service — uninstall. Run as Administrator.
-# Odinstalace služby POS. Spustit jako Administrátor.
+# POS Windows Scheduled Task — uninstall. Run as Administrator.
+# Odinstalace naplánované úlohy POS (a případné staré sc.exe služby).
+# Spustit jako Administrátor.
 $ErrorActionPreference = "Continue"
 $hostname = "pokladna.local"
 
-sc.exe stop POS
-sc.exe delete POS
+Stop-ScheduledTask -TaskName "POS" -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName "POS" -Confirm:$false -ErrorAction SilentlyContinue
+sc.exe stop POS 2>$null | Out-Null
+sc.exe delete POS 2>$null | Out-Null
 
 # odeber hosts záznam / remove hosts entry
 $hosts = "$env:WINDIR\System32\drivers\etc\hosts"

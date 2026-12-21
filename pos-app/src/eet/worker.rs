@@ -1,21 +1,23 @@
 //! Background EET outbox worker: drains eet_outbox with bounded sends and
 //! exponential backoff, well within the 48-hour statutory window.
+//!
+//! ALL outbox status transitions (waiting_for_cert / retry / failed / sent)
+//! happen inside `send_outbox_row` — callers never overwrite status afterwards
+//! (C-8c: the worker must not race the api_sale fast-path send).
 
-use crate::db::{get_sale_by_id, now_rfc3339};
+use crate::db::{format_utc_iso, get_sale_by_id, now_utc_iso};
 use crate::{eet::xml, AppState};
 use rusqlite::params;
 use std::time::Duration;
 use time::OffsetDateTime;
 
-/// RFC3339 "YYYY-MM-DDTHH:MM:SSZ" for EET dat_odesl / dat_trzby.
+/// UTC "YYYY-MM-DDTHH:MM:SSZ" for EET dat_odesl / dat_trzby.
+/// H-11: always convert to UTC first — appending "Z" onto a local time would
+/// assert a wrong instant to Finanční správa.
 pub fn eet_datetime(ts_rfc3339: &str) -> String {
     use time::format_description::well_known::Rfc3339;
     match OffsetDateTime::parse(ts_rfc3339, &Rfc3339) {
-        Ok(dt) => dt
-            .format(&time::macros::format_description!(
-                "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
-            ))
-            .unwrap_or_else(|_| ts_rfc3339.to_string()),
+        Ok(dt) => crate::db::format_utc_iso(dt),
         Err(_) => ts_rfc3339.to_string(),
     }
 }
@@ -25,52 +27,71 @@ fn backoff_seconds(attempts: i64) -> i64 {
     base.min(3600)
 }
 
-/// Try to send one outbox row. Returns Ok(true) when sent (POK stored).
-pub async fn send_outbox_row(state: &AppState, outbox_id: i64) -> Result<bool, crate::eet::EetError> {
-    let (uuid, sale_id) = {
+/// Refresh ops_status counts for the EET outbox (pending / retry / waiting /
+/// failed). Single shared implementation for the outbox worker and the ops
+/// loop (N-8) — failed rows are surfaced as eet_failed.
+pub fn refresh_outbox_ops_status(state: &AppState) {
+    let (pending, retry, waiting, failed) = {
         let db = state.db.lock().unwrap();
-        let mut stmt = db
-            .prepare("SELECT message_uuid, sale_id FROM eet_outbox WHERE id=?1")
-            .map_err(|e| crate::eet::EetError::Http(e.to_string()))?;
-        let mut rows = stmt
-            .query(params![outbox_id])
-            .map_err(|e| crate::eet::EetError::Http(e.to_string()))?;
-        let row = rows
-            .next()
-            .map_err(|e| crate::eet::EetError::Http(e.to_string()))?
-            .ok_or_else(|| crate::eet::EetError::Http("outbox row missing".into()))?;
-        (row.get::<_, String>(0).unwrap(), row.get::<_, i64>(1).unwrap())
-    };
-
-    let sale = {
-        let db = state.db.lock().unwrap();
-        get_sale_by_id(&db, sale_id)
-            .map_err(|e| crate::eet::EetError::Http(e.to_string()))?
-            .ok_or_else(|| crate::eet::EetError::Http("sale missing".into()))?
-    };
-
-    let (signer, endpoint, timeout_ms, data) = {
-        let cfg = state.cfg();
-        let signer = state.signer.read().unwrap().clone();
-        let data = xml::ReceiptData {
-            uuid_zpravy: uuid.clone(),
-            dat_odesl: eet_datetime(&now_rfc3339()),
-            dat_trzby: eet_datetime(&sale.ts),
-            eic_popl: cfg.eet.eic.clone(),
-            id_jednotky: cfg.eet.evidencni_jednotka.clone(),
-            id_pokl: cfg.eet.pokladni_zarizeni.clone(),
-            porad_cis: sale.receipt_no.to_string(),
-            celk_trzba_hale: sale.total_hale,
-        };
+        let q = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
         (
-            signer,
-            cfg.eet_endpoint().to_string(),
-            cfg.eet.send_timeout_ms,
-            data,
+            q("SELECT COUNT(*) FROM eet_outbox WHERE status='pending'"),
+            q("SELECT COUNT(*) FROM eet_outbox WHERE status='retry'"),
+            q("SELECT COUNT(*) FROM eet_outbox WHERE status='waiting_for_cert'"),
+            q("SELECT COUNT(*) FROM eet_outbox WHERE status='failed'"),
         )
     };
+    crate::ops::set_status(state, "eet_pending", "ok", None, &format!("{pending} čeká na odeslání"));
+    crate::ops::set_status(
+        state,
+        "eet_retry",
+        if retry > 0 { "warn" } else { "ok" },
+        if retry > 0 { Some(crate::ops::Code::EetSendFail.as_str()) } else { None },
+        &format!("{retry} čeká na opakování"),
+    );
+    crate::ops::set_status(
+        state,
+        "eet_waiting",
+        if waiting > 0 { "warn" } else { "ok" },
+        if waiting > 0 { Some(crate::ops::Code::EetCertMissing.as_str()) } else { None },
+        &format!("{waiting} čeká na certifikát"),
+    );
+    crate::ops::set_status(
+        state,
+        "eet_failed",
+        if failed > 0 { "error" } else { "ok" },
+        if failed > 0 { Some(crate::ops::Code::EetSendFail.as_str()) } else { None },
+        &format!("{failed} trvale odmítnuto EET"),
+    );
+}
+
+/// Update only `last_error`; status / attempts / next_retry_at were already
+/// set at claim time inside `send_outbox_row`.
+fn set_last_error(state: &AppState, outbox_id: i64, error: &str) {
+    let db = state.db.lock().unwrap();
+    let _ = db.execute(
+        "UPDATE eet_outbox SET last_error=?1 WHERE id=?2 AND status NOT IN ('sent','failed')",
+        params![error, outbox_id],
+    );
+}
+
+/// Send one outbox row and own its ENTIRE status state machine.
+/// Returns the POK code on success.
+pub async fn send_outbox_row(
+    state: &AppState,
+    outbox_id: i64,
+) -> Result<String, crate::eet::EetError> {
+    // 1. No signer -> waiting_for_cert (do NOT increment attempts, C-8c).
+    let signer = state.signer.read().unwrap().clone();
     let Some(signer) = signer else {
-        mark_status(state, outbox_id, "waiting_for_cert", 0, "no certificate loaded", None)?;
+        {
+            let db = state.db.lock().unwrap();
+            let next = format_utc_iso(OffsetDateTime::now_utc() + time::Duration::seconds(60));
+            let _ = db.execute(
+                "UPDATE eet_outbox SET status='waiting_for_cert', next_retry_at=?1, last_error='no certificate loaded' WHERE id=?2 AND status NOT IN ('sent','failed')",
+                params![next, outbox_id],
+            );
+        }
         crate::ops::set_status(
             state,
             "eet_signer",
@@ -88,102 +109,194 @@ pub async fn send_outbox_row(state: &AppState, outbox_id: i64) -> Result<bool, c
         return Err(crate::eet::EetError::NoSigner);
     };
 
+    // 2. Claim the row BEFORE network I/O (single attempts increment here).
+    let (active_uuid, sale_id, attempts, prvni_zaslani) = {
+        let db = state.db.lock().unwrap();
+        let row = db.query_row(
+            "SELECT message_uuid, sale_id, attempts, status, pok_code FROM eet_outbox WHERE id=?1",
+            params![outbox_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        );
+        let (message_uuid, sale_id, attempts, status, pok_code) = match row {
+            Ok(v) => v,
+            Err(_) => return Err(crate::eet::EetError::Http("outbox row missing".into())),
+        };
+        if status == "sent" {
+            return Ok(pok_code.unwrap_or_default());
+        }
+        if status == "failed" {
+            return Err(crate::eet::EetError::Server(0, "permanent failure".into()));
+        }
+        // C-8b: retries require prvni_zaslani=false + a FRESH uuid_zpravy.
+        let prvni_zaslani = attempts == 0;
+        let active_uuid = if prvni_zaslani {
+            message_uuid
+        } else {
+            uuid::Uuid::new_v4().to_string()
+        };
+        let claim_until = format_utc_iso(
+            OffsetDateTime::now_utc() + time::Duration::seconds(backoff_seconds(attempts + 1)),
+        );
+        match db.execute(
+            "UPDATE eet_outbox SET attempts = attempts + 1, message_uuid=?1, next_retry_at=?2, status='retry' WHERE id=?3 AND status NOT IN ('sent','failed')",
+            params![active_uuid, claim_until, outbox_id],
+        ) {
+            Ok(0) => {
+                return Err(crate::eet::EetError::Http(
+                    "outbox row already claimed/sent".into(),
+                ))
+            }
+            Ok(_) => {}
+            Err(e) => return Err(crate::eet::EetError::Http(e.to_string())),
+        }
+        (active_uuid, sale_id, attempts, prvni_zaslani)
+    };
+
+    let sale = {
+        let db = state.db.lock().unwrap();
+        get_sale_by_id(&db, sale_id)
+            .map_err(|e| crate::eet::EetError::Http(e.to_string()))?
+            .ok_or_else(|| crate::eet::EetError::Http("sale missing".into()))?
+    };
+
+    // 3. Build the v4 message.
+    let (endpoint, timeout_ms, data) = {
+        let cfg = state.cfg();
+        let data = xml::ReceiptData {
+            uuid_zpravy: active_uuid,
+            prvni_zaslani,
+            dat_odesl: now_utc_iso(),
+            dat_trzby: eet_datetime(&sale.ts),
+            eic_popl: cfg.eet.eic.clone(),
+            id_jednotky: cfg.eet.evidencni_jednotka.clone(),
+            id_pokl: cfg.eet.pokladni_zarizeni.clone(),
+            porad_cis: sale.receipt_no.to_string(),
+            celk_trzba_hale: sale.total_hale,
+        };
+        (
+            cfg.eet_endpoint().to_string(),
+            cfg.eet.send_timeout_ms,
+            data,
+        )
+    };
+
     let body_id_hex = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
     let rand_hex = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
     let envelope = signer.sign_envelope(&data, &body_id_hex, &rand_hex);
 
+    // 4. Bounded SOAP send (per-request timeout keeps checkout fast; the
+    //    client-wide 30 s timeout is only a safety net).
     let client = state.http_client();
-    let resp = client
+    let text = match client
         .post(endpoint)
         .header("Content-Type", "text/xml; charset=utf-8")
         .header("SOAPAction", xml::SOAP_ACTION)
-        .timeout(Duration::from_millis(timeout_ms as u64))
+        .timeout(Duration::from_millis(timeout_ms))
         .body(envelope)
         .send()
         .await
-        .map_err(|e| crate::eet::EetError::Http(e.to_string()))?;
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| crate::eet::EetError::Http(e.to_string()))?;
+    {
+        Ok(resp) => match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = e.to_string();
+                set_last_error(state, outbox_id, &msg);
+                crate::ops::record(
+                    state,
+                    "error",
+                    crate::ops::Code::EetSendFail.as_str(),
+                    "eet",
+                    &format!("outbox #{outbox_id}: {msg}"),
+                );
+                return Err(crate::eet::EetError::Http(msg));
+            }
+        },
+        Err(e) => {
+            let msg = e.to_string();
+            set_last_error(state, outbox_id, &msg);
+            crate::ops::record(
+                state,
+                "error",
+                crate::ops::Code::EetSendFail.as_str(),
+                "eet",
+                &format!("outbox #{outbox_id}: {msg}"),
+            );
+            return Err(crate::eet::EetError::Http(msg));
+        }
+    };
 
     if let Some(pok) = xml::extract_pok(&text) {
-        mark_status(state, outbox_id, "sent", 0, "", Some(&pok))?;
-        store_pok_on_sale(state, sale_id, &pok)?;
+        {
+            let db = state.db.lock().unwrap();
+            let _ = db.execute(
+                "UPDATE eet_outbox SET status='sent', sent_at=?1, last_error='', pok_code=?2 WHERE id=?3",
+                params![now_utc_iso(), pok, outbox_id],
+            );
+            let _ = db.execute("UPDATE sales SET pok_code=?1 WHERE id=?2", params![pok, sale_id]);
+        }
         for w in xml::extract_warnings(&text) {
             tracing::warn!("EET warning {w} for receipt {}", sale.receipt_no);
         }
-        Ok(true)
-    } else if let Some((kod, msg)) = xml::extract_error(&text) {
-        Err(crate::eet::EetError::Server(kod, msg))
-    } else {
-        Err(crate::eet::EetError::Http("unparseable EET response".into()))
+        return Ok(pok);
     }
-}
 
-fn mark_status(
-    state: &AppState,
-    outbox_id: i64,
-    status: &str,
-    extra_attempts: i64,
-    error: &str,
-    pok: Option<&str>,
-) -> Result<(), crate::eet::EetError> {
-    let db = state.db.lock().unwrap();
-    let now = now_rfc3339();
-    let next = if status == "retry" || status == "waiting_for_cert" {
-        let attempts: i64 = db
-            .query_row(
-                "SELECT attempts FROM eet_outbox WHERE id=?1",
-                params![outbox_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
-            + 1 + extra_attempts;
-        let secs = backoff_seconds(attempts);
-        OffsetDateTime::now_utc()
-            .saturating_add(time::Duration::seconds(secs))
-            .format(&time::format_description::well_known::Rfc3339)
-            .unwrap_or(now.clone())
-    } else {
-        now.clone()
-    };
-    db.execute(
-        r#"UPDATE eet_outbox SET status=?1,
-             attempts = attempts + ?2,
-             next_retry_at=?3,
-             last_error=?4,
-             pok_code=COALESCE(?5, pok_code),
-             sent_at = CASE WHEN ?1='sent' THEN ?6 ELSE sent_at END
-           WHERE id=?7"#,
-        params![status, 1 + extra_attempts, next, error, pok, now, outbox_id],
-    )
-    .map_err(|e| crate::eet::EetError::Http(e.to_string()))?;
-    Ok(())
-}
+    if let Some((kod, msg)) = xml::extract_error(&text) {
+        // `attempts` is the PRE-increment count: ambiguous code 8 gets up to
+        // 3 total tries per EET 2.0 spec; negative codes are transient.
+        // Permanent GFŘ rejections (2, 3, 4, 6, 7, …) move to 'failed' (H-11).
+        let is_transient = kod < 0 || (kod == 8 && attempts < 3);
+        let err_text = format!("EET chyba {kod}: {msg}");
+        if is_transient {
+            set_last_error(state, outbox_id, &err_text);
+            crate::ops::record(
+                state,
+                "error",
+                crate::ops::Code::EetSendFail.as_str(),
+                "eet",
+                &format!("outbox #{outbox_id}: {err_text} (bude opakováno)"),
+            );
+        } else {
+            {
+                let db = state.db.lock().unwrap();
+                let _ = db.execute(
+                    "UPDATE eet_outbox SET status='failed', last_error=?1 WHERE id=?2",
+                    params![err_text, outbox_id],
+                );
+            }
+            crate::ops::record(
+                state,
+                "error",
+                crate::ops::Code::EetSendFail.as_str(),
+                "eet",
+                &format!("outbox #{outbox_id}: {err_text} (trvalé odmítnutí)"),
+            );
+            refresh_outbox_ops_status(state);
+        }
+        return Err(crate::eet::EetError::Server(kod, msg));
+    }
 
-fn store_pok_on_sale(state: &AppState, sale_id: i64, pok: &str) -> Result<(), crate::eet::EetError> {
-    let db = state.db.lock().unwrap();
-    db.execute("UPDATE sales SET pok_code=?1 WHERE id=?2", params![pok, sale_id])
-        .map_err(|e| crate::eet::EetError::Http(e.to_string()))?;
-    Ok(())
-}
-
-/// Mark a failed attempt with exponential backoff.
-pub fn mark_failed(state: &AppState, outbox_id: i64, error: &str) {
+    set_last_error(state, outbox_id, "unparseable EET response");
     crate::ops::record(
         state,
         "error",
         crate::ops::Code::EetSendFail.as_str(),
         "eet",
-        &format!("outbox #{outbox_id} se nepodařilo odeslat (bude opakováno): {error}"),
+        &format!("outbox #{outbox_id}: unparseable EET response"),
     );
-    let _ = mark_status(state, outbox_id, "retry", 0, error, None);
+    Err(crate::eet::EetError::Http("unparseable EET response".into()))
 }
 
 fn due_outbox_ids(state: &AppState) -> Vec<i64> {
     let db = state.db.lock().unwrap();
-    let now = now_rfc3339();
+    let now = now_utc_iso();
     let mut stmt = match db.prepare(
         r#"SELECT id FROM eet_outbox
            WHERE status IN ('pending','retry','waiting_for_cert')
@@ -202,44 +315,40 @@ fn due_outbox_ids(state: &AppState) -> Vec<i64> {
 
 /// Background loop: drain due outbox rows every 5 s (30 s under POS_LOWSPEC=1,
 /// brief 06 — weak-hardware profile relaxes the poll interval).
+/// Status after `send_outbox_row` returns is NEVER overwritten here (C-8c).
 pub async fn run_outbox_worker(state: std::sync::Arc<AppState>) {
     let poll_secs = if crate::ops::lowspec() { 30 } else { 5 };
     loop {
         let due = due_outbox_ids(&state);
-        // ops_status counts every tick
-        {
-            let db = state.db.lock().unwrap();
-            let q = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
-            let pending = q("SELECT COUNT(*) FROM eet_outbox WHERE status='pending'");
-            let retry = q("SELECT COUNT(*) FROM eet_outbox WHERE status='retry'");
-            let waiting = q("SELECT COUNT(*) FROM eet_outbox WHERE status='waiting_for_cert'");
-            drop(db);
-            crate::ops::set_status(&state, "eet_pending", "ok", None, &format!("{pending} čeká na odeslání"));
-            crate::ops::set_status(
-                &state,
-                "eet_retry",
-                if retry > 0 { "warn" } else { "ok" },
-                if retry > 0 { Some(crate::ops::Code::EetSendFail.as_str()) } else { None },
-                &format!("{retry} čeká na opakování"),
-            );
-            crate::ops::set_status(
-                &state,
-                "eet_waiting",
-                if waiting > 0 { "warn" } else { "ok" },
-                if waiting > 0 { Some(crate::ops::Code::EetCertMissing.as_str()) } else { None },
-                &format!("{waiting} čeká na certifikát"),
-            );
-        }
+        refresh_outbox_ops_status(&state);
         for id in due {
             match send_outbox_row(&state, id).await {
-                Ok(true) => tracing::info!("EET sent: outbox #{id}"),
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!("EET outbox #{id} failed: {e}");
-                    mark_failed(&state, id, &e.to_string());
-                }
+                Ok(pok) => tracing::info!("EET sent: outbox #{id} pok={pok}"),
+                Err(e) => tracing::warn!("EET outbox #{id} failed: {e}"),
             }
         }
+        refresh_outbox_ops_status(&state);
         tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::eet_datetime;
+
+    #[test]
+    fn eet_datetime_converts_to_utc() {
+        // H-11: +02:00 local must become the correct UTC instant, not "…14:30:00Z".
+        assert_eq!(
+            eet_datetime("2026-07-15T14:30:00+02:00"),
+            "2026-07-15T12:30:00Z"
+        );
+        assert_eq!(eet_datetime("2026-01-15T10:00:00Z"), "2026-01-15T10:00:00Z");
+        assert_eq!(
+            eet_datetime("2026-01-15T10:00:00+01:00"),
+            "2026-01-15T09:00:00Z"
+        );
+        // unparseable input passes through unchanged (never panics)
+        assert_eq!(eet_datetime("garbage"), "garbage");
     }
 }

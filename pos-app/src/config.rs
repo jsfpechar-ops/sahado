@@ -34,6 +34,44 @@ pub struct Config {
     pub ui: UiCfg,
     #[serde(default)]
     pub ops: OpsCfg,
+    #[serde(default)]
+    pub hardware: HardwareCfg,
+    /// Directory the loaded config.toml lives in. All relative paths
+    /// (data_dir, cert_path, …) resolve against it — never the process CWD,
+    /// which is C:\Windows\System32 under the Windows Scheduled Task.
+    /// Skipped during deserialization so unit tests keep base_dir = ".".
+    #[serde(skip, default = "default_base_dir")]
+    pub base_dir: PathBuf,
+}
+
+fn default_base_dir() -> PathBuf {
+    PathBuf::from(".")
+}
+
+/// Real serial hardware (brief 07 Task 2/7). Only used when
+/// server.mock_hardware = false; every field has a default so an existing
+/// config.toml without [hardware] keeps working unchanged.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HardwareCfg {
+    pub pole_port: String,
+    pub pole_baud: u32,
+    pub printer_port: String,
+    pub printer_baud: u32,
+    /// "cp852" | "win1250"
+    pub codepage: String,
+}
+
+impl Default for HardwareCfg {
+    fn default() -> Self {
+        HardwareCfg {
+            pole_port: "COM4".into(),
+            pole_baud: 9600,
+            printer_port: "COM3".into(),
+            printer_baud: 9600,
+            codepage: "cp852".into(),
+        }
+    }
 }
 
 /// Ops scheduler settings (brief 03). All fields have serde defaults so an
@@ -275,13 +313,32 @@ impl Config {
         for candidate in [exe_dir.join("config.toml"), PathBuf::from("config.toml")] {
             if candidate.exists() {
                 let text = std::fs::read_to_string(&candidate)?;
-                cfg = Some(toml::from_str(&text)?);
+                let mut c: Config = toml::from_str(&text)?;
+                // Anchor all relative paths to the config file's directory,
+                // not the process CWD (H-3 / C-7).
+                let parent = candidate
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(std::path::Path::new("."));
+                c.base_dir = parent.to_path_buf();
+                cfg = Some(c);
                 break;
             }
         }
         let mut cfg = cfg.unwrap_or_else(|| toml::from_str(include_str!("../config.toml")).expect("embedded config.toml must parse"));
         cfg.apply_env_overrides();
         Ok(cfg)
+    }
+
+    /// Resolve a possibly-relative configured path against `base_dir`
+    /// (absolute paths pass through unchanged).
+    pub fn resolve_path(&self, p: &str) -> PathBuf {
+        let pb = PathBuf::from(p);
+        if pb.is_absolute() {
+            pb
+        } else {
+            self.base_dir.join(pb)
+        }
     }
 
     /// Environment variables override file values — use these for secrets on
@@ -313,6 +370,9 @@ impl Config {
         }
         VatRates::from_cfg(&self.vat).map_err(v)?;
         validate_shop_identity(&self.shop.ico, &self.shop.dic).map_err(v)?;
+        if !self.eet.eic.is_empty() {
+            validate_eic(&self.eet.eic).map_err(v)?;
+        }
         if self.mail.enabled
             && !self.mail.report_period.eq_ignore_ascii_case("monthly")
             && !self.mail.report_period.eq_ignore_ascii_case("quarterly")
@@ -331,10 +391,10 @@ impl Config {
                     "eet.cert_path / eet.cert_password must be set in production mode (or via POS_EET_CERT_PATH / POS_EET_CERT_PASSWORD)".into(),
                 ));
             }
-            if !std::path::Path::new(&self.eet.cert_path).exists() {
+            if !self.resolve_path(&self.eet.cert_path).exists() {
                 return Err(v(format!(
                     "EET certificate not found at {:?} — upload via /admin or fix eet.cert_path",
-                    self.eet.cert_path
+                    self.resolve_path(&self.eet.cert_path)
                 )));
             }
         }
@@ -351,7 +411,7 @@ impl Config {
         } else {
             &self.paths.db_production
         };
-        PathBuf::from(&self.paths.data_dir).join(name)
+        self.resolve_path(&self.paths.data_dir).join(name)
     }
 
     pub fn eet_endpoint(&self) -> &str {
@@ -387,7 +447,7 @@ impl Config {
     }
 
     pub fn overrides_path(&self) -> PathBuf {
-        PathBuf::from(&self.paths.data_dir).join("settings_overrides.json")
+        self.resolve_path(&self.paths.data_dir).join("settings_overrides.json")
     }
 
     pub fn apply_overrides_file(&mut self) {
@@ -399,24 +459,50 @@ impl Config {
     }
 
     /// Merge a JSON patch into this config and persist it to the overrides file.
+    ///
+    /// The FULL merged result is validated BEFORE anything is written (C-2):
+    /// one invalid field can never brick the next boot. The write is atomic
+    /// (tmp file + rename). `server.mode` / `server.mock_hardware` are
+    /// persisted but NOT applied to RAM — the open DB/endpoint belong to the
+    /// old mode until restart, so live state can never split-brain (C-2).
     pub fn save_overrides(&mut self, patch: &serde_json::Value) -> Result<(), ConfigError> {
         let p = self.overrides_path();
         let mut cur: serde_json::Value = std::fs::read_to_string(&p)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_else(|| serde_json::json!({}));
-        merge_json(&mut cur, patch);
-        std::fs::write(&p, serde_json::to_string_pretty(&cur).unwrap())?;
+        let mut patch = patch.clone();
+        strip_empty_secrets(&mut patch);
+        merge_json(&mut cur, &patch);
+        // Validate the merged candidate BEFORE touching disk.
+        let mut candidate = self.clone();
+        apply_override_json(&mut candidate, &cur);
+        candidate.validate()?;
+        // Atomic write: tmp file + rename, falling back to a direct write.
+        let text = serde_json::to_string_pretty(&cur).unwrap_or_default();
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+            // written atomically
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&p, &text)?;
+        }
+        // Apply to RAM, but preserve mode/hardware: those only take effect
+        // after restart (the open DB and EET endpoint must not split-brain).
+        let prev_mode = self.server.mode.clone();
+        let prev_mock = self.server.mock_hardware;
         apply_override_json(self, &cur);
+        self.server.mode = prev_mode;
+        self.server.mock_hardware = prev_mock;
         Ok(())
     }
 
     pub fn backup_dir(&self) -> PathBuf {
-        PathBuf::from(&self.paths.data_dir).join(&self.paths.backup_dir)
+        self.resolve_path(&self.paths.data_dir).join(&self.paths.backup_dir)
     }
 
     pub fn log_dir(&self) -> PathBuf {
-        PathBuf::from(&self.paths.data_dir).join(&self.paths.log_dir)
+        self.resolve_path(&self.paths.data_dir).join(&self.paths.log_dir)
     }
 }
 
@@ -432,6 +518,29 @@ fn merge_json(base: &mut serde_json::Value, patch: &serde_json::Value) {
     }
 }
 
+/// Remove empty-string secrets from a patch BEFORE merging, so a blank admin
+/// field never stores "" over a previously saved secret (H-4).
+fn strip_empty_secrets(patch: &mut serde_json::Value) {
+    for (sect, key) in [
+        ("mail", "smtp_password"),
+        ("cloud", "device_key"),
+        ("cloud", "backup_passphrase"),
+        ("eet", "cert_password"),
+    ] {
+        let empty = patch
+            .get(sect)
+            .and_then(|s| s.get(key))
+            .and_then(|v| v.as_str())
+            .map(|s| s.is_empty())
+            .unwrap_or(false);
+        if empty {
+            if let Some(obj) = patch.get_mut(sect).and_then(|s| s.as_object_mut()) {
+                obj.remove(key);
+            }
+        }
+    }
+}
+
 /// Apply flat dotted keys like "mail.smtp_password" from the overrides JSON
 /// {"mail": {"smtp_password": ...}, ...} onto the config struct.
 fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
@@ -439,18 +548,39 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     if let Some(x) = get("server", "mode") { if let Some(s) = x.as_str() { cfg.server.mode = s.into(); } }
     if let Some(x) = get("server", "mock_hardware") { if let Some(b) = x.as_bool() { cfg.server.mock_hardware = b; } }
     if let Some(x) = get("server", "printer_enabled") { if let Some(b) = x.as_bool() { cfg.server.printer_enabled = b; } }
+    // H-4: mail and cloud NEVER share a lookup loop — a missing/empty mail
+    // value must not fall through into the cloud section (or vice versa).
     for (dst, key) in [
         (&mut cfg.mail.smtp_user, "smtp_user"),
-        (&mut cfg.mail.smtp_password, "smtp_password"),
         (&mut cfg.mail.accountant_email, "accountant_email"),
         (&mut cfg.mail.test_recipient_email, "test_recipient_email"),
+    ] {
+        if let Some(x) = get("mail", key) {
+            if let Some(s) = x.as_str() { *dst = s.into(); }
+        }
+    }
+    for (dst, key) in [
         (&mut cfg.cloud.worker_url, "worker_url"),
         (&mut cfg.cloud.device_id, "device_id"),
+    ] {
+        if let Some(x) = get("cloud", key) {
+            if let Some(s) = x.as_str() { *dst = s.into(); }
+        }
+    }
+    // Secret guard (H-4): an empty string never overwrites a saved secret.
+    if let Some(x) = get("mail", "smtp_password") {
+        if let Some(s) = x.as_str() {
+            if !s.is_empty() { cfg.mail.smtp_password = s.into(); }
+        }
+    }
+    for (dst, key) in [
         (&mut cfg.cloud.device_key, "device_key"),
         (&mut cfg.cloud.backup_passphrase, "backup_passphrase"),
     ] {
-        if let Some(x) = get("mail", key).or_else(|| get("cloud", key)) {
-            if let Some(s) = x.as_str() { *dst = s.into(); }
+        if let Some(x) = get("cloud", key) {
+            if let Some(s) = x.as_str() {
+                if !s.is_empty() { *dst = s.into(); }
+            }
         }
     }
     if let Some(x) = get("mail", "enabled") { if let Some(b) = x.as_bool() { cfg.mail.enabled = b; } }
@@ -474,6 +604,42 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
             if let Some(s) = x.as_str() { *dst = s.into(); }
         }
     }
+    // C-9: EET identity lives in the overrides file too (not only SQLite), so
+    // the signer/worker and /admin never read different values.
+    for (dst, key) in [
+        (&mut cfg.eet.eic, "eic"),
+        (&mut cfg.eet.evidencni_jednotka, "evidencni_jednotka"),
+        (&mut cfg.eet.pokladni_zarizeni, "pokladni_zarizeni"),
+        (&mut cfg.eet.cert_path, "cert_path"),
+    ] {
+        if let Some(x) = get("eet", key) {
+            if let Some(s) = x.as_str() { *dst = s.into(); }
+        }
+    }
+    if let Some(x) = get("eet", "cert_password") {
+        if let Some(s) = x.as_str() {
+            if !s.is_empty() { cfg.eet.cert_password = s.into(); }
+        }
+    }
+    // L-3: real hardware ports/codepage come from config, not hardcoded COMn.
+    if let Some(x) = get("hardware", "pole_port") { if let Some(s) = x.as_str() { cfg.hardware.pole_port = s.into(); } }
+    if let Some(x) = get("hardware", "pole_baud") { if let Some(n) = x.as_u64() { if n <= u32::MAX as u64 { cfg.hardware.pole_baud = n as u32; } } }
+    if let Some(x) = get("hardware", "printer_port") { if let Some(s) = x.as_str() { cfg.hardware.printer_port = s.into(); } }
+    if let Some(x) = get("hardware", "printer_baud") { if let Some(n) = x.as_u64() { if n <= u32::MAX as u64 { cfg.hardware.printer_baud = n as u32; } } }
+    if let Some(x) = get("hardware", "codepage") { if let Some(s) = x.as_str() { cfg.hardware.codepage = s.into(); } }
+}
+
+/// Validate EIČ format: "CZ" + 8..=10 ASCII digits.
+pub fn validate_eic(eic: &str) -> Result<(), String> {
+    let d = match eic.strip_prefix("CZ") {
+        Some(d) => d,
+        None => return Err("EIČ musí začínat CZ".into()),
+    };
+    let ok = (8..=10).contains(&d.len()) && d.chars().all(|c| c.is_ascii_digit());
+    if !ok {
+        return Err("EIČ musí být ve formátu CZ + 8 až 10 číslic".into());
+    }
+    Ok(())
 }
 
 /// Validate IČO (8 digits) and DIČ (CZ + 8..10 digits) formats.
@@ -495,7 +661,19 @@ pub fn validate_shop_identity(ico: &str, dic: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_shop_identity, Config, OpsCfg};
+    use super::{validate_eic, validate_shop_identity, Config, ConfigError, OpsCfg};
+    use std::path::PathBuf;
+
+    fn dev_cfg() -> Config {
+        toml::from_str(include_str!("../config.toml")).expect("embedded config.toml must parse")
+    }
+
+    fn temp_data_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pos_cfg_test_{}_{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn ops_section_defaults_when_missing() {
@@ -578,5 +756,125 @@ mod tests {
         assert!(validate_shop_identity("12345678", "12345678").is_err()); // missing CZ
         assert!(validate_shop_identity("12345678", "CZ123").is_err());     // too short
         assert!(validate_shop_identity("1234567a", "CZ12345678").is_err()); // not digits
+    }
+
+    #[test]
+    fn eic_validation() {
+        assert!(validate_eic("CZ00000019").is_ok());
+        assert!(validate_eic("CZ8551015704").is_ok()); // 10 digits
+        assert!(validate_eic("").is_err());
+        assert!(validate_eic("00000019").is_err());     // missing CZ
+        assert!(validate_eic("CZ123").is_err());        // too short
+        assert!(validate_eic("CZ12345678901").is_err()); // too long
+        assert!(validate_eic("CZ1234567a").is_err());   // not digits
+    }
+
+    #[test]
+    fn hardware_section_defaults_when_missing() {
+        // A config.toml without [hardware] must still parse with defaults.
+        let cfg = dev_cfg();
+        assert_eq!(cfg.hardware.pole_port, "COM4");
+        assert_eq!(cfg.hardware.pole_baud, 9600);
+        assert_eq!(cfg.hardware.printer_port, "COM3");
+        assert_eq!(cfg.hardware.printer_baud, 9600);
+        assert_eq!(cfg.hardware.codepage, "cp852");
+        // base_dir defaults to "." when deserializing from TOML (unit tests).
+        assert_eq!(cfg.base_dir, PathBuf::from("."));
+    }
+
+    #[test]
+    fn resolve_path_anchors_relative_paths_to_base_dir() {
+        let mut cfg = dev_cfg();
+        cfg.base_dir = PathBuf::from("/opt/pos");
+        cfg.paths.data_dir = "data".into();
+        assert_eq!(cfg.resolve_path("certs/x.p12"), PathBuf::from("/opt/pos/certs/x.p12"));
+        assert_eq!(cfg.resolve_path("/abs/x.p12"), PathBuf::from("/abs/x.p12"));
+        // data_dir / db_path / overrides_path all resolve through base_dir
+        assert_eq!(cfg.db_path(), PathBuf::from("/opt/pos/data/pos_playground.db"));
+        assert_eq!(
+            cfg.overrides_path(),
+            PathBuf::from("/opt/pos/data/settings_overrides.json")
+        );
+        assert_eq!(cfg.backup_dir(), PathBuf::from("/opt/pos/data/backups"));
+        assert_eq!(cfg.log_dir(), PathBuf::from("/opt/pos/data/logs"));
+    }
+
+    #[test]
+    fn save_overrides_rejects_invalid_and_writes_nothing() {
+        let dir = temp_data_dir("invalid");
+        let mut cfg = dev_cfg();
+        cfg.paths.data_dir = dir.to_string_lossy().to_string();
+        let overrides = cfg.overrides_path();
+        let err = cfg
+            .save_overrides(&serde_json::json!({"shop": {"ico": "123"}}))
+            .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::Validate(_)),
+            "expected ConfigError::Validate, got {err:?}"
+        );
+        assert!(!overrides.exists(), "invalid patch must not create {overrides:?}");
+        // RAM config untouched
+        assert_eq!(cfg.shop.ico, "00000019");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_overrides_persists_eet_secrets_and_empty_patch_keeps_them() {
+        let dir = temp_data_dir("eetsecrets");
+        let mut cfg = dev_cfg();
+        cfg.paths.data_dir = dir.to_string_lossy().to_string();
+        cfg.eet.eic.clear();
+        cfg.eet.cert_password.clear();
+        cfg.save_overrides(&serde_json::json!(
+            {"eet": {"eic": "CZ12345678", "cert_password": "tajne"}}
+        ))
+        .unwrap();
+        // persisted to disk
+        let text = std::fs::read_to_string(cfg.overrides_path()).unwrap();
+        assert!(text.contains("tajne"), "secret must be persisted: {text}");
+        assert!(text.contains("CZ12345678"));
+        // survives reload into a fresh config
+        let mut fresh = dev_cfg();
+        fresh.paths.data_dir = dir.to_string_lossy().to_string();
+        fresh.apply_overrides_file();
+        assert_eq!(fresh.eet.eic, "CZ12345678");
+        assert_eq!(fresh.eet.cert_password, "tajne");
+        // a subsequent patch with cert_password = "" must NOT erase it
+        cfg.save_overrides(&serde_json::json!({"eet": {"cert_password": ""}}))
+            .unwrap();
+        let mut fresh2 = dev_cfg();
+        fresh2.paths.data_dir = dir.to_string_lossy().to_string();
+        fresh2.apply_overrides_file();
+        assert_eq!(
+            fresh2.eet.cert_password, "tajne",
+            "empty-string patch erased the saved secret"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_overrides_mode_persists_to_disk_but_ram_keeps_prev_mode() {
+        let dir = temp_data_dir("mode");
+        // production validation requires an existing cert file + password
+        let cert = dir.join("cert.p12");
+        std::fs::write(&cert, b"dummy").unwrap();
+        let mut cfg = dev_cfg();
+        cfg.paths.data_dir = dir.to_string_lossy().to_string();
+        cfg.eet.cert_path = cert.to_string_lossy().to_string();
+        cfg.eet.cert_password = "x".into();
+        assert_eq!(cfg.server.mode, "playground");
+        assert!(cfg.server.mock_hardware);
+        cfg.save_overrides(&serde_json::json!(
+            {"server": {"mode": "production", "mock_hardware": false}}
+        ))
+        .unwrap();
+        // persisted to disk…
+        let text = std::fs::read_to_string(cfg.overrides_path()).unwrap();
+        assert!(text.contains("production"), "mode must be persisted: {text}");
+        // …but RAM keeps the previous mode/hardware (no split-brain with the
+        // open DB / endpoint before restart)
+        assert_eq!(cfg.server.mode, "playground");
+        assert!(cfg.server.mock_hardware);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

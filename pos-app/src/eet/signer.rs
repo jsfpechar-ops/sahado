@@ -20,20 +20,11 @@ pub struct Signer {
 }
 
 impl Signer {
-    /// Load signer from PKCS#12 bytes + password.
+    /// Load signer from PKCS#12 bytes + password. The LEAF certificate is
+    /// matched to the private key (M-6) and PBES2 files get actionable Czech
+    /// guidance (H-1) — both via the shared p12val helper.
     pub fn from_p12(p12_bytes: &[u8], password: &str) -> Result<Signer, EetError> {
-        let pfx = p12::PFX::parse(p12_bytes).map_err(|e| EetError::P12(e.to_string()))?;
-        if !pfx.verify_mac(password) {
-            return Err(EetError::Cert("wrong p12 password".into()));
-        }
-        let certs = pfx
-            .cert_bags(password)
-            .map_err(|e| EetError::P12(e.to_string()))?;
-        let keys = pfx
-            .key_bags(password)
-            .map_err(|e| EetError::P12(e.to_string()))?;
-        let cert_der = certs.into_iter().next().ok_or_else(|| EetError::Cert("no cert in p12".into()))?;
-        let key_der = keys.into_iter().next().ok_or_else(|| EetError::Cert("no private key in p12".into()))?;
+        let (cert_der, key_der) = super::p12val::extract_leaf_and_key(p12_bytes, password)?;
         let key = RsaPrivateKey::from_pkcs8_der(&key_der)
             .map_err(|e| EetError::Sign(e.to_string()))?;
         Ok(Signer { key, cert_der })

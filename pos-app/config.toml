@@ -98,3 +98,11 @@ maintenance_window_start = "03:00"
 maintenance_window_end   = "05:00"
 # How often the consolidated ops loop refreshes health/status, seconds.
 check_interval_secs = 60         # 300 under POS_LOWSPEC=1
+
+[hardware]
+# Real serial hardware (used only when server.mock_hardware = false).
+pole_port     = "COM4"           # customer pole display (USB-RS232)
+pole_baud     = 9600
+printer_port  = "COM3"           # ESC/POS receipt printer (or "USB001")
+printer_baud  = 9600
+codepage      = "cp852"          # "cp852" | "win1250" — Czech diacritics on the printer/display

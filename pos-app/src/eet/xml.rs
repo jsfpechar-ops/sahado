@@ -23,6 +23,9 @@ pub const SOAP_ACTION: &str = "http://fs.gov.cz/eet/OdeslaniTrzby";
 /// Data needed for one v4 Trzba message.
 pub struct ReceiptData {
     pub uuid_zpravy: String,
+    /// true for the first send, false for retries (EET 2.0 v4 requires a
+    /// fresh uuid_zpravy + prvni_zaslani="false" on every retry).
+    pub prvni_zaslani: bool,
     pub dat_odesl: String, // YYYY-MM-DDTHH:MM:SSZ
     pub dat_trzby: String,
     pub eic_popl: String,
@@ -39,10 +42,19 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn prvni_zaslani_str(d: &ReceiptData) -> &'static str {
+    if d.prvni_zaslani {
+        "true"
+    } else {
+        "false"
+    }
+}
+
 fn hlavecka_xml(d: &ReceiptData) -> String {
     format!(
-        "<v4:Hlavicka dat_odesl=\"{}\" overeni=\"false\" prvni_zaslani=\"true\" uuid_zpravy=\"{}\"/>",
+        "<v4:Hlavicka dat_odesl=\"{}\" overeni=\"false\" prvni_zaslani=\"{}\" uuid_zpravy=\"{}\"/>",
         esc(&d.dat_odesl),
+        prvni_zaslani_str(d),
         esc(&d.uuid_zpravy),
     )
 }
@@ -68,8 +80,9 @@ pub fn trzba_xml(d: &ReceiptData) -> String {
 /// pairs (required by C14N before hashing).
 pub fn trzba_canonical_xml(d: &ReceiptData) -> String {
     format!(
-        "<v4:Trzba><v4:Hlavicka dat_odesl=\"{}\" overeni=\"false\" prvni_zaslani=\"true\" uuid_zpravy=\"{}\"></v4:Hlavicka><v4:Data celk_trzba=\"{}\" dat_trzby=\"{}\" eic_popl=\"{}\" id_jednotky=\"{}\" id_pokl=\"{}\" porad_cis=\"{}\"></v4:Data></v4:Trzba>",
+        "<v4:Trzba><v4:Hlavicka dat_odesl=\"{}\" overeni=\"false\" prvni_zaslani=\"{}\" uuid_zpravy=\"{}\"></v4:Hlavicka><v4:Data celk_trzba=\"{}\" dat_trzby=\"{}\" eic_popl=\"{}\" id_jednotky=\"{}\" id_pokl=\"{}\" porad_cis=\"{}\"></v4:Data></v4:Trzba>",
         esc(&d.dat_odesl),
+        prvni_zaslani_str(d),
         esc(&d.uuid_zpravy),
         fmt_czk_dot(d.celk_trzba_hale),
         esc(&d.dat_trzby),
@@ -150,17 +163,58 @@ pub fn extract_pok(response_xml: &str) -> Option<String> {
 }
 
 /// Extract server-side error (kod, text) from a v4 Odpoved Chyba.
+/// Accepts any namespace prefix (`<v4:Chyba`, `<eet:Chyba`, `<Chyba`) and
+/// falls back to SOAP Fault text (`<faultstring>` / `:Text>`) as code -999.
 pub fn extract_error(response_xml: &str) -> Option<(i64, String)> {
-    let idx = response_xml.find("<v4:Chyba")?;
-    let seg = &response_xml[idx..];
-    let k = seg.find("kod=\"")? + 5;
-    let kend = seg[k..].find('"')?;
-    let kod: i64 = seg[k..k + kend].parse().ok()?;
-    let gt = seg[k + kend..].find('>')?;
-    let text_start = k + kend + gt + 1;
-    let text_end = seg.find("</v4:Chyba>").unwrap_or(seg.len());
-    let text = seg[text_start..text_end].trim().to_string();
-    Some((kod, text))
+    if let Some(found) = find_chyba(response_xml) {
+        return Some(found);
+    }
+    // SOAP Fault fallback (H-11)
+    for marker in ["<faultstring>", ":faultstring>", ":Text>"] {
+        if let Some(i) = response_xml.find(marker) {
+            let start = response_xml[i..].find('>')? + i + 1;
+            let end = response_xml[start..].find("</")? + start;
+            let text = response_xml[start..end].trim().to_string();
+            if !text.is_empty() {
+                return Some((-999, text));
+            }
+        }
+    }
+    None
+}
+
+/// Locate the opening tag of a `Chyba` element (any namespace prefix) and
+/// parse its `kod` attribute + inner text.
+fn find_chyba(xml: &str) -> Option<(i64, String)> {
+    let mut from = 0usize;
+    while let Some(rel) = xml[from..].find("Chyba") {
+        let i = from + rel;
+        let before_ok = i > 0 && matches!(xml.as_bytes()[i - 1], b'<' | b':');
+        let after = &xml[i + "Chyba".len()..];
+        let after_ok = after.starts_with(' ') || after.starts_with('>') || after.starts_with('/');
+        // Must be inside a tag OPENING (not text content, not a closing tag):
+        // no '>' between the last '<' and "Chyba", and not "</…".
+        let tag_open = xml[..i]
+            .rfind('<')
+            .map(|lt| !xml[lt..i].contains('>') && !xml[lt..].starts_with("</"))
+            .unwrap_or(false);
+        if before_ok && after_ok && tag_open {
+            let seg = &xml[i..];
+            let k = seg.find("kod=\"")? + 5;
+            let kend = seg[k..].find('"')?;
+            let kod: i64 = seg[k..k + kend].parse().ok()?;
+            let gt = seg[k + kend..].find('>')?;
+            let text_start = k + kend + gt + 1;
+            let text_end = seg[text_start..]
+                .find("</")
+                .map(|e| e + text_start)
+                .unwrap_or(seg.len());
+            let text = seg[text_start..text_end].trim().to_string();
+            return Some((kod, text));
+        }
+        from = i + "Chyba".len();
+    }
+    None
 }
 
 /// Extract warnings (kod_varov) from a v4 Odpoved.
@@ -186,6 +240,7 @@ mod tests {
     fn sample() -> ReceiptData {
         ReceiptData {
             uuid_zpravy: "03965780-6457-4842-bd80-5f9195c0b8c8".into(),
+            prvni_zaslani: true,
             dat_odesl: "2026-07-01T09:02:18Z".into(),
             dat_trzby: "2026-07-01T09:02:18Z".into(),
             eic_popl: "CZ00000019".into(),
@@ -229,5 +284,43 @@ mod tests {
     fn error_extraction() {
         let resp = r#"<v4:Odpoved><v4:Chyba kod="5">Chyba komunikace</v4:Chyba></v4:Odpoved>"#;
         assert_eq!(extract_error(resp), Some((5, "Chyba komunikace".into())));
+    }
+
+    #[test]
+    fn prvni_zaslani_false_on_retries() {
+        let mut d = sample();
+        d.prvni_zaslani = false;
+        let wire = trzba_xml(&d);
+        let canonical = trzba_canonical_xml(&d);
+        assert!(wire.contains("prvni_zaslani=\"false\""), "wire: {wire}");
+        assert!(canonical.contains("prvni_zaslani=\"false\""), "canonical: {canonical}");
+        assert!(!wire.contains("prvni_zaslani=\"true\""));
+        assert!(!canonical.contains("prvni_zaslani=\"true\""));
+        // first send keeps prvni_zaslani="true"
+        assert!(trzba_xml(&sample()).contains("prvni_zaslani=\"true\""));
+        assert!(trzba_canonical_xml(&sample()).contains("prvni_zaslani=\"true\""));
+    }
+
+    #[test]
+    fn error_extraction_namespace_and_soap_fault_variants() {
+        // arbitrary namespace prefix
+        assert_eq!(
+            extract_error(r#"<eet:Chyba kod="3">Neplatny podpis</eet:Chyba>"#),
+            Some((3, "Neplatny podpis".into()))
+        );
+        // no prefix at all
+        assert_eq!(
+            extract_error(r#"<Chyba kod="-1">Docasna</Chyba>"#),
+            Some((-1, "Docasna".into()))
+        );
+        // SOAP Fault -> synthetic code -999
+        assert_eq!(
+            extract_error(
+                r#"<soapenv:Fault><faultstring>Server Error</faultstring></soapenv:Fault>"#
+            ),
+            Some((-999, "Server Error".into()))
+        );
+        // no error element at all
+        assert_eq!(extract_error(r#"<v4:Odpoved><v4:Potvrzeni pok="x"/></v4:Odpoved>"#), None);
     }
 }
