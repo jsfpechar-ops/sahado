@@ -36,7 +36,12 @@ async function loadButtons() {
   grid.innerHTML = "";
   for (const b of state.buttons) {
     const btn = document.createElement("button");
-    btn.innerHTML = `${b.label}<span class="vat">${b.vat_rate} %</span>`;
+    // N-10: build DOM nodes with textContent — never innerHTML with DB labels.
+    btn.appendChild(document.createTextNode(b.label));
+    const vat = document.createElement("span");
+    vat.className = "vat";
+    vat.textContent = `${b.vat_rate} %`;
+    btn.appendChild(vat);
     btn.onclick = () => selectButton(b, btn);
     btn.dataset.pos = b.position;
     grid.appendChild(btn);
@@ -51,7 +56,8 @@ function selectButton(b, btn) {
   $("price-input").value = "";
   $("display-line1").textContent = b.label + ` (${b.vat_rate} %)`;
   $("btn-add").disabled = false;
-  $("price-input").focus();
+  // Deliberately NO focus on the readonly #price-input: keeping focus on the
+  // grid <button> lets the desktop numpad keydown handler (N-10) keep working.
 }
 
 function cartTotalHale() {
@@ -64,7 +70,12 @@ function renderCart() {
   for (const [i, it] of state.cart.entries()) {
     const row = document.createElement("div");
     row.className = "row";
-    row.innerHTML = `<span>${it.label}</span><span>${it.price_czk} Kč</span>`;
+    const label = document.createElement("span");
+    label.textContent = it.label;
+    const price = document.createElement("span");
+    price.textContent = `${it.price_czk} Kč`;
+    row.appendChild(label);
+    row.appendChild(price);
     const del = document.createElement("button");
     del.textContent = "✕";
     del.onclick = () => { state.cart.splice(i, 1); renderCart(); };
@@ -95,7 +106,12 @@ document.querySelectorAll(".keys button").forEach((b) => {
 
 $("btn-add").onclick = () => {
   if (!state.selected || !state.price) return;
+  // N-10: reject NaN (e.g. just ",") and non-positive prices before anything else.
   const hale = Math.round(parseFloat(state.price.replace(",", ".")) * 100);
+  if (!Number.isFinite(hale) || hale <= 0) {
+    toast("Zadejte platnou částku", true);
+    return;
+  }
   const maxHale = state.selected.typical_max_czk * 100;
   const add = () => {
     state.cart.push({
@@ -167,9 +183,16 @@ $("pm-card").onclick = () => { state.pendingPay.method = "card"; $("cash-pad").c
 $("pay-cancel").onclick = () => { $("pay-modal").classList.add("hidden"); state.pendingPay = null; };
 $("pay-confirm").onclick = () => commitSale();
 
+let saleInFlight = false;
 async function commitSale() {
   const p = state.pendingPay;
   if (!p || !state.cart.length) return;
+  // N-10: double-click / double-tap must never charge twice.
+  if (saleInFlight) return;
+  saleInFlight = true;
+  $("pay-confirm").disabled = true;
+  $("btn-cash").disabled = true;
+  $("btn-card").disabled = true;
   $("pay-modal").classList.add("hidden");
   const body = {
     items: state.cart.map((it) => ({ position: it.position, price_czk: it.price_czk })),
@@ -177,34 +200,68 @@ async function commitSale() {
     buyer_ico: $("toggle-b2b").checked ? $("buyer-ico").value.trim() || null : null,
     buyer_dic: $("toggle-b2b").checked ? $("buyer-dic").value.trim() || null : null,
   };
-  const resp = await fetch("/api/sale", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await resp.json();
-  state.pendingPay = null;
-  if (!resp.ok) { toast(data.error || "Chyba prodeje", true); return; }
-  // done screen with receipt preview (gokasa-style)
-  lastReceiptNo = data.receipt_no;
-  $("done-title").textContent = `Účtenka č. ${data.receipt_no} — ${data.pok ? "POK OK" : "EET ve frontě"}`;
-  $("done-receipt").textContent = data.receipt || "";
-  $("done-modal").classList.remove("hidden");
-  state.cart = [];
-  $("buyer-ico").value = ""; $("buyer-dic").value = "";
-  renderCart();
+  try {
+    const resp = await fetch("/api/sale", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json();
+    if (!resp.ok) { toast(data.error || "Chyba prodeje", true); return; }
+    // done screen with receipt preview (gokasa-style)
+    lastReceiptNo = data.receipt_no;
+    $("done-title").textContent = `Účtenka č. ${data.receipt_no} — ${data.pok ? "POK OK" : "EET ve frontě"}`;
+    $("done-receipt").textContent = data.receipt || "";
+    $("done-modal").classList.remove("hidden");
+    state.cart = [];
+    $("buyer-ico").value = ""; $("buyer-dic").value = "";
+  } catch (e) {
+    toast("Chyba spojení s pokladnou", true);
+  } finally {
+    saleInFlight = false;
+    state.pendingPay = null;
+    $("pay-confirm").disabled = false;
+    renderCart();
+  }
 }
 let lastReceiptNo = null;
 async function printLast() {
   if (!lastReceiptNo) return;
-  const r = await fetch(`/api/print/${lastReceiptNo}`, { method: "POST" });
+  const r = await fetch(`/api/print/${lastReceiptNo}`, {
+    method: "POST",
+    headers: { "X-Requested-With": "pos-ui" },
+  });
   const d = await r.json();
   toast(r.ok ? `Účtenka ${lastReceiptNo} odeslána na tiskárnu` : (d.error || "Tisk selhal"), !r.ok);
 }
 $("done-ok").onclick = () => $("done-modal").classList.add("hidden");
 $("done-print").onclick = () => printLast();
 document.addEventListener("keydown", (e) => {
-  if (e.key === "F9") { e.preventDefault(); printLast(); }
+  if (e.key === "F9") { e.preventDefault(); printLast(); return; }
+  // N-10: desktop numpad support — only when no modal is open and focus is
+  // not inside a text field (so typing IČO/DIČ or a storno number is safe).
+  const modalOpen = [...document.querySelectorAll(".modal")].some((m) => !m.classList.contains("hidden"));
+  const ae = document.activeElement;
+  const inField = ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT");
+  if (modalOpen || inField) return;
+  if (e.key >= "0" && e.key <= "9") {
+    state.price += e.key;
+    $("price-input").value = state.price;
+    e.preventDefault();
+  } else if (e.key === "," || e.key === ".") {
+    if (!state.price.includes(",")) state.price += ",";
+    $("price-input").value = state.price;
+    e.preventDefault();
+  } else if (e.key === "Backspace") {
+    state.price = state.price.slice(0, -1);
+    $("price-input").value = state.price;
+    e.preventDefault();
+  } else if (e.key === "Enter") {
+    if (state.selected && state.price) {
+      $("btn-add").click();
+      e.preventDefault();
+    }
+  }
 });
 
 $("btn-cash").onclick = () => openPayModal("cash");
@@ -212,18 +269,29 @@ $("btn-card").onclick = () => openPayModal("card");
 
 $("btn-storno").onclick = () => $("storno-modal").classList.remove("hidden");
 $("storno-cancel").onclick = () => $("storno-modal").classList.add("hidden");
+let stornoInFlight = false;
 $("storno-confirm").onclick = async () => {
   const no = parseInt($("storno-input").value, 10);
   if (!no) return;
-  const resp = await fetch("/api/storno", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ receipt_no: no }),
-  });
-  const data = await resp.json();
-  $("storno-modal").classList.add("hidden");
-  if (!resp.ok) { toast(data.error || "Storno selhalo", true); return; }
-  toast(`Storno účtenky ${data.storno_of} → nová č. ${data.receipt_no}`);
+  if (stornoInFlight) return;
+  stornoInFlight = true;
+  $("storno-confirm").disabled = true;
+  try {
+    const resp = await fetch("/api/storno", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ receipt_no: no }),
+    });
+    const data = await resp.json();
+    $("storno-modal").classList.add("hidden");
+    if (!resp.ok) { toast(data.error || "Storno selhalo", true); return; }
+    toast(`Storno účtenky ${data.storno_of} → nová č. ${data.receipt_no}`);
+  } catch (e) {
+    toast("Chyba spojení s pokladnou", true);
+  } finally {
+    stornoInFlight = false;
+    $("storno-confirm").disabled = false;
+  }
 };
 
 loadConfig().then(loadButtons).then(renderCart);

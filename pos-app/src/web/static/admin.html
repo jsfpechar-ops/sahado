@@ -140,6 +140,7 @@ const OPS_KEY_LABELS = {
   eet_pending: "EET fronta — čeká",
   eet_retry: "EET fronta — opakování",
   eet_waiting: "EET fronta — čeká na certifikát",
+  eet_failed: "EET fronta — trvale odmítnuto",
   eet_cert_expiry: "EET certifikát — expirace",
   last_backup: "Poslední záloha",
   last_health: "Poslední health ping",
@@ -223,33 +224,18 @@ async function refreshOps() {
 }
 $("ops-filter").onchange = () => renderOpsLog();
 
-async function refresh() {
-  try { await refreshOps(); } catch (e) { /* ops card nesmí shodit zbytek adminu */ }
-  const o = await (await fetch("/api/admin/outbox")).json();
-  $("outbox").innerHTML =
-    `Režim: <b>${o.mode}</b> → ${o.endpoint}<br>` +
-    `pending: ${o.pending} · retry: ${o.retry} · waiting_for_cert: ${o.waiting_for_cert}<br>` +
-    `poslední POK: ${o.last_pok || "—"}<br>` +
-    `EIČ: ${o.cert?.eic ?? "?"} · jednotka: ${o.cert?.evidencni_jednotka ?? "?"} · zařízení: ${o.cert?.pokladni_zarizeni ?? "?"}<br>` +
-    `certifikát do: ${o.cert?.cert_not_after ?? "?"} (zbývá ${o.cert_days_left ?? "?"} dní)`;
+// N-2: form fields are loaded ONCE on page load — a 10 s refresh must never
+// wipe what the user is typing. Only live status panels refresh periodically.
+async function loadForms() {
   const cfg = await (await fetch("/api/config")).json();
   if (cfg.playground) $("banner").classList.remove("hidden");
+  // H-10: test-sale is refused by the server outside playground — don't offer it.
+  if (!cfg.playground) {
+    $("btn-test").disabled = true;
+    $("btn-test").title = "Pouze v režimu Playground";
+  }
   const s = await (await fetch("/api/admin/settings")).json();
   if (s) { $("s-eic").value = s.eic; $("s-jednotka").value = s.evidencni_jednotka; $("s-zarizeni").value = s.pokladni_zarizeni; }
-  const hw = await (await fetch("/api/dev/hardware-preview")).json();
-  $("hw-preview").textContent =
-    `adaptér: ${hw.adapter}\n` +
-    `pokladna (poslední řádek): ${hw.pole_display?.join(" | ") ?? "—"}\n` +
-    `šuplík otevření: ${hw.drawer_kicks ?? 0}\n\n--- poslední účtenka ---\n${hw.last_receipt ?? "—"}\n\n--- log ---\n${hw.log_tail ?? ""}`;
-  const cs = await (await fetch("/api/admin/cloud")).json();
-  const st = cs.status || {};
-  $("cloud-status").innerHTML =
-    `cloud: <b>${cs.enabled ? "zapnuto" : "vypnuto"}</b> → ${cs.worker_url || "—"} (zařízení ${cs.device_id})<br>` +
-    `verze: ${cs.version} · záloha: ${cs.has_backup_passphrase ? "heslo nastaveno" : "<b>heslo chybí!</b>"}<br>` +
-    `poslední health: ${st.last_health ? (st.last_health.ok ? "OK" : "chyba: " + st.last_health.error) : "—"}<br>` +
-    `poslední záloha: ${st.last_backup ? (st.last_backup.ok ? String(st.last_backup.name) : "chyba: " + st.last_backup.error) : "—"}<br>` +
-    `poslední kontrola aktualizace: ${st.last_update_check ? (st.last_update_check.ok ? String(st.last_update_check.msg) : "chyba: " + st.last_update_check.error) : "—"}`;
-  $("update-status").textContent = `Aktuální verze: ${cs.version}`;
   const ms = await (await fetch("/api/admin/modeset")).json();
   $("m-mode").value = ms.mode; $("m-mock").checked = !!ms.mock_hardware; $("m-printer").checked = ms.printer_enabled !== false;
   const ml = await (await fetch("/api/admin/mailset")).json();
@@ -269,8 +255,33 @@ async function refresh() {
   $("sh-ico").value = sh.ico || ""; $("sh-dic").value = sh.dic || "";
   $("sh-prov").value = sh.provozovatel || ""; $("sh-pc").value = sh.provozovna_cislo || "";
 }
+
+async function refreshLive() {
+  try { await refreshOps(); } catch (e) { /* ops card nesmí shodit zbytek adminu */ }
+  const o = await (await fetch("/api/admin/outbox")).json();
+  $("outbox").innerHTML =
+    `Režim: <b>${o.mode}</b> → ${o.endpoint}<br>` +
+    `pending: ${o.pending} · retry: ${o.retry} · waiting_for_cert: ${o.waiting_for_cert} · failed: ${o.failed ?? 0}<br>` +
+    `poslední POK: ${o.last_pok || "—"}<br>` +
+    `EIČ: ${o.cert?.eic ?? "?"} · jednotka: ${o.cert?.evidencni_jednotka ?? "?"} · zařízení: ${o.cert?.pokladni_zarizeni ?? "?"}<br>` +
+    `certifikát do: ${o.cert?.cert_not_after ?? "?"} (zbývá ${o.cert_days_left ?? "?"} dní)`;
+  const hw = await (await fetch("/api/dev/hardware-preview")).json();
+  $("hw-preview").textContent =
+    `adaptér: ${hw.adapter}\n` +
+    `pokladna (poslední řádek): ${hw.pole_display?.join(" | ") ?? "—"}\n` +
+    `šuplík otevření: ${hw.drawer_kicks ?? 0}\n\n--- poslední účtenka ---\n${hw.last_receipt ?? "—"}\n\n--- log ---\n${hw.log_tail ?? ""}`;
+  const cs = await (await fetch("/api/admin/cloud")).json();
+  const st = cs.status || {};
+  $("cloud-status").innerHTML =
+    `cloud: <b>${cs.enabled ? "zapnuto" : "vypnuto"}</b> → ${cs.worker_url || "—"} (zařízení ${cs.device_id})<br>` +
+    `verze: ${cs.version} · záloha: ${cs.has_backup_passphrase ? "heslo nastaveno" : "<b>heslo chybí!</b>"}<br>` +
+    `poslední health: ${st.last_health ? (st.last_health.ok ? "OK" : "chyba: " + st.last_health.error) : "—"}<br>` +
+    `poslední záloha: ${st.last_backup ? (st.last_backup.ok ? String(st.last_backup.name) : "chyba: " + st.last_backup.error) : "—"}<br>` +
+    `poslední kontrola aktualizace: ${st.last_update_check ? (st.last_update_check.ok ? String(st.last_update_check.msg) : "chyba: " + st.last_update_check.error) : "—"}`;
+  $("update-status").textContent = `Aktuální verze: ${cs.version}`;
+}
 $("btn-shop-save").onclick = async () => {
-  const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json"},
+  const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ name: $("sh-name").value.trim(), address: $("sh-addr").value.trim(),
       ico: $("sh-ico").value.trim(), dic: $("sh-dic").value.trim(),
       provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) });
@@ -278,13 +289,13 @@ $("btn-shop-save").onclick = async () => {
   $("shop-result").textContent = r.ok ? "Uloženo." : `Chyba: ${d.error}`;
 };
 $("btn-mode").onclick = async () => {
-  const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json"},
+  const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ mode: $("m-mode").value, mock_hardware: $("m-mock").checked, printer_enabled: $("m-printer").checked }) });
   const d = await r.json();
   $("mode-result").textContent = r.ok ? `Uloženo. ${d.note || ""}` : `Chyba: ${d.error}`;
 };
 $("btn-mail-save").onclick = async () => {
-  const r = await fetch("/api/admin/mailset", { method: "POST", headers: {"Content-Type":"application/json"},
+  const r = await fetch("/api/admin/mailset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ enabled: $("mail-enabled").checked, smtp_user: $("mail-user").value.trim(),
       smtp_password: $("mail-pass").value, accountant_email: $("mail-accountant").value.trim(),
       test_recipient_email: $("mail-testrcpt").value.trim() }) });
@@ -293,12 +304,12 @@ $("btn-mail-save").onclick = async () => {
 };
 $("btn-mail-test").onclick = async () => {
   $("mail-result").textContent = "odesílám test…";
-  const r = await fetch("/api/admin/mail/test", { method: "POST" });
+  const r = await fetch("/api/admin/mail/test", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
   $("mail-result").textContent = r.ok ? `OK — odesláno na ${d.recipient}` : `Chyba: ${d.error}`;
 };
 $("btn-cloud-save").onclick = async () => {
-  const r = await fetch("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json"},
+  const r = await fetch("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ enabled: $("c-enabled").checked, worker_url: $("c-url").value.trim(),
       device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
       backup_passphrase: $("c-pass").value, push_sales: $("c-sales").checked,
@@ -307,10 +318,10 @@ $("btn-cloud-save").onclick = async () => {
   $("cloudset-result").textContent = r.ok ? "Cloud uložen." : `Chyba: ${d.error}`;
 };
 $("btn-backup").onclick = async () => {
-  const r = await fetch("/api/admin/backup-now", { method: "POST" });
+  const r = await fetch("/api/admin/backup-now", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
   alert(r.ok ? `Záloha odeslána: ${d.uploaded}` : `Chyba: ${d.error}`);
-  refresh();
+  refreshLive();
 };
 $("btn-backups").onclick = async () => {
   const r = await fetch("/api/admin/backups");
@@ -319,7 +330,7 @@ $("btn-backups").onclick = async () => {
 };
 $("btn-restore").onclick = async () => {
   if (!confirm("Opravdu obnovit poslední zálohu? Živá databáze bude přepsána!")) return;
-  const r = await fetch("/api/admin/restore-latest", { method: "POST", headers: {"Content-Type": "application/json"},
+  const r = await fetch("/api/admin/restore-latest", { method: "POST", headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
     body: JSON.stringify({ passphrase: $("restore-pass").value, confirm: true }) });
   const d = await r.json();
   $("restore-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
@@ -333,25 +344,25 @@ $("btn-update-check").onclick = async () => {
 };
 $("btn-update-apply").onclick = async () => {
   if (!confirm("Stáhnout a nainstalovat novou verzi? Po instalaci restartuj pos.exe.")) return;
-  const r = await fetch("/api/admin/update/apply", { method: "POST" });
+  const r = await fetch("/api/admin/update/apply", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
   $("update-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
 };
 $("btn-rollback").onclick = async () => {
   if (!confirm("Vrátit se k předchozí verzi pos.exe? Restartuj poté aplikaci.")) return;
-  const r = await fetch("/api/admin/rollback", { method: "POST" });
+  const r = await fetch("/api/admin/rollback", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
   $("update-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
 };
 $("btn-test").onclick = async () => {
   $("test-result").textContent = "odesílám…";
-  const r = await fetch("/api/admin/test-sale", { method: "POST" });
+  const r = await fetch("/api/admin/test-sale", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
   $("test-result").textContent = r.ok ? `OK — účtenka ${d.receipt_no}, POK: ${d.pok}` : `Zařazeno do fronty: ${d.error ?? d.receipt_no}`;
-  refresh();
+  refreshLive();
 };
 $("btn-save-settings").onclick = async () => {
-  const r = await fetch("/api/admin/settings", { method: "POST", headers: {"Content-Type":"application/json"},
+  const r = await fetch("/api/admin/settings", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ eic: $("s-eic").value, evidencni_jednotka: $("s-jednotka").value, pokladni_zarizeni: $("s-zarizeni").value, cert_password: $("s-heslo").value }) });
   alert(r.ok ? "Uloženo" : "Chyba");
 };
@@ -361,19 +372,23 @@ $("btn-upload-cert").onclick = async () => {
   const fd = new FormData();
   fd.append("cert", f);
   fd.append("password", $("cert-pw").value);
-  const r = await fetch("/api/admin/cert", { method: "POST", body: fd });
+  const eic = $("s-eic").value.trim();
+  if (eic) fd.append("eic", eic);
+  // FormData: browser sets the multipart Content-Type itself — only the CSRF header here!
+  const r = await fetch("/api/admin/cert", { method: "POST", headers: {"X-Requested-With":"pos-ui"}, body: fd });
   const d = await r.json();
   $("cert-result").textContent = r.ok ? `OK — CN=${d.cn}, platnost do ${d.not_after}` : ` Zamítnuto: ${d.error}`;
-  refresh();
+  refreshLive();
 };
 $("btn-resend").onclick = async () => {
   const ym = $("resend-ym").value.trim();
-  const r = await fetch(`/api/admin/resend-month/${ym}`, { method: "POST" });
+  const r = await fetch(`/api/admin/resend-month/${ym}`, { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
   $("resend-result").textContent = r.ok ? "Odesláno" : `Chyba: ${d.error}`;
 };
-refresh();
-setInterval(refresh, 10000);
+loadForms();
+refreshLive();
+setInterval(refreshLive, 10000);
 </script>
 </body>
 </html>
