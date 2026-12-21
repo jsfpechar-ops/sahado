@@ -47,8 +47,10 @@ icacls "C:\POS" /grant "NT AUTHORITY\LocalService:(OI)(CI)M" | Out-Null
 #    NEPOUŽÍVÁME sc.exe create — pos.exe --service nemá SCM dispatcher
 #    a Windows SCM by ho po 30 s ukončil chybou 1053.
 #    Nejprve uklidíme případnou starou sc.exe službu i starou úlohu.
-sc.exe stop POS 2>$null | Out-Null
-sc.exe delete POS 2>$null | Out-Null
+if (Get-Service -Name "POS" -ErrorAction SilentlyContinue) {
+    sc.exe stop POS 2>$null | Out-Null
+    sc.exe delete POS 2>$null | Out-Null
+}
 Unregister-ScheduledTask -TaskName "POS" -Confirm:$false -ErrorAction SilentlyContinue
 
 $action    = New-ScheduledTaskAction -Execute $exe -Argument "--service" -WorkingDirectory "C:\POS"

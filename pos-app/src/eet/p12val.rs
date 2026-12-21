@@ -16,17 +16,32 @@ pub struct CertInfo {
     pub has_private_key: bool,
 }
 
+fn has_pbes2(p12_bytes: &[u8]) -> bool {
+    p12_bytes
+        .windows(PBES2_OID_DER.len())
+        .any(|w| w == PBES2_OID_DER)
+}
+
+fn pbes2_guidance_err() -> EetError {
+    EetError::Cert("Certifikát .p12 používá moderní šifrování PBES2/AES, které není podporováno. Použijte originální soubor z portálu CA EET nebo jej znovu exportujte v režimu legacy (TripleDES/SHA-1, např. openssl pkcs12 -legacy).".into())
+}
+
 /// Map a p12 parse/decrypt failure to an actionable error. p12 = "0.6" cannot
 /// parse modern PBES2 (AES-256-CBC + HMAC-SHA-256) files, so detect the OID
 /// in the raw bytes and tell the shopkeeper exactly what to do (H-1).
 fn map_p12_err(p12_bytes: &[u8], e: impl std::fmt::Display) -> EetError {
-    if p12_bytes
-        .windows(PBES2_OID_DER.len())
-        .any(|w| w == PBES2_OID_DER)
-    {
-        EetError::Cert("Certifikát .p12 používá moderní šifrování PBES2/AES, které není podporováno. Použijte originální soubor z portálu CA EET nebo jej znovu exportujte v režimu legacy (TripleDES/SHA-1, např. openssl pkcs12 -legacy).".into())
+    if has_pbes2(p12_bytes) {
+        pbes2_guidance_err()
     } else {
         EetError::P12(e.to_string())
+    }
+}
+
+fn mac_mismatch_err(p12_bytes: &[u8]) -> EetError {
+    if has_pbes2(p12_bytes) {
+        pbes2_guidance_err()
+    } else {
+        EetError::Cert("heslo neodpovídá (MAC check selhala)".into())
     }
 }
 
@@ -39,7 +54,7 @@ pub fn extract_leaf_and_key(
 ) -> Result<(Vec<u8>, Vec<u8>), EetError> {
     let pfx = p12::PFX::parse(p12_bytes).map_err(|e| map_p12_err(p12_bytes, e))?;
     if !pfx.verify_mac(password) {
-        return Err(EetError::Cert("heslo neodpovídá (MAC check selhala)".into()));
+        return Err(mac_mismatch_err(p12_bytes));
     }
     let certs = pfx
         .cert_bags(password)
@@ -203,6 +218,16 @@ mod tests {
         match extract_leaf_and_key(&plain, "x") {
             Err(EetError::P12(_)) => {}
             other => panic!("expected EetError::P12, got {other:?}"),
+        }
+        // Modern PBES2 .p12 files pass PFX::parse and fail SHA-1 verify_mac;
+        // mac_mismatch_err must surface the PBES2 guidance instead of wrong-password.
+        match mac_mismatch_err(&bytes) {
+            EetError::Cert(msg) => assert!(msg.contains("PBES2"), "got: {msg}"),
+            other => panic!("expected EetError::Cert with PBES2 guidance, got {other:?}"),
+        }
+        match mac_mismatch_err(&plain) {
+            EetError::Cert(msg) => assert!(msg.contains("MAC check"), "got: {msg}"),
+            other => panic!("expected wrong-password EetError::Cert, got {other:?}"),
         }
     }
 }
