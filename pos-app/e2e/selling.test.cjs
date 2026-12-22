@@ -238,13 +238,20 @@ test("settings protect the shop from mistakes", async () => {
   await a.click("#z-receipts button:text-is('Storno') >> nth=0");
   await a.waitForSelector("#storno-preview:not(.hidden)");
   assert.equal(await a.isVisible("#storno-modal"), true, "cancelling always shows the receipt first");
-  await a.goto(app.url + "/admin#zbozi");
-  await a.fill("#sku-tbody tr:nth-child(1) .sku-group", "Oblečení");
-  await a.click("#btn-sku-save");
-  await a.waitForFunction(() => /Uloženo/.test(document.getElementById("sku-result").textContent));
+  await a.goto(app.url + "/admin#nastaveni");
+  await a.waitForSelector(".set-row");
+  assert.equal(await a.isDisabled("#btn-go-live"), true, "real selling is locked with test data");
+  await a.click('.set-row[href="#zbozi"]');
+  await a.click('#goods-list button[data-pos="1"]');
+  await a.fill("#g-label", "Trička");
+  await a.selectOption("#g-group", "+");
+  await a.fill("#g-group-new", "Oblečení");
+  await a.click("#g-save");
+  await a.waitForSelector("#goods-modal", { state: "hidden" });
+  assert.equal((await app.get("/api/buttons"))[0].label, "Trička");
   assert.equal((await app.get("/api/buttons"))[0].group, "Oblečení");
   await a.close();
-  for (const url of ["/setup", "/admin", "/admin#nastaveni", "/admin#qr", "/admin#technik"]) {
+  for (const url of ["/setup", "/admin", "/admin#nastaveni", "/admin#zbozi", "/admin#carove", "/admin#tiskarna", "/admin#zalohy", "/admin#technik"]) {
     const p = await c.context.newPage();
     await p.goto(app.url + url);
     await p.waitForTimeout(500);

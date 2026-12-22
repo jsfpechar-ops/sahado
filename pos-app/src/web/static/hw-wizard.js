@@ -14,7 +14,7 @@
   root.innerHTML = `
     <div class="hw-toolbar">
       <button type="button" id="hw-btn-scan" class="primary">Najít připojená zařízení</button>
-      <span id="hw-scan-summary" class="muted">Klikněte pro vyhledání USB tiskáren a COM portů…</span>
+      <span id="hw-scan-summary" class="muted">Zapojte tiskárnu do počítače, zapněte ji a klikněte.</span>
     </div>
     <div id="hw-mock-note" class="muted hidden" style="margin:6px 0">
       Teď se tiskárna a zásuvka při prodeji jen simulují. Vyberte je níže, uložte a restartujte pokladnu.
@@ -28,16 +28,16 @@
           <select id="hw-pr-preset"><option value="">— vlastní nastavení —</option></select>
         </div>
         <div>
-          <label for="hw-pr-transport">Způsob připojení</label>
+          <label for="hw-pr-transport">Jak je připojená</label>
           <select id="hw-pr-transport">
-            <option value="windows_spooler">USB / Windows tiskárna (nejčastější)</option>
-            <option value="serial">Sériový port (COM / USB-RS232)</option>
-            <option value="tcp">Síťová LAN tiskárna (IP:9100)</option>
+            <option value="windows_spooler">USB kabelem (nejčastější)</option>
+            <option value="serial">Starým kabelem (COM)</option>
+            <option value="tcp">Přes síť</option>
             <option value="none">Bez tiskárny</option>
           </select>
         </div>
         <div id="hw-pr-picker-wrap">
-          <label for="hw-pr-pick">Nalezené zařízení</label>
+          <label for="hw-pr-pick">Která to je</label>
           <select id="hw-pr-pick"><option value="">— vyberte nebo zadejte níže —</option></select>
         </div>
         <div>
@@ -57,8 +57,8 @@
           <label for="hw-pr-cols">Šířka papíru</label>
           <select id="hw-pr-cols">
             <option value="42">80 mm (42 znaků)</option>
-            <option value="32">58 mm (32 znaků)</option>
-            <option value="48">80 mm široká (48 znaků)</option>
+            <option value="32">úzký, 58 mm</option>
+            <option value="48">široký, 80 mm</option>
           </select>
         </div>
         <div>
@@ -71,20 +71,20 @@
         </div>
       </div>
       <div class="hw-actions">
-        <button type="button" id="hw-btn-test-printer">Vytisknout zkušební účtenku</button>
+        <button type="button" id="hw-btn-test-printer" class="ghost">Vytisknout zkušební účtenku</button>
         <span id="hw-pr-res" class="muted"></span>
       </div>
     </div>
 
     <div class="hw-section">
-      <h3>2. Pokladní zásuvka (otevírání při platbě hotově)</h3>
+      <h3>2. Zásuvka na peníze</h3>
       <div class="hw-grid">
         <div>
-          <label for="hw-dr-mode">Připojení zásuvky</label>
+          <label for="hw-dr-mode">Jak je připojená</label>
           <select id="hw-dr-mode">
-            <option value="printer_rj11">Připojena k tiskárně kabelem RJ11 (nejčastější)</option>
-            <option value="serial">Samostatný USB / COM spouštěč (např. Virtuos BT-100U)</option>
-            <option value="none">Bez pokladní zásuvky</option>
+            <option value="printer_rj11">Kabelem do tiskárny (nejčastější)</option>
+            <option value="serial">Vlastním kabelem do počítače</option>
+            <option value="none">Nemáme zásuvku</option>
           </select>
         </div>
         <div>
@@ -104,28 +104,28 @@
         </div>
       </div>
       <div class="hw-actions">
-        <button type="button" id="hw-btn-test-drawer">Otevřít zásuvku (test)</button>
-        <button type="button" id="hw-btn-flip-drawer" class="ghost">Neotevřela se? Zkusit druhý pin</button>
+        <button type="button" id="hw-btn-test-drawer" class="ghost">Zkusit otevřít zásuvku</button>
+        <button type="button" id="hw-btn-flip-drawer" class="ghost">Neotevřela se? Zkusit jinak</button>
         <span id="hw-dr-res" class="muted"></span>
       </div>
     </div>
 
     <div class="hw-section">
-      <h3>3. Zákaznický displej (zobrazení ceny pro zákazníka)</h3>
+      <h3>3. Displej pro zákazníka</h3>
       <div class="hw-grid">
         <div>
           <label for="hw-po-preset">Předvolba displeje</label>
           <select id="hw-po-preset"><option value="">— vlastní nastavení —</option></select>
         </div>
         <div>
-          <label for="hw-po-transport">Stav</label>
+          <label for="hw-po-transport">Máte displej?</label>
           <select id="hw-po-transport">
-            <option value="serial">Připojen přes USB / COM port</option>
-            <option value="none">Bez zákaznického displeje</option>
+            <option value="serial">Ano, je připojený</option>
+            <option value="none">Ne, nemáme</option>
           </select>
         </div>
         <div>
-          <label for="hw-po-pick">Nalezený USB / COM port</label>
+          <label for="hw-po-pick">Kam je připojený</label>
           <select id="hw-po-pick"><option value="">— vyberte nebo zadejte níže —</option></select>
         </div>
         <div>
@@ -159,22 +159,22 @@
         </div>
       </div>
       <div class="hw-actions">
-        <button type="button" id="hw-btn-test-pole">Poslat test na displej</button>
-        <button type="button" id="hw-btn-probe-pole" class="ghost">Nevím port — zkusit všechny COM porty</button>
-        <button type="button" id="hw-btn-cycle-pole" class="ghost">Divné znaky? Zkusit další kódování/protokol</button>
+        <button type="button" id="hw-btn-test-pole" class="ghost">Zkusit displej</button>
+        <button type="button" id="hw-btn-probe-pole" class="ghost">Nevím, najít ho</button>
+        <button type="button" id="hw-btn-cycle-pole" class="ghost">Divné znaky? Zkusit jinak</button>
         <span id="hw-po-res" class="muted"></span>
       </div>
     </div>
 
     <div class="hw-section">
-      <h3>4. Laserová čtečka čárových kódů</h3>
+      <h3>4. Čtečka čárových kódů</h3>
       <div class="hw-grid">
         <div>
-          <label for="hw-sc-mode">Režim čtečky</label>
+          <label for="hw-sc-mode">Jak je připojená</label>
           <select id="hw-sc-mode">
-            <option value="keyboard_wedge">USB klávesnicová čtečka (HID — stačí zapojit do USB)</option>
-            <option value="serial">Sériová čtečka (COM / USB-VCP)</option>
-            <option value="none">Bez čtečky</option>
+            <option value="keyboard_wedge">USB kabelem (nejčastější)</option>
+            <option value="serial">Starým kabelem (COM)</option>
+            <option value="none">Nemáme čtečku</option>
           </select>
         </div>
         <div id="hw-sc-pick-wrap" class="hidden">
@@ -187,19 +187,25 @@
         </div>
       </div>
       <div class="hw-scan-test-box">
-        <label for="hw-sc-test"><b>Živý test čtečky:</b> klikněte do pole a pípněte libovolné zboží s čárovým kódem</label>
+        <label for="hw-sc-test"><b>Vyzkoušejte ji:</b> klikněte sem a pípněte nějaké zboží</label>
         <input id="hw-sc-test" placeholder="Naskenujte čárový kód…" autocomplete="off">
-        <div id="hw-sc-res" class="muted">Čekám na naskenování kódu…</div>
+        <div id="hw-sc-res" class="muted">Čekám na pípnutí…</div>
       </div>
     </div>
 
     <div class="hw-actions" style="margin-top:12px">
-      <button type="button" id="hw-btn-save" class="primary">Uložit nastavení zařízení</button>
+      <button type="button" id="hw-btn-save" class="primary">Uložit</button>
+      <button type="button" id="hw-btn-tech" class="ghost">Pro technika: všechny údaje</button>
       <span id="hw-save-res" class="muted"></span>
     </div>
   `;
 
   const el = (id) => document.getElementById(id);
+  // Ports, speeds and encodings are for a technician: hidden until asked for.
+  for (const id of ["hw-pr-preset", "hw-pr-port", "hw-pr-baud", "hw-pr-cp", "hw-dr-pin", "hw-dr-port", "hw-po-preset", "hw-po-port", "hw-po-proto", "hw-po-baud", "hw-po-cp", "hw-sc-port"]) {
+    el(id).closest("div").classList.add("hw-tech");
+  }
+  el("hw-btn-tech").onclick = () => root.classList.toggle("show-tech");
   let scanData = { windows_printers: [], serial_ports: [], presets: { printers: [], poles: [] } };
   let savedHw = {};
   let serialPollActive = false;
@@ -226,6 +232,7 @@
     const pt = el("hw-pr-transport").value;
     el("hw-pr-baud-wrap").classList.toggle("hidden", pt !== "serial");
     el("hw-pr-picker-wrap").classList.toggle("hidden", pt === "tcp" || pt === "none");
+    el("hw-pr-port").closest("div").classList.toggle("hw-tech", pt !== "tcp"); // a network printer has only its address
     populatePrinterPicker();
 
     const dm = el("hw-dr-mode").value;
@@ -259,7 +266,7 @@
     if (transport === "windows_spooler") {
       const list = scanData.windows_printers || [];
       sel.innerHTML =
-        `<option value="">— vyberte Windows tiskárnu (${list.length}) —</option>` +
+        `<option value="">Vyberte tiskárnu (${list.length})</option>` +
         list
           .map((p) => {
             const tag = p.likely_pos && !p.is_offline ? "★ POS · " : "";
@@ -271,7 +278,7 @@
     } else if (transport === "serial") {
       const list = scanData.serial_ports || [];
       sel.innerHTML =
-        `<option value="">— vyberte COM port (${list.length}) —</option>` +
+        `<option value="">Vyberte (${list.length})</option>` +
         list
           .map((p) => `<option value="${esc(p.port_name)}">${esc(p.display_label)}</option>`)
           .join("");
@@ -289,7 +296,7 @@
       const sel = el(selId);
       const sorted = [...list].sort((a, b) => roleRank(a, wantedRole) - roleRank(b, wantedRole));
       sel.innerHTML =
-        `<option value="">— vyberte COM port (${sorted.length}) —</option>` +
+        `<option value="">Vyberte (${sorted.length})</option>` +
         sorted
           .map((p) => {
             const hint = p.suggested_role === wantedRole ? "★ doporučeno · " : "";
@@ -449,7 +456,7 @@
       populateSerialPickers();
       const np = (scanData.windows_printers || []).length;
       const ns = (scanData.serial_ports || []).length;
-      el("hw-scan-summary").textContent = `Nalezeno: ${np} Windows tiskáren, ${ns} USB/COM portů (${scanData.platform}).`;
+      el("hw-scan-summary").textContent = np + ns ? `Nalezeno: tiskárny ${np}, ostatní zařízení ${ns}. Zkuste vytisknout zkušební účtenku.` : "Nic jsem nenašel. Zkontrolujte kabel a jestli je tiskárna zapnutá.";
 
       if (autoFillEmpty) {
         const posPr =
@@ -555,9 +562,9 @@
       const code = el("hw-sc-test").value.trim();
       const ms = Math.max(1, Math.round(now - testFirstTs));
       if (code.length >= 3) {
-        setStatus("hw-sc-res", true, `✓ Čtečka funguje! Načten kód: ${code} (USB klávesnicový režim, ${ms} ms)`);
+        setStatus("hw-sc-res", true, `✓ Čtečka funguje! Načten kód: ${code} `);
       } else {
-        setStatus("hw-sc-res", false, "Kód je příliš krátký — zkuste naskenovat čárový kód znovu.");
+        setStatus("hw-sc-res", false, "To nevyšlo. Pípněte zboží znovu.");
       }
       el("hw-sc-test").value = "";
       testFirstTs = 0;
