@@ -38,6 +38,18 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 .signal-pill.err { background: #c62828; border-color: #ff8a80; color: #fff; }
 .signal-pill.err .sig-dot { background: #ffcdd2; }
 
+/* 1-click auto-print ON/OFF toggle icon in the top bar (GoKasa-style) */
+.topbar-icon-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border-radius: 6px; font-size: .85rem; font-weight: 600;
+  cursor: pointer; border: 1px solid rgba(255,255,255,.22); color: #fff;
+  background: rgba(255,255,255,.12);
+}
+.topbar-icon-btn.on { background: rgba(94,168,151,.35); border-color: rgba(134,218,198,.6); color: #e6fff8; }
+.topbar-icon-btn.on .pr-slash { display: none; }
+.topbar-icon-btn.off { background: rgba(200,90,90,.28); border-color: rgba(248,113,113,.55); color: #fecaca; }
+.topbar-icon-btn.off .pr-slash { display: block; stroke: #fca5a5; stroke-width: 2.5; }
+
 .pos-layout {
   flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 370px;
 }

@@ -82,6 +82,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/barcode/{code}", get(api_barcode_lookup))
         .route("/api/scanner/poll", get(api_scanner_poll))
         .route("/api/drawer/open", post(api_drawer_open))
+        .route("/api/printer/toggle", post(api_printer_toggle))
         .route("/api/display", post(api_pole_display))
         .route("/api/print/{receipt_no}", post(api_print_receipt))
         .layer(axum::middleware::from_fn(csrf_guard))
@@ -227,6 +228,7 @@ async fn api_config(State(s): State<Arc<AppState>>) -> Json<Value> {
         "mode": cfg.server.mode,
         "playground": cfg.is_playground(),
         "mock_hardware": cfg.server.mock_hardware,
+        "printer_enabled": cfg.server.printer_enabled,
         "scanner_mode": cfg.hardware.scanner_mode,
         "drawer_mode": cfg.hardware.drawer_mode,
         "shop": { "name": cfg.shop.name, "ico": cfg.shop.ico, "dic": cfg.shop.dic },
@@ -1162,6 +1164,24 @@ async fn api_drawer_open(State(s): State<Arc<AppState>>) -> Response {
             );
             (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct PrinterToggleReq {
+    enabled: bool,
+}
+
+/// POST /api/printer/toggle — live 1-click toggle for automatic receipt printing
+/// from the cashier top bar (takes effect immediately without restart).
+async fn api_printer_toggle(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<PrinterToggleReq>,
+) -> Response {
+    let mut cfg = s.config.write().unwrap();
+    match cfg.save_overrides(&json!({"server": {"printer_enabled": req.enabled}})) {
+        Ok(()) => Json(json!({ "ok": true, "printer_enabled": req.enabled })).into_response(),
+        Err(e) => save_err_response(e),
     }
 }
 
