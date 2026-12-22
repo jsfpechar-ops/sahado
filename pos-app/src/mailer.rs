@@ -6,8 +6,10 @@ use crate::config::Config;
 use crate::db::DbResult;
 use crate::vat::fmt_czk_comma;
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
+use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime};
 
 const BOM: &str = "\u{FEFF}";
@@ -219,6 +221,313 @@ pub async fn send_owner_alert(
     Ok(recipient.to_string())
 }
 
+/// Send an operational owner alert at most once per `dedup_key` (persisted in
+/// `sent_reports`). Safe no-op when SMTP credentials or recipient are missing.
+pub async fn send_owner_alert_once(
+    state: &Arc<crate::AppState>,
+    dedup_key: &str,
+    subject: &str,
+    body_text: &str,
+) {
+    let cfg = state.cfg().clone();
+    if cfg.mail.smtp_user.is_empty() || cfg.mail.smtp_password.is_empty() {
+        return;
+    }
+    let already = {
+        let db = state.db.lock().unwrap();
+        db.query_row(
+            "SELECT COUNT(*) FROM sent_reports WHERE report_key=?1",
+            params![dedup_key],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) > 0
+    };
+    if already {
+        return;
+    }
+    match send_owner_alert(&cfg, subject, body_text).await {
+        Ok(recip) => {
+            let db = state.db.lock().unwrap();
+            let nows = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
+            let _ = db.execute(
+                "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
+                params![dedup_key, nows, recip],
+            );
+        }
+        Err(e) => {
+            crate::ops::record(
+                state,
+                "error",
+                crate::ops::Code::MailSendFail.as_str(),
+                "mail",
+                &format!("owner alert ({dedup_key}) failed: {e}"),
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredAttachment {
+    name: String,
+    content_utf8: String,
+}
+
+#[derive(Debug, Clone)]
+struct PendingReportRow {
+    report_key: String,
+    subject: String,
+    body: String,
+    attachments_json: String,
+}
+
+fn utc_iso_now() -> String {
+    crate::db::format_utc_iso(OffsetDateTime::now_utc())
+}
+
+/// Capped exponential retry backoff for failed accountant report deliveries:
+/// 5 min -> 15 min -> 1 h -> 3 h -> 6 h (cap).
+pub fn retry_backoff_secs(attempts: i64) -> i64 {
+    match attempts {
+        0 | 1 => 5 * 60,
+        2 => 15 * 60,
+        3 => 60 * 60,
+        4 => 3 * 3600,
+        _ => 6 * 3600,
+    }
+}
+
+/// All past sales dates within `[today - lookback_days, today)` that have at
+/// least one sale and are not yet recorded in `sent_reports` or `pending_reports`.
+pub fn missing_sales_days(conn: &Connection, today: Date, lookback_days: i64) -> DbResult<Vec<String>> {
+    let today_s = ymd(today);
+    let min_date_s = ymd(today - time::Duration::days(lookback_days.max(1)));
+    let mut stmt = conn.prepare(
+        r#"SELECT DISTINCT substr(s.ts, 1, 10) AS d
+           FROM sales s
+           WHERE substr(s.ts, 1, 10) >= ?1
+             AND substr(s.ts, 1, 10) < ?2
+             AND NOT EXISTS (SELECT 1 FROM sent_reports sr WHERE sr.report_key = 'daily_' || substr(s.ts, 1, 10))
+             AND NOT EXISTS (SELECT 1 FROM pending_reports pr WHERE pr.report_key = 'daily_' || substr(s.ts, 1, 10))
+           ORDER BY d ASC"#,
+    )?;
+    let rows = stmt.query_map(params![min_date_s, today_s], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Previous completed periods up to `count` periods back, ordered oldest-first.
+fn completed_periods_back(today: Date, quarterly: bool, count: usize) -> Vec<(String, Vec<(i32, u8)>, String)> {
+    let mut out = Vec::new();
+    let mut cursor = today;
+    for _ in 0..count {
+        let (key, months, label) = last_completed_period(cursor, quarterly);
+        let first_m = months[0];
+        out.push((key, months, label));
+        // Step cursor to the 1st of the first month of this completed period so
+        // the next iteration yields the period immediately preceding it.
+        match Date::from_calendar_date(
+            first_m.0,
+            time::Month::try_from(first_m.1).unwrap_or(time::Month::January),
+            1,
+        ) {
+            Ok(d) => cursor = d,
+            Err(_) => break,
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Closed reporting periods (up to 12 months / 4 quarters back) that have sales
+/// and are neither in `sent_reports` nor in `pending_reports`.
+pub fn missing_closed_periods(
+    conn: &Connection,
+    today: Date,
+    quarterly: bool,
+) -> DbResult<Vec<(String, Vec<(i32, u8)>, String)>> {
+    let count = if quarterly { 4 } else { 12 };
+    let candidates = completed_periods_back(today, quarterly, count);
+    let mut missing = Vec::new();
+    for (key, months, label) in candidates {
+        let already: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM sent_reports WHERE report_key=?1) + (SELECT COUNT(*) FROM pending_reports WHERE report_key=?1)",
+            params![key],
+            |r| r.get(0),
+        )?;
+        if already > 0 {
+            continue;
+        }
+        if period_has_sales(conn, &months)? {
+            missing.push((key, months, label));
+        }
+    }
+    Ok(missing)
+}
+
+/// Discover all missing past sales days and closed reporting periods and
+/// persist their CSV packages into `pending_reports` so powered-off nights or
+/// multi-day SMTP outages never drop accountant reports.
+pub fn enqueue_missing_reports(
+    conn: &Connection,
+    today: Date,
+    quarterly: bool,
+) -> DbResult<usize> {
+    let now_s = utc_iso_now();
+    let mut enqueued = 0usize;
+
+    // 1. Missing daily reports (up to 90 days back, strictly before today).
+    for day_str in missing_sales_days(conn, today, 90)? {
+        let parts: Vec<&str> = day_str.split('-').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let Ok(y) = parts[0].parse::<i32>() else { continue };
+        let Ok(m) = parts[1].parse::<u8>() else { continue };
+        let csv = build_prehled_dph_csv(conn, y, m)?;
+        let attachments = vec![StoredAttachment {
+            name: format!("prehled_DPH_{y:04}-{m:02}.csv"),
+            content_utf8: csv,
+        }];
+        let attachments_json = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into());
+        let report_key = format!("daily_{day_str}");
+        let subject = format!("POS denní přehled DPH {y:04}-{m:02} ({day_str})");
+        let body = "V příloze denní přehled DPH.";
+        let changed = conn.execute(
+            r#"INSERT OR IGNORE INTO pending_reports
+               (report_key, subject, body, attachments_json, created_at, attempts, last_error, next_retry_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?5)"#,
+            params![report_key, subject, body, attachments_json, now_s],
+        )?;
+        enqueued += changed;
+    }
+
+    // 2. Missing closed periodic packages (monthly or quarterly).
+    let cadence = if quarterly { "čtvrtletní" } else { "měsíční" };
+    for (period_key, months, period_label) in missing_closed_periods(conn, today, quarterly)? {
+        let mut attachments = Vec::new();
+        for &(py, pm) in &months {
+            let a = build_prehled_dph_csv(conn, py, pm)?;
+            let b = build_doklady_a4_csv(conn, py, pm)?;
+            attachments.push(StoredAttachment {
+                name: format!("prehled_DPH_{py:04}-{pm:02}.csv"),
+                content_utf8: a,
+            });
+            attachments.push(StoredAttachment {
+                name: format!("doklady_A4_nad_10000_{py:04}-{pm:02}.csv"),
+                content_utf8: b,
+            });
+        }
+        let attachments_json = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into());
+        let subject = format!("POS {cadence} balíček {period_label}");
+        let body = format!(
+            "V příloze {cadence} DPH přehled a doklady A.4 nad 10 000 Kč za období {period_label}."
+        );
+        let changed = conn.execute(
+            r#"INSERT OR IGNORE INTO pending_reports
+               (report_key, subject, body, attachments_json, created_at, attempts, last_error, next_retry_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?5)"#,
+            params![period_key, subject, body, attachments_json, now_s],
+        )?;
+        enqueued += changed;
+    }
+
+    Ok(enqueued)
+}
+
+/// Atomically mark a queued report as sent: record in `sent_reports` and
+/// delete from `pending_reports` in a single SQLite transaction.
+pub fn mark_pending_report_sent(
+    conn: &mut Connection,
+    report_key: &str,
+    recipient: &str,
+    sent_at: &str,
+) -> DbResult<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
+        params![report_key, sent_at, recipient],
+    )?;
+    tx.execute(
+        "DELETE FROM pending_reports WHERE report_key = ?1",
+        params![report_key],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Record a failed SMTP delivery attempt with exponential retry backoff.
+pub fn record_pending_report_failure(
+    conn: &Connection,
+    report_key: &str,
+    error: &str,
+    now_utc: OffsetDateTime,
+) -> DbResult<()> {
+    let attempts: i64 = conn
+        .query_row(
+            "SELECT attempts FROM pending_reports WHERE report_key = ?1",
+            params![report_key],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+        + 1;
+    let backoff = retry_backoff_secs(attempts);
+    let next_retry = crate::db::format_utc_iso(now_utc + time::Duration::seconds(backoff));
+    conn.execute(
+        "UPDATE pending_reports SET attempts = ?2, last_error = ?3, next_retry_at = ?4 WHERE report_key = ?1",
+        params![report_key, attempts, error, next_retry],
+    )?;
+    Ok(())
+}
+
+/// Refresh `ops_status("mail_queue", ...)` from the persisted `pending_reports` table.
+pub fn refresh_mail_queue_ops_status(state: &Arc<crate::AppState>) {
+    let (count, oldest_created, last_err): (i64, Option<String>, Option<String>) = {
+        let db = state.db.lock().unwrap();
+        let count = db
+            .query_row("SELECT COUNT(*) FROM pending_reports", [], |r| r.get(0))
+            .unwrap_or(0);
+        let oldest = db
+            .query_row("SELECT MIN(created_at) FROM pending_reports", [], |r| r.get(0))
+            .ok()
+            .flatten();
+        let err = db
+            .query_row(
+                "SELECT last_error FROM pending_reports WHERE last_error IS NOT NULL ORDER BY attempts DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        (count, oldest, err)
+    };
+    if count == 0 {
+        crate::ops::set_status(
+            state,
+            "mail_queue",
+            "ok",
+            None,
+            "všechny účetní reporty odeslány",
+        );
+        return;
+    }
+    let age_hours = oldest_created
+        .as_deref()
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        .map(|dt| (OffsetDateTime::now_utc() - dt).whole_hours().max(0))
+        .unwrap_or(0);
+    let level = if age_hours >= 24 { "error" } else { "warn" };
+    let err_suffix = last_err
+        .as_deref()
+        .map(|e| format!(" — poslední chyba: {e}"))
+        .unwrap_or_default();
+    crate::ops::set_status(
+        state,
+        "mail_queue",
+        level,
+        Some(crate::ops::Code::MailSendFail.as_str()),
+        &format!("čeká {count} neodeslaných reportů (nejstarší {age_hours} h){err_suffix}"),
+    );
+}
+
 fn ymd(d: Date) -> String {
     d.format(&time::macros::format_description!("[year]-[month]-[day]"))
         .unwrap()
@@ -275,162 +584,116 @@ pub fn period_has_sales(conn: &Connection, months: &[(i32, u8)]) -> DbResult<boo
     Ok(false)
 }
 
-/// Record a report key as handled WITHOUT sending — used when the period had
-/// no sales, so an empty report is never mailed but the key is not retried.
-fn mark_skipped(state: &Arc<crate::AppState>, key: &str) {
-    let db = state.db.lock().unwrap();
-    let now = OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
-    let _ = db.execute(
-        "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,'')",
-        params![key, now],
-    );
-}
-
-/// Catch-up: send yesterday's daily report and (on/after the 1st) last month's package.
+/// Catch-up: discover all unsent past sales days and closed periods, persist
+/// them in `pending_reports`, and drain due deliveries with exponential backoff.
 pub async fn catch_up(state: &Arc<crate::AppState>) {
     let cfg = state.cfg().clone();
     if !cfg.mail.enabled {
         return;
     }
     let today = crate::db::prague_now().date();
-    let yesterday = today - time::Duration::days(1);
-    let daily_key = format!("daily_{}", ymd(yesterday));
+    let quarterly = cfg.mail.is_quarterly();
 
-    let missing_daily = {
+    // 1. Scan past sales days + closed periods and persist any missing reports
+    //    so powered-off days or multi-day SMTP outages never drop reports.
+    let enqueue_res = {
         let db = state.db.lock().unwrap();
-        db.query_row(
-            "SELECT COUNT(*) FROM sent_reports WHERE report_key=?1",
-            params![daily_key],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(1) == 0
+        enqueue_missing_reports(&db, today, quarterly)
     };
-    if missing_daily {
-        // No sales yesterday -> never mail an empty report; just mark handled.
-        let had_sales = {
-            let db = state.db.lock().unwrap();
-            db.query_row(
-                "SELECT COUNT(*) FROM sales WHERE substr(ts,1,10)=?1",
-                params![ymd(yesterday)],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0) > 0
-        };
-        if !had_sales {
-            tracing::info!("daily report {daily_key}: no sales, skipping (not sent)");
-            mark_skipped(&state, &daily_key);
-        } else {
-        let (y, m) = (yesterday.year(), yesterday.month() as u8);
-        let csv = {
-            let db = state.db.lock().unwrap();
-            match build_prehled_dph_csv(&db, y, m) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::error!("daily csv failed: {e}");
-                    crate::ops::record(state, "error", crate::ops::Code::MailSendFail.as_str(), "mail", &format!("daily report {daily_key} selhal při sestavení CSV: {e}"));
-                    return;
+    if let Err(e) = enqueue_res {
+        tracing::error!("enqueue_missing_reports failed: {e}");
+        crate::ops::record(
+            state,
+            "error",
+            crate::ops::Code::MailSendFail.as_str(),
+            "mail",
+            &format!("sestavení fronty účetních reportů selhalo: {e}"),
+        );
+    }
+
+    // 2. Drain due pending_reports rows (up to 10 per tick).
+    let now_s = utc_iso_now();
+    let due_rows: Vec<PendingReportRow> = {
+        let db = state.db.lock().unwrap();
+        db.prepare(
+            r#"SELECT report_key, subject, body, attachments_json
+               FROM pending_reports
+               WHERE next_retry_at <= ?1
+               ORDER BY created_at ASC
+               LIMIT 10"#,
+        )
+        .and_then(|mut s| {
+            let rows = s.query_map(params![now_s], |r| {
+                Ok(PendingReportRow {
+                    report_key: r.get(0)?,
+                    subject: r.get(1)?,
+                    body: r.get(2)?,
+                    attachments_json: r.get(3)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default()
+    };
+
+    for row in due_rows {
+        let stored: Vec<StoredAttachment> =
+            serde_json::from_str(&row.attachments_json).unwrap_or_default();
+        let attachments: Vec<(String, Vec<u8>)> = stored
+            .into_iter()
+            .map(|a| (a.name, a.content_utf8.into_bytes()))
+            .collect();
+        match send_report(&cfg, &row.subject, &row.body, attachments).await {
+            Ok(()) => {
+                let sent_at = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .unwrap_or_default();
+                let recip = cfg.mail_recipient().unwrap_or("").to_string();
+                let mut db = state.db.lock().unwrap();
+                if let Err(e) = mark_pending_report_sent(&mut db, &row.report_key, &recip, &sent_at) {
+                    tracing::error!("mark_pending_report_sent({}) failed: {e}", row.report_key);
+                } else {
+                    drop(db);
+                    tracing::info!("accountant report {} sent", row.report_key);
+                    crate::ops::set_status(
+                        state,
+                        "last_mail",
+                        "ok",
+                        None,
+                        &format!("odeslán report {}", row.report_key),
+                    );
                 }
             }
-        };
-        let fname = format!("prehled_DPH_{y:04}-{m:02}.csv");
-        match send_report(
-            &cfg,
-            &format!("POS denní přehled DPH {y:04}-{m:02} ({})", ymd(yesterday)),
-            "V příloze denní přehled DPH.",
-            vec![(fname, csv.into_bytes())],
-        )
-        .await
-        {
-            Ok(()) => {
-                let db = state.db.lock().unwrap();
-                let now = OffsetDateTime::now_utc()
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap();
-                let recip = cfg.mail_recipient().unwrap_or("").to_string();
-                let _ = db.execute(
-                    "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
-                    params![daily_key, now, recip],
-                );
-                tracing::info!("daily report {daily_key} sent");
-            }
             Err(e) => {
-                tracing::warn!("daily report {daily_key} failed: {e}");
-                crate::ops::record(state, "error", crate::ops::Code::MailSendFail.as_str(), "mail", &format!("daily report {daily_key} failed: {e}"));
+                tracing::warn!("accountant report {} failed: {e}", row.report_key);
+                {
+                    let db = state.db.lock().unwrap();
+                    let _ = record_pending_report_failure(
+                        &db,
+                        &row.report_key,
+                        &e,
+                        OffsetDateTime::now_utc(),
+                    );
+                }
+                crate::ops::record(
+                    state,
+                    "error",
+                    crate::ops::Code::MailSendFail.as_str(),
+                    "mail",
+                    &format!("odeslání reportu {} selhalo (zůstává ve frontě): {e}", row.report_key),
+                );
+                crate::ops::set_status(
+                    state,
+                    "last_mail",
+                    "warn",
+                    Some(crate::ops::Code::MailSendFail.as_str()),
+                    &format!("report {} selhal (opakuji): {e}", row.report_key),
+                );
             }
-        }
         }
     }
 
-    // Periodic accountant package (monthly or quarterly per config) for the
-    // most recently completed period.
-    let (period_key, months, period_label) = last_completed_period(today, cfg.mail.is_quarterly());
-    let missing_period = {
-        let db = state.db.lock().unwrap();
-        db.query_row(
-            "SELECT COUNT(*) FROM sent_reports WHERE report_key=?1",
-            params![period_key],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(1) == 0
-    };
-    if missing_period {
-        // No sales in the whole period -> never mail an empty package.
-        let has_sales = {
-            let db = state.db.lock().unwrap();
-            period_has_sales(&db, &months).unwrap_or(true) // on DB error, send anyway
-        };
-        if !has_sales {
-            tracing::info!("report {period_key}: no sales in {period_label}, skipping (not sent)");
-            mark_skipped(&state, &period_key);
-            return;
-        }
-        let attachments = {
-            let db = state.db.lock().unwrap();
-            let mut v = Vec::new();
-            for &(py, pm) in &months {
-                match (build_prehled_dph_csv(&db, py, pm), build_doklady_a4_csv(&db, py, pm)) {
-                    (Ok(a), Ok(b)) => {
-                        v.push((format!("prehled_DPH_{py:04}-{pm:02}.csv"), a.into_bytes()));
-                        v.push((format!("doklady_A4_nad_10000_{py:04}-{pm:02}.csv"), b.into_bytes()));
-                    }
-                    (Err(e), _) | (_, Err(e)) => {
-                        tracing::error!("period csv failed: {e}");
-                        crate::ops::record(state, "error", crate::ops::Code::MailSendFail.as_str(), "mail", &format!("report {period_key} selhal při sestavení CSV: {e}"));
-                        return;
-                    }
-                }
-            }
-            v
-        };
-        let cadence = if cfg.mail.is_quarterly() { "čtvrtletní" } else { "měsíční" };
-        match send_report(
-            &cfg,
-            &format!("POS {cadence} balíček {period_label}"),
-            &format!("V příloze {cadence} DPH přehled a doklady A.4 nad 10 000 Kč za období {period_label}."),
-            attachments,
-        )
-        .await
-        {
-            Ok(()) => {
-                let db = state.db.lock().unwrap();
-                let now = OffsetDateTime::now_utc()
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap();
-                let recip = cfg.mail_recipient().unwrap_or("").to_string();
-                let _ = db.execute(
-                    "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
-                    params![period_key, now, recip],
-                );
-                tracing::info!("periodic report {period_key} sent ({period_label})");
-            }
-            Err(e) => {
-                tracing::warn!("periodic report {period_key} failed: {e}");
-                crate::ops::record(state, "error", crate::ops::Code::MailSendFail.as_str(), "mail", &format!("periodic report {period_key} failed: {e}"));
-            }
-        }
-    }
+    refresh_mail_queue_ops_status(state);
 }
 
 /// Cert expiry alarm: always updates ops_status (independent of accountant mail),
@@ -534,9 +797,11 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
     }
 }
 
-/// Scheduler: first catch-up 60 s after startup, then every hour; cert check daily.
+/// Scheduler: first catch-up 60 s after startup, then every 10 min (30 min on
+/// lowspec) so failed deliveries retry promptly after SMTP recovery; cert check daily.
 pub async fn run_mail_scheduler(state: Arc<crate::AppState>) {
     tokio::time::sleep(Duration::from_secs(60)).await;
+    let tick_secs = if crate::ops::lowspec() { 1800 } else { 600 };
     let mut last_cert_check = String::new();
     loop {
         catch_up(&state).await;
@@ -546,7 +811,7 @@ pub async fn run_mail_scheduler(state: Arc<crate::AppState>) {
             last_cert_check = t.clone();
             cert_expiry_check(&state).await;
         }
-        tokio::time::sleep(Duration::from_secs(3600)).await;
+        tokio::time::sleep(Duration::from_secs(tick_secs)).await;
     }
 }
 
@@ -756,5 +1021,75 @@ mod tests {
         let tcols: Vec<&str> = total_line.split(';').collect();
         assert_eq!(tcols[10], "-1210,00", "month Storna_celkem: {total_line}");
         assert_eq!(tcols[11], "0,00", "month Trzba_celkem_s_DPH: {total_line}");
+    }
+
+    #[test]
+    fn pending_reports_enqueues_multi_day_outage_retries_with_backoff_and_completes_atomically() {
+        let mut conn = test_db();
+        // Sales across 3 older days spanning two months (e.g. PC was powered off / SMTP down).
+        add_sale(&mut conn, 121_000, "cash", false, None, None);
+        conn.execute("UPDATE sales SET ts='2026-06-29T10:00:00+02:00' WHERE receipt_no=1", []).unwrap();
+        add_sale(&mut conn, 242_000, "card", false, None, None);
+        conn.execute("UPDATE sales SET ts='2026-06-30T11:00:00+02:00' WHERE receipt_no=2", []).unwrap();
+        add_sale(&mut conn, 50_000, "cash", false, None, None);
+        conn.execute("UPDATE sales SET ts='2026-07-02T14:00:00+02:00' WHERE receipt_no=3", []).unwrap();
+        // Today's sale (2026-07-05) must NOT be enqueued yet.
+        add_sale(&mut conn, 10_000, "cash", false, None, None);
+        conn.execute("UPDATE sales SET ts='2026-07-05T09:00:00+02:00' WHERE receipt_no=4", []).unwrap();
+
+        let today = date!(2026 - 7 - 5);
+        let enqueued = enqueue_missing_reports(&conn, today, false).unwrap();
+        // Expect 3 daily reports (06-29, 06-30, 07-02) + 1 closed monthly report (2026-06).
+        assert_eq!(enqueued, 4);
+        // Re-running enqueue is idempotent (already queued -> 0 new rows).
+        assert_eq!(enqueue_missing_reports(&conn, today, false).unwrap(), 0);
+
+        // Simulate an SMTP failure on daily_2026-06-29 -> attempts=1, next_retry_at pushed +5 min.
+        let t0 = OffsetDateTime::parse("2026-07-05T08:00:00Z", &Rfc3339).unwrap();
+        record_pending_report_failure(&conn, "daily_2026-06-29", "SMTP timeout", t0).unwrap();
+        let (attempts, err, next_retry): (i64, String, String) = conn
+            .query_row(
+                "SELECT attempts, last_error, next_retry_at FROM pending_reports WHERE report_key='daily_2026-06-29'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(err, "SMTP timeout");
+        assert_eq!(next_retry, "2026-07-05T08:05:00Z");
+
+        // Second failure pushes backoff to +15 min.
+        record_pending_report_failure(&conn, "daily_2026-06-29", "SMTP timeout 2", t0).unwrap();
+        let next_retry2: String = conn
+            .query_row(
+                "SELECT next_retry_at FROM pending_reports WHERE report_key='daily_2026-06-29'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(next_retry2, "2026-07-05T08:15:00Z");
+
+        // Successful send atomically moves row from pending_reports -> sent_reports.
+        mark_pending_report_sent(
+            &mut conn,
+            "monthly_2026-06",
+            "ucetni@example.cz",
+            "2026-07-05T08:20:00Z",
+        )
+        .unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pending_reports", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 3);
+        let sent: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sent_reports WHERE report_key='monthly_2026-06'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sent, 1);
+        // Re-running enqueue does not resurrect the sent report.
+        assert_eq!(enqueue_missing_reports(&conn, today, false).unwrap(), 0);
     }
 }
