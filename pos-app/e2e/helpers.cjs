@@ -1,0 +1,174 @@
+// Starts a private copy of the register in a temporary folder for every test
+// file. It NEVER talks to the real EET: production_url always points nowhere.
+const { chromium } = require("playwright");
+const { spawn } = require("node:child_process");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const net = require("node:net");
+const os = require("node:os");
+const path = require("node:path");
+
+const APP = path.join(__dirname, "..");
+const OFFICIAL_TEST_EET = "https://pg.trzbyeet.gov.cz/eet/services/EETServiceSOAP/v4";
+const NOWHERE = "http://127.0.0.1:9/none";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const freePort = () =>
+  new Promise((resolve) => {
+    const s = net.createServer().listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => resolve(port));
+    });
+  });
+
+function binary() {
+  const name = process.platform === "win32" ? "pos.exe" : "pos";
+  const target = process.env.CARGO_TARGET_DIR || path.join(APP, "..", "target");
+  const file = process.env.POS_BIN || path.join(target, "debug", name);
+  if (!fs.existsSync(file)) throw new Error(`${file} not found - run "cargo build -p pos" first`);
+  return file;
+}
+
+async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000 } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pos-e2e-"));
+  const port = await freePort();
+  const set = (text, key, value) => {
+    const re = new RegExp(`^${key}\\s*=.*$`, "m");
+    assert.match(text, re, `config.toml has no "${key}"`);
+    return text.replace(re, `${key} = ${value}`);
+  };
+  let cfg = fs.readFileSync(path.join(APP, "config.toml"), "utf8");
+  cfg = set(cfg, "port", port);
+  cfg = set(cfg, "playground_url", JSON.stringify(eetUrl));
+  cfg = set(cfg, "production_url", JSON.stringify(NOWHERE));
+  cfg = set(cfg, "send_timeout_ms", eetTimeoutMs);
+  cfg = set(cfg, "auto_update", "false");
+  fs.writeFileSync(path.join(dir, "config.toml"), cfg);
+  fs.cpSync(path.join(APP, "certs"), path.join(dir, "certs"), { recursive: true });
+  const exe = path.join(dir, path.basename(binary()));
+  fs.copyFileSync(binary(), exe);
+  fs.chmodSync(exe, 0o755);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("POS_")));
+  const child = spawn(exe, [], { cwd: dir, stdio: "ignore", env });
+  const url = `http://127.0.0.1:${port}`;
+  const get = (u) => fetch(url + u).then((r) => r.json());
+  const post = async (u, body = {}) => {
+    const r = await fetch(url + u, {
+      method: "POST",
+      headers: { "X-Requested-With": "pos-ui", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: r.status, ...(await r.json()) };
+  };
+  for (let i = 0; ; i++) {
+    if (await fetch(url + "/api/ready").then((r) => r.ok, () => false)) break;
+    if (i > 100) throw new Error("the register did not start");
+    await sleep(100);
+  }
+  const stop = async () => {
+    const gone = new Promise((r) => child.once("exit", r));
+    child.kill();
+    await gone;
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  const receipts = async () => (await get("/api/receipts?limit=100")).receipts;
+  const lastText = async () => (await get(`/api/receipts/${(await receipts())[0].receipt_no}`)).text;
+  return { url, get, post, stop, receipts, lastText };
+}
+
+// Stand-in for the EET server: "ok" confirms, "hang" never answers, stop() = offline.
+async function fakeEet(mode = "ok") {
+  const port = await freePort();
+  const sockets = new Set();
+  const messages = [];
+  let server;
+  const start = () =>
+    new Promise((resolve) => {
+      server = http.createServer((req, res) => {
+        let body = "";
+        req.on("data", (d) => (body += d));
+        req.on("end", () => {
+          const attr = (n) => (body.match(new RegExp(`${n}="([^"]+)"`)) || [])[1];
+          messages.push({ no: attr("porad_cis"), amount: attr("celk_trzba") });
+          if (mode === "hang") return;
+          res.end(`<Odpoved><Potvrzeni pok="${`POK-${attr("porad_cis")}-`.padEnd(39, "0")}"/></Odpoved>`);
+        });
+      });
+      server.on("connection", (c) => { sockets.add(c); c.on("close", () => sockets.delete(c)); });
+      server.listen(port, "127.0.0.1", resolve);
+    });
+  const stop = () =>
+    new Promise((resolve) => {
+      if (!server.listening) return resolve();
+      server.close(resolve);
+      for (const c of sockets) c.destroy();
+    });
+  await start();
+  return { url: `http://127.0.0.1:${port}/eet`, messages, start, stop };
+}
+
+// A cashier in front of the screen. `errors` collects JavaScript errors.
+async function openCashier(app, { ares = true } = {}) {
+  const browser = await chromium.launch();
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, acceptDownloads: true });
+  const errors = [];
+  context.on("page", (p) => p.on("pageerror", (e) => errors.push(e.message)));
+  if (ares) {
+    // Fixed answer, so the tests do not depend on the internet.
+    await context.route("**/api/ares/*", (r) =>
+      r.fulfill({ json: { found: true, company: {
+        ico: "27082440", name: "Alza.cz a.s.", dic: "CZ27082440", ended: false,
+        address: "Jankovcova 1522/53, Holešovice, 17000 Praha 7" } } }));
+  }
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  await page.goto(app.url);
+  await page.waitForSelector("#grid button");
+  const visible = (id) => page.evaluate((i) => !document.getElementById(i).classList.contains("hidden"), id);
+  const shown = (id) => page.waitForSelector(`#${id}:not(.hidden)`);
+  return {
+    browser, context, page, errors, visible, shown,
+    // A scanner types very fast and ends with Enter; a person types slowly.
+    scan: async (code) => {
+      await page.keyboard.type(code, { delay: 8 });
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(350);
+    },
+    type: async (text) => {
+      await page.keyboard.type(text, { delay: 110 });
+      await page.waitForTimeout(120);
+    },
+    async add(price, position = 1) {
+      await this.type(price);
+      await page.click(`#grid button[data-pos="${position}"]`);
+      if (await visible("modal")) await page.click("#modal-yes"); // "really this much?"
+    },
+    async pay(method) {
+      await shown("pay-modal");
+      await page.click(method === "card" ? "#pm-card" : "#pm-cash");
+      await page.click("#pay-confirm");
+      return this.finish();
+    },
+    async finish() {
+      await shown("done-modal");
+      const text = await page.textContent("#done-receipt");
+      await page.click("#done-ok");
+      return text;
+    },
+    async pickStorno(receiptNo) {
+      await page.click("#btn-storno");
+      await page.fill("#storno-input", String(receiptNo));
+      await page.click("#storno-show");
+      await shown("storno-preview");
+      await page.waitForFunction((n) => stornoReceiptNo === n, receiptNo);
+    },
+    async confirmStorno() {
+      await page.click("#storno-confirm");
+      await page.waitForSelector("#storno-modal", { state: "hidden" });
+    },
+    cart: () => page.evaluate(() => state.cart.map((x) => x.label)),
+  };
+}
+
+module.exports = { startApp, fakeEet, openCashier, sleep, OFFICIAL_TEST_EET };

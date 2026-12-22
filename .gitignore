@@ -17,3 +17,4 @@ pos-app/backups/
 logs/
 pos-app/logs/
 *.log
+node_modules/

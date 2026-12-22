@@ -43,6 +43,10 @@ the backend or entered by the user through the /admin UI** — nobody edits
 
 All of these persist at runtime to `settings_overrides.json` (next to the db).
 
+## Browser tests
+
+Run them after every change of the cashier screen: [pos-app/e2e/README.md](pos-app/e2e/README.md).
+
 ## Update policy
 
 - `cloud.auto_update` defaults to **true** — `pos.exe` checks GitHub Releases every
