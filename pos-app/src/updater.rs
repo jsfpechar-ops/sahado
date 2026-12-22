@@ -330,19 +330,17 @@ pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
 }
 
 /// Called once at startup. If a pending update marker exists and the running
-/// binary is the new version, confirm it (delete the .old). Otherwise keep
-/// the .old around for rollback.
+/// binary is the new version, confirm it by clearing the marker — but ALWAYS
+/// keep `<exe>.old` on disk so 1-click rollback stays available even if a bug
+/// only shows up later during a real sale (overwritten on the next update).
 pub fn finalize_pending_update() {
     let marker_file = marker_path();
     let Ok(text) = std::fs::read_to_string(&marker_file) else { return };
     let Ok(m) = serde_json::from_str::<Value>(&text) else { return };
     let pending = m["version"].as_str().unwrap_or("");
     if pending == env!("CARGO_PKG_VERSION") {
-        if let Some(old) = m["old"].as_str() {
-            let _ = std::fs::remove_file(Path::new(old));
-        }
         let _ = std::fs::remove_file(&marker_file);
-        tracing::info!("pending update to {pending} confirmed; old binary removed");
+        tracing::info!("pending update to {pending} confirmed; keeping previous binary for one-click rollback");
     } else {
         tracing::warn!(
             "update marker says {pending} but running {}; keeping old binary at {:?} for rollback",
@@ -350,6 +348,11 @@ pub fn finalize_pending_update() {
             m["old"]
         );
     }
+}
+
+/// True when a previous `<exe>.old` binary exists for 1-click rollback.
+pub fn has_rollback() -> bool {
+    old_path().exists()
 }
 
 /// One-click rollback: swap the previous binary back over the current one.

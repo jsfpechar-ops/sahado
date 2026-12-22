@@ -13,14 +13,66 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use time::OffsetDateTime;
 
-/// True when POS_LOWSPEC is a truthy value (weak-hardware profile, brief 06).
+/// Auto-enable low-spec mode on machines with <= 6 GiB physical RAM (e.g. the
+/// 4 GB Dell OptiPlex 790 shop PC) when `POS_LOWSPEC` is not set explicitly.
+const LOWSPEC_AUTO_RAM_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+/// Total physical RAM in bytes, or None if unavailable.
+#[cfg(windows)]
+pub fn total_ram_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+    (ok != 0 && st.ull_total_phys > 0).then_some(st.ull_total_phys)
+}
+
+#[cfg(not(windows))]
+pub fn total_ram_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+/// True when `POS_LOWSPEC` is truthy, or when `POS_LOWSPEC` is unset and the
+/// host has <= 6 GiB physical RAM (weak-hardware profile, brief 06).
 /// Read once per process.
 pub fn lowspec() -> bool {
     static LOWSPEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LOWSPEC.get_or_init(|| {
-        std::env::var("POS_LOWSPEC")
-            .map(|v| parse_truthy(&v))
-            .unwrap_or(false)
+    *LOWSPEC.get_or_init(|| match std::env::var("POS_LOWSPEC") {
+        Ok(v) if !v.trim().is_empty() => parse_truthy(&v),
+        _ => total_ram_bytes()
+            .map(|b| b <= LOWSPEC_AUTO_RAM_BYTES)
+            .unwrap_or(false),
     })
 }
 
@@ -176,6 +228,279 @@ pub fn boot_self_check(state: &Arc<AppState>) {
             }
         }
     }
+
+    // 4. Configured POS hardware presence (non-blocking: warns if a USB printer
+    //    or COM pole display is unplugged so /admin spots loose cables right away).
+    check_hardware_health(state);
+}
+
+/// Evaluate configured hardware against a live OS scan result (pure function
+/// for unit testing). Returns `(level, optional_code, Czech summary)`.
+pub fn evaluate_hardware_health(
+    hw: &crate::config::HardwareCfg,
+    mock_hardware: bool,
+    scan: &crate::hardware::discovery::HardwareScanResult,
+) -> (&'static str, Option<&'static str>, String) {
+    if mock_hardware {
+        return ("ok", None, "mock režim (testovací hardware)".into());
+    }
+    let mut missing = Vec::new();
+    let mut ok_parts = Vec::new();
+
+    let serial_present = |port: &str, vid: Option<u16>, pid: Option<u16>, sn: Option<&str>| -> Option<String> {
+        if port.trim().is_empty() {
+            return None;
+        }
+        let resolved = crate::hardware::discovery::resolve_serial_port_from(
+            port,
+            vid,
+            pid,
+            sn,
+            &scan.serial_ports,
+        );
+        scan.serial_ports
+            .iter()
+            .any(|p| p.port_name.eq_ignore_ascii_case(&resolved))
+            .then_some(resolved)
+    };
+
+    // Printer
+    match hw.printer_transport.as_str() {
+        "none" => {}
+        "windows_spooler" => {
+            if scan
+                .windows_printers
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&hw.printer_port))
+            {
+                ok_parts.push(format!("tiskárna {}", hw.printer_port));
+            } else {
+                missing.push(format!("tiskárna '{}' nenalezena", hw.printer_port));
+            }
+        }
+        "serial" => {
+            if let Some(p) = serial_present(
+                &hw.printer_port,
+                hw.printer_usb_vid,
+                hw.printer_usb_pid,
+                hw.printer_usb_serial.as_deref(),
+            ) {
+                ok_parts.push(format!("tiskárna {p}"));
+            } else {
+                missing.push(format!("tiskárna {} není připojena", hw.printer_port));
+            }
+        }
+        "tcp" => {
+            if hw.printer_port.trim().is_empty() {
+                missing.push("síťová tiskárna nemá zadanou IP".into());
+            } else {
+                ok_parts.push(format!("tiskárna LAN {}", hw.printer_port));
+            }
+        }
+        _ => {}
+    }
+
+    // Standalone serial cash drawer
+    if hw.drawer_mode == "serial" {
+        if let Some(p) = serial_present(
+            &hw.drawer_port,
+            hw.drawer_usb_vid,
+            hw.drawer_usb_pid,
+            hw.drawer_usb_serial.as_deref(),
+        ) {
+            ok_parts.push(format!("zásuvka {p}"));
+        } else {
+            missing.push(format!("zásuvka {} není připojena", hw.drawer_port));
+        }
+    }
+
+    // Customer pole display
+    if hw.pole_transport == "serial" && !hw.pole_port.trim().is_empty() {
+        if let Some(p) = serial_present(
+            &hw.pole_port,
+            hw.pole_usb_vid,
+            hw.pole_usb_pid,
+            hw.pole_usb_serial.as_deref(),
+        ) {
+            ok_parts.push(format!("displej {p}"));
+        } else {
+            missing.push(format!("displej {} není připojen", hw.pole_port));
+        }
+    }
+
+    // Serial barcode scanner (HID keyboard wedge needs no OS port)
+    if hw.scanner_mode == "serial" {
+        if let Some(p) = serial_present(
+            &hw.scanner_port,
+            hw.scanner_usb_vid,
+            hw.scanner_usb_pid,
+            hw.scanner_usb_serial.as_deref(),
+        ) {
+            ok_parts.push(format!("čtečka {p}"));
+        } else {
+            missing.push(format!("čtečka {} není připojena", hw.scanner_port));
+        }
+    } else if hw.scanner_mode == "keyboard_wedge" {
+        ok_parts.push("čtečka USB HID".into());
+    }
+
+    if !missing.is_empty() {
+        return ("warn", Some(Code::HwPrintFail.as_str()), missing.join("; "));
+    }
+    let summary = if ok_parts.is_empty() {
+        "bez připojených periferií".into()
+    } else {
+        format!("OK ({})", ok_parts.join(", "))
+    };
+    ("ok", None, summary)
+}
+
+pub fn check_hardware_health(state: &Arc<AppState>) {
+    let (hw, mock) = {
+        let cfg = state.cfg();
+        (cfg.hardware.clone(), cfg.server.mock_hardware)
+    };
+    let scan = if mock {
+        crate::hardware::discovery::HardwareScanResult {
+            platform: std::env::consts::OS,
+            windows_printers: Vec::new(),
+            serial_ports: Vec::new(),
+            presets: crate::hardware::discovery::presets(),
+        }
+    } else {
+        crate::hardware::discovery::scan_hardware()
+    };
+    let (level, code, msg) = evaluate_hardware_health(&hw, mock, &scan);
+    set_status(state, "hardware", level, code, &msg);
+    if level != "ok" {
+        record(
+            state,
+            "warn",
+            Code::HwPrintFail.as_str(),
+            "hardware",
+            &format!("kontrola hardwaru: {msg}"),
+        );
+    }
+}
+
+/// Build a secret-free plain-text diagnostic report for 1-click download from
+/// `/admin` (`GET /api/admin/diagnostics.txt`). Never outputs any password,
+/// device key, or backup passphrase.
+pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
+    let cfg = state.cfg().clone();
+    let scan = crate::hardware::discovery::scan_hardware();
+    let ram_mb = total_ram_bytes().map(|b| b / (1024 * 1024));
+    let disk_mb = free_space_bytes(&cfg.resolve_path(&cfg.paths.data_dir)).map(|b| b / (1024 * 1024));
+    let statuses = status_snapshot(state);
+    let recent_events = events(state, 100, None);
+    let has_rollback = crate::updater::has_rollback();
+
+    let mut out = String::new();
+    out.push_str("=== POS DIAGNOSTIKA (bez hesel a tajných klíčů) ===\n");
+    out.push_str(&format!("Vygenerováno : {}\n", now_rfc3339()));
+    out.push_str(&format!("Verze pos.exe: {}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!("Režim        : {} (mock_hardware={})\n", cfg.server.mode, cfg.server.mock_hardware));
+    out.push_str(&format!("Platforma    : {} | lowspec={} | RAM={} MB | Volný disk={} MB\n",
+        std::env::consts::OS,
+        lowspec(),
+        ram_mb.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+        disk_mb.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+    ));
+    out.push_str(&format!("Rollback .old: {}\n", if has_rollback { "dostupný" } else { "ne" }));
+    out.push_str(&format!("Provozovna   : {} | IČO {} | DIČ {}\n", cfg.shop.name, cfg.shop.ico, cfg.shop.dic));
+    out.push_str(&format!(
+        "E-mail       : enabled={} | user={} | heslo_nastaveno={}\n",
+        cfg.mail.enabled,
+        cfg.mail.smtp_user,
+        !cfg.mail.smtp_password.is_empty()
+    ));
+    out.push_str(&format!(
+        "Cloud        : enabled={} | device_id={} | key_nastaven={} | backup_heslo_nastaveno={}\n",
+        cfg.cloud.enabled,
+        cfg.cloud.device_id,
+        !cfg.cloud.device_key.is_empty(),
+        !cfg.cloud.backup_passphrase.is_empty()
+    ));
+    out.push_str(&format!(
+        "EET          : eic={} | jednotka={} | zarizeni={} | signer_nacten={} | heslo_nastaveno={}\n",
+        cfg.eet.eic,
+        cfg.eet.evidencni_jednotka,
+        cfg.eet.pokladni_zarizeni,
+        state.signer.read().unwrap().is_some(),
+        !cfg.eet.cert_password.is_empty()
+    ));
+
+    out.push_str("\n=== NASTAVENÝ HARDWARE ===\n");
+    out.push_str(&format!(
+        "Tiskárna : {} | {} (baud={}, cols={}, cp={})\n",
+        cfg.hardware.printer_transport, cfg.hardware.printer_port,
+        cfg.hardware.printer_baud, cfg.hardware.printer_cols, cfg.hardware.codepage
+    ));
+    out.push_str(&format!(
+        "Zásuvka  : {} | pin={} | port={}\n",
+        cfg.hardware.drawer_mode,
+        if cfg.hardware.drawer_pin == 1 { 5 } else { 2 },
+        cfg.hardware.drawer_port
+    ));
+    out.push_str(&format!(
+        "Displej  : {} | {} (baud={}, proto={}, cp={})\n",
+        cfg.hardware.pole_transport, cfg.hardware.pole_port,
+        cfg.hardware.pole_baud, cfg.hardware.pole_protocol, cfg.hardware.effective_pole_codepage()
+    ));
+    out.push_str(&format!(
+        "Čtečka   : {} | port={}\n",
+        cfg.hardware.scanner_mode, cfg.hardware.scanner_port
+    ));
+
+    out.push_str("\n=== DETEKOVANÝ HARDWARE OS ===\n");
+    out.push_str(&format!("Windows tiskárny ({}):\n", scan.windows_printers.len()));
+    for p in &scan.windows_printers {
+        out.push_str(&format!("  - {} (port={}, default={}, pos={})\n", p.name, p.port_name, p.is_default, p.likely_pos));
+    }
+    out.push_str(&format!("Sériové/USB porty ({}):\n", scan.serial_ports.len()));
+    for p in &scan.serial_ports {
+        out.push_str(&format!("  - {} [role={}]\n", p.display_label, p.suggested_role));
+    }
+
+    out.push_str("\n=== STAV SUBSYSTÉMŮ (ops_status) ===\n");
+    if let Some(arr) = statuses.as_array() {
+        for s in arr {
+            out.push_str(&format!(
+                "  - {}: {} ({}) — {} [{}]\n",
+                s["key"].as_str().unwrap_or("?"),
+                s["level"].as_str().unwrap_or("?"),
+                s["code"].as_str().unwrap_or("-"),
+                s["message"].as_str().unwrap_or(""),
+                s["updated_at"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+
+    out.push_str("\n=== POSLEDNÍCH 100 UDÁLOSTÍ (ops_events) ===\n");
+    if let Some(arr) = recent_events.as_array() {
+        for e in arr {
+            out.push_str(&format!(
+                "  {} {} [{}] {} — {}\n",
+                e["ts"].as_str().unwrap_or(""),
+                e["level"].as_str().unwrap_or(""),
+                e["code"].as_str().unwrap_or(""),
+                e["subsystem"].as_str().unwrap_or(""),
+                e["message"].as_str().unwrap_or(""),
+            ));
+        }
+    }
+
+    let log_path = cfg.log_dir().join("pos.log");
+    if let Ok(log_text) = std::fs::read_to_string(&log_path) {
+        let tail: Vec<&str> = log_text.lines().rev().take(150).collect();
+        out.push_str(&format!("\n=== POSLEDNÍCH {} ŘÁDKŮ pos.log ===\n", tail.len()));
+        for line in tail.into_iter().rev() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    out
 }
 
 /// Consolidated ops loop (brief 03): periodic health refresh + the
@@ -632,5 +957,84 @@ mod tests {
         assert_eq!(arr[0]["key"], "last_backup");
         assert_eq!(arr[0]["level"], "error");
         assert_eq!(arr[0]["code"], "CLOUD_BACKUP_FAIL");
+    }
+
+    #[test]
+    fn hardware_health_detects_present_and_missing_devices() {
+        let mut hw = crate::config::HardwareCfg::default();
+        hw.printer_transport = "windows_spooler".into();
+        hw.printer_port = "XP-80C".into();
+        hw.pole_transport = "serial".into();
+        hw.pole_port = "COM4".into();
+        hw.pole_usb_vid = Some(0x10C4);
+        hw.pole_usb_pid = Some(0xEA60);
+        hw.scanner_mode = "keyboard_wedge".into();
+
+        // Mock mode is always OK.
+        let empty_scan = crate::hardware::discovery::HardwareScanResult {
+            platform: "windows",
+            windows_printers: vec![],
+            serial_ports: vec![],
+            presets: crate::hardware::discovery::presets(),
+        };
+        assert_eq!(evaluate_hardware_health(&hw, true, &empty_scan).0, "ok");
+
+        // Missing printer + pole display in real mode -> warn with HW_PRINT_FAIL.
+        let (lvl, code, msg) = evaluate_hardware_health(&hw, false, &empty_scan);
+        assert_eq!(lvl, "warn");
+        assert_eq!(code, Some("HW_PRINT_FAIL"));
+        assert!(msg.contains("XP-80C") && msg.contains("COM4"));
+
+        // Both present (even if COM4 moved to COM6 via USB VID/PID rebind!) -> ok.
+        let ok_scan = crate::hardware::discovery::HardwareScanResult {
+            platform: "windows",
+            windows_printers: vec![crate::hardware::winspool::WindowsPrinterInfo {
+                name: "XP-80C".into(),
+                port_name: "USB001".into(),
+                driver_name: "XP-80C".into(),
+                is_default: false,
+                likely_pos: true,
+            }],
+            serial_ports: vec![crate::hardware::discovery::DetectedSerialPort {
+                port_name: "COM6".into(),
+                is_usb: true,
+                usb_vid: Some(0x10C4),
+                usb_pid: Some(0xEA60),
+                serial_number: Some("0001".into()),
+                manufacturer: Some("Silicon Laboratories".into()),
+                product: Some("CP210x".into()),
+                chip_hint: "Silicon Labs".into(),
+                suggested_role: "pole".into(),
+                suggested_preset_id: Some("virtuos_vfd".into()),
+                display_label: "COM6 — CP210x".into(),
+            }],
+            presets: crate::hardware::discovery::presets(),
+        };
+        let (lvl2, code2, msg2) = evaluate_hardware_health(&hw, false, &ok_scan);
+        assert_eq!(lvl2, "ok");
+        assert_eq!(code2, None);
+        assert!(msg2.contains("XP-80C") && msg2.contains("COM6"));
+    }
+
+    #[test]
+    fn diagnostics_report_never_leaks_secrets() {
+        let state = test_state();
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.eet.cert_password = "SUPER_SECRET_CERT_PW".into();
+            cfg.mail.smtp_password = "SUPER_SECRET_SMTP_PW".into();
+            cfg.cloud.device_key = "SUPER_SECRET_DEV_KEY".into();
+            cfg.cloud.backup_passphrase = "SUPER_SECRET_BACKUP_PW".into();
+        }
+        let report = build_diagnostics_report(&state);
+        assert!(report.contains("=== POS DIAGNOSTIKA"));
+        for secret in [
+            "SUPER_SECRET_CERT_PW",
+            "SUPER_SECRET_SMTP_PW",
+            "SUPER_SECRET_DEV_KEY",
+            "SUPER_SECRET_BACKUP_PW",
+        ] {
+            assert!(!report.contains(secret), "diagnostics leaked secret {secret}");
+        }
     }
 }
