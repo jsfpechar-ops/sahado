@@ -154,6 +154,10 @@
     <input id="storno-input" inputmode="numeric" placeholder="č. účtenky">
     <button id="storno-show" type="button" class="ghost">Zobrazit účtenku</button>
     <pre id="storno-preview" class="receipt-preview hidden"></pre>
+    <details id="storno-part" class="hidden">
+      <summary>Vrátit jen část</summary>
+      <div id="storno-items"></div>
+    </details>
     <label for="storno-reason">Důvod</label>
     <select id="storno-reason"><option>Vrácení zboží</option><option>Reklamace</option><option>Chyba obsluhy</option></select>
     <div class="modal-actions">

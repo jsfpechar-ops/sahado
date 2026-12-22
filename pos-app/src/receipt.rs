@@ -6,7 +6,7 @@ use crate::vat::{cash_rounding_hale, fmt_czk_comma};
 
 /// Which of the three legal document types a sale is printed as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DocKind {
+pub enum DocKind {
     /// Up to 10 000 Kč incl. VAT, no buyer details needed (§ 30a ZDPH).
     Simplified,
     /// Over 10 000 Kč without a buyer: consumer receipt, NOT a tax document.
@@ -15,10 +15,11 @@ enum DocKind {
     Full,
 }
 
-fn doc_kind(sale: &Sale) -> DocKind {
+/// A refund always has the type of the receipt it corrects.
+pub fn doc_kind(sale: &Sale) -> DocKind {
     if sale.has_full_buyer() {
         DocKind::Full
-    } else if sale.total_hale.abs() > crate::db::FULL_DOCUMENT_LIMIT_HALE {
+    } else if sale.orig_total_hale.unwrap_or(sale.total_hale).abs() > crate::db::FULL_DOCUMENT_LIMIT_HALE {
         DocKind::SaleReceipt
     } else {
         DocKind::Simplified
@@ -34,7 +35,9 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     let kind = doc_kind(sale);
     let mut lines: Vec<String> = Vec::new();
     let centered = |lines: &mut Vec<String>, text: &str| {
-        lines.extend(wrap_text(text, w).iter().map(|l| center(l, w)));
+        if !text.trim().is_empty() {
+            lines.extend(wrap_text(text, w).iter().map(|l| center(l, w)));
+        }
     };
     let wrapped = |lines: &mut Vec<String>, text: &str| lines.extend(wrap_text(text, w));
     // Label left, value right; when both do not fit, the value gets its own line.
@@ -168,7 +171,9 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     // --- VAT recapitulation: not on a consumer receipt, so nobody mistakes it
     //     for a tax document. Rates come from the sale, not from today's config. ---
     if kind != DocKind::SaleReceipt {
-        let (basic_rate, reduced_rate) = rates_of_sale(cfg, sale);
+        let current = crate::config::VatRates { basic: cfg.vat.basic_rate, reduced: cfg.vat.reduced_rate, exempt: 0 };
+        let used = sale.rates_used(&current);
+        let (basic_rate, reduced_rate) = (used.basic, used.reduced);
         lines.push(String::new());
         lines.push("REKAPITULACE DPH:".into());
         lines.push(vat_table_row("Sazba", "Základ", "DPH", "Celkem", w));
@@ -323,21 +328,6 @@ pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String 
     out
 }
 
-/// (basic, reduced) VAT rate actually used by the sale's items.
-fn rates_of_sale(cfg: &Config, sale: &Sale) -> (u8, u8) {
-    let mut used: Vec<u8> = sale.items.iter().map(|i| i.vat_rate).filter(|r| *r != 0).collect();
-    used.sort_unstable();
-    used.dedup();
-    let has_basic = sale.vat.zaklad_basic != 0 || sale.vat.dph_basic != 0;
-    let has_reduced = sale.vat.zaklad_reduced != 0 || sale.vat.dph_reduced != 0;
-    match (used.as_slice(), has_basic, has_reduced) {
-        ([low, high], _, _) => (*high, *low),
-        ([only], true, false) => (*only, cfg.vat.reduced_rate),
-        ([only], false, true) => (cfg.vat.basic_rate, *only),
-        _ => (cfg.vat.basic_rate, cfg.vat.reduced_rate),
-    }
-}
-
 fn center(s: &str, w: usize) -> String {
     let len = s.chars().count();
     if len >= w {
@@ -469,6 +459,7 @@ mod tests {
 
     fn test_sale(total_hale: i64) -> Sale {
         Sale {
+            orig_total_hale: None,
             id: 1,
             receipt_no: 1,
             ts: "2026-07-15T10:00:00+02:00".into(),
@@ -498,6 +489,7 @@ mod tests {
                 vat_rate: 21,
                 qty: 1,
                 line_hale: total_hale,
+                orig_item_id: None,
             }],
         }
     }
@@ -568,6 +560,12 @@ mod tests {
     }
 
     #[test]
+    fn empty_shop_fields_leave_no_blank_line_in_the_header() {
+        let txt = render_receipt(&test_cfg(), &test_sale(3_540));
+        assert!(!txt.split("====").next().unwrap().contains("\n\n"), "{txt}");
+    }
+
+    #[test]
     fn consumer_receipt_over_10000_is_clearly_not_a_tax_document() {
         let txt = render_receipt(&test_cfg(), &test_sale(1_278_940));
         check(&txt, &["DOKLAD O PRODEJI", "(Neslouží jako daňový doklad)", "12789,40 Kč", "12789,00 Kč"],
@@ -599,6 +597,13 @@ mod tests {
         check(&consumer, &["STORNO DOKLADU O PRODEJI", "Neslouží", "Hotovost převzal(a):"], &["OPRAVNÝ", "REKAPITULACE"]);
         let full = render_receipt(&cfg, &storno(with_buyer(test_sale(-1_500_000))));
         check(&full, &["OPRAVNÝ DAŇOVÝ DOKLAD", "ODBĚRATEL:", "Datum opravy:", "REKAPITULACE DPH:"], &["STORNO", "Neslouží"]);
+    }
+
+    #[test]
+    fn small_refund_of_a_large_consumer_receipt_is_not_a_tax_document() {
+        let mut sale = storno(test_sale(-10_000));
+        sale.orig_total_hale = Some(1_249_040);
+        check(&render_receipt(&test_cfg(), &sale), &["STORNO DOKLADU O PRODEJI"], &["OPRAVNÝ"]);
     }
 
     #[test]

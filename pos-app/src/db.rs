@@ -357,6 +357,22 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v12: partial refunds. One receipt may have several refunds, so
+    // storno_of is no longer unique; the refundable rest is checked instead.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 12 {
+        run_migration(
+            conn,
+            r#"
+            DROP INDEX IF EXISTS idx_sales_storno_of;
+            CREATE INDEX idx_sales_storno_of ON sales(storno_of) WHERE storno_of IS NOT NULL;
+            ALTER TABLE sale_items ADD COLUMN orig_item_id INTEGER;
+            CREATE INDEX idx_sale_items_orig ON sale_items(orig_item_id) WHERE orig_item_id IS NOT NULL;
+            PRAGMA user_version = 12;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -808,6 +824,8 @@ pub struct SaleItemInput {
     pub vat_rate: u8,
     pub qty: i64,
     pub line_hale: i64, // VAT-inclusive, signed
+    /// Refund lines only: `sale_items.id` of the original line being refunded.
+    pub orig_item_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -829,6 +847,9 @@ pub struct SaleInput {
 
 #[derive(Debug, Clone)]
 pub struct Sale {
+    /// Refunds only: total of the original receipt. It decides the document type
+    /// (a small refund of a 12 000 Kč receipt still belongs to that receipt).
+    pub orig_total_hale: Option<i64>,
     pub id: i64,
     pub receipt_no: i64,
     pub ts: String,
@@ -862,6 +883,57 @@ impl Sale {
     pub fn received_hale(&self) -> i64 {
         self.total_hale + crate::vat::cash_rounding_hale(self.total_hale, &self.payment_method)
     }
+}
+
+impl Sale {
+    /// VAT rates this sale was booked with. `current` fills in a rate the sale
+    /// did not use (or when the bucket cannot be told from the items).
+    pub fn rates_used(&self, current: &VatRates) -> VatRates {
+        let mut used: Vec<u8> = self.items.iter().map(|i| i.vat_rate).filter(|r| *r != 0).collect();
+        used.sort_unstable();
+        used.dedup();
+        let has_basic = self.vat.zaklad_basic != 0 || self.vat.dph_basic != 0;
+        let has_reduced = self.vat.zaklad_reduced != 0 || self.vat.dph_reduced != 0;
+        let (basic, reduced) = match (used.as_slice(), has_basic, has_reduced) {
+            ([low, high], _, _) => (*high, *low),
+            // The unused bucket keeps today's rate unless it would collide.
+            ([only], true, false) => (*only, if current.reduced == *only { 0 } else { current.reduced }),
+            ([only], false, true) => (if current.basic == *only { 0 } else { current.basic }, *only),
+            _ => (current.basic, current.reduced),
+        };
+        VatRates { basic, reduced, exempt: 0 }
+    }
+}
+
+/// One line of a receipt and how much of it can still be refunded.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RefundableItem {
+    pub item_id: i64,
+    pub position: i64,
+    pub label: String,
+    pub vat_rate: u8,
+    pub line_hale: i64,
+    pub remaining_hale: i64,
+}
+
+pub fn refundable_items(conn: &Connection, receipt_no: i64) -> DbResult<Vec<RefundableItem>> {
+    let mut stmt = conn.prepare(
+        r#"SELECT i.id, i.position, i.label, i.vat_rate, i.line_hale,
+                  i.line_hale + COALESCE((SELECT SUM(r.line_hale) FROM sale_items r WHERE r.orig_item_id = i.id), 0)
+           FROM sale_items i JOIN sales s ON s.id = i.sale_id
+           WHERE s.receipt_no = ?1 ORDER BY i.id"#,
+    )?;
+    let rows = stmt.query_map(params![receipt_no], |r| {
+        Ok(RefundableItem {
+            item_id: r.get(0)?,
+            position: r.get(1)?,
+            label: r.get(2)?,
+            vat_rate: r.get::<_, i64>(3)? as u8,
+            line_hale: r.get(4)?,
+            remaining_hale: r.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// SQL twin of `vat::cash_rounding_hale` for one row of `sales`.
@@ -1048,34 +1120,44 @@ pub fn commit_sale_idempotent_with_identity(
         }
     }
 
-    // Double-storno guard: the original must exist, must not itself be a
-    // storno, and must not already have been stornoed.
+    // Refund guards: the original must exist, must not itself be a storno, and
+    // all refunds together must never exceed it — in total and per line.
+    let items_total: i64 = input.items.iter().map(|i| i.line_hale).sum();
+    let mut original: Option<Sale> = None;
+    let mut completes_refund = false;
     if input.is_storno {
         let orig_no = input
             .storno_of
             .ok_or_else(|| DbError::Invalid("chybí číslo stornované účtenky".into()))?;
-        let orig_is_storno: Option<i64> = tx
-            .query_row(
-                "SELECT is_storno FROM sales WHERE receipt_no = ?1",
-                params![orig_no],
-                |r| r.get(0),
-            )
-            .ok();
-        match orig_is_storno {
-            None => return Err(DbError::Invalid("původní účtenka neexistuje".into())),
-            Some(v) if v != 0 => {
-                return Err(DbError::Invalid("nelze stornovat storno doklad".into()))
-            }
-            Some(_) => {}
+        let orig = get_sale(&tx, orig_no)?
+            .ok_or_else(|| DbError::Invalid("původní účtenka neexistuje".into()))?;
+        if orig.is_storno {
+            return Err(DbError::Invalid("nelze stornovat storno doklad".into()));
         }
-        let already: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM sales WHERE storno_of = ?1",
+        let refunded: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(total_hale), 0) FROM sales WHERE storno_of = ?1",
             params![orig_no],
             |r| r.get(0),
         )?;
-        if already > 0 {
+        let rest = orig.total_hale + refunded;
+        if rest <= 0 {
             return Err(DbError::Invalid("tato účtenka již byla stornována".into()));
         }
+        if items_total >= 0 || rest + items_total < 0 {
+            return Err(DbError::Invalid("nelze vrátit víc, než zákazník zaplatil".into()));
+        }
+        let refundable = refundable_items(&tx, orig_no)?;
+        for item in &input.items {
+            let Some(id) = item.orig_item_id else { continue };
+            let ok = refundable
+                .iter()
+                .any(|r| r.item_id == id && item.line_hale < 0 && r.remaining_hale + item.line_hale >= 0);
+            if !ok {
+                return Err(DbError::Invalid(format!("u položky „{}“ nelze vrátit tolik", item.label)));
+            }
+        }
+        completes_refund = rest + items_total == 0;
+        original = Some(orig);
     }
 
     let max_existing: i64 =
@@ -1094,28 +1176,39 @@ pub fn commit_sale_idempotent_with_identity(
     let receipt_no = max_existing.max(floor) + 1;
     let ts = now_rfc3339();
 
-    // A full storno mirrors the VAT booked on the original receipt, so it stays
-    // exact (and possible) even after the VAT rates in config have changed.
-    let items_total: i64 = input.items.iter().map(|i| i.line_hale).sum();
-    let mirrored = match (input.is_storno, input.storno_of) {
-        (true, Some(orig_no)) => get_sale(&tx, orig_no)?
-            .filter(|orig| orig.total_hale == -items_total)
-            .map(|orig| orig.vat.negated()),
-        _ => None,
-    };
-    let vat = match mirrored {
-        Some(v) => v,
-        None => {
+    // The refund that empties a receipt returns exactly the VAT that is left on
+    // it, so original + refunds always cancel out to the haléř. Partial refunds
+    // use the rates of the original receipt, even if config changed since.
+    let vat = match (&original, completes_refund) {
+        (Some(orig), true) => {
+            let mut left = orig.vat.negated();
+            let mut stmt = tx.prepare("SELECT receipt_no FROM sales WHERE storno_of = ?1")?;
+            let earlier = stmt
+                .query_map(params![orig.receipt_no], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for no in earlier {
+                if let Some(s) = get_sale(&tx, no)? {
+                    left = left.minus(&s.vat);
+                }
+            }
+            left
+        }
+        _ => {
+            let rates = original.as_ref().map(|o| o.rates_used(rates)).unwrap_or(*rates);
             let lines: Vec<(i64, u8)> =
                 input.items.iter().map(|i| (i.line_hale, i.vat_rate)).collect();
-            VatSummary::from_lines(&lines, rates).map_err(DbError::Invalid)?
+            VatSummary::from_lines(&lines, &rates).map_err(DbError::Invalid)?
         }
     };
     if !vat.is_consistent() {
         return Err(DbError::Invalid("interní chyba výpočtu DPH".into()));
     }
     let total = vat.celkem;
-    let kh = kh_section(total, &input.buyer_dic);
+    // A refund is reported in the same section as the receipt it corrects.
+    let kh = match &original {
+        Some(o) => o.kh_section.clone(),
+        None => kh_section(total, &input.buyer_dic),
+    };
 
     tx.execute(
         r#"INSERT INTO sales
@@ -1150,8 +1243,8 @@ pub fn commit_sale_idempotent_with_identity(
 
     for item in &input.items {
         tx.execute(
-            "INSERT INTO sale_items (sale_id, position, label, vat_rate, qty, line_hale) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![sale_id, item.position, item.label, item.vat_rate, item.qty, item.line_hale],
+            "INSERT INTO sale_items (sale_id, position, label, vat_rate, qty, line_hale, orig_item_id) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![sale_id, item.position, item.label, item.vat_rate, item.qty, item.line_hale, item.orig_item_id],
         )?;
     }
 
@@ -1210,6 +1303,7 @@ pub fn commit_sale_idempotent_with_identity(
 
     Ok((
         Sale {
+            orig_total_hale: original.as_ref().map(|o| o.total_hale),
             id: sale_id,
             receipt_no,
             ts,
@@ -1256,14 +1350,15 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
         r#"SELECT id, receipt_no, ts, payment_method, total_hale,
                   zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
                   buyer_ico, buyer_dic, is_storno, kh_section, pok_code, storno_of,
-                  buyer_name, buyer_address, storno_reason, cash_given_hale
+                  buyer_name, buyer_address, storno_reason, cash_given_hale,
+                  (SELECT o.total_hale FROM sales o WHERE o.receipt_no = sales.storno_of)
            FROM sales WHERE receipt_no = ?1"#,
     )?;
     let mut rows = stmt.query(params![receipt_no])?;
     let Some(row) = rows.next()? else { return Ok(None) };
     let id: i64 = row.get(0)?;
     let mut istmt = conn.prepare(
-        "SELECT position, label, vat_rate, qty, line_hale FROM sale_items WHERE sale_id=?1 ORDER BY id",
+        "SELECT position, label, vat_rate, qty, line_hale, orig_item_id FROM sale_items WHERE sale_id=?1 ORDER BY id",
     )?;
     let items = istmt
         .query_map(params![id], |r| {
@@ -1273,10 +1368,12 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
                 vat_rate: r.get::<_, i64>(2)? as u8,
                 qty: r.get(3)?,
                 line_hale: r.get(4)?,
+                orig_item_id: r.get(5)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(Sale {
+        orig_total_hale: row.get(20)?,
         id,
         receipt_no: row.get(1)?,
         ts: row.get(2)?,
@@ -1455,7 +1552,7 @@ pub fn list_receipts(
     if let Some(ymd) = date_filter {
         let mut stmt = conn.prepare(
             r#"SELECT s.receipt_no, s.ts, s.payment_method, s.total_hale, s.is_storno, s.storno_of,
-                      EXISTS(SELECT 1 FROM sales s2 WHERE s2.storno_of = s.receipt_no),
+                      (s.is_storno = 0 AND s.total_hale + COALESCE((SELECT SUM(s2.total_hale) FROM sales s2 WHERE s2.storno_of = s.receipt_no), 0) <= 0),
                       s.pok_code,
                       COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), '')
                FROM sales s
@@ -1468,7 +1565,7 @@ pub fn list_receipts(
     } else {
         let mut stmt = conn.prepare(
             r#"SELECT s.receipt_no, s.ts, s.payment_method, s.total_hale, s.is_storno, s.storno_of,
-                      EXISTS(SELECT 1 FROM sales s2 WHERE s2.storno_of = s.receipt_no),
+                      (s.is_storno = 0 AND s.total_hale + COALESCE((SELECT SUM(s2.total_hale) FROM sales s2 WHERE s2.storno_of = s.receipt_no), 0) <= 0),
                       s.pok_code,
                       COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), '')
                FROM sales s
@@ -1637,6 +1734,7 @@ mod tests {
                 vat_rate: 21,
                 qty: 1,
                 line_hale,
+                orig_item_id: None,
             }],
             payment_method: "cash".into(),
             buyer_ico: None,
@@ -1780,6 +1878,38 @@ mod tests {
     }
 
     #[test]
+    fn partial_refunds_add_up_and_never_exceed_the_receipt() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let mut firm = sale_input(1_512_500);
+        firm.buyer_dic = Some("CZ87654321".into());
+        let orig = commit_sale(&mut conn, &firm, &rates).unwrap();
+        assert_eq!(orig.kh_section, "A.4");
+        let id = refundable_items(&conn, 1).unwrap()[0].item_id;
+        let mut part = |hale: i64, rates: &VatRates| {
+            let mut r = sale_input(hale);
+            r.items[0].orig_item_id = Some(id);
+            r.is_storno = true;
+            r.storno_of = Some(1);
+            commit_sale(&mut conn, &r, rates)
+        };
+        let r1 = part(-121_000, &rates).unwrap();
+        assert_eq!((r1.vat.zaklad_basic, r1.vat.dph_basic), (-100_000, -21_000));
+        assert_eq!(r1.kh_section, "A.4", "a small refund stays in the original's section");
+        assert_eq!(r1.orig_total_hale, Some(1_512_500));
+        assert!(part(-1_500_000, &rates).is_err(), "more than the rest");
+        assert!(part(100, &rates).is_err(), "a refund must be negative");
+        // A VAT change in between must not matter.
+        let new_rates = VatRates { basic: 23, reduced: 12, exempt: 0 };
+        let r2 = part(-33_333, &new_rates).unwrap();
+        let r3 = part(-1_358_167, &new_rates).unwrap();
+        let sum = r1.vat.minus(&r2.vat.negated()).minus(&r3.vat.negated());
+        assert_eq!(sum, orig.vat.negated(), "refunds cancel the receipt to the haléř");
+        assert!(part(-1, &rates).is_err(), "nothing left");
+        assert!(list_receipts(&conn, None, 10).unwrap().iter().find(|r| r.receipt_no == 1).unwrap().already_stornoed);
+    }
+
+    #[test]
     fn received_amount_follows_the_official_eet_rounding_examples() {
         let mut conn = test_conn();
         let rates = VatRates::default();
@@ -1834,12 +1964,12 @@ mod tests {
 
     #[test]
     fn migration_v4_adds_storno_of_and_failed_status() {
-        // Fresh DB reaches latest schema (v11) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
+        // Fresh DB reaches latest schema (v12) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
         let conn = test_conn();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -1908,7 +2038,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -2030,7 +2160,7 @@ mod tests {
         let s1 = commit_sale(
             &mut conn,
             &SaleInput {
-                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: 10_000 }],
+                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: 10_000, orig_item_id: None }],
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,
@@ -2048,7 +2178,7 @@ mod tests {
         let _s2 = commit_sale(
             &mut conn,
             &SaleInput {
-                items: vec![SaleItemInput { position: 2, label: "Káva".into(), vat_rate: 21, qty: 1, line_hale: 5_000 }],
+                items: vec![SaleItemInput { position: 2, label: "Káva".into(), vat_rate: 21, qty: 1, line_hale: 5_000, orig_item_id: None }],
                 payment_method: "card".into(),
                 buyer_ico: None,
                 buyer_dic: None,
@@ -2067,7 +2197,7 @@ mod tests {
         let _s3 = commit_sale(
             &mut conn,
             &SaleInput {
-                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: -10_000 }],
+                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: -10_000, orig_item_id: None }],
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,

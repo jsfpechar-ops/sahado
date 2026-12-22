@@ -863,6 +863,7 @@ mod tests {
                     vat_rate: rates.basic,
                     qty: 1,
                     line_hale: 10_000,
+                    orig_item_id: None,
                 }],
                 payment_method: "cash".into(),
                 buyer_ico: None,

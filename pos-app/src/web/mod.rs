@@ -52,6 +52,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/cert/rollback", post(api_rollback_cert))
         .route("/api/admin/test-sale", post(api_test_sale))
         .route("/api/admin/resend-month/{ym}", post(api_resend_month))
+        .route("/api/admin/ucetni-export/{ym}", get(api_ucetni_export))
         .route("/api/admin/cloud", get(api_cloud_status))
         .route("/api/admin/ops", get(api_ops))
         .route("/api/admin/ops/events", get(api_ops_events))
@@ -459,6 +460,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             vat_rate: vat_rate as u8,
             qty: 1,
             line_hale: hale,
+            orig_item_id: None,
         });
     }
     if items.is_empty() {
@@ -637,6 +639,16 @@ async fn api_sale_by_checkout(
 struct StornoRequest {
     receipt_no: i64,
     reason: Option<String>,
+    /// What to return; omitted = everything that is still left on the receipt.
+    items: Option<Vec<RefundPart>>,
+    /// Same idempotency key as for sales: a retry never refunds twice.
+    checkout_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RefundPart {
+    item_id: i64,
+    amount_hale: i64,
 }
 
 async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoRequest>) -> Response {
@@ -652,18 +664,37 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };
-    let input = SaleInput {
-        items: original
-            .items
-            .iter()
-            .map(|i| SaleItemInput {
+    let refundable = {
+        let db = s.db.lock().unwrap();
+        db::refundable_items(&db, req.receipt_no).unwrap_or_default()
+    };
+    let wanted = |id: i64| match &req.items {
+        None => i64::MAX,
+        Some(parts) => parts.iter().filter(|p| p.item_id == id).map(|p| p.amount_hale.max(0)).sum(),
+    };
+    let items: Vec<SaleItemInput> = refundable
+        .iter()
+        .filter_map(|i| {
+            let back = match wanted(i.item_id) {
+                i64::MAX => i.remaining_hale,
+                n => n, // too much is refused in the database transaction
+            };
+            (back > 0).then(|| SaleItemInput {
                 position: i.position,
-                label: i.label.clone(),
+                label: if back < i.line_hale { format!("{} (část)", i.label) } else { i.label.clone() },
                 vat_rate: i.vat_rate,
-                qty: i.qty,
-                line_hale: -i.line_hale,
+                qty: 1,
+                line_hale: -back,
+                orig_item_id: Some(i.item_id),
             })
-            .collect(),
+        })
+        .collect();
+    if items.is_empty() {
+        let msg = if req.items.is_some() { "vyberte, co se vrací" } else { "tato účtenka již byla stornována" };
+        return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response();
+    }
+    let input = SaleInput {
+        items,
         payment_method: original.payment_method.clone(),
         buyer_ico: original.buyer_ico.clone(),
         buyer_dic: original.buyer_dic.clone(),
@@ -673,7 +704,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         cash_given_hale: None,
         is_storno: true,
         storno_of: Some(original.receipt_no),
-        checkout_id: None,
+        checkout_id: req.checkout_id.clone(),
     };
     let mut sale = {
         let cfg = s.cfg();
@@ -682,7 +713,14 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         drop(cfg);
         let mut db = s.db.lock().unwrap();
         match db::commit_sale_idempotent_with_identity(&mut db, &input, &rates, Some(&eet_id)) {
-            Ok((s, _)) => s,
+            Ok((sale, false)) => sale,
+            Ok((sale, true)) => {
+                return Json(json!({
+                    "ok": true, "duplicate": true, "storno_of": sale.storno_of, "receipt_no": sale.receipt_no,
+                    "total_hale": sale.total_hale, "pok": sale.pok_code, "print_failed": false,
+                }))
+                .into_response()
+            }
             Err(db::DbError::Invalid(msg)) => {
                 return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response()
             }
@@ -1248,6 +1286,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
             vat_rate: s.cfg().vat.basic_rate,
             qty: 1,
             line_hale: 100,
+            orig_item_id: None,
         }],
         payment_method: "cash".into(),
         buyer_ico: None,
@@ -1284,6 +1323,35 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// "YYYY-MM" -> (year, month) in a sane range.
+fn parse_year_month(ym: &str) -> Option<(i32, u8)> {
+    let (y, m) = ym.split_once('-')?;
+    let (y, m) = (y.parse::<i32>().ok()?, m.parse::<u8>().ok()?);
+    ((2020..=2100).contains(&y) && (1..=12).contains(&m)).then_some((y, m))
+}
+
+/// GET /api/admin/ucetni-export/{ym} — one row per document for the accountant.
+async fn api_ucetni_export(State(s): State<Arc<AppState>>, Path(ym): Path<String>) -> Response {
+    let Some((y, m)) = parse_year_month(&ym) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "neplatný měsíc — použijte YYYY-MM"}))).into_response();
+    };
+    let csv = {
+        let db = s.db.lock().unwrap();
+        crate::mailer::build_ucetni_doklady_csv(&db, y, m)
+    };
+    match csv {
+        Ok(csv) => (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"ucetni_doklady_{y:04}-{m:02}.csv\"")),
+            ],
+            csv,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>) -> Response {
     // ym = "YYYY-MM"
     let parts: Vec<&str> = ym.split('-').collect();
@@ -1297,13 +1365,14 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
     if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "neplatný měsíc — použijte YYYY-MM"}))).into_response();
     }
-    let (csv1, csv2) = {
+    let (csv1, csv2, csv3) = {
         let db = s.db.lock().unwrap();
         let a = crate::mailer::build_prehled_dph_csv(&db, y, m);
         let b = crate::mailer::build_doklady_a4_csv(&db, y, m);
-        match (a, b) {
-            (Ok(a), Ok(b)) => (a, b),
-            (Err(e), _) | (_, Err(e)) => {
+        let c = crate::mailer::build_ucetni_doklady_csv(&db, y, m);
+        match (a, b, c) {
+            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
             }
         }
@@ -1316,6 +1385,7 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
         vec![
             (format!("prehled_DPH_{ym}.csv"), csv1.into_bytes()),
             (format!("doklady_A4_nad_10000_{ym}.csv"), csv2.into_bytes()),
+            (format!("ucetni_doklady_{ym}.csv"), csv3.into_bytes()),
         ],
     )
     .await
@@ -2171,7 +2241,12 @@ async fn api_receipt_detail(
         }
     };
     let text = render_receipt(&s.cfg(), &sale);
+    let refundable = {
+        let db = s.db.lock().unwrap();
+        db::refundable_items(&db, no).unwrap_or_default()
+    };
     Json(json!({
+        "items": refundable,
         "receipt_no": sale.receipt_no,
         "ts": sale.ts,
         "payment_method": sale.payment_method,

@@ -269,7 +269,13 @@ button.primary:disabled { background: #9db8e8; cursor: not-allowed; }
 button.ghost, a.ghost { background: none; border: 1px solid #c9ced6; border-radius: 8px; padding: 8px 14px; font-size: .92rem; cursor: pointer; text-decoration: none; color: #1c1c1c; display: inline-block; vertical-align: middle; }
 
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; z-index: 40; }
-.modal-box { background: #fff; border-radius: 12px; padding: 20px; width: min(440px, 92vw); display: flex; flex-direction: column; gap: 12px; }
+.modal-box { background: #fff; border-radius: 12px; padding: 20px; width: min(440px, 92vw); max-height: 96vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+/* The confirm button stays visible even when a long receipt is shown above it. */
+.modal-box > .modal-actions { position: sticky; bottom: -20px; margin: 0 -20px -20px; padding: 12px 20px 20px; background: #fff; }
+#storno-preview { max-height: 30vh; flex: none; }
+.refund-row { display: flex; align-items: center; gap: 8px; }
+.refund-row span { flex: 1; }
+.refund-row input { width: 110px; text-align: right; }
 .modal-box input, .modal-box select { padding: 10px; font-size: 1rem; border: 1px solid #c9ced6; border-radius: 8px; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .done-box { max-width: 500px; }
@@ -278,7 +284,7 @@ button.ghost, a.ghost { background: none; border: 1px solid #c9ced6; border-radi
   font-family: monospace; font-size: 12px; padding: 10px; white-space: pre-wrap; text-align: left;
 }
 
-.toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #222; color: #fff; padding: 12px 20px; border-radius: 10px; z-index: 50; }
+.toast { position: fixed; top: 16px; pointer-events: none; left: 50%; transform: translateX(-50%); background: #222; color: #fff; padding: 12px 20px; border-radius: 10px; z-index: 50; }
 .toast.err { background: #b00020; color: #fff; }
 
 .admin { max-width: 860px; margin: 16px auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
@@ -326,6 +332,6 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .sku-scroll { max-height: 420px; overflow-y: auto; border: 1px solid #eee; border-radius: 8px; margin-top: 8px; }
 .sku-scroll input[type="text"], .sku-scroll input[type="number"], .sku-scroll select { padding: 4px 6px; font-size: .9rem; }
 .sku-scroll input[type="checkbox"] { width: auto; }
-.storno-recent { max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.storno-recent { max-height: 150px; flex: none; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 .storno-row { text-align: left; padding: 8px 10px; border: 1px solid #c9ced6; border-radius: 8px; background: #fafafa; cursor: pointer; font-size: .9rem; }
 .storno-row:hover { background: #eef3ff; border-color: #4a7dff; }

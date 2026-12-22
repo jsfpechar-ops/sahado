@@ -82,6 +82,7 @@
     <h2>Ruční odeslání měsíčního balíčku</h2>
     <input id="resend-ym" placeholder="YYYY-MM">
     <button id="btn-resend" class="primary">Odeslat měsíc</button>
+    <button id="btn-ucetni" type="button">Stáhnout účetní CSV (všechny doklady)</button>
     <div id="resend-result"></div>
   </div>
 
@@ -472,6 +473,11 @@ $("btn-shop-save").onclick = async () => {
       provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) });
   const d = await r.json();
   $("shop-result").textContent = r.ok ? "Uloženo." : `Chyba: ${d.error}`;
+};
+$("btn-ucetni").onclick = () => {
+  const ym = $("resend-ym").value.trim();
+  if (!/^\d{4}-\d{2}$/.test(ym)) { $("resend-result").textContent = "Zadejte měsíc, např. 2027-01."; return; }
+  location.href = `/api/admin/ucetni-export/${ym}`;
 };
 $("btn-mode").onclick = async () => {
   const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},

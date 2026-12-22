@@ -1101,9 +1101,64 @@ document.addEventListener("keydown", (e) => {
 
 // Storno is two steps: 1) pick a receipt and SEE it, 2) confirm the exact refund.
 let stornoReceiptNo = null;
+let stornoReceipt = null;
+let stornoCheckoutId = null;
+
+// Amounts to return per line, in haléře; null when something typed is invalid.
+function stornoParts() {
+  const parts = [];
+  for (const inp of document.querySelectorAll("#storno-items input")) {
+    const raw = inp.value.trim().replace(/\s/g, "").replace(",", ".");
+    const hale = raw === "" ? 0 : Math.round(Number(raw) * 100);
+    if (!Number.isFinite(hale) || hale < 0 || hale > Number(inp.dataset.max)) return null;
+    if (hale > 0) parts.push({ item_id: Number(inp.dataset.id), amount_hale: hale });
+  }
+  return parts;
+}
+
+function updateStornoButton() {
+  const btn = $("storno-confirm");
+  const parts = stornoParts();
+  const total = (parts || []).reduce((s, p) => s + p.amount_hale, 0);
+  if (!stornoReceipt || !total) {
+    btn.disabled = true;
+    btn.textContent = parts ? "Zadejte, kolik se vrací" : "Zkontrolujte částky";
+    return;
+  }
+  const cash = stornoReceipt.payment_method === "cash";
+  const back = cash ? Math.round(total / 100) * 100 : total;
+  btn.textContent = `Stornovat a vrátit ${fmtCzk(back)} ${cash ? "v hotovosti" : "na kartu"}`;
+  btn.disabled = false;
+}
+
+function renderStornoItems(items) {
+  const box = $("storno-items");
+  box.innerHTML = "";
+  for (const it of items.filter((i) => i.remaining_hale > 0)) {
+    const row = document.createElement("div");
+    row.className = "refund-row";
+    const name = document.createElement("span");
+    name.textContent = it.label;
+    const inp = document.createElement("input");
+    inp.inputMode = "decimal";
+    inp.value = fmtPriceInput(it.remaining_hale);
+    inp.dataset.id = it.item_id;
+    inp.dataset.max = it.remaining_hale;
+    inp.setAttribute("aria-label", `Vrátit za ${it.label} v Kč`);
+    inp.oninput = updateStornoButton;
+    row.append(name, inp, "Kč");
+    box.appendChild(row);
+  }
+  $("storno-part").classList.remove("hidden");
+  $("storno-part").open = false;
+}
 
 function resetStornoPreview() {
   stornoReceiptNo = null;
+  stornoReceipt = null;
+  $("storno-items").innerHTML = "";
+  $("storno-part").classList.add("hidden");
+  $("storno-recent").classList.remove("hidden");
   $("storno-preview").textContent = "";
   $("storno-preview").classList.add("hidden");
   $("storno-confirm").disabled = true;
@@ -1118,13 +1173,15 @@ async function showStornoPreview(no) {
     const d = await r.json();
     if (!r.ok) { toast(d.error || "Účtenka nenalezena", true); return; }
     if (d.is_storno) { toast("Tohle už je storno — nelze stornovat znovu.", true); return; }
-    const cash = d.payment_method === "cash";
-    const back = cash ? Math.round(d.total_hale / 100) * 100 : d.total_hale;
+    if (!(d.items || []).some((i) => i.remaining_hale > 0)) { toast("Tato účtenka už je celá vrácená.", true); return; }
     $("storno-preview").textContent = d.text || "";
     $("storno-preview").classList.remove("hidden");
-    $("storno-confirm").textContent = `Stornovat a vrátit ${fmtCzk(back)} ${cash ? "v hotovosti" : "na kartu"}`;
-    $("storno-confirm").disabled = false;
+    $("storno-recent").classList.add("hidden");
+    stornoReceipt = d;
     stornoReceiptNo = d.receipt_no;
+    stornoCheckoutId = makeCheckoutId();
+    renderStornoItems(d.items);
+    updateStornoButton();
   } catch (e) {
     toast("Chyba spojení s pokladnou", true);
   }
@@ -1169,7 +1226,8 @@ $("storno-cancel").onclick = () => $("storno-modal").classList.add("hidden");
 let stornoInFlight = false;
 $("storno-confirm").onclick = async () => {
   const no = stornoReceiptNo;
-  if (!no) return;
+  const parts = stornoParts();
+  if (!no || !parts || !parts.length) return;
   if (stornoInFlight) return;
   stornoInFlight = true;
   $("storno-confirm").disabled = true;
@@ -1177,19 +1235,21 @@ $("storno-confirm").onclick = async () => {
     const resp = await fetch("/api/storno", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-      body: JSON.stringify({ receipt_no: no, reason: $("storno-reason").value }),
+      body: JSON.stringify({ receipt_no: no, reason: $("storno-reason").value, items: parts, checkout_id: stornoCheckoutId }),
     });
     const data = await resp.json();
     $("storno-modal").classList.add("hidden");
-    if (!resp.ok) { toast(data.error || "Storno selhalo", true); return; }
+    if (!resp.ok) { resetStornoPreview(); toast(data.error || "Storno selhalo", true); return; }
     toast(`Storno účtenky ${data.storno_of} hotovo — doklad č. ${data.receipt_no}`);
     setLastReceiptNo(data.receipt_no);
     if (data.print_failed) setFailedPrintBanner(data.receipt_no);
+    resetStornoPreview();
   } catch (e) {
-    toast("Chyba spojení s pokladnou", true);
+    // Keep the window and the same key: pressing again can never refund twice.
+    toast("Chyba spojení s pokladnou. Stiskněte tlačítko znovu, peníze se nevrátí dvakrát.", true);
   } finally {
     stornoInFlight = false;
-    resetStornoPreview();
+    if (stornoReceipt) updateStornoButton(); else resetStornoPreview();
   }
 };
 

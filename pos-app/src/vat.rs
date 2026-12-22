@@ -99,6 +99,17 @@ impl VatSummary {
         }
     }
 
+    pub fn minus(&self, o: &VatSummary) -> VatSummary {
+        VatSummary {
+            zaklad_basic: self.zaklad_basic - o.zaklad_basic,
+            dph_basic: self.dph_basic - o.dph_basic,
+            zaklad_reduced: self.zaklad_reduced - o.zaklad_reduced,
+            dph_reduced: self.dph_reduced - o.dph_reduced,
+            osvobozeno: self.osvobozeno - o.osvobozeno,
+            celkem: self.celkem - o.celkem,
+        }
+    }
+
     /// Invariant: Zaklad + DPH == Celkem, per bucket and in total.
     pub fn is_consistent(&self) -> bool {
         self.zaklad_basic + self.dph_basic + self.zaklad_reduced + self.dph_reduced + self.osvobozeno
