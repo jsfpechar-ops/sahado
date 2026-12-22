@@ -96,7 +96,8 @@ function Add-QuarantinedVersion([string]$tag, [string]$reason) {
             updated_at       = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ssK")
         } | ConvertTo-Json -Depth 4
         $tmp = "$quarantine.tmp"
-        Set-Content -LiteralPath $tmp -Value $payload -Encoding UTF8
+        # UTF-8 WITHOUT byte-order mark (Set-Content -Encoding UTF8 would add one).
+        [IO.File]::WriteAllText($tmp, $payload, (New-Object System.Text.UTF8Encoding($false)))
         Move-Item -LiteralPath $tmp -Destination $quarantine -Force
         Write-WatchdogLog "quarantined failed update version $tag ($reason)"
     } catch {

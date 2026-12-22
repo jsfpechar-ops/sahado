@@ -97,6 +97,12 @@ fn quarantine_path() -> PathBuf {
     exe_dir().join(QUARANTINE)
 }
 
+/// watchdog.ps1 runs in Windows PowerShell 5.1, whose UTF-8 files start with an
+/// invisible byte-order mark that serde_json rejects.
+fn parse_json_file_text(text: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+}
+
 fn normalize_version_tag(tag: &str) -> String {
     tag.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase()
 }
@@ -111,7 +117,7 @@ fn is_quarantined_at(path: &Path, tag: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+    let Ok(v) = parse_json_file_text(&text) else {
         return false;
     };
     let wanted = normalize_version_tag(tag);
@@ -141,7 +147,7 @@ fn quarantine_tag_at(path: &Path, tag: &str, reason: &str) -> Result<(), String>
     }
     let mut tags: Vec<String> = std::fs::read_to_string(path)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|t| parse_json_file_text(&t).ok())
         .and_then(|v| {
             v["quarantined_tags"].as_array().map(|a| {
                 a.iter()
@@ -658,6 +664,12 @@ mod tests {
         assert!(is_quarantined_at(&qpath, "v0.3.1"));
         assert!(is_quarantined_at(&qpath, "0.3.1"));
         assert!(!is_quarantined_at(&qpath, "v0.3.2"));
+
+        // Same file as written by Windows PowerShell 5.1 (with byte-order mark).
+        std::fs::write(&qpath, "\u{feff}{\"quarantined_tags\":[\"v0.4.0\"]}").unwrap();
+        assert!(is_quarantined_at(&qpath, "v0.4.0"));
+        quarantine_tag_at(&qpath, "v0.4.1", "x").unwrap();
+        assert!(is_quarantined_at(&qpath, "v0.4.0"), "older entry must be kept");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
