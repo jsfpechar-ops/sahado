@@ -1,4 +1,4 @@
-# POS Windows Scheduled Task — install. Run as Administrator from C:\POS.
+﻿# POS Windows Scheduled Task — install. Run as Administrator from C:\POS.
 # Instalace POS jako naplánované úlohy Windows. Spustit jako Administrátor z C:\POS.
 #
 # Co skript udělá / What this script does:

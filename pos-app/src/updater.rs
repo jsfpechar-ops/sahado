@@ -580,6 +580,20 @@ mod tests {
         assert_eq!(parse_version("nonsense"), None);
     }
 
+    /// Windows PowerShell 5.1 reads a .ps1 file without a byte-order mark as ANSI.
+    /// The dashes in Czech texts then turn into quotes and the script cannot run.
+    #[test]
+    fn windows_scripts_start_with_utf8_byte_order_mark() {
+        let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy");
+        for name in ["install.ps1", "uninstall.ps1", "watchdog.ps1", "audit.ps1"] {
+            let bytes = std::fs::read(deploy.join(name)).unwrap();
+            assert!(
+                bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+                "{name} must be saved as UTF-8 WITH byte-order mark"
+            );
+        }
+    }
+
     #[test]
     fn sha256_mismatch_refuses() {
         let bytes = b"pos-binary-bytes";

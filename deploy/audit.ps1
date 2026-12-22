@@ -1,4 +1,4 @@
-# Audit prodejního PC — sběr faktů (spustit na prodejním PC)
+﻿# Audit prodejního PC — sběr faktů (spustit na prodejním PC)
 # Audit collector — run on the shop PC (PowerShell, no admin strictly needed
 # for most checks; run as Administrator for the complete picture).
 #

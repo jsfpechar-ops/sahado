@@ -1,4 +1,4 @@
-# POS Windows watchdog — keeps C:\POS\pos.exe running, handles planned
+﻿# POS Windows watchdog — keeps C:\POS\pos.exe running, handles planned
 # restarts (exit code 42 from OTA updates or /admin restart), confirms new
 # OTA versions only after verifying both /api/ready (SQLite + version) and /
 # (cashier UI), and automatically rolls back + quarantines any failing version.
