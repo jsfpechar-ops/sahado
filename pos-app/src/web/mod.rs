@@ -857,6 +857,21 @@ async fn api_post_settings(State(s): State<Arc<AppState>>, Json(req): Json<Setti
         "pokladni_zarizeni": pz,
     });
     if let Some(pw) = req.cert_password.as_deref().filter(|p| !p.is_empty()) {
+        // Try the password on the installed certificate BEFORE saving it. A typo
+        // must never replace a working password and stop EET signing.
+        let cert_path = {
+            let cfg = s.cfg();
+            cfg.resolve_path(&cfg.eet.cert_path)
+        };
+        if let Ok(bytes) = std::fs::read(&cert_path) {
+            if let Err(e) = crate::eet::signer::Signer::from_p12(&bytes, pw) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("Heslo k certifikátu nesedí, nic nebylo uloženo ({e}).")})),
+                )
+                    .into_response();
+            }
+        }
         eet_patch["cert_password"] = json!(pw);
     }
     // Persist to the overrides file FIRST (validated atomically inside
