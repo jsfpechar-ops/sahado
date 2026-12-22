@@ -14,6 +14,7 @@ pub struct WindowsPrinterInfo {
     pub port_name: String,
     pub driver_name: String,
     pub is_default: bool,
+    pub is_offline: bool,
     pub likely_pos: bool,
 }
 
@@ -43,6 +44,7 @@ mod imp {
 
     const PRINTER_ENUM_LOCAL: u32 = 0x0000_0002;
     const PRINTER_ENUM_CONNECTIONS: u32 = 0x0000_0004;
+    const PRINTER_ATTRIBUTE_WORK_OFFLINE: u32 = 0x0000_0400;
 
     #[repr(C)]
     struct PrinterInfo2W {
@@ -195,20 +197,24 @@ mod imp {
                     .as_deref()
                     .map(|d| d.eq_ignore_ascii_case(&name))
                     .unwrap_or(false);
+                let is_offline = (e.attributes & PRINTER_ATTRIBUTE_WORK_OFFLINE) != 0;
                 let likely_pos = is_likely_pos_printer(&name, &port_name, &driver_name);
                 Some(WindowsPrinterInfo {
                     name,
                     port_name,
                     driver_name,
                     is_default,
+                    is_offline,
                     likely_pos,
                 })
             })
             .collect();
-        // Sort POS thermal printers first, then default printer, then alphabetical.
+        // Sort online POS thermal printers first, never letting an offline/unplugged
+        // default printer outrank an online POS printer.
         out.sort_by(|a, b| {
-            b.likely_pos
-                .cmp(&a.likely_pos)
+            a.is_offline
+                .cmp(&b.is_offline)
+                .then(b.likely_pos.cmp(&a.likely_pos))
                 .then(b.is_default.cmp(&a.is_default))
                 .then(a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
         });

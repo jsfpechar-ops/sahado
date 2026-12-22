@@ -268,14 +268,20 @@ pub fn evaluate_hardware_health(
     match hw.printer_transport.as_str() {
         "none" => {}
         "windows_spooler" => {
-            if scan
+            match scan
                 .windows_printers
                 .iter()
-                .any(|p| p.name.eq_ignore_ascii_case(&hw.printer_port))
+                .find(|p| p.name.eq_ignore_ascii_case(&hw.printer_port))
             {
-                ok_parts.push(format!("tiskárna {}", hw.printer_port));
-            } else {
-                missing.push(format!("tiskárna '{}' nenalezena", hw.printer_port));
+                Some(p) if p.is_offline => {
+                    missing.push(format!("tiskárna '{}' je offline (odpojená)", hw.printer_port));
+                }
+                Some(_) => {
+                    ok_parts.push(format!("tiskárna {}", hw.printer_port));
+                }
+                None => {
+                    missing.push(format!("tiskárna '{}' nenalezena", hw.printer_port));
+                }
             }
         }
         "serial" => {
@@ -993,6 +999,7 @@ mod tests {
                 port_name: "USB001".into(),
                 driver_name: "XP-80C".into(),
                 is_default: false,
+                is_offline: false,
                 likely_pos: true,
             }],
             serial_ports: vec![crate::hardware::discovery::DetectedSerialPort {
