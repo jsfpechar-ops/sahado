@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# One-command Cloudflare setup & deploy for cloud-helper (pos-helper).
+#
+# Run ONCE on YOUR laptop under YOUR Cloudflare account. One single Worker
+# handles all shops (zizkov-01, shop-02, ...) on the $0 free tier — shopkeepers
+# never create a Cloudflare account or run any commands.
+#
+# Re-running with `--keep-secrets` updates the schema & Worker code without
+# rotating DEVICE_KEY / DASHBOARD_KEY.
+
+set -euo pipefail
+cd "$(dirname "$0")"
+
+KEEP_SECRETS=0
+if [[ "${1:-}" == "--keep-secrets" ]]; then
+  KEEP_SECRETS=1
+fi
+
+command -v node >/dev/null 2>&1 || { echo "Error: node is required (install Node.js 18+)." >&2; exit 1; }
+command -v npm  >/dev/null 2>&1 || { echo "Error: npm is required." >&2; exit 1; }
+
+if [[ ! -x node_modules/.bin/wrangler ]]; then
+  echo "==> Installing wrangler..."
+  npm install --no-fund --no-audit
+fi
+
+WRANGLER="./node_modules/.bin/wrangler"
+
+echo "==> Checking Cloudflare login..."
+if ! "$WRANGLER" whoami >/dev/null 2>&1; then
+  echo "    Opening browser for one-time Cloudflare login..."
+  "$WRANGLER" login
+fi
+
+echo "==> Ensuring D1 database 'pos-helper-db' exists..."
+DB_ID="$("$WRANGLER" d1 list --json 2>/dev/null | node -e '
+  const raw = require("fs").readFileSync(0, "utf8");
+  try {
+    const arr = JSON.parse(raw);
+    const hit = arr.find((d) => d.name === "pos-helper-db");
+    if (hit && hit.uuid) process.stdout.write(hit.uuid);
+  } catch (_) {}
+')"
+
+if [[ -z "$DB_ID" ]]; then
+  "$WRANGLER" d1 create pos-helper-db
+  DB_ID="$("$WRANGLER" d1 list --json | node -e '
+    const arr = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    const hit = arr.find((d) => d.name === "pos-helper-db");
+    if (!hit || !hit.uuid) process.exit(1);
+    process.stdout.write(hit.uuid);
+  ')"
+fi
+echo "    database_id = $DB_ID"
+
+echo "==> Updating database_id in wrangler.toml..."
+node -e '
+  const fs = require("fs");
+  const id = process.argv[1];
+  const src = fs.readFileSync("wrangler.toml", "utf8");
+  const out = src.replace(/database_id\s*=\s*"[^"]*"/, `database_id = "${id}"`);
+  if (!out.includes(`database_id = "${id}"`)) {
+    console.error("Could not update database_id in wrangler.toml");
+    process.exit(1);
+  }
+  fs.writeFileSync("wrangler.toml", out, "utf8");
+' "$DB_ID"
+
+echo "==> Applying D1 schema (schema.sql, idempotent)..."
+"$WRANGLER" d1 execute pos-helper-db --remote --yes --file=schema.sql
+
+echo "==> Ensuring R2 bucket 'pos-backups' exists..."
+if ! R2_OUT="$("$WRANGLER" r2 bucket create pos-backups 2>&1)"; then
+  if echo "$R2_OUT" | grep -qi "already exists"; then
+    echo "    R2 bucket 'pos-backups' already exists."
+  else
+    echo "$R2_OUT" >&2
+    echo "" >&2
+    echo "Tip: if R2 is not enabled on your Cloudflare account yet, open" >&2
+    echo "https://dash.cloudflare.com -> R2 Object Storage -> enable free tier once," >&2
+    echo "then re-run ./setup.sh" >&2
+    exit 1
+  fi
+fi
+
+DEVICE_KEY=""
+DASHBOARD_KEY=""
+if [[ "$KEEP_SECRETS" -eq 0 ]]; then
+  echo "==> Generating & uploading DEVICE_KEY and DASHBOARD_KEY..."
+  DEVICE_KEY="$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("base64url"))')"
+  DASHBOARD_KEY="$(node -e 'process.stdout.write(require("crypto").randomBytes(18).toString("base64url"))')"
+  printf '%s' "$DEVICE_KEY"    | "$WRANGLER" secret put DEVICE_KEY
+  printf '%s' "$DASHBOARD_KEY" | "$WRANGLER" secret put DASHBOARD_KEY
+else
+  echo "==> Keeping existing DEVICE_KEY / DASHBOARD_KEY (--keep-secrets)."
+fi
+
+echo "==> Deploying pos-helper Worker..."
+DEPLOY_OUT="$("$WRANGLER" deploy 2>&1)"
+echo "$DEPLOY_OUT"
+
+WORKER_URL="$(echo "$DEPLOY_OUT" | grep -Eo 'https://[A-Za-z0-9._-]+\.workers\.dev' | head -n 1 || true)"
+
+echo ""
+echo "========================================================================"
+echo "  pos-helper deployed!"
+echo "========================================================================"
+echo "  Paste these into /admin -> Cloud (or /setup) on each shop PC:"
+echo ""
+echo "    Worker URL        : ${WORKER_URL:-https://pos-helper.<your-subdomain>.workers.dev}"
+echo "    ID zařízení       : zizkov-01   (pick a unique name per shop)"
+if [[ -n "$DEVICE_KEY" ]]; then
+  echo "    Device key        : $DEVICE_KEY"
+else
+  echo "    Device key        : (unchanged — your previously saved DEVICE_KEY)"
+fi
+echo "    Backup passphrase : <pick a strong passphrase per shop & write in safe>"
+echo ""
+echo "  Your remote logs & backup dashboard:"
+echo "    URL               : ${WORKER_URL:-https://pos-helper.<your-subdomain>.workers.dev}"
+echo "    Username          : admin (any username works)"
+if [[ -n "$DASHBOARD_KEY" ]]; then
+  echo "    Password          : $DASHBOARD_KEY"
+  echo ""
+  echo "  SAVE DEVICE_KEY AND DASHBOARD_KEY IN YOUR PASSWORD MANAGER NOW!"
+  echo "  (They will not be shown again; re-run with ./setup.sh --keep-secrets"
+  echo "   for future Worker updates without rotating keys.)"
+fi
+echo "========================================================================"

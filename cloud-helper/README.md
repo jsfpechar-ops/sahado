@@ -33,7 +33,20 @@ Unknown device ids are registered in D1 on first sight.
 > resolved by `pos-app/src/updater.rs` directly against GitHub Releases
 > (`jsfpechar-ops/sahado`); the Worker no longer serves release metadata.
 
-## Deploy
+## Deploy (1-command setup)
+
+Run **once** on your own laptop under your single free Cloudflare account — one
+Worker serves all shops (`zizkov-01`, `shop-02`, …); shopkeepers never create a
+Cloudflare account:
+
+```sh
+cd cloud-helper
+./setup.sh                    # login, create D1 + R2, apply schema, set secrets, deploy
+# For later code/schema updates without rotating keys:
+./setup.sh --keep-secrets
+```
+
+Manual steps (what `setup.sh` runs under the hood):
 
 ```sh
 cd cloud-helper
