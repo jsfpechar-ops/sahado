@@ -702,7 +702,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         let db = s.db.lock().unwrap();
         match db::get_sale(&db, req.receipt_no) {
             Ok(Some(sale)) => sale,
-            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "účtenka nenalezena"}))).into_response(),
+            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "Účtenka s tímto číslem není."}))).into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };
@@ -1316,7 +1316,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
     if !s.cfg().is_playground() {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({"error": "Testovací prodej lze spustit pouze v režimu PLAYGROUND"})),
+            Json(json!({"error": "Zkušební účtenku jde poslat jen ve zkušebním režimu."})),
         )
             .into_response();
     }
@@ -1381,7 +1381,7 @@ async fn api_ucetni_export(
 ) -> Response {
     let detail = q.get("detail").is_some_and(|v| v == "1");
     let Some((y, m)) = parse_year_month(&ym) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "neplatný měsíc — použijte YYYY-MM"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
     let csv = {
         let db = s.db.lock().unwrap();
@@ -1404,14 +1404,14 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
     // ym = "YYYY-MM"
     let parts: Vec<&str> = ym.split('-').collect();
     if parts.len() != 2 {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "use YYYY-MM"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     }
     let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u8>()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "use YYYY-MM"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
     // M-7: validate the range before touching the DB/mailer.
     if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "neplatný měsíc — použijte YYYY-MM"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     }
     let (csv1, csv2, csv3) = {
         let db = s.db.lock().unwrap();
@@ -1489,7 +1489,7 @@ async fn api_restart(State(s): State<Arc<AppState>>) -> Json<Value> {
     });
     Json(json!({
         "ok": true,
-        "msg": "Pokladna se restartuje (v režimu služby naběhne do 5 s)…",
+        "msg": "Pokladna se restartuje, chvilku počkejte…",
     }))
 }
 
@@ -1811,7 +1811,7 @@ async fn api_mode_post(State(s): State<Arc<AppState>>, Json(req): Json<ModePost>
     let mut cfg = s.config.write().unwrap();
     match cfg.save_overrides(&patch) {
         Ok(()) => Json(json!({"ok": true, "restart_required": true,
-            "note": "Režim a hardware se projeví až po restartu pos.exe (jiná databáze/endpoint)."})).into_response(),
+            "note": "Změna začne platit, až pokladnu restartujete."})).into_response(),
         Err(e) => save_err_response(e),
     }
 }
@@ -1878,7 +1878,7 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
         // C-11c: {receipt_no} is the public receipt number, not the row id.
         match db::get_sale(&db, no) {
             Ok(Some(s)) => s,
-            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "účtenka nenalezena"}))).into_response(),
+            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "Účtenka s tímto číslem není."}))).into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };
@@ -2295,7 +2295,7 @@ async fn api_receipt_detail(
         let db = s.db.lock().unwrap();
         match db::get_sale(&db, no) {
             Ok(Some(sale)) => sale,
-            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "účtenka nenalezena"}))).into_response(),
+            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "Účtenka s tímto číslem není."}))).into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };
@@ -2451,7 +2451,7 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
         "note": if mock {
             "Uloženo. Skutečná tiskárna a zásuvka se začnou používat po restartu pokladny."
         } else {
-            "Hardware uložen a okamžitě aktivován bez restartu."
+            "Uloženo. Můžete hned zkusit tisk."
         }
     }))
     .into_response()

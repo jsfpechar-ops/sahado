@@ -320,13 +320,15 @@ async fn send_email_to(
         multi = multi.singlepart(Attachment::new(name).body(bytes, ct));
     }
     let msg = Message::builder()
-        .from(from.parse().map_err(|_| "bad From address")?)
-        .to(recipient.parse().map_err(|_| "bad To address")?)
+        .from(from.parse().map_err(|_| "Váš e-mail není napsaný správně. Opravte ho v Nastavení, E-mail účetní.")?)
+        .to(recipient.parse().map_err(|_| "E-mail příjemce není napsaný správně. Opravte ho v Nastavení, E-mail účetní.")?)
         .subject(subject)
         .multipart(multi)
         .map_err(|e| e.to_string())?;
     let transport = build_transport(cfg)?;
-    transport.send(msg).await.map_err(|e| e.to_string())?;
+    transport.send(msg).await.map_err(|e| {
+        format!("E-mail se neodeslal. Zkontrolujte internet, svůj e-mail a heslo pro aplikace. (Pro technika: {e})")
+    })?;
     Ok(())
 }
 
@@ -336,7 +338,7 @@ pub async fn send_report(
     body_text: &str,
     attachments: Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
-    let recipient = cfg.mail_recipient().ok_or("no recipient configured")?;
+    let recipient = cfg.mail_recipient().ok_or("Chybí e-mail účetní. Doplňte ho v Nastavení, E-mail účetní.")?;
     send_email_to(cfg, recipient, subject, body_text, attachments).await
 }
 

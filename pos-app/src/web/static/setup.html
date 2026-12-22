@@ -3,22 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>POS — První nastavení</title>
+<title>První nastavení pokladny</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <div class="admin">
-  <h1>POS — první nastavení <small>(průvodce inicializací)</small></h1>
+  <h1>První nastavení pokladny</h1>
 
   <div class="card">
     <h2>Stav nastavení</h2>
     <div id="checklist">načítám…</div>
-    <p class="muted">Aktuální režim: <b id="cur-mode">?</b> (změna režimu se projeví až po restartu pos.exe).</p>
+    <p class="muted">Aktuální režim: <b id="cur-mode">?</b> (změna začne platit po restartu pokladny).</p>
   </div>
 
   <div class="card">
-    <h2>1. Provozovatel (subjekt)</h2>
-    <p class="muted">IČO musí mít 8 číslic, DIČ formát CZ + 8–10 číslic.</p>
+    <h2>1. Údaje o firmě</h2>
+    <p class="muted">IČO má 8 číslic, DIČ začíná CZ.</p>
     <label>Název firmy</label><input id="sh-name">
     <label>Adresa provozovny</label><input id="sh-addr">
     <label>Sídlo firmy (jen když je jiné než provozovna)</label><input id="sh-sidlo">
@@ -27,55 +27,55 @@
     <label>DIČ</label><input id="sh-dic" placeholder="CZ…">
     <label>Provozovatel (jméno osoby u pokladny)</label><input id="sh-prov">
     <label>Číslo provozovny</label><input id="sh-pc">
-    <button id="btn-shop-save" class="primary">Uložit provozovatele</button>
+    <button id="btn-shop-save" class="primary">Uložit údaje o firmě</button>
     <div id="shop-result"></div>
   </div>
 
   <div class="card">
     <h2>2. EET certifikát</h2>
-    <label>EIČ (eic_popl)</label><input id="s-eic">
-    <label>Evidenční jednotka (id_jednotky)</label><input id="s-jednotka">
-    <label>Pokladní zařízení (id_pokl)</label><input id="s-zarizeni">
+    <label>EIČ</label><input id="s-eic">
+    <label>Číslo provozovny v EET</label><input id="s-jednotka">
+    <label>Označení pokladny v EET</label><input id="s-zarizeni">
     <label>Heslo certifikátu</label><input id="s-heslo" type="password">
     <button id="btn-save-settings" class="primary">Uložit EET údaje</button>
     <div id="settings-result"></div>
     <hr>
-    <label>Certifikát EET (.p12) — soubor</label><input type="file" id="cert-file" accept=".p12">
-    <label>Heslo k .p12</label><input id="cert-pw" type="password">
+    <label>Soubor certifikátu (končí na .p12)</label><input type="file" id="cert-file" accept=".p12">
+    <label>Heslo k certifikátu</label><input id="cert-pw" type="password">
     <button id="btn-upload-cert" class="primary">Nahrát a ověřit certifikát</button>
     <div id="cert-result"></div>
   </div>
 
   <div class="card">
     <h2>3. E-mail účetní (Seznam.cz) — volitelné</h2>
-    <p class="muted">SMTP: smtp.seznam.cz:465 (SSL). Heslo = <b>heslo pro aplikace</b> z ucet.seznam.cz, ne hlavní heslo. V playground režimu se odesílá jen na testovacího příjemce.</p>
-    <label><input type="checkbox" id="mail-enabled"> Zapnout odesílání reportů</label>
-    <label>E-mail odesílatele (@seznam.cz)</label><input id="mail-user">
+    <p class="muted">Potřebujete e-mail na Seznamu a <b>heslo pro aplikace</b>. Vytvoříte ho na ucet.seznam.cz. Není to heslo, kterým se přihlašujete do e-mailu.</p>
+    <label><input type="checkbox" id="mail-enabled"> Posílat podklady účetní samo</label>
+    <label>Váš e-mail (@seznam.cz)</label><input id="mail-user">
     <label>Heslo pro aplikace</label><input id="mail-pass" type="password" placeholder="ponechte prázdné = beze změny">
     <label>E-mail účetní</label><input id="mail-accountant">
-    <label>Testovací příjemce (v playground režimu)</label><input id="mail-testrcpt">
-    <label>Perioda reportů</label>
+    <label>E-mail pro zkoušku (ve zkušebním režimu)</label><input id="mail-testrcpt">
+    <label>Jak často</label>
     <select id="mail-period"><option value="monthly">měsíční</option><option value="quarterly">čtvrtletní</option></select>
     <button id="btn-mail-save" class="primary">Uložit e-mail</button>
-    <button id="btn-mail-test">Otestovat odeslání</button>
+    <button id="btn-mail-test" class="ghost">Poslat zkušební e-mail</button>
     <div id="mail-result"></div>
   </div>
 
   <div class="card">
-    <h2>4. Cloud (šifrované zálohy) — volitelné</h2>
-    <p class="muted">Zálohy jsou šifrované AES-256-GCM heslem níže — cloud ukládá jen šifrovaný text.</p>
-    <label><input type="checkbox" id="c-enabled"> Zapnout cloud</label>
-    <label>Worker URL</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
-    <label>ID zařízení</label><input id="c-devid">
-    <label>Device key (tajné)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
+    <h2>4. Zálohy na internet (nemusí být)</h2>
+    <p class="muted">Zálohy jsou zamčené heslem níže. Heslo si zapište na papír, bez něj zálohy nikdo neotevře.</p>
+    <label><input type="checkbox" id="c-enabled"> Zapnout zálohy na internet</label>
+    <label>Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
+    <label>Název této pokladny</label><input id="c-devid">
+    <label>Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
     <label>Heslo k šifrovaným zálohám</label><input id="c-pass" type="password" placeholder="ponechte prázdné = beze změny">
-    <button id="btn-cloud-save" class="primary">Uložit cloud</button>
+    <button id="btn-cloud-save" class="primary">Uložit nastavení záloh</button>
     <div id="cloudset-result"></div>
   </div>
 
   <div class="card">
-    <h2>5. Hardware pokladny — tiskárna, zásuvka, displej, čtečka</h2>
-    <p class="muted">Připojte tiskárnu, pokladní zásuvku, zákaznický displej nebo laserovou čtečku přes USB a klikněte na „Najít připojený hardware“.</p>
+    <h2>5. Tiskárna, zásuvka, displej a čtečka</h2>
+    <p class="muted">Připojte tiskárnu, pokladní zásuvku, zákaznický displej nebo laserovou čtečku přes USB a klikněte na „Najít připojená zařízení“.</p>
     <div id="hw-wizard-root">načítám…</div>
   </div>
 
@@ -108,7 +108,7 @@ const CHECK_ITEMS = [
 
 async function refreshStatus() {
   const st = await (await fetch("/api/setup/status")).json();
-  $("cur-mode").textContent = st.mode === "production" ? "Produkce" : "Playground";
+  $("cur-mode").textContent = st.mode === "production" ? "Ostrý provoz" : "Zkušební";
   if (!$("m-mode").dataset.touched) $("m-mode").value = st.mode === "production" ? "production" : "playground";
   $("checklist").innerHTML = CHECK_ITEMS.map(([k, label]) => {
     const ok = !!st[k];
@@ -178,7 +178,7 @@ $("btn-save-settings").onclick = async () => {
 
 $("btn-upload-cert").onclick = async () => {
   const f = $("cert-file").files[0];
-  if (!f) { $("cert-result").textContent = "Vyber .p12 soubor."; return; }
+  if (!f) { $("cert-result").textContent = "Nejdřív vyberte soubor certifikátu."; return; }
   const fd = new FormData();
   fd.append("cert", f);
   fd.append("password", $("cert-pw").value);
@@ -187,7 +187,7 @@ $("btn-upload-cert").onclick = async () => {
   // FormData: browser sets the multipart Content-Type itself — only the CSRF header here!
   const r = await fetch("/api/admin/cert", { method: "POST", headers: {"X-Requested-With":"pos-ui"}, body: fd });
   const d = await r.json();
-  $("cert-result").textContent = r.ok ? `OK — CN=${d.cn}, platnost do ${d.not_after}` : `Zamítnuto: ${d.error}`;
+  $("cert-result").textContent = r.ok ? `Certifikát je v pořádku, platí do ${d.not_after}.` : `Certifikát nejde použít: ${d.error}`;
   refreshStatus();
 };
 
@@ -205,7 +205,7 @@ $("btn-mail-test").onclick = async () => {
   $("mail-result").textContent = "odesílám test…";
   const r = await fetch("/api/admin/mail/test", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
-  $("mail-result").textContent = r.ok ? `OK — odesláno na ${d.recipient}` : `Chyba: ${d.error}`;
+  $("mail-result").textContent = r.ok ? `Odesláno na ${d.recipient}. Podívejte se, jestli přišel.` : `Chyba: ${d.error}`;
 };
 
 $("btn-cloud-save").onclick = async () => {
@@ -214,7 +214,7 @@ $("btn-cloud-save").onclick = async () => {
       device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
       backup_passphrase: $("c-pass").value }) });
   const d = await r.json();
-  $("cloudset-result").textContent = r.ok ? "Cloud uložen." : `Chyba: ${d.error}`;
+  $("cloudset-result").textContent = r.ok ? "Uloženo." : `Chyba: ${d.error}`;
   refreshStatus();
 };
 

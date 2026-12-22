@@ -13,7 +13,7 @@
 
   root.innerHTML = `
     <div class="hw-toolbar">
-      <button type="button" id="hw-btn-scan" class="primary">Najít připojený hardware</button>
+      <button type="button" id="hw-btn-scan" class="primary">Najít připojená zařízení</button>
       <span id="hw-scan-summary" class="muted">Klikněte pro vyhledání USB tiskáren a COM portů…</span>
     </div>
     <div id="hw-mock-note" class="muted hidden" style="margin:6px 0">
@@ -194,7 +194,7 @@
     </div>
 
     <div class="hw-actions" style="margin-top:12px">
-      <button type="button" id="hw-btn-save" class="primary">Uložit nastavení hardwaru</button>
+      <button type="button" id="hw-btn-save" class="primary">Uložit nastavení zařízení</button>
       <span id="hw-save-res" class="muted"></span>
     </div>
   `;
@@ -476,7 +476,7 @@
         }
       }
     } catch (e) {
-      setStatus("hw-scan-summary", false, "Chyba při skenování hardwaru.");
+      setStatus("hw-scan-summary", false, "Hledání se nepovedlo. Zkuste to znovu.");
     }
   }
   el("hw-btn-scan").onclick = () => runScan(true);
@@ -612,7 +612,7 @@
       await runScan(false);
       pollSerialScannerTest();
     } catch (e) {
-      el("hw-scan-summary").textContent = "Nepodařilo se načíst nastavení hardwaru.";
+      el("hw-scan-summary").textContent = "Nastavení se nenačetlo. Obnovte stránku.";
     }
   })();
 })();

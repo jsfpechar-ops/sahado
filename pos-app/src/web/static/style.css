@@ -289,7 +289,8 @@ button.ghost, a.ghost { background: none; border: 1px solid #c9ced6; border-radi
 #storno-preview { max-height: 30vh; flex: none; }
 .refund-row { display: flex; align-items: center; gap: 8px; }
 .refund-row span { flex: 1; }
-.refund-row input { width: 110px; text-align: right; }
+.refund-row summary, #storno-part summary { cursor: pointer; }
+.refund-row input { width: 90px; text-align: right; }
 .modal-box input, .modal-box select { padding: 10px; font-size: 1rem; border: 1px solid #c9ced6; border-radius: 8px; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .done-box { max-width: 500px; }
@@ -309,7 +310,10 @@ button.ghost, a.ghost { background: none; border: 1px solid #c9ced6; border-radi
 .card label { display: block; font-size: .85rem; margin: 8px 0 2px; }
 .card input { width: 100%; padding: 8px; border: 1px solid #c9ced6; border-radius: 8px; }
 .card select { width: 100%; padding: 8px; border: 1px solid #c9ced6; border-radius: 8px; background: #fff; }
+.card input[type="checkbox"] { width: auto; }
 .card button { margin-top: 10px; }
+#views a, #subviews a { font-weight: 600; background: #fff; }
+#views a.on, #subviews a.on { background: #4a6b82; border-color: #4a6b82; color: #fff; }
 pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8px; max-height: 300px; overflow: auto; font-size: .8rem; white-space: pre-wrap; }
 
 .ok { color: #2e7d32; }

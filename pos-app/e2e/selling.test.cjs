@@ -213,7 +213,20 @@ test("settings protect the shop from mistakes", async () => {
   const pw = await app.post("/api/admin/settings", { eic: "CZ00000019", evidencni_jednotka: "181", pokladni_zarizeni: "P", cert_password: "spatne" });
   assert.equal(pw.status, 400, "wrong certificate password");
   assert.equal((await app.post("/api/admin/modeset", { mode: "production" })).status, 400, "real mode with test data");
-  for (const url of ["/setup", "/admin"]) {
+  const a = await c.context.newPage();
+  await a.goto(app.url + "/admin");
+  await a.waitForSelector("#z-receipts button");
+  assert.equal(await a.isVisible("#ops-card"), false, "everyday page has no technical parts");
+  await a.click("#z-receipts button:text-is('Storno') >> nth=0");
+  await a.waitForSelector("#storno-preview:not(.hidden)");
+  assert.equal(await a.isVisible("#storno-modal"), true, "cancelling always shows the receipt first");
+  await a.goto(app.url + "/admin#zbozi");
+  await a.fill("#sku-tbody tr:nth-child(1) .sku-group", "Oblečení");
+  await a.click("#btn-sku-save");
+  await a.waitForFunction(() => /Uloženo/.test(document.getElementById("sku-result").textContent));
+  assert.equal((await app.get("/api/buttons"))[0].group, "Oblečení");
+  await a.close();
+  for (const url of ["/setup", "/admin", "/admin#nastaveni", "/admin#qr", "/admin#technik"]) {
     const p = await c.context.newPage();
     await p.goto(app.url + url);
     await p.waitForTimeout(500);

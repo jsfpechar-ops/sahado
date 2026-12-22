@@ -3,16 +3,28 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>POS Admin</title>
+<title>Přehledy a nastavení</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div id="banner" class="banner hidden">TEST REŽIM — EET PLAYGROUND (NEPRODUKČNÍ DATA)</div>
+<div id="banner" class="banner hidden">ZKUŠEBNÍ REŽIM: účtenky nejsou platné</div>
 <div class="admin">
-  <h1>POS Admin <small>(localhost)</small> <a href="/" class="ghost">← Pokladna</a></h1>
+  <h1><span id="view-title">Dnešní přehled</span> <a href="/" class="ghost">← Pokladna</a></h1>
+  <nav class="hw-toolbar" id="views">
+    <a href="#dnes" class="ghost">Dnešní přehled</a>
+    <a href="#nastaveni" class="ghost">Nastavení</a>
+  </nav>
+  <nav class="hw-toolbar" id="subviews">
+    <a href="#zbozi" class="ghost">Zboží</a>
+    <a href="#qr" class="ghost">QR platba</a>
+    <a href="#ucetni" class="ghost">E-mail účetní</a>
+    <a href="#firma" class="ghost">Firma a EET</a>
+    <a href="#tiskarna" class="ghost">Tiskárna a zásuvka</a>
+    <a href="#technik" class="ghost">Zálohy a technik</a>
+  </nav>
 
-  <div class="card" id="ops-card">
-    <h2>Provozní stav systému</h2>
+  <div class="card" id="ops-card" data-view="technik">
+    <h2>Stav pokladny</h2>
     <div id="ops-health" class="ops-health">načítám…</div>
     <div id="ops-meta" class="muted"></div>
     <div class="hw-actions">
@@ -21,18 +33,18 @@
       <button type="button" id="btn-restart" class="ghost">Restartovat pokladnu</button>
       <span id="ops-action-res" class="muted"></span>
     </div>
-    <h3>Subsystemy</h3>
+    <h3>Jednotlivé části</h3>
     <div id="ops-statuses">načítám…</div>
-    <h3>Chybové kódy za posledních 24 h</h3>
+    <h3>Chyby za posledních 24 hodin</h3>
     <div id="ops-counts">načítám…</div>
     <h3>Události (posledních 200)</h3>
-    <label for="ops-filter">Filtr podle kódu</label>
+    <label for="ops-filter">Ukázat jen</label>
     <select id="ops-filter"><option value="">vše</option></select>
     <div id="ops-log" class="ops-log">načítám…</div>
   </div>
 
-  <div class="card" id="z-card">
-    <h2>Denní uzávěrka (Z-report) &amp; historie účtenek</h2>
+  <div class="card" id="z-card" data-view="dnes">
+    <h2>Denní uzávěrka a účtenky</h2>
     <div class="hw-toolbar">
       <input type="date" id="z-date" style="width:auto">
       <button type="button" id="btn-z-load" class="ghost">Načíst den</button>
@@ -48,48 +60,49 @@
     <div id="z-receipts" class="muted">načítám…</div>
   </div>
 
-  <div class="card">
-    <h2>EET 2.0 — stav fronty (outbox)</h2>
+  <div class="card" data-view="technik">
+    <h2>Odesílání účtenek na finanční úřad (EET)</h2>
     <div id="outbox">načítám…</div>
     <div id="outbox-failed-wrap" class="hidden" style="margin:10px 0;padding:10px;border:1px solid #fecaca;border-radius:8px;background:#fef2f2">
-      <b style="color:#b91c1c">Odmítnuté účtenky EET (vyžadují zásah podpory):</b>
+      <b style="color:#b91c1c">Účtenky, které úřad odmítl (zavolejte technika):</b>
       <div id="outbox-failed-list" style="margin-top:6px"></div>
     </div>
-    <button id="btn-test" class="primary">Odeslat testovací účtenku (Playground)</button>
+    <button id="btn-test" class="primary">Odeslat zkušební účtenku</button>
     <div id="test-result"></div>
   </div>
 
-  <div class="card">
+  <div class="card" data-view="firma">
     <h2>EET nastavení</h2>
-    <label>EIČ (eic_popl)</label><input id="s-eic">
-    <label>Evidenční jednotka (id_jednotky)</label><input id="s-jednotka">
-    <label>Pokladní zařízení (id_pokl)</label><input id="s-zarizeni">
+    <label>EIČ</label><input id="s-eic">
+    <label>Číslo provozovny v EET</label><input id="s-jednotka">
+    <label>Označení pokladny v EET</label><input id="s-zarizeni">
     <label>Heslo certifikátu</label><input id="s-heslo" type="password">
     <button id="btn-save-settings" class="primary">Uložit nastavení</button>
   </div>
 
-  <div class="card">
-    <h2>Certifikát EET (.p12) — bezpečná výměna</h2>
-    <p>Nový certifikát se ověří (heslo, privátní klíč, podpis EET, platnost, EIČ) před aktivací. Předchozí funkční certifikát i jeho heslo zůstanou uchovány pro okamžitý návrat.</p>
+  <div class="card" data-view="firma">
+    <h2>Nový certifikát EET</h2>
+    <p>Vyberte soubor certifikátu (končí na .p12) a napište jeho heslo. Pokladna ho nejdřív zkontroluje. Když nebude v pořádku, zůstane ten starý.</p>
     <input type="file" id="cert-file" accept=".p12">
-    <label>Heslo k .p12</label><input id="cert-pw" type="password">
+    <label>Heslo k certifikátu</label><input id="cert-pw" type="password">
     <button id="btn-upload-cert" class="primary">Nahrát a ověřit certifikát</button>
     <button id="btn-rollback-cert" class="ghost hidden">Vrátit předchozí certifikát</button>
     <div id="cert-result"></div>
   </div>
 
-  <div class="card">
-    <h2>Ruční odeslání měsíčního balíčku</h2>
-    <input id="resend-ym" placeholder="YYYY-MM">
-    <button id="btn-resend" class="primary">Odeslat měsíc</button>
-    <button id="btn-ucetni" type="button">Stáhnout účetní CSV</button>
-    <button id="btn-ucetni-detail" type="button" class="ghost">Podrobně po účtenkách</button>
+  <div class="card" data-view="dnes">
+    <h2>Podklady pro účetní</h2>
+    <label for="resend-ym">Měsíc</label>
+    <select id="resend-ym"></select>
+    <button id="btn-resend" class="primary">Odeslat účetní e-mailem</button>
+    <button id="btn-ucetni" type="button" class="ghost">Uložit soubor do počítače</button>
+    <button id="btn-ucetni-detail" type="button" class="ghost">Uložit podrobně po účtenkách</button>
     <div id="resend-result"></div>
   </div>
 
-  <div class="card">
-    <h2>Provozovatel (subjekt do reportů)</h2>
-    <p class="muted">Tyto údaje se přikládají ke každému e-mailu účetní (subjekt.txt + text mailu). IČO musí mít 8 číslic, DIČ formát CZ + 8–10 číslic.</p>
+  <div class="card" data-view="firma">
+    <h2>Údaje o firmě</h2>
+    <p class="muted">Tyto údaje se tisknou na účtenky a posílají účetní. IČO má 8 číslic, DIČ začíná CZ.</p>
     <label>Název firmy</label><input id="sh-name">
     <label>Adresa provozovny</label><input id="sh-addr">
     <label>Sídlo firmy (jen když je jiné než provozovna)</label><input id="sh-sidlo">
@@ -98,126 +111,139 @@
     <label>DIČ</label><input id="sh-dic">
     <label>Provozovatel (jméno osoby u pokladny)</label><input id="sh-prov">
     <label>Číslo provozovny</label><input id="sh-pc">
-    <button id="btn-shop-save" class="primary">Uložit provozovatele</button>
+    <button id="btn-shop-save" class="primary">Uložit údaje o firmě</button>
     <div id="shop-result"></div>
   </div>
 
-  <div class="card">
+  <div class="card" data-view="technik">
     <h2>Provozní režim</h2>
     <label>Režim</label>
-    <select id="m-mode"><option value="playground">Playground (test)</option><option value="production">Produkce (ostrý EET)</option></select>
+    <select id="m-mode"><option value="playground">Zkušební (účtenky nejsou platné)</option><option value="production">Ostrý provoz</option></select>
     <label><input type="checkbox" id="m-mock"> Simulovat tiskárnu a zásuvku (jen pro zkoušení)</label>
-    <label><input type="checkbox" id="m-printer"> Automaticky tisknout účtenku po prodeji (jinak jen na požádání F9)</label>
+    <label><input type="checkbox" id="m-printer"> Automaticky tisknout účtenku po prodeji (jinak jen tlačítkem Vytisknout)</label>
     <button id="btn-mode" class="primary">Uložit režim</button>
     <div id="mode-result"></div>
-    <p class="muted">Režim se projeví až po restartu pos.exe.</p>
+    <p class="muted">Změna začne platit, až pokladnu restartujete.</p>
   </div>
 
-  <div class="card">
-    <h2>Hardware pokladny (tiskárna, zásuvka, displej, čtečka)</h2>
+  <div class="card" data-view="tiskarna">
+    <h2>Tiskárna, zásuvka, displej a čtečka</h2>
     <div id="hw-wizard-root">načítám…</div>
   </div>
 
-  <div class="card">
-    <h2>Tlačítka pokladny (30 SKU)</h2>
-    <p class="muted">Přejmenujte tlačítka na skutečné zboží, nastavte sazbu DPH a ochranný limit částky (proti překlepu). Změny se na pokladně projeví okamžitě po obnovení stránky.</p>
+  <div class="card" data-view="zbozi">
+    <h2>Zboží na tlačítkách</h2>
+    <p class="muted">Napište název zboží a skupinu, do které patří, třeba Oblečení. Na pokladně pak uvidíte vždy jen jednu skupinu. Když skupiny nevyplníte, uvidíte všechno najednou. Zkontrolujte i DPH u každého zboží.</p>
     <div class="sku-scroll">
       <table class="bc-table" id="sku-table">
-        <thead><tr><th>#</th><th>Název tlačítka</th><th>DPH %</th><th>Max Kč</th><th>Aktivní</th></tr></thead>
-        <tbody id="sku-tbody"><tr><td colspan="5" class="muted">načítám…</td></tr></tbody>
+        <thead><tr><th>#</th><th>Název zboží</th><th>Skupina</th><th>DPH</th><th>Zeptat se nad Kč</th><th>Ukázat</th></tr></thead>
+        <tbody id="sku-tbody"><tr><td colspan="6" class="muted">načítám…</td></tr></tbody>
       </table>
+      <datalist id="sku-groups"></datalist>
     </div>
     <div class="hw-actions">
-      <button type="button" id="btn-sku-save" class="primary">Uložit všechna tlačítka</button>
+      <button type="button" id="btn-sku-save" class="primary">Uložit zboží</button>
       <span id="sku-result" class="muted"></span>
     </div>
   </div>
 
-  <div class="card">
-    <h2>Čárové kódy zboží (EAN pro laserovou čtečku)</h2>
-    <p class="muted">Naskenováním známého kódu se zboží okamžitě přidá do košíku. Neznámý kód lze uložit i přímo při prodeji.</p>
+  <div class="card" data-view="zbozi">
+    <h2>Zboží s čárovým kódem</h2>
+    <p class="muted">Když tohle zboží pípnete, samo se přidá do nákupu. Nové zboží jde uložit i rovnou při prodeji.</p>
     <div class="hw-grid">
-      <div><label for="adm-bc-code">Čárový kód (EAN)</label><input id="adm-bc-code" placeholder="např. 8594001234567"></div>
+      <div><label for="adm-bc-code">Čárový kód</label><input id="adm-bc-code" placeholder="např. 8594001234567"></div>
       <div><label for="adm-bc-label">Název zboží</label><input id="adm-bc-label" placeholder="např. Coca-Cola 0,5l"></div>
-      <div><label for="adm-bc-price">Cena v Kč (volitelné)</label><input id="adm-bc-price" inputmode="decimal" placeholder="např. 35,00"></div>
-      <div><label for="adm-bc-btn">Skupina / DPH</label><select id="adm-bc-btn"></select></div>
+      <div><label for="adm-bc-price">Cena v Kč (nemusí být)</label><input id="adm-bc-price" inputmode="decimal" placeholder="např. 35,00"></div>
+      <div><label for="adm-bc-btn">Druh zboží</label><select id="adm-bc-btn"></select></div>
     </div>
     <div class="hw-actions">
       <button id="btn-bc-save" class="primary">Uložit čárový kód</button>
       <span id="adm-bc-res" class="muted"></span>
     </div>
     <hr style="margin:12px 0;border:none;border-top:1px solid #eee">
-    <h3>Hromadný import / export (CSV pro Excel)</h3>
+    <h3>Seznam zboží z Excelu (pro technika)</h3>
     <p class="muted">Formát řádku: <code>kod;nazev;dph;cena_kc;skupina</code> (např. <code>8594001234567;Coca-Cola 0,5l;12;35,00;21</code>). Sloupce cena a skupina jsou volitelné.</p>
     <div class="hw-actions">
       <input type="file" id="adm-bc-csv" accept=".csv,.txt" style="width:auto">
-      <button type="button" id="btn-bc-import" class="ghost">Importovat CSV</button>
-      <a href="/api/admin/barcodes/export.csv" class="ghost" style="padding:8px 14px;border:1px solid #c9ced6;border-radius:8px;text-decoration:none;color:#1c1c1c">Stáhnout CSV</a>
+      <button type="button" id="btn-bc-import" class="ghost">Nahrát seznam</button>
+      <a href="/api/admin/barcodes/export.csv" class="ghost" style="padding:8px 14px;border:1px solid #c9ced6;border-radius:8px;text-decoration:none;color:#1c1c1c">Uložit seznam</a>
       <span id="adm-bc-csv-res" class="muted"></span>
     </div>
     <div id="adm-bc-list" class="muted" style="margin-top:8px">načítám…</div>
   </div>
 
-  <div class="card">
+  <div class="card" data-view="qr">
+    <h2>QR platba</h2>
+    <p class="muted">Napište číslo účtu, na který mají chodit peníze od zákazníků. Při placení pak přibude tlačítko QR kód. Když pole necháte prázdné, QR platba se nenabízí.</p>
+    <label for="qr-account">Číslo účtu</label><input id="qr-account" placeholder="např. 19-2000145399/0800">
+    <button id="btn-qr-save" class="primary">Uložit číslo účtu</button>
+    <div id="qr-result"></div>
+    <div id="qr-try" class="hidden" style="margin-top:12px">
+      <p>Vyzkoušejte to: naskenujte kód svým telefonem a zkontrolujte, že je tam váš účet a 1 Kč.</p>
+      <img id="qr-try-code" alt="Zkušební QR kód na 1 Kč" width="220" height="220">
+    </div>
+  </div>
+
+  <div class="card" data-view="ucetni">
     <h2>E-mail účetní (Seznam.cz)</h2>
-    <p class="muted">SMTP: smtp.seznam.cz:465 (SSL). Heslo = <b>heslo pro aplikace</b> z ucet.seznam.cz, ne hlavní heslo.</p>
-    <label><input type="checkbox" id="mail-enabled"> Zapnout odesílání reportů</label>
-    <label>E-mail odesílatele (@seznam.cz)</label><input id="mail-user">
+    <p class="muted">Potřebujete e-mail na Seznamu a <b>heslo pro aplikace</b>. Vytvoříte ho na ucet.seznam.cz. Není to heslo, kterým se přihlašujete do e-mailu.</p>
+    <label><input type="checkbox" id="mail-enabled"> Posílat podklady účetní každý měsíc samo</label>
+    <label>Váš e-mail (@seznam.cz)</label><input id="mail-user">
     <label>Heslo pro aplikace</label><input id="mail-pass" type="password" placeholder="ponechte prázdné = beze změny">
     <label>E-mail účetní</label><input id="mail-accountant">
-    <label>E-mail majitele / správce (upozornění na expiraci certifikátu — nezávisle na účetní)</label><input id="mail-owner" placeholder="volitelné (jinak e-mail odesílatele)">
-    <label>Testovací příjemce (v playground režimu)</label><input id="mail-testrcpt">
+    <label>E-mail pro upozornění, že něco nefunguje</label><input id="mail-owner" placeholder="nemusí být (jinak váš e-mail)">
+    <label>E-mail pro zkoušku (ve zkušebním režimu)</label><input id="mail-testrcpt">
     <button id="btn-mail-save" class="primary">Uložit e-mail</button>
-    <button id="btn-mail-test">Otestovat odeslání</button>
+    <button id="btn-mail-test" class="ghost">Poslat zkušební e-mail</button>
     <div id="mail-result"></div>
   </div>
 
-  <div class="card">
-    <h2>Cloud (zálohy do Cloudflare)</h2>
-    <label><input type="checkbox" id="c-enabled"> Zapnout cloud</label>
-    <label>Worker URL</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
-    <label>ID zařízení</label><input id="c-devid">
-    <label>Device key (tajné)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
+  <div class="card" data-view="technik">
+    <h2>Zálohy na internet: nastavení</h2>
+    <label><input type="checkbox" id="c-enabled"> Zapnout zálohy na internet</label>
+    <label>Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
+    <label>Název této pokladny</label><input id="c-devid">
+    <label>Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
     <label>Heslo k šifrovaným zálohám</label><input id="c-pass" type="password" placeholder="ponechte prázdné = beze změny">
-    <label><input type="checkbox" id="c-sales"> Denní souhrn tržeb na cloud</label>
+    <label><input type="checkbox" id="c-sales"> Ukládat i denní součty tržeb</label>
     <label><input type="checkbox" id="c-autoupdate"> Automatické aktualizace</label>
-    <label>GitHub repo pro aktualizace (pevně dáno v binárce)</label><code id="c-repo"></code>
-    <button id="btn-cloud-save" class="primary">Uložit cloud</button>
+    <label>Odkud se stahují aktualizace</label><code id="c-repo"></code>
+    <button id="btn-cloud-save" class="primary">Uložit nastavení záloh</button>
     <div id="cloudset-result"></div>
   </div>
 
-  <div class="card">
-    <h2>Cloud sidecar — zálohy, zdraví, aktualizace</h2>
+  <div class="card" data-view="technik">
+    <h2>Zálohy a aktualizace</h2>
     <div id="cloud-status">načítám…</div>
-    <button id="btn-backup">Odeslat šifrovanou zálohu nyní</button>
-    <button id="btn-backups">Seznam vzdálených záloh</button>
+    <button id="btn-backup" class="ghost">Zálohovat teď</button>
+    <button id="btn-backups" class="ghost">Ukázat zálohy</button>
     <div id="backups-list"></div>
     <label>Heslo k záloze (pro obnovení)</label><input id="restore-pass" type="password">
-    <button id="btn-restore-preview">Načíst náhled poslední zálohy</button>
+    <button id="btn-restore-preview" class="ghost">Najít poslední zálohu</button>
     <div id="restore-preview-box" class="hidden" style="margin-top:8px;padding:10px;border:1px solid #d0d7de;border-radius:8px;background:#f8fafc">
       <div id="restore-preview-text"></div>
       <div id="restore-loss-wrap" class="hidden" style="margin-top:8px;color:#b91c1c;font-weight:600">
-        <label style="font-weight:600;color:#b91c1c"><input type="checkbox" id="restore-allow-loss"> Rozumím, že záloha je starší než živá databáze a přepíše novější účtenky (číslování dalších účtenek zůstane nad současným maximem).</label>
+        <label style="font-weight:600;color:#b91c1c"><input type="checkbox" id="restore-allow-loss"> Rozumím, že záloha je starší a novější účtenky zmizí.</label>
       </div>
       <div id="restore-cfg-wrap" class="hidden" style="margin-top:6px">
-        <label><input type="checkbox" id="restore-cfg-check"> Obnovit i nastavení obchodu a COM/USB vazby hardwaru (hesla a EET certifikát je nutné zadat zvlášť).</label>
+        <label><input type="checkbox" id="restore-cfg-check"> Obnovit i nastavení obchodu a tiskárny. Hesla a certifikát se pak musí zadat znovu.</label>
       </div>
       <div style="margin-top:8px">
-        <button id="btn-restore" class="danger">Potvrdit obnovení databáze</button>
+        <button id="btn-restore" class="danger">Obnovit ze zálohy</button>
         <button id="btn-restore-cancel" class="ghost">Zrušit</button>
       </div>
     </div>
     <div id="restore-result"></div>
     <hr>
     <div id="update-status"></div>
-    <button id="btn-update-check">Zkontrolovat aktualizaci</button>
-    <button id="btn-update-apply">Stáhnout a nainstalovat aktualizaci</button>
-    <button id="btn-rollback">Rollback na předchozí verzi</button>
+    <button id="btn-update-check" class="ghost">Je nová verze?</button>
+    <button id="btn-update-apply" class="ghost">Nainstalovat novou verzi</button>
+    <button id="btn-rollback" class="ghost">Vrátit předchozí verzi</button>
     <div id="update-result"></div>
   </div>
 
-  <div class="card">
-    <h2>Hardwarová náhled (mock / stav)</h2>
+  <div class="card" data-view="technik">
+    <h2>Poslední tisk (pro technika)</h2>
     <pre class="preview" id="hw-preview">načítám…</pre>
   </div>
 </div>
@@ -238,36 +264,36 @@ const $ = (id) => document.getElementById(id);
 
 /* --- brief 02: ops card (health, statuses, 24h error counts, log viewer) --- */
 const OPS_KEY_LABELS = {
-  boot: "Start aplikace",
+  boot: "Spuštění pokladny",
   settings: "Uložené nastavení",
-  db: "Databáze (SQLite)",
+  db: "Uložená data",
   disk: "Volné místo na disku",
-  ram: "Volná paměť (RAM)",
-  hardware: "Hardware pokladny (souhrn)",
+  ram: "Volná paměť",
+  hardware: "Tiskárna a ostatní zařízení",
   hw_printer: "Tiskárna účtenek",
   hw_drawer: "Pokladní zásuvka",
   hw_pole: "Zákaznický displej",
   hw_scanner: "Čtečka čárových kódů",
-  eet_online: "Internet / připojení k EET",
-  eet_signer: "EET podpis",
-  eet_pending: "EET fronta — čeká",
-  eet_retry: "EET fronta — opakování",
-  eet_waiting: "EET fronta — čeká na certifikát",
-  eet_failed: "EET fronta — trvale odmítnuto",
-  eet_oldest_unconfirmed: "EET nejstarší nepotvrzená",
-  eet_cert_expiry: "EET certifikát — expirace",
-  local_backup: "Lokální denní záloha",
-  last_backup: "Poslední záloha",
+  eet_online: "Internet a EET",
+  eet_signer: "Certifikát EET",
+  eet_pending: "Účtenky k odeslání",
+  eet_retry: "Účtenky, které se posílají znovu",
+  eet_waiting: "Účtenky, které čekají na certifikát",
+  eet_failed: "Účtenky, které úřad odmítl",
+  eet_oldest_unconfirmed: "Nejstarší neodeslaná účtenka",
+  eet_cert_expiry: "Platnost certifikátu EET",
+  local_backup: "Záloha v počítači",
+  last_backup: "Záloha na internet",
   backup_age: "Stáří ověřené zálohy",
-  backup_size: "Velikost zálohy (limit 50 MB)",
-  last_health: "Poslední health ping",
+  backup_size: "Velikost zálohy",
+  last_health: "Spojení se zálohami",
   last_sales_push: "Poslední souhrn tržeb",
   last_update_check: "Poslední kontrola aktualizace",
   update_staged: "Připravená aktualizace",
   last_mail: "Poslední e-mail účetní",
-  mail_queue: "Fronta účetních e-mailů",
+  mail_queue: "E-maily k odeslání",
 };
-const HEALTH_LABEL = { ok: ["OK", "ok"], warn: ["VAROVÁNÍ", "warn"], error: ["CHYBA", "err"] };
+const HEALTH_LABEL = { ok: ["OK", "ok"], warn: ["ZKONTROLUJTE", "warn"], error: ["CHYBA", "err"] };
 let opsEventsCache = [];
 
 function relTime(ts) {
@@ -307,23 +333,23 @@ async function refreshOps() {
   const boot = statuses.find((s) => s.key === "boot");
   const uptime = boot ? Math.max(0, Math.floor((Date.now() - new Date(boot.updated_at).getTime()) / 1000)) : null;
   $("ops-health").innerHTML =
-    `<span class="ops-dot ${hCls}"></span> Zdraví systému: <b class="${hCls}">${hText}</b>`;
+    `<span class="ops-dot ${hCls}"></span> Pokladna: <b class="${hCls}">${hText}</b>`;
   $("ops-meta").textContent =
-    `verze ${ops.version} · režim ${ops.mode}` +
-    (ops.lowspec ? " · úsporný režim (low-spec)" : "") +
+    `verze ${ops.version} · ${ops.mode === "production" ? "ostrý provoz" : "zkušební režim"}` +
+    (ops.lowspec ? " · úsporný režim" : "") +
     (ops.ram_mb ? ` · RAM ${(ops.ram_mb / 1024).toFixed(1)} GB` : "") +
-    (ops.has_rollback ? " · rollback připraven" : "") +
+    (ops.has_rollback ? " · předchozí verze je uložená" : "") +
     (uptime !== null ? ` · běží ${fmtUptime(uptime)}` : "");
   $("ops-statuses").innerHTML = statuses.length
     ? statuses.map((s) => {
-        const [lText, lCls] = s.level === "error" ? ["CHYBA", "err"] : s.level === "warn" ? ["VAROVÁNÍ", "warn"] : ["OK", "ok"];
+        const [lText, lCls] = s.level === "error" ? ["CHYBA", "err"] : s.level === "warn" ? ["ZKONTROLUJTE", "warn"] : ["OK", "ok"];
         const code = s.code ? ` (${s.code})` : "";
         return `<div class="ops-row"><span class="ops-key">${OPS_KEY_LABELS[s.key] || s.key}</span>` +
           `<b class="${lCls}">${lText}${code}</b>` +
           `<span class="muted">${s.message || ""}</span>` +
           `<span class="muted">${relTime(s.updated_at)}</span></div>`;
       }).join("")
-    : "žádné subsystemy";
+    : "nic k zobrazení";
   const ev = await (await fetch("/api/admin/ops/events?limit=2000")).json();
   opsEventsCache = ev.events || [];
   const cutoff = Date.now() - 24 * 3600 * 1000;
@@ -360,7 +386,7 @@ $("btn-self-check").onclick = async () => {
 };
 
 $("btn-restart").onclick = async () => {
-  if (!confirm("Restartovat pos.exe? V režimu služby (install.ps1) naběhne automaticky do 60 s; při ručním spuštění ji pak spusťte znovu.")) return;
+  if (!confirm("Restartovat pokladnu? Do minuty by se měla sama znovu spustit.")) return;
   $("btn-restart").disabled = true;
   $("ops-action-res").className = "warn";
   $("ops-action-res").textContent = "Restartuji pokladnu… čekám na obnovení spojení…";
@@ -389,7 +415,7 @@ async function loadForms() {
   // H-10: test-sale is refused by the server outside playground — don't offer it.
   if (!cfg.playground) {
     $("btn-test").disabled = true;
-    $("btn-test").title = "Pouze v režimu Playground";
+    $("btn-test").title = "Jen ve zkušebním režimu";
   }
   const s = await (await fetch("/api/admin/settings")).json();
   if (s) { $("s-eic").value = s.eic; $("s-jednotka").value = s.evidencni_jednotka; $("s-zarizeni").value = s.pokladni_zarizeni; }
@@ -412,6 +438,7 @@ async function loadForms() {
   $("sh-name").value = sh.name || ""; $("sh-addr").value = sh.address || "";
   $("sh-sidlo").value = sh.sidlo || ""; $("sh-zapis").value = sh.zapis_rejstrik || "";
   $("sh-ico").value = sh.ico || ""; $("sh-dic").value = sh.dic || "";
+  $("qr-account").value = sh.bank_account || ""; showQrTry(sh.bank_account);
   $("sh-prov").value = sh.provozovatel || ""; $("sh-pc").value = sh.provozovna_cislo || "";
 }
 
@@ -419,14 +446,14 @@ async function refreshLive() {
   try { await refreshOps(); } catch (e) { /* ops card nesmí shodit zbytek adminu */ }
   const o = await (await fetch("/api/admin/outbox")).json();
   const oldestHtml = o.oldest_unconfirmed
-    ? `nejstarší nepotvrzená: <b>účtenka č. ${o.oldest_unconfirmed.receipt_no}</b> (čeká ${o.oldest_unconfirmed.age_hours} h, od ${o.oldest_unconfirmed.created_at})<br>`
+    ? `nejdéle čeká: <b>účtenka č. ${o.oldest_unconfirmed.receipt_no}</b> (čeká ${o.oldest_unconfirmed.age_hours} h, od ${o.oldest_unconfirmed.created_at})<br>`
     : "";
   $("outbox").innerHTML =
-    `Režim: <b>${o.mode}</b> → ${o.endpoint}` +
-    (o.signer_loaded ? "" : ` · <b style="color:#b91c1c">NOUZOVÝ REŽIM: chybí platný EET certifikát</b>`) + `<br>` +
-    `pending: ${o.pending} · retry: ${o.retry} · waiting_for_cert: ${o.waiting_for_cert} · failed: ${o.failed ?? 0}<br>` +
+    `<b>${o.mode === "production" ? "Ostrý provoz" : "Zkušební režim"}</b>` +
+    (o.signer_loaded ? "" : ` · <b style="color:#b91c1c">Chybí platný certifikát EET, účtenky se neodesílají</b>`) + `<br>` +
+    `čeká na odeslání: ${o.pending + o.retry + o.waiting_for_cert} · úřad odmítl: ${o.failed ?? 0}<br>` +
     oldestHtml +
-    `poslední POK: ${o.last_pok || "—"}<br>` +
+    `poslední potvrzení od úřadu: ${o.last_pok || "—"}<br>` +
     `EIČ: ${o.cert?.eic ?? "?"} · jednotka: ${o.cert?.evidencni_jednotka ?? "?"} · zařízení: ${o.cert?.pokladni_zarizeni ?? "?"}<br>` +
     `certifikát do: ${o.cert?.cert_not_after ?? "?"} (zbývá ${o.cert_days_left ?? "?"} dní)`;
   $("btn-rollback-cert").classList.toggle("hidden", !o.has_prev_cert);
@@ -459,13 +486,26 @@ async function refreshLive() {
   const cs = await (await fetch("/api/admin/cloud")).json();
   const st = cs.status || {};
   $("cloud-status").innerHTML =
-    `cloud: <b>${cs.enabled ? "zapnuto" : "vypnuto"}</b> → ${cs.worker_url || "—"} (zařízení ${cs.device_id})<br>` +
-    `verze: ${cs.version} · záloha: ${cs.has_backup_passphrase ? "heslo nastaveno" : "<b>heslo chybí!</b>"}<br>` +
-    `poslední health: ${st.last_health ? (st.last_health.ok ? "OK" : "chyba: " + st.last_health.error) : "—"}<br>` +
+    `zálohy na internet: <b>${cs.enabled ? "zapnuté" : "vypnuté"}</b><br>` +
+    `verze: ${cs.version} · heslo k zálohám: ${cs.has_backup_passphrase ? "uložené" : "<b>chybí</b>"}<br>` +
+    `poslední spojení: ${st.last_health ? (st.last_health.ok ? "OK" : "chyba: " + st.last_health.error) : "—"}<br>` +
     `poslední záloha: ${st.last_backup ? (st.last_backup.ok ? String(st.last_backup.name) : "chyba: " + st.last_backup.error) : "—"}<br>` +
     `poslední kontrola aktualizace: ${st.last_update_check ? (st.last_update_check.ok ? String(st.last_update_check.msg) : "chyba: " + st.last_update_check.error) : "—"}`;
   $("update-status").textContent = `Aktuální verze: ${cs.version}`;
 }
+function showQrTry(account) {
+  $("qr-try").classList.toggle("hidden", !account);
+  if (account) $("qr-try-code").src = `/api/qr-payment?amount_hale=100&t=${Date.now()}`;
+}
+$("btn-qr-save").onclick = async () => {
+  const account = $("qr-account").value.trim();
+  const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
+    body: JSON.stringify({ bank_account: account }) });
+  const d = await r.json();
+  $("qr-result").className = r.ok ? "ok" : "err";
+  $("qr-result").textContent = !r.ok ? d.error : account ? "✓ Uloženo. Při placení uvidíte tlačítko QR kód." : "✓ Uloženo. QR platba je vypnutá.";
+  if (r.ok) showQrTry(account);
+};
 $("btn-shop-save").onclick = async () => {
   const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ name: $("sh-name").value.trim(), address: $("sh-addr").value.trim(),
@@ -477,7 +517,7 @@ $("btn-shop-save").onclick = async () => {
 };
 const downloadUcetni = (query) => {
   const ym = $("resend-ym").value.trim();
-  if (!/^\d{4}-\d{2}$/.test(ym)) { $("resend-result").textContent = "Zadejte měsíc, např. 2027-01."; return; }
+  if (!/^\d{4}-\d{2}$/.test(ym)) { $("resend-result").textContent = "Vyberte měsíc."; return; }
   location.href = `/api/admin/ucetni-export/${ym}${query}`;
 };
 $("btn-ucetni").onclick = () => downloadUcetni("");
@@ -501,7 +541,7 @@ $("btn-mail-test").onclick = async () => {
   $("mail-result").textContent = "odesílám test…";
   const r = await fetch("/api/admin/mail/test", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
-  $("mail-result").textContent = r.ok ? `OK — odesláno na ${d.recipient}` : `Chyba: ${d.error}`;
+  $("mail-result").textContent = r.ok ? `Odesláno na ${d.recipient}. Podívejte se, jestli přišel.` : `Chyba: ${d.error}`;
 };
 $("btn-cloud-save").onclick = async () => {
   const r = await fetch("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
@@ -510,7 +550,7 @@ $("btn-cloud-save").onclick = async () => {
       backup_passphrase: $("c-pass").value, push_sales: $("c-sales").checked,
       auto_update: $("c-autoupdate").checked }) });
   const d = await r.json();
-  $("cloudset-result").textContent = r.ok ? "Cloud uložen." : `Chyba: ${d.error}`;
+  $("cloudset-result").textContent = r.ok ? "Uloženo." : `Chyba: ${d.error}`;
 };
 $("btn-backup").onclick = async () => {
   const r = await fetch("/api/admin/backup-now", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
@@ -563,10 +603,10 @@ $("btn-restore").onclick = async () => {
     return;
   }
   if (pendingRestore.would_lose_sales && !$("restore-allow-loss").checked) {
-    $("restore-result").textContent = "Záloha je starší než živá databáze — zaškrtněte nejprve souhlas s přepsáním novějších účtenek.";
+    $("restore-result").textContent = "Záloha je starší než dnešní data. Nejdřív zaškrtněte, že tomu rozumíte.";
     return;
   }
-  if (!confirm(`Opravdu obnovit zálohu ${pendingRestore.backup_name}? Živá databáze bude přepsána (bezpečnostní kopie bude uložena).`)) return;
+  if (!confirm(`Opravdu obnovit zálohu ${pendingRestore.backup_name}? Současná data se přepíšou (jejich kopie zůstane uložená).`)) return;
   const r = await fetch("/api/admin/restore-latest", {
     method: "POST",
     headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
@@ -591,17 +631,17 @@ $("btn-update-check").onclick = async () => {
   const r = await fetch("/api/admin/update");
   const d = await r.json();
   $("update-status").textContent = r.ok
-    ? `Aktuální: ${d.current} · nejnovější: ${d.latest ?? "—"} (${d.asset ?? "—"}, sha256: ${d.has_sha256 ? "ano" : "NE"})`
+    ? `Máte verzi ${d.current}, nejnovější je ${d.latest ?? "—"}.`
     : `Chyba: ${d.error}`;
 };
 $("btn-update-apply").onclick = async () => {
-  if (!confirm("Stáhnout a nainstalovat novou verzi? Po instalaci restartuj pos.exe.")) return;
+  if (!confirm("Nainstalovat novou verzi? Potom stiskněte Restartovat pokladnu.")) return;
   const r = await fetch("/api/admin/update/apply", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
   $("update-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
 };
 $("btn-rollback").onclick = async () => {
-  if (!confirm("Vrátit se k předchozí verzi pos.exe? Restartuj poté aplikaci.")) return;
+  if (!confirm("Vrátit předchozí verzi? Potom stiskněte Restartovat pokladnu.")) return;
   const r = await fetch("/api/admin/rollback", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
   $("update-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
@@ -611,7 +651,7 @@ window.resolveOutbox = async (outboxId, action) => {
   if (action === "resolve") {
     note = prompt("Zadejte krátkou poznámku k vyřešení (např. ruční evidence / domluva s účetní):", "") || "";
     if (!note.trim()) return;
-  } else if (!confirm("Zkusit odmítnutou účtenku znovu odeslat do EET?")) {
+  } else if (!confirm("Poslat odmítnutou účtenku na úřad znovu?")) {
     return;
   }
   const r = await fetch(`/api/admin/outbox/${outboxId}/resolve`, {
@@ -627,24 +667,25 @@ $("btn-test").onclick = async () => {
   $("test-result").textContent = "odesílám…";
   const r = await fetch("/api/admin/test-sale", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
-  $("test-result").textContent = r.ok ? `OK — účtenka ${d.receipt_no}, POK: ${d.pok}` : `Zařazeno do fronty: ${d.error ?? d.receipt_no}`;
+  $("test-result").textContent = r.ok ? `V pořádku, úřad potvrdil účtenku č. ${d.receipt_no}.` : "Teď se to nepovedlo. Pokladna to zkusí znovu sama.";
   refreshLive();
 };
 $("btn-save-settings").onclick = async () => {
   const r = await fetch("/api/admin/settings", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ eic: $("s-eic").value, evidencni_jednotka: $("s-jednotka").value, pokladni_zarizeni: $("s-zarizeni").value, cert_password: $("s-heslo").value }) });
-  alert(r.ok ? "Uloženo" : "Chyba");
+  const d = await r.json().catch(() => ({}));
+  alert(r.ok ? "Uloženo." : `Neuloženo: ${d.error}`);
 };
 $("btn-rollback-cert").onclick = async () => {
   if (!confirm("Vrátit předchozí funkční EET certifikát i jeho heslo?")) return;
   const r = await fetch("/api/admin/cert/rollback", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
-  $("cert-result").textContent = r.ok ? `Obnoven předchozí certifikát (${d.cert_path}).` : `Chyba: ${d.error}`;
+  $("cert-result").textContent = r.ok ? "Vrátil jsem předchozí certifikát." : `Chyba: ${d.error}`;
   refreshLive();
 };
 $("btn-upload-cert").onclick = async () => {
   const f = $("cert-file").files[0];
-  if (!f) return alert("Vyber .p12");
+  if (!f) return alert("Nejdřív vyberte soubor certifikátu.");
   const fd = new FormData();
   fd.append("cert", f);
   fd.append("password", $("cert-pw").value);
@@ -653,20 +694,20 @@ $("btn-upload-cert").onclick = async () => {
   // FormData: browser sets the multipart Content-Type itself — only the CSRF header here!
   const r = await fetch("/api/admin/cert", { method: "POST", headers: {"X-Requested-With":"pos-ui"}, body: fd });
   const d = await r.json();
-  $("cert-result").textContent = r.ok ? `OK — CN=${d.cn}, platnost do ${d.not_after}` : ` Zamítnuto: ${d.error}`;
+  $("cert-result").textContent = r.ok ? `Certifikát je v pořádku, platí do ${d.not_after}.` : `Certifikát nejde použít: ${d.error}`;
   refreshLive();
 };
 $("btn-resend").onclick = async () => {
   const ym = $("resend-ym").value.trim();
   const r = await fetch(`/api/admin/resend-month/${ym}`, { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
-  $("resend-result").textContent = r.ok ? "Odesláno" : `Chyba: ${d.error}`;
+  $("resend-result").textContent = r.ok ? "Odesláno účetní." : `Neodesláno: ${d.error}`;
 };
 
 /* --- EAN barcode catalog management --- */
 let adminButtons = [];
 function fmtHale(h) {
-  if (h === null || h === undefined) return "zadá pokladník";
+  if (h === null || h === undefined) return "napíše se při prodeji";
   return Math.floor(h / 100) + "," + String(Math.abs(h) % 100).padStart(2, "0") + " Kč";
 }
 async function loadBarcodesAdmin() {
@@ -674,6 +715,7 @@ async function loadBarcodesAdmin() {
     adminButtons = await (await fetch("/api/buttons")).json();
     const sel = $("adm-bc-btn");
     sel.innerHTML = "";
+    sel.appendChild(new Option("Vyberte druh zboží", ""));
     for (const b of adminButtons) {
       const opt = document.createElement("option");
       opt.value = `${b.position}:${b.vat_rate}`;
@@ -691,7 +733,7 @@ async function loadBarcodesAdmin() {
   const tbl = document.createElement("table");
   tbl.className = "bc-table";
   const hdr = document.createElement("tr");
-  for (const h of ["Kód (EAN)", "Název", "DPH", "Cena", ""]) {
+  for (const h of ["Kód", "Název", "DPH", "Cena", ""]) {
     const th = document.createElement("th");
     th.textContent = h;
     hdr.appendChild(th);
@@ -723,7 +765,12 @@ async function loadBarcodesAdmin() {
   box.appendChild(tbl);
 }
 $("btn-bc-save").onclick = async () => {
-  const [posStr, vatStr] = ($("adm-bc-btn").value || "1:21").split(":");
+  if (!$("adm-bc-btn").value) {
+    $("adm-bc-res").className = "err";
+    $("adm-bc-res").textContent = "Vyberte druh zboží. Podle něj se počítá DPH.";
+    return;
+  }
+  const [posStr, vatStr] = $("adm-bc-btn").value.split(":");
   const r = await fetch("/api/admin/barcodes", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
@@ -750,11 +797,11 @@ $("btn-bc-import").onclick = async () => {
   const f = $("adm-bc-csv").files[0];
   if (!f) {
     $("adm-bc-csv-res").className = "err";
-    $("adm-bc-csv-res").textContent = "Vyberte prosím CSV soubor.";
+    $("adm-bc-csv-res").textContent = "Nejdřív vyberte soubor.";
     return;
   }
   $("adm-bc-csv-res").className = "muted";
-  $("adm-bc-csv-res").textContent = "importuji…";
+  $("adm-bc-csv-res").textContent = "nahrávám…";
   const csv = await f.text();
   const r = await fetch("/api/admin/barcodes/import", {
     method: "POST",
@@ -769,7 +816,7 @@ $("btn-bc-import").onclick = async () => {
   }
   $("adm-bc-csv-res").className = d.skipped ? "warn" : "ok";
   const extra = d.errors?.length ? ` (${d.errors.slice(0, 3).join("; ")})` : "";
-  $("adm-bc-csv-res").textContent = `✓ Naimportováno: ${d.imported}, přeskočeno: ${d.skipped}${extra}`;
+  $("adm-bc-csv-res").textContent = `✓ Nahráno: ${d.imported}, přeskočeno: ${d.skipped}${extra}`;
   $("adm-bc-csv").value = "";
   loadBarcodesAdmin();
 };
@@ -797,6 +844,16 @@ async function loadSkuEditor() {
     inpLbl.className = "sku-label";
     tdLbl.appendChild(inpLbl);
     tr.appendChild(tdLbl);
+
+    const tdGrp = document.createElement("td");
+    const inpGrp = document.createElement("input");
+    inpGrp.type = "text";
+    inpGrp.maxLength = 16;
+    inpGrp.value = b.group || "";
+    inpGrp.className = "sku-group";
+    inpGrp.setAttribute("list", "sku-groups");
+    tdGrp.appendChild(inpGrp);
+    tr.appendChild(tdGrp);
 
     const tdVat = document.createElement("td");
     const selVat = document.createElement("select");
@@ -831,13 +888,22 @@ async function loadSkuEditor() {
 
     tb.appendChild(tr);
   }
+  suggestGroups();
 }
+
+// Groups already written are offered in every other row.
+function suggestGroups() {
+  const names = new Set([...document.querySelectorAll(".sku-group")].map((i) => i.value.trim()).filter(Boolean));
+  $("sku-groups").replaceChildren(...[...names].map((n) => new Option(n, n)));
+}
+$("sku-tbody").onchange = suggestGroups;
 
 $("btn-sku-save").onclick = async () => {
   const rows = [...document.querySelectorAll("#sku-tbody tr")];
   const buttons = rows.map((tr) => ({
     position: parseInt(tr.dataset.pos, 10),
     label: tr.querySelector(".sku-label").value.trim(),
+    group: tr.querySelector(".sku-group").value.trim(),
     vat_rate: parseInt(tr.querySelector(".sku-vat").value, 10),
     typical_max_czk: parseInt(tr.querySelector(".sku-max").value, 10) || 5000,
     active: tr.querySelector(".sku-active").checked,
@@ -851,9 +917,10 @@ $("btn-sku-save").onclick = async () => {
   });
   const d = await r.json().catch(() => ({}));
   $("sku-result").className = r.ok ? "ok" : "err";
-  $("sku-result").textContent = r.ok ? `✓ Uloženo ${d.updated} tlačítek.` : `Chyba: ${d.error}`;
+  $("sku-result").textContent = r.ok ? "✓ Uloženo." : `Chyba: ${d.error}`;
   if (r.ok) {
     adminButtons = [];
+    loadSkuEditor();
     loadBarcodesAdmin();
   }
 };
@@ -874,7 +941,7 @@ $("adm-rcpt-print").onclick = async () => {
     headers: { "X-Requested-With": "pos-ui" },
   });
   const d = await r.json().catch(() => ({}));
-  alert(r.ok ? `Účtenka č. ${previewReceiptNo} odeslána na tiskárnu.` : `Tisk selhal: ${d.error}`);
+  alert(r.ok ? `Účtenka č. ${previewReceiptNo} odeslána na tiskárnu.` : `Nevytisklo se. Zkontrolujte tiskárnu a papír. (${d.error})`);
 };
 
 async function openReceiptPreview(no) {
@@ -901,8 +968,9 @@ async function loadDailyReport() {
   $("z-preview").textContent = d.text || "";
 
   const kpis = [
-    ["Hotovost v kase (čistá)", fmtCzkSigned(rep.cash_net_hale + (rep.cash_rounding_hale || 0))],
-    ["Karta (čistá)", fmtCzkSigned(rep.card_net_hale)],
+    ["Hotovost v zásuvce z prodeje", fmtCzkSigned(rep.cash_net_hale + (rep.cash_rounding_hale || 0))],
+    ["Karta", fmtCzkSigned(rep.card_net_hale)],
+    ...(rep.qr_net_hale ? [["QR platby", fmtCzkSigned(rep.qr_net_hale)]] : []),
     ["Celkem tržby", fmtCzkSigned(rep.total_net_hale)],
     ["Doklady", `${rep.sale_count} prodejů · ${rep.storno_count} storn`],
   ];
@@ -933,7 +1001,7 @@ async function loadDailyReport() {
   const tbl = document.createElement("table");
   tbl.className = "bc-table";
   const hdr = document.createElement("tr");
-  for (const h of ["č.", "Čas", "Položky", "Platba", "Částka", "EET", "Akce"]) {
+  for (const h of ["č.", "Čas", "Zboží", "Platba", "Částka", "EET", ""]) {
     const th = document.createElement("th");
     th.textContent = h;
     hdr.appendChild(th);
@@ -942,11 +1010,11 @@ async function loadDailyReport() {
   for (const it of list) {
     const tr = document.createElement("tr");
     const time = (it.ts || "").slice(11, 19);
-    const pay = it.payment_method === "card" ? "Karta" : "Hotovost";
+    const pay = { cash: "Hotově", card: "Karta", qr: "QR kód" }[it.payment_method];
     const label = it.is_storno
       ? `STORNO č. ${it.storno_of ?? "?"} (${it.item_summary})`
       : it.item_summary;
-    const eet = it.pok_code ? "POK OK" : "fronta";
+    const eet = it.pok_code ? "odesláno" : "čeká";
     for (const val of [String(it.receipt_no), time, label, pay, fmtCzkSigned(it.total_hale), eet]) {
       const td = document.createElement("td");
       td.textContent = val;
@@ -957,7 +1025,7 @@ async function loadDailyReport() {
 
     const btnView = document.createElement("button");
     btnView.className = "ghost";
-    btnView.textContent = "Náhled";
+    btnView.textContent = "Ukázat";
     btnView.onclick = () => openReceiptPreview(it.receipt_no);
     tdAct.appendChild(btnView);
 
@@ -974,7 +1042,7 @@ async function loadDailyReport() {
       $("z-result").className = pr.ok ? "ok" : "err";
       $("z-result").textContent = pr.ok
         ? `✓ Účtenka č. ${it.receipt_no} odeslána na tiskárnu.`
-        : `Chyba tisku: ${pd.error}`;
+        : `Nevytisklo se. Zkontrolujte tiskárnu a papír. (${pd.error})`;
     };
     tdAct.appendChild(btnPr);
 
@@ -983,20 +1051,8 @@ async function loadDailyReport() {
       btnSt.className = "ghost";
       btnSt.style.marginLeft = "4px";
       btnSt.textContent = "Storno";
-      btnSt.onclick = async () => {
-        if (!confirm(`Opravdu stornovat účtenku č. ${it.receipt_no} (${fmtCzkSigned(it.total_hale)})?`)) return;
-        const sr = await fetch("/api/storno", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-          body: JSON.stringify({ receipt_no: it.receipt_no }),
-        });
-        const sd = await sr.json().catch(() => ({}));
-        $("z-result").className = sr.ok ? "ok" : "err";
-        $("z-result").textContent = sr.ok
-          ? `✓ Storno účtenky č. ${it.receipt_no} → nový doklad č. ${sd.receipt_no}.`
-          : `Storno selhalo: ${sd.error}`;
-        loadDailyReport();
-      };
+      // Never cancel from here directly: the register shows the receipt first.
+      btnSt.onclick = () => { location.href = `/?storno=${it.receipt_no}`; };
       tdAct.appendChild(btnSt);
     } else if (it.already_stornoed) {
       const tag = document.createElement("span");
@@ -1028,8 +1084,33 @@ $("btn-z-print").onclick = async () => {
   });
   const d = await r.json().catch(() => ({}));
   $("z-result").className = r.ok ? "ok" : "err";
-  $("z-result").textContent = r.ok ? `✓ ${d.msg}` : `Chyba tisku: ${d.error}`;
+  $("z-result").textContent = r.ok ? `✓ ${d.msg}` : `Nevytisklo se. Zkontrolujte tiskárnu a papír. (${d.error})`;
 };
+
+/* --- One part at a time: everyday things first, settings behind a click --- */
+const VIEWS = { dnes: "Dnešní přehled", zbozi: "Zboží", qr: "QR platba", ucetni: "E-mail účetní", firma: "Firma a EET", tiskarna: "Tiskárna a zásuvka", technik: "Zálohy a technik" };
+function showView() {
+  const asked = location.hash.slice(1);
+  const view = asked === "nastaveni" ? "zbozi" : VIEWS[asked] ? asked : "dnes";
+  document.querySelectorAll(".card").forEach((c) => c.classList.toggle("hidden", c.dataset.view !== view));
+  $("view-title").textContent = VIEWS[view];
+  $("subviews").classList.toggle("hidden", view === "dnes");
+  document.querySelectorAll("#views a, #subviews a").forEach((a) => {
+    const target = a.hash.slice(1);
+    a.classList.toggle("on", target === view || (target === "nastaveni" && view !== "dnes"));
+  });
+  scrollTo(0, 0);
+}
+addEventListener("hashchange", showView);
+showView();
+
+// Last month is what the accountant usually needs, so it is chosen already.
+for (let back = 0; back < 24; back++) {
+  const now = new Date();
+  const m = new Date(now.getFullYear(), now.getMonth() - back, 1);
+  const name = m.toLocaleDateString("cs-CZ", { month: "long", year: "numeric" });
+  $("resend-ym").appendChild(new Option(name, `${m.getFullYear()}-${String(m.getMonth() + 1).padStart(2, "0")}`, back === 1, back === 1));
+}
 
 loadForms();
 loadSkuEditor();

@@ -1342,6 +1342,11 @@ let stornoCheckoutId = null;
 
 // Amounts to return per line, in haléře; null when something typed is invalid.
 function stornoParts() {
+  // Closed "part" section = everything that is still left on the receipt.
+  if (stornoReceipt && !$("storno-part").open) {
+    return stornoReceipt.items.filter((i) => i.remaining_hale > 0)
+      .map((i) => ({ item_id: i.item_id, amount_hale: i.remaining_hale }));
+  }
   const parts = [];
   for (const inp of document.querySelectorAll("#storno-items input")) {
     const raw = inp.value.trim().replace(/\s/g, "").replace(",", ".");
@@ -1354,16 +1359,18 @@ function stornoParts() {
 
 function updateStornoButton() {
   const btn = $("storno-confirm");
+  if (!stornoReceipt) return;
   const parts = stornoParts();
   const total = (parts || []).reduce((s, p) => s + p.amount_hale, 0);
-  if (!stornoReceipt || !total) {
+  if (!total) {
     btn.disabled = true;
-    btn.textContent = parts ? "Zadejte, kolik se vrací" : "Zkontrolujte částky";
+    btn.textContent = parts ? "Vyberte, co se vrací" : "Tolik vrátit nejde";
     return;
   }
+  const how = { cash: "v hotovosti", card: "na kartu", qr: "převodem z banky" }[stornoReceipt.payment_method];
   const cash = stornoReceipt.payment_method === "cash";
   const back = cash ? Math.round(total / 100) * 100 : total;
-  btn.textContent = `Stornovat a vrátit ${fmtCzk(back)} ${cash ? "v hotovosti" : "na kartu"}`;
+  btn.textContent = `Stornovat a vrátit ${fmtCzk(back)} ${how}`;
   btn.disabled = false;
 }
 
@@ -1377,12 +1384,17 @@ function renderStornoItems(items) {
     name.textContent = it.label;
     const inp = document.createElement("input");
     inp.inputMode = "decimal";
-    inp.value = fmtPriceInput(it.remaining_hale);
+    inp.placeholder = "0,00"; // starts empty: only what is picked goes back
     inp.dataset.id = it.item_id;
     inp.dataset.max = it.remaining_hale;
     inp.setAttribute("aria-label", `Vrátit za ${it.label} v Kč`);
     inp.oninput = updateStornoButton;
-    row.append(name, inp, "Kč");
+    const all = document.createElement("button");
+    all.type = "button";
+    all.className = "ghost";
+    all.textContent = `Celé ${fmtCzk(it.remaining_hale)}`;
+    all.onclick = () => { inp.value = fmtPriceInput(it.remaining_hale); updateStornoButton(); };
+    row.append(name, all, inp, "Kč");
     box.appendChild(row);
   }
   $("storno-part").classList.remove("hidden");
@@ -1407,8 +1419,8 @@ async function showStornoPreview(no) {
   try {
     const r = await fetch(`/api/receipts/${no}`);
     const d = await r.json();
-    if (!r.ok) { toast(d.error || "Účtenka nenalezena", true); return; }
-    if (d.is_storno) { toast("Tohle už je storno — nelze stornovat znovu.", true); return; }
+    if (!r.ok) { toast(d.error || "Účtenka s tímto číslem není.", true); return; }
+    if (d.is_storno) { toast("Tohle už je storno. Vyberte původní účtenku.", true); return; }
     if (!(d.items || []).some((i) => i.remaining_hale > 0)) { toast("Tato účtenka už je celá vrácená.", true); return; }
     $("storno-preview").textContent = d.text || "";
     $("storno-preview").classList.remove("hidden");
@@ -1422,6 +1434,7 @@ async function showStornoPreview(no) {
     toast("Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
   }
 }
+$("storno-part").ontoggle = updateStornoButton;
 $("storno-input").oninput = () => resetStornoPreview();
 $("storno-show").onclick = () => showStornoPreview(parseInt($("storno-input").value, 10));
 
@@ -1445,7 +1458,7 @@ $("btn-storno").onclick = async () => {
       btn.type = "button";
       btn.className = "storno-row";
       const time = (r.ts || "").slice(11, 16);
-      const pay = r.payment_method === "card" ? "Karta" : "Hotovost";
+      const pay = METHOD_NAMES[r.payment_method];
       const items = (r.item_summary || "").slice(0, 32);
       btn.textContent = `č. ${r.receipt_no} · ${time} · ${fmtCzk(r.total_hale)} · ${pay}` + (items ? ` (${items})` : "");
       btn.onclick = () => {
@@ -1455,7 +1468,7 @@ $("btn-storno").onclick = async () => {
       box.appendChild(btn);
     }
   } catch (e) {
-    box.textContent = "Nepodařilo se načíst seznam — zadejte číslo účtenky ručně.";
+    box.textContent = "Seznam se nenačetl. Napište číslo účtenky.";
   }
 };
 $("storno-cancel").onclick = () => $("storno-modal").classList.add("hidden");
@@ -1466,6 +1479,7 @@ $("storno-confirm").onclick = async () => {
   if (!no || !parts || !parts.length) return;
   if (stornoInFlight) return;
   stornoInFlight = true;
+  const confirmed = $("storno-confirm").textContent.replace("Stornovat a vrátit", "Vraťte zákazníkovi") + ".";
   $("storno-confirm").disabled = true;
   try {
     const resp = await fetch("/api/storno", {
@@ -1475,8 +1489,9 @@ $("storno-confirm").onclick = async () => {
     });
     const data = await resp.json();
     $("storno-modal").classList.add("hidden");
-    if (!resp.ok) { resetStornoPreview(); toast(data.error || "Storno selhalo", true); return; }
-    toast(`Storno účtenky ${data.storno_of} hotovo — doklad č. ${data.receipt_no}`);
+    if (!resp.ok) { resetStornoPreview(); toast(data.error || "Storno se nepovedlo. Zkuste to znovu.", true); return; }
+    toast(`Hotovo, účtenka č. ${data.storno_of} je stornovaná. ${confirmed}`);
+    playSound("sold");
     setLastReceiptNo(data.receipt_no);
     if (data.print_failed) setFailedPrintBanner(data.receipt_no);
     resetStornoPreview();
@@ -1495,4 +1510,12 @@ loadConfig().then(loadButtons).then(() => {
   renderParkedButton();
   hydrateLastReceiptNo();
   reconcilePendingCheckout(true);
+  // "Storno" in the receipts list opens the same safe window as here.
+  const wanted = parseInt(new URLSearchParams(location.search).get("storno"), 10);
+  if (wanted) {
+    history.replaceState(null, "", "/");
+    $("btn-storno").click();
+    $("storno-input").value = String(wanted);
+    showStornoPreview(wanted);
+  }
 });

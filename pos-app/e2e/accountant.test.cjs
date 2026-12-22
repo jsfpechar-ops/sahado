@@ -17,7 +17,7 @@ const report = async () => (await app.get("/api/admin/daily-report")).report;
 
 async function downloadCsv(button) {
   if (!admin) { admin = await c.context.newPage(); await admin.goto(app.url + "/admin"); }
-  await admin.fill("#resend-ym", (await report()).date.slice(0, 7));
+  await admin.selectOption("#resend-ym", (await report()).date.slice(0, 7));
   const [d] = await Promise.all([admin.waitForEvent("download"), admin.click(button)]);
   const [head, ...rows] = fs.readFileSync(await d.path(), "utf8").replace(/^\uFEFF/, "").trim().split("\r\n");
   const keys = head.split(",");
@@ -85,6 +85,18 @@ test("T6 full storno of T4 turns the rounding around", async () => {
   await c.pickStorno(4);
   await c.confirmStorno();
   assert.match(await app.lastText(), /STORNO DOKLADU O PRODEJI[\s\S]*K dokladu č\.: 4[\s\S]*hotovost\):\s+0,40[\s\S]*VRÁCENO:\s+-12490,00/);
+});
+
+test("a partial refund starts empty and counts only what is picked", async () => {
+  await c.pickStorno(1); // 15,40 + 20,00
+  assert.equal(await c.page.textContent("#storno-confirm"), "Stornovat a vrátit 35,00 Kč v hotovosti");
+  await c.page.click("#storno-part summary");
+  await c.page.waitForFunction(() => document.getElementById("storno-confirm").disabled);
+  await c.page.click("#storno-items .refund-row:nth-child(2) button");
+  assert.equal(await c.page.textContent("#storno-confirm"), "Stornovat a vrátit 20,00 Kč v hotovosti");
+  await c.page.keyboard.press("Escape");
+  assert.equal(await c.visible("storno-modal"), false);
+  assert.equal((await app.receipts()).length, 6, "nothing was cancelled");
 });
 
 test("T7 partial refund offline is sent later, exactly once", async () => {
