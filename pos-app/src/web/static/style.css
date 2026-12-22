@@ -24,6 +24,20 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 }
 .topbar-btn:hover { background: rgba(255,255,255,.22); }
 
+/* Live EET / internet / RAM / system traffic-light badge in the top bar */
+.signal-pill {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 5px 12px; border-radius: 999px; font-size: .85rem; font-weight: 700;
+  text-decoration: none; color: #fff; border: 1px solid transparent;
+}
+.signal-pill .sig-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.signal-pill.ok { background: rgba(46,184,92,.2); border-color: rgba(74,222,128,.45); color: #bbf7d0; }
+.signal-pill.ok .sig-dot { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+.signal-pill.warn { background: #d97706; border-color: #fbbf24; color: #fff; }
+.signal-pill.warn .sig-dot { background: #fef08a; }
+.signal-pill.err { background: #c62828; border-color: #ff8a80; color: #fff; }
+.signal-pill.err .sig-dot { background: #ffcdd2; }
+
 .pos-layout {
   flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 370px;
 }

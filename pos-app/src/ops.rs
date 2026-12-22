@@ -17,9 +17,9 @@ use time::OffsetDateTime;
 /// 4 GB Dell OptiPlex 790 shop PC) when `POS_LOWSPEC` is not set explicitly.
 const LOWSPEC_AUTO_RAM_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
-/// Total physical RAM in bytes, or None if unavailable.
+/// Total and available physical RAM in bytes `(total, available)`, or None if unavailable.
 #[cfg(windows)]
-pub fn total_ram_bytes() -> Option<u64> {
+pub fn memory_status_bytes() -> Option<(u64, u64)> {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -48,19 +48,33 @@ pub fn total_ram_bytes() -> Option<u64> {
         ull_avail_extended_virtual: 0,
     };
     let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
-    (ok != 0 && st.ull_total_phys > 0).then_some(st.ull_total_phys)
+    (ok != 0 && st.ull_total_phys > 0).then_some((st.ull_total_phys, st.ull_avail_phys))
 }
 
 #[cfg(not(windows))]
-pub fn total_ram_bytes() -> Option<u64> {
+pub fn memory_status_bytes() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total = None;
+    let mut avail = None;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb * 1024);
+            total = rest.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb * 1024);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail = rest.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb * 1024);
         }
     }
-    None
+    let t = total?;
+    Some((t, avail.unwrap_or(t)))
+}
+
+/// Total physical RAM in bytes, or None if unavailable.
+pub fn total_ram_bytes() -> Option<u64> {
+    memory_status_bytes().map(|(t, _)| t)
+}
+
+/// Available (free/reclaimable) physical RAM in bytes, or None if unavailable.
+pub fn available_ram_bytes() -> Option<u64> {
+    memory_status_bytes().map(|(_, a)| a)
 }
 
 /// True when `POS_LOWSPEC` is truthy, or when `POS_LOWSPEC` is unset and the
@@ -229,9 +243,234 @@ pub fn boot_self_check(state: &Arc<AppState>) {
         }
     }
 
-    // 4. Configured POS hardware presence (non-blocking: warns if a USB printer
+    // 4. Available RAM check: warn < 350 MB, error < 150 MB (critical on 4 GB shop PCs).
+    check_memory_health(state);
+
+    // 5. Configured POS hardware presence (non-blocking: warns if a USB printer
     //    or COM pole display is unplugged so /admin spots loose cables right away).
     check_hardware_health(state);
+}
+
+pub fn check_memory_health(state: &Arc<AppState>) {
+    match available_ram_bytes() {
+        Some(avail) if avail < 150 * 1024 * 1024 => {
+            let mb = avail / (1024 * 1024);
+            let msg = format!("kriticky málo volné RAM: {mb} MB (< 150 MB)");
+            set_status(state, "ram", "error", Some(Code::OpsBootCheckFail.as_str()), &msg);
+        }
+        Some(avail) if avail < 350 * 1024 * 1024 => {
+            let mb = avail / (1024 * 1024);
+            let msg = format!("málo volné RAM: {mb} MB (< 350 MB)");
+            set_status(state, "ram", "warn", Some(Code::OpsBootCheckFail.as_str()), &msg);
+        }
+        Some(avail) => {
+            let mb = avail / (1024 * 1024);
+            set_status(state, "ram", "ok", None, &format!("{mb} MB volné RAM"));
+        }
+        None => {}
+    }
+}
+
+/// Extract `host:port` from an http/https endpoint URL for a lightweight TCP reachability probe.
+pub fn parse_endpoint_host_port(url: &str) -> Option<String> {
+    let (default_port, rest) = if let Some(r) = url.trim().strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = url.trim().strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if authority.contains(':') {
+        Some(authority.to_string())
+    } else {
+        Some(format!("{authority}:{default_port}"))
+    }
+}
+
+/// Lightweight 3 s TCP connectivity probe to the configured EET host so the
+/// cashier traffic-light shows "Bez internetu (EET)" immediately if Ethernet
+/// drops even before the next sale.
+pub async fn probe_eet_connectivity(state: &Arc<AppState>) -> bool {
+    let endpoint = state.cfg().eet_endpoint().to_string();
+    let Some(host_port) = parse_endpoint_host_port(&endpoint) else {
+        return false;
+    };
+    let ok = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::net::TcpStream::connect(&host_port),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    if ok {
+        set_status(state, "eet_online", "ok", None, &format!("připojení k EET OK ({host_port})"));
+    } else {
+        set_status(
+            state,
+            "eet_online",
+            "warn",
+            Some(Code::EetSendFail.as_str()),
+            &format!("bez internetu nebo EET server nedostupný ({host_port})"),
+        );
+    }
+    ok
+}
+
+/// Pure traffic-light decision for the cashier top-bar pill (easy to unit-test).
+pub fn evaluate_traffic_light(
+    signer_loaded: bool,
+    unsent_count: i64,
+    failed_count: i64,
+    hours_left_48h: Option<i64>,
+    eet_online: Option<bool>,
+    db_level: &str,
+    ram_level: &str,
+    disk_level: &str,
+    hw_level: &str,
+    cert_level: &str,
+) -> (&'static str, String, String) {
+    // --- RED: compliance or crash risk ---
+    if db_level == "error" {
+        return ("error", "Chyba databáze".into(), "Kontrola SQLite databáze selhala — otevřete /admin".into());
+    }
+    if ram_level == "error" {
+        return ("error", "Kriticky málo RAM".into(), "Počítač má kriticky málo volné paměti RAM — restartujte PC".into());
+    }
+    if disk_level == "error" {
+        return ("error", "Plný disk".into(), "Na disku C: dochází místo — zálohy a účtenky mohou selhat".into());
+    }
+    if !signer_loaded {
+        return ("error", "EET bez certifikátu".into(), "Chybí platný EET .p12 certifikát — nahrajte jej v /admin".into());
+    }
+    if failed_count > 0 {
+        return (
+            "error",
+            format!("EET chyba ({failed_count})"),
+            format!("{failed_count} účtenek bylo trvale odmítnuto EET — zkontrolujte /admin"),
+        );
+    }
+    if let Some(h) = hours_left_48h {
+        if h <= 6 {
+            return (
+                "error",
+                format!("EET 48h! ({h} h)"),
+                format!("Pozor: {unsent_count} účtenek čeká na EET, do zákonného limitu 48 h zbývá {h} h!"),
+            );
+        }
+    }
+
+    // --- AMBER: 48h offline clock running or non-fatal warning ---
+    if unsent_count > 0 {
+        let h = hours_left_48h.unwrap_or(48);
+        return (
+            "warn",
+            format!("EET offline · {h} h ({unsent_count})"),
+            format!("{unsent_count} účtenek ve frontě — běží zákonná lhůta 48 h (zbývá cca {h} h)"),
+        );
+    }
+    if eet_online == Some(false) {
+        return (
+            "warn",
+            "Bez internetu (EET)".into(),
+            "EET server není dostupný — pokladna dál prodává, účtenky se odešlou do 48 h po obnovení internetu".into(),
+        );
+    }
+    if ram_level == "warn" {
+        return ("warn", "Málo paměti RAM".into(), "Počítači dochází volná paměť RAM — zavřete zbytečné programy".into());
+    }
+    if disk_level == "warn" {
+        return ("warn", "Málo místa na disku".into(), "Na disku C: je méně než 500 MB volného místa".into());
+    }
+    if hw_level != "ok" {
+        return ("warn", "Zkontrolujte hardware".into(), "Tiskárna nebo zákaznický displej není připojen — viz /admin".into());
+    }
+    if cert_level == "warn" {
+        return ("warn", "Certifikát brzy vyprší".into(), "EET certifikát vyprší za méně než 30 dní — vyměňte jej v /admin".into());
+    }
+
+    // --- GREEN: all good ---
+    ("ok", "EET OK".into(), "EET online · databáze, paměť i hardware v pořádku".into())
+}
+
+/// Build the live traffic-light JSON object served to the cashier top bar.
+pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
+    let signer_loaded = state.signer.read().unwrap().is_some();
+    let (unsent_count, failed_count, oldest_created, levels) = {
+        let db = state.db.lock().unwrap();
+        let unsent: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM eet_outbox WHERE status IN ('pending','retry','waiting_for_cert')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let failed: i64 = db
+            .query_row("SELECT COUNT(*) FROM eet_outbox WHERE status='failed'", [], |r| r.get(0))
+            .unwrap_or(0);
+        let oldest: Option<String> = db
+            .query_row(
+                "SELECT MIN(created_at) FROM eet_outbox WHERE status IN ('pending','retry','waiting_for_cert')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(None);
+        let get_lvl = |k: &str| -> Option<String> {
+            db.query_row("SELECT level FROM ops_status WHERE key=?1", params![k], |r| r.get(0)).ok()
+        };
+        let lvls = (
+            get_lvl("eet_online"),
+            get_lvl("db").unwrap_or_else(|| "ok".into()),
+            get_lvl("ram").unwrap_or_else(|| "ok".into()),
+            get_lvl("disk").unwrap_or_else(|| "ok".into()),
+            get_lvl("hardware").unwrap_or_else(|| "ok".into()),
+            get_lvl("eet_signer").unwrap_or_else(|| "ok".into()),
+        );
+        (unsent, failed, oldest, lvls)
+    };
+
+    let hours_left_48h = if unsent_count > 0 {
+        oldest_created
+            .as_deref()
+            .and_then(|s| OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok())
+            .map(|dt| {
+                let age_secs = (OffsetDateTime::now_utc().unix_timestamp() - dt.unix_timestamp()).max(0);
+                (48 * 3600 - age_secs).max(0) / 3600
+            })
+            .or(Some(48))
+    } else {
+        None
+    };
+
+    let eet_online = levels.0.as_deref().map(|l| l == "ok");
+    let (level, label, detail) = evaluate_traffic_light(
+        signer_loaded,
+        unsent_count,
+        failed_count,
+        hours_left_48h,
+        eet_online,
+        &levels.1,
+        &levels.2,
+        &levels.3,
+        &levels.4,
+        &levels.5,
+    );
+    let ram_avail_mb = available_ram_bytes().map(|b| b / (1024 * 1024));
+    json!({
+        "level": level,
+        "label": label,
+        "detail": detail,
+        "eet_online": eet_online,
+        "signer_loaded": signer_loaded,
+        "unsent_count": unsent_count,
+        "failed_count": failed_count,
+        "hours_left_48h": hours_left_48h,
+        "ram_avail_mb": ram_avail_mb,
+    })
 }
 
 /// Evaluate configured hardware against a live OS scan result (pure function
@@ -520,12 +759,15 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     tracing::info!("ops loop started (check interval {interval_secs}s)");
     let mut last_update_check = 0i64;
     let mut first_tick = true;
+    // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
+    probe_eet_connectivity(&state).await;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
 
-        // 1. refresh eet outbox counts into ops_status (shared implementation
-        //    with the outbox worker — N-8, includes the eet_failed count)
+        // 1. refresh eet outbox counts, available RAM, and live EET internet reachability
         crate::eet::worker::refresh_outbox_ops_status(&state);
+        check_memory_health(&state);
+        probe_eet_connectivity(&state).await;
         let auto_update = state.cfg().cloud.auto_update;
 
         // 2. update check every 6h: download + sha256-verify into <exe>.new
@@ -1043,5 +1285,49 @@ mod tests {
         ] {
             assert!(!report.contains(secret), "diagnostics leaked secret {secret}");
         }
+    }
+
+    #[test]
+    fn endpoint_host_port_parser_handles_https_and_explicit_port() {
+        assert_eq!(
+            parse_endpoint_host_port("https://trzbyeet.gov.cz/eet/services/EETServiceSOAP/v4"),
+            Some("trzbyeet.gov.cz:443".into())
+        );
+        assert_eq!(
+            parse_endpoint_host_port("http://127.0.0.1:8080/soap"),
+            Some("127.0.0.1:8080".into())
+        );
+        assert_eq!(parse_endpoint_host_port("not-a-url"), None);
+    }
+
+    #[test]
+    fn traffic_light_reports_green_48h_amber_and_red_compliance_states() {
+        // Everything healthy -> green "EET OK"
+        let (lvl, lbl, _) = evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "ok", "ok", "ok", "ok");
+        assert_eq!((lvl, lbl.as_str()), ("ok", "EET OK"));
+
+        // Internet down with 0 queued -> amber "Bez internetu (EET)"
+        let (lvl, lbl, _) = evaluate_traffic_light(true, 0, 0, None, Some(false), "ok", "ok", "ok", "ok", "ok");
+        assert_eq!(lvl, "warn");
+        assert!(lbl.contains("Bez internetu"));
+
+        // 3 receipts queued offline with 46h left -> amber with countdown
+        let (lvl, lbl, _) = evaluate_traffic_light(true, 3, 0, Some(46), Some(false), "ok", "ok", "ok", "ok", "ok");
+        assert_eq!(lvl, "warn");
+        assert!(lbl.contains("46 h") && lbl.contains("3"));
+
+        // <= 6h left on 48h window -> RED urgent warning
+        let (lvl, lbl, _) = evaluate_traffic_light(true, 2, 0, Some(4), Some(false), "ok", "ok", "ok", "ok", "ok");
+        assert_eq!(lvl, "error");
+        assert!(lbl.contains("48h") && lbl.contains("4 h"));
+
+        // Missing EET cert -> RED
+        let (lvl, lbl, _) = evaluate_traffic_light(false, 0, 0, None, Some(true), "ok", "ok", "ok", "ok", "error");
+        assert_eq!(lvl, "error");
+        assert!(lbl.contains("certifikát"));
+
+        // Critical RAM -> RED; low RAM -> AMBER
+        assert_eq!(evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "error", "ok", "ok", "ok").0, "error");
+        assert_eq!(evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "warn", "ok", "ok", "ok").0, "warn");
     }
 }

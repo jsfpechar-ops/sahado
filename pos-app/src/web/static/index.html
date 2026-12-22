@@ -8,7 +8,6 @@
 </head>
 <body class="pos-body">
 <div id="banner" class="banner hidden">TEST REŽIM — EET PLAYGROUND (NEPRODUKČNÍ DATA)</div>
-<div id="ops-banner" class="banner ops-banner hidden">Systém potřebuje pozornost — <a href="/admin">Admin</a></div>
 
 <div id="setup-notice" class="modal hidden">
   <div class="modal-box">
@@ -26,6 +25,10 @@
     <h1 id="shop-name">POS</h1>
   </div>
   <div class="topbar-right">
+    <a href="/admin" id="pos-signal" class="signal-pill ok" title="Stav EET, internetu a systému">
+      <span class="sig-dot"></span>
+      <span id="pos-signal-text">EET …</span>
+    </a>
     <button id="btn-storno" class="topbar-btn">Storno</button>
     <span id="pos-clock" class="topbar-clock">--:--</span>
     <a href="/admin" class="topbar-btn">Admin</a>
@@ -209,10 +212,19 @@
 <script src="/app.js"></script>
 <script>
 async function checkOpsHealth() {
+  const pill = document.getElementById("pos-signal");
+  const txt = document.getElementById("pos-signal-text");
   try {
     const o = await (await fetch("/api/admin/ops")).json();
-    document.getElementById("ops-banner").classList.toggle("hidden", !o.health || o.health === "ok");
-  } catch (e) {}
+    const sig = o.signal || { level: o.health || "ok", label: "EET OK", detail: "" };
+    pill.className = "signal-pill " + (sig.level === "error" ? "err" : sig.level === "warn" ? "warn" : "ok");
+    txt.textContent = sig.label || "EET OK";
+    pill.title = sig.detail || "";
+  } catch (e) {
+    pill.className = "signal-pill err";
+    txt.textContent = "Pokladna offline";
+    pill.title = "Spojení s pos.exe přerušeno";
+  }
 }
 checkOpsHealth();
 setInterval(checkOpsHealth, 10000);

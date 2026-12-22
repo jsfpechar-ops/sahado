@@ -787,21 +787,24 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
 
 // --- cloud sidecar + OTA update admin endpoints ---
 
-/// GET /api/admin/ops — overall health + last-known status per subsystem.
+/// GET /api/admin/ops — overall health + last-known status per subsystem + cashier traffic light.
 async fn api_ops(State(s): State<Arc<AppState>>) -> Json<Value> {
     let ram_mb = crate::ops::total_ram_bytes().map(|b| b / (1024 * 1024));
+    let ram_avail_mb = crate::ops::available_ram_bytes().map(|b| b / (1024 * 1024));
     Json(json!({
         "health": crate::ops::overall_health(&s),
+        "signal": crate::ops::traffic_light_signal(&s),
         "statuses": crate::ops::status_snapshot(&s),
         "version": env!("CARGO_PKG_VERSION"),
         "mode": s.cfg().server.mode,
         "lowspec": crate::ops::lowspec(),
         "ram_mb": ram_mb,
+        "ram_avail_mb": ram_avail_mb,
         "has_rollback": crate::updater::has_rollback(),
     }))
 }
 
-/// POST /api/admin/self-check — re-run DB, EET cert, disk, and hardware checks on demand.
+/// POST /api/admin/self-check — re-run DB, EET cert, disk, RAM, hardware, and EET internet checks.
 async fn api_self_check(State(s): State<Arc<AppState>>) -> Json<Value> {
     let s2 = s.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -809,6 +812,7 @@ async fn api_self_check(State(s): State<Arc<AppState>>) -> Json<Value> {
         crate::eet::worker::refresh_outbox_ops_status(&s2);
     })
     .await;
+    crate::ops::probe_eet_connectivity(&s).await;
     api_ops(State(s)).await
 }
 
