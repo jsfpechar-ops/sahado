@@ -309,6 +309,7 @@ async fn stage_release(state: &AppState, release: &ReleaseInfo) -> Result<String
     let req = state
         .http_client()
         .get(&release.asset_url)
+        .timeout(crate::BIG_TRANSFER_TIMEOUT)
         .header("User-Agent", "pos-app-updater");
     let resp = apply_github_auth(req)
         .send()

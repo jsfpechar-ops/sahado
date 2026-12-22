@@ -37,6 +37,10 @@ pub struct AppState {
     http: reqwest::Client,
 }
 
+/// Limit for one big transfer (backup, update). The client-wide 30 s limit covers
+/// the WHOLE request, so a 40 MB backup would need a 10 Mbit/s upload line.
+pub const BIG_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 impl AppState {
     pub fn http_client(&self) -> reqwest::Client {
         self.http.clone()

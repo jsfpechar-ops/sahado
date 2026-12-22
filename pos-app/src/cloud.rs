@@ -421,6 +421,7 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
         .http_client()
         .post(&url)
         .header("Content-Type", "application/octet-stream")
+        .timeout(crate::BIG_TRANSFER_TIMEOUT)
         .body(blob);
     for (k, v) in auth_headers(state) {
         req = req.header(k, v);
@@ -454,7 +455,10 @@ pub async fn fetch_latest_backup(
         )
     };
     let url = format!("{worker_url}/api/backup/latest?mode={mode}");
-    let mut req = state.http_client().get(&url);
+    let mut req = state
+        .http_client()
+        .get(&url)
+        .timeout(crate::BIG_TRANSFER_TIMEOUT);
     for (k, v) in auth_headers(state) {
         req = req.header(k, v);
     }
