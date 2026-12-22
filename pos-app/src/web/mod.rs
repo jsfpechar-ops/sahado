@@ -554,21 +554,59 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
     }
     let receipt = render_receipt(&s.cfg(), &sale);
     // N-6: respect printer_enabled, log failures, update the pole display.
+    let mut print_failed = false;
+    let mut print_error: Option<String> = None;
     if s.cfg().server.printer_enabled {
-        if let Err(e) = s.hardware.print_receipt(&receipt) {
-            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("tiskárna účtenky {}: {e}", sale.receipt_no));
+        match s.hardware.print_receipt(&receipt) {
+            Ok(()) => crate::ops::set_status(&s, "hw_printer", "ok", None, "tisk OK"),
+            Err(e) => {
+                print_failed = true;
+                print_error = Some(e.to_string());
+                crate::ops::set_status(
+                    &s,
+                    "hw_printer",
+                    "warn",
+                    Some(crate::ops::Code::HwPrintFail.as_str()),
+                    &format!("tiskárna selhala: {e}"),
+                );
+                crate::ops::record(
+                    &s,
+                    "warn",
+                    crate::ops::Code::HwPrintFail.as_str(),
+                    "hardware",
+                    &format!("tiskárna účtenky {}: {e}", sale.receipt_no),
+                );
+            }
         }
     }
-    if let Err(e) = s.hardware.pole_display(
+    match s.hardware.pole_display(
         &format!("Storno {}", sale.receipt_no),
         &format!("{} Kč", crate::vat::fmt_czk_comma(sale.total_hale)),
     ) {
-        crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no));
+        Ok(()) => crate::ops::set_status(&s, "hw_pole", "ok", None, "displej OK"),
+        Err(e) => {
+            crate::ops::set_status(
+                &s,
+                "hw_pole",
+                "warn",
+                Some(crate::ops::Code::HwPrintFail.as_str()),
+                &format!("displej selhal: {e}"),
+            );
+            crate::ops::record(
+                &s,
+                "warn",
+                crate::ops::Code::HwPrintFail.as_str(),
+                "hardware",
+                &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no),
+            );
+        }
     }
     Json(json!({
         "ok": true, "storno_of": req.receipt_no, "receipt_no": sale.receipt_no,
         "total_hale": sale.total_hale, "kh_section": sale.kh_section,
         "pok": sale.pok_code, "receipt": receipt,
+        "print_failed": print_failed,
+        "print_error": print_error,
     }))
     .into_response()
 }
@@ -1241,8 +1279,20 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
     };
     let receipt = render_receipt(&s.cfg(), &sale);
     match s.hardware.print_receipt(&receipt) {
-        Ok(()) => Json(json!({"ok": true, "receipt_no": no})).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Ok(()) => {
+            crate::ops::set_status(&s, "hw_printer", "ok", None, "tisk OK");
+            Json(json!({"ok": true, "receipt_no": no})).into_response()
+        }
+        Err(e) => {
+            crate::ops::set_status(
+                &s,
+                "hw_printer",
+                "warn",
+                Some(crate::ops::Code::HwPrintFail.as_str()),
+                &format!("tiskárna selhala: {e}"),
+            );
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
+        }
     }
 }
 
@@ -1255,8 +1305,18 @@ async fn api_drawer_open(State(s): State<Arc<AppState>>) -> Response {
         .await
         .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
     match res {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            crate::ops::set_status(&s, "hw_drawer", "ok", None, "zásuvka OK");
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => {
+            crate::ops::set_status(
+                &s,
+                "hw_drawer",
+                "warn",
+                Some(crate::ops::Code::HwPrintFail.as_str()),
+                &format!("zásuvka selhala: {e}"),
+            );
             crate::ops::record(
                 &s,
                 "warn",
@@ -1302,8 +1362,20 @@ async fn api_pole_display(State(s): State<Arc<AppState>>, Json(req): Json<Displa
         .await
         .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Serial(e.to_string())));
     match res {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Ok(()) => {
+            crate::ops::set_status(&s, "hw_pole", "ok", None, "displej OK");
+            Json(json!({"ok": true})).into_response()
+        }
+        Err(e) => {
+            crate::ops::set_status(
+                &s,
+                "hw_pole",
+                "warn",
+                Some(crate::ops::Code::HwPrintFail.as_str()),
+                &format!("displej selhal: {e}"),
+            );
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
+        }
     }
 }
 
@@ -1668,6 +1740,7 @@ struct HardwarePatchReq {
     printer_usb_vid: Option<Option<u16>>,
     printer_usb_pid: Option<Option<u16>>,
     printer_usb_serial: Option<Option<String>>,
+    printer_usb_location: Option<Option<String>>,
     printer_cols: Option<usize>,
     codepage: Option<String>,
 
@@ -1678,6 +1751,7 @@ struct HardwarePatchReq {
     drawer_usb_vid: Option<Option<u16>>,
     drawer_usb_pid: Option<Option<u16>>,
     drawer_usb_serial: Option<Option<String>>,
+    drawer_usb_location: Option<Option<String>>,
 
     pole_transport: Option<String>,
     pole_port: Option<String>,
@@ -1687,6 +1761,7 @@ struct HardwarePatchReq {
     pole_usb_vid: Option<Option<u16>>,
     pole_usb_pid: Option<Option<u16>>,
     pole_usb_serial: Option<Option<String>>,
+    pole_usb_location: Option<Option<String>>,
 
     scanner_mode: Option<String>,
     scanner_port: Option<String>,
@@ -1694,6 +1769,7 @@ struct HardwarePatchReq {
     scanner_usb_vid: Option<Option<u16>>,
     scanner_usb_pid: Option<Option<u16>>,
     scanner_usb_serial: Option<Option<String>>,
+    scanner_usb_location: Option<Option<String>>,
 }
 
 fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq) -> crate::config::HardwareCfg {
@@ -1704,6 +1780,7 @@ fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq)
     if let Some(v) = req.printer_usb_vid { c.printer_usb_vid = v; }
     if let Some(v) = req.printer_usb_pid { c.printer_usb_pid = v; }
     if let Some(v) = &req.printer_usb_serial { c.printer_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+    if let Some(v) = &req.printer_usb_location { c.printer_usb_location = v.clone().filter(|s| !s.trim().is_empty()); }
     if let Some(v) = req.printer_cols { c.printer_cols = v; }
     if let Some(v) = &req.codepage { c.codepage = v.trim().into(); }
 
@@ -1714,6 +1791,7 @@ fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq)
     if let Some(v) = req.drawer_usb_vid { c.drawer_usb_vid = v; }
     if let Some(v) = req.drawer_usb_pid { c.drawer_usb_pid = v; }
     if let Some(v) = &req.drawer_usb_serial { c.drawer_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+    if let Some(v) = &req.drawer_usb_location { c.drawer_usb_location = v.clone().filter(|s| !s.trim().is_empty()); }
 
     if let Some(v) = &req.pole_transport { c.pole_transport = v.trim().into(); }
     if let Some(v) = &req.pole_port { c.pole_port = v.trim().into(); }
@@ -1723,6 +1801,7 @@ fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq)
     if let Some(v) = req.pole_usb_vid { c.pole_usb_vid = v; }
     if let Some(v) = req.pole_usb_pid { c.pole_usb_pid = v; }
     if let Some(v) = &req.pole_usb_serial { c.pole_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+    if let Some(v) = &req.pole_usb_location { c.pole_usb_location = v.clone().filter(|s| !s.trim().is_empty()); }
 
     if let Some(v) = &req.scanner_mode { c.scanner_mode = v.trim().into(); }
     if let Some(v) = &req.scanner_port { c.scanner_port = v.trim().into(); }
@@ -1730,6 +1809,7 @@ fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq)
     if let Some(v) = req.scanner_usb_vid { c.scanner_usb_vid = v; }
     if let Some(v) = req.scanner_usb_pid { c.scanner_usb_pid = v; }
     if let Some(v) = &req.scanner_usb_serial { c.scanner_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+    if let Some(v) = &req.scanner_usb_location { c.scanner_usb_location = v.clone().filter(|s| !s.trim().is_empty()); }
     c
 }
 

@@ -473,6 +473,252 @@ pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
     })
 }
 
+/// Per-device hardware health record for `hw_printer`, `hw_drawer`, `hw_pole`, `hw_scanner`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceHealth {
+    pub key: &'static str,
+    pub level: &'static str,
+    pub code: Option<&'static str>,
+    pub message: String,
+}
+
+/// Evaluate each configured peripheral individually against a live OS scan
+/// using strict COM/USB identity verification (never falls back to a different
+/// adapter or an unverified COM name).
+pub fn evaluate_hardware_devices(
+    hw: &crate::config::HardwareCfg,
+    mock_hardware: bool,
+    scan: &crate::hardware::discovery::HardwareScanResult,
+) -> Vec<DeviceHealth> {
+    if mock_hardware {
+        return vec![
+            DeviceHealth { key: "hw_printer", level: "ok", code: None, message: "mock režim".into() },
+            DeviceHealth { key: "hw_drawer", level: "ok", code: None, message: "mock režim".into() },
+            DeviceHealth { key: "hw_pole", level: "ok", code: None, message: "mock režim".into() },
+            DeviceHealth { key: "hw_scanner", level: "ok", code: None, message: "mock režim".into() },
+        ];
+    }
+
+    let check_serial = |port: &str,
+                        vid: Option<u16>,
+                        pid: Option<u16>,
+                        sn: Option<&str>,
+                        loc: Option<&str>|
+     -> Result<String, String> {
+        crate::hardware::discovery::resolve_serial_port_strict_from(
+            crate::hardware::discovery::SerialIdentity {
+                configured_port: port,
+                vid,
+                pid,
+                serial: sn,
+                location: loc,
+            },
+            &scan.serial_ports,
+        )
+    };
+
+    // 1. Printer
+    let printer = match hw.printer_transport.as_str() {
+        "none" => DeviceHealth {
+            key: "hw_printer",
+            level: "ok",
+            code: None,
+            message: "vypnuto (bez tiskárny)".into(),
+        },
+        "windows_spooler" => match scan
+            .windows_printers
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&hw.printer_port))
+        {
+            Some(p) if p.is_offline => DeviceHealth {
+                key: "hw_printer",
+                level: "warn",
+                code: Some(Code::HwPrintFail.as_str()),
+                message: format!("tiskárna '{}' je offline (odpojená)", hw.printer_port),
+            },
+            Some(_) => DeviceHealth {
+                key: "hw_printer",
+                level: "ok",
+                code: None,
+                message: format!("tiskárna {}", hw.printer_port),
+            },
+            None => DeviceHealth {
+                key: "hw_printer",
+                level: "warn",
+                code: Some(Code::HwPrintFail.as_str()),
+                message: format!("tiskárna '{}' nenalezena", hw.printer_port),
+            },
+        },
+        "serial" => match check_serial(
+            &hw.printer_port,
+            hw.printer_usb_vid,
+            hw.printer_usb_pid,
+            hw.printer_usb_serial.as_deref(),
+            hw.printer_usb_location.as_deref(),
+        ) {
+            Ok(p) => DeviceHealth {
+                key: "hw_printer",
+                level: "ok",
+                code: None,
+                message: format!("tiskárna {p}"),
+            },
+            Err(e) => DeviceHealth {
+                key: "hw_printer",
+                level: "warn",
+                code: Some(Code::HwPrintFail.as_str()),
+                message: format!("tiskárna: {e}"),
+            },
+        },
+        "tcp" => {
+            if hw.printer_port.trim().is_empty() {
+                DeviceHealth {
+                    key: "hw_printer",
+                    level: "warn",
+                    code: Some(Code::HwPrintFail.as_str()),
+                    message: "síťová tiskárna nemá zadanou IP".into(),
+                }
+            } else {
+                DeviceHealth {
+                    key: "hw_printer",
+                    level: "ok",
+                    code: None,
+                    message: format!("tiskárna LAN {}", hw.printer_port),
+                }
+            }
+        }
+        _ => DeviceHealth {
+            key: "hw_printer",
+            level: "ok",
+            code: None,
+            message: "vypnuto".into(),
+        },
+    };
+
+    // 2. Cash drawer
+    let drawer = match hw.drawer_mode.as_str() {
+        "none" => DeviceHealth {
+            key: "hw_drawer",
+            level: "ok",
+            code: None,
+            message: "vypnuto (bez zásuvky)".into(),
+        },
+        "serial" => match check_serial(
+            &hw.drawer_port,
+            hw.drawer_usb_vid,
+            hw.drawer_usb_pid,
+            hw.drawer_usb_serial.as_deref(),
+            hw.drawer_usb_location.as_deref(),
+        ) {
+            Ok(p) => DeviceHealth {
+                key: "hw_drawer",
+                level: "ok",
+                code: None,
+                message: format!("zásuvka {p}"),
+            },
+            Err(e) => DeviceHealth {
+                key: "hw_drawer",
+                level: "warn",
+                code: Some(Code::HwPrintFail.as_str()),
+                message: format!("zásuvka: {e}"),
+            },
+        },
+        _ => {
+            // RJ11 via printer inherits printer availability.
+            if hw.printer_transport == "none" {
+                DeviceHealth {
+                    key: "hw_drawer",
+                    level: "warn",
+                    code: Some(Code::HwPrintFail.as_str()),
+                    message: "zásuvka (RJ11): tiskárna není nastavena".into(),
+                }
+            } else if printer.level != "ok" {
+                DeviceHealth {
+                    key: "hw_drawer",
+                    level: "warn",
+                    code: Some(Code::HwPrintFail.as_str()),
+                    message: format!("zásuvka (RJ11 přes tiskárnu): {}", printer.message),
+                }
+            } else {
+                DeviceHealth {
+                    key: "hw_drawer",
+                    level: "ok",
+                    code: None,
+                    message: "zásuvka RJ11 přes tiskárnu".into(),
+                }
+            }
+        }
+    };
+
+    // 3. Customer pole display
+    let pole = if hw.pole_transport == "serial" && !hw.pole_port.trim().is_empty() {
+        match check_serial(
+            &hw.pole_port,
+            hw.pole_usb_vid,
+            hw.pole_usb_pid,
+            hw.pole_usb_serial.as_deref(),
+            hw.pole_usb_location.as_deref(),
+        ) {
+            Ok(p) => DeviceHealth {
+                key: "hw_pole",
+                level: "ok",
+                code: None,
+                message: format!("displej {p}"),
+            },
+            Err(e) => DeviceHealth {
+                key: "hw_pole",
+                level: "warn",
+                code: Some(Code::HwPrintFail.as_str()),
+                message: format!("displej: {e}"),
+            },
+        }
+    } else {
+        DeviceHealth {
+            key: "hw_pole",
+            level: "ok",
+            code: None,
+            message: "vypnuto (bez displeje)".into(),
+        }
+    };
+
+    // 4. Barcode scanner
+    let scanner = match hw.scanner_mode.as_str() {
+        "serial" => match check_serial(
+            &hw.scanner_port,
+            hw.scanner_usb_vid,
+            hw.scanner_usb_pid,
+            hw.scanner_usb_serial.as_deref(),
+            hw.scanner_usb_location.as_deref(),
+        ) {
+            Ok(p) => DeviceHealth {
+                key: "hw_scanner",
+                level: "ok",
+                code: None,
+                message: format!("čtečka {p}"),
+            },
+            Err(e) => DeviceHealth {
+                key: "hw_scanner",
+                level: "warn",
+                code: Some(Code::HwPrintFail.as_str()),
+                message: format!("čtečka: {e}"),
+            },
+        },
+        "keyboard_wedge" => DeviceHealth {
+            key: "hw_scanner",
+            level: "ok",
+            code: None,
+            message: "čtečka USB HID".into(),
+        },
+        _ => DeviceHealth {
+            key: "hw_scanner",
+            level: "ok",
+            code: None,
+            message: "vypnuto".into(),
+        },
+    };
+
+    vec![printer, drawer, pole, scanner]
+}
+
 /// Evaluate configured hardware against a live OS scan result (pure function
 /// for unit testing). Returns `(level, optional_code, Czech summary)`.
 pub fn evaluate_hardware_health(
@@ -483,115 +729,20 @@ pub fn evaluate_hardware_health(
     if mock_hardware {
         return ("ok", None, "mock režim (testovací hardware)".into());
     }
-    let mut missing = Vec::new();
-    let mut ok_parts = Vec::new();
-
-    let serial_present = |port: &str, vid: Option<u16>, pid: Option<u16>, sn: Option<&str>| -> Option<String> {
-        if port.trim().is_empty() {
-            return None;
-        }
-        let resolved = crate::hardware::discovery::resolve_serial_port_from(
-            port,
-            vid,
-            pid,
-            sn,
-            &scan.serial_ports,
-        );
-        scan.serial_ports
-            .iter()
-            .any(|p| p.port_name.eq_ignore_ascii_case(&resolved))
-            .then_some(resolved)
-    };
-
-    // Printer
-    match hw.printer_transport.as_str() {
-        "none" => {}
-        "windows_spooler" => {
-            match scan
-                .windows_printers
-                .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(&hw.printer_port))
-            {
-                Some(p) if p.is_offline => {
-                    missing.push(format!("tiskárna '{}' je offline (odpojená)", hw.printer_port));
-                }
-                Some(_) => {
-                    ok_parts.push(format!("tiskárna {}", hw.printer_port));
-                }
-                None => {
-                    missing.push(format!("tiskárna '{}' nenalezena", hw.printer_port));
-                }
-            }
-        }
-        "serial" => {
-            if let Some(p) = serial_present(
-                &hw.printer_port,
-                hw.printer_usb_vid,
-                hw.printer_usb_pid,
-                hw.printer_usb_serial.as_deref(),
-            ) {
-                ok_parts.push(format!("tiskárna {p}"));
-            } else {
-                missing.push(format!("tiskárna {} není připojena", hw.printer_port));
-            }
-        }
-        "tcp" => {
-            if hw.printer_port.trim().is_empty() {
-                missing.push("síťová tiskárna nemá zadanou IP".into());
-            } else {
-                ok_parts.push(format!("tiskárna LAN {}", hw.printer_port));
-            }
-        }
-        _ => {}
-    }
-
-    // Standalone serial cash drawer
-    if hw.drawer_mode == "serial" {
-        if let Some(p) = serial_present(
-            &hw.drawer_port,
-            hw.drawer_usb_vid,
-            hw.drawer_usb_pid,
-            hw.drawer_usb_serial.as_deref(),
-        ) {
-            ok_parts.push(format!("zásuvka {p}"));
-        } else {
-            missing.push(format!("zásuvka {} není připojena", hw.drawer_port));
-        }
-    }
-
-    // Customer pole display
-    if hw.pole_transport == "serial" && !hw.pole_port.trim().is_empty() {
-        if let Some(p) = serial_present(
-            &hw.pole_port,
-            hw.pole_usb_vid,
-            hw.pole_usb_pid,
-            hw.pole_usb_serial.as_deref(),
-        ) {
-            ok_parts.push(format!("displej {p}"));
-        } else {
-            missing.push(format!("displej {} není připojen", hw.pole_port));
-        }
-    }
-
-    // Serial barcode scanner (HID keyboard wedge needs no OS port)
-    if hw.scanner_mode == "serial" {
-        if let Some(p) = serial_present(
-            &hw.scanner_port,
-            hw.scanner_usb_vid,
-            hw.scanner_usb_pid,
-            hw.scanner_usb_serial.as_deref(),
-        ) {
-            ok_parts.push(format!("čtečka {p}"));
-        } else {
-            missing.push(format!("čtečka {} není připojena", hw.scanner_port));
-        }
-    } else if hw.scanner_mode == "keyboard_wedge" {
-        ok_parts.push("čtečka USB HID".into());
-    }
-
+    let devices = evaluate_hardware_devices(hw, mock_hardware, scan);
+    let missing: Vec<String> = devices
+        .iter()
+        .filter(|d| d.level != "ok")
+        .map(|d| d.message.clone())
+        .collect();
     if !missing.is_empty() {
         return ("warn", Some(Code::HwPrintFail.as_str()), missing.join("; "));
     }
+    let ok_parts: Vec<String> = devices
+        .iter()
+        .filter(|d| !d.message.starts_with("vypnuto"))
+        .map(|d| d.message.clone())
+        .collect();
     let summary = if ok_parts.is_empty() {
         "bez připojených periferií".into()
     } else {
@@ -615,6 +766,9 @@ pub fn check_hardware_health(state: &Arc<AppState>) {
     } else {
         crate::hardware::discovery::scan_hardware()
     };
+    for dev in evaluate_hardware_devices(&hw, mock, &scan) {
+        set_status(state, dev.key, dev.level, dev.code, &dev.message);
+    }
     let (level, code, msg) = evaluate_hardware_health(&hw, mock, &scan);
     set_status(state, "hardware", level, code, &msg);
     if level != "ok" {
@@ -1331,6 +1485,7 @@ mod tests {
                 usb_vid: Some(0x10C4),
                 usb_pid: Some(0xEA60),
                 serial_number: Some("0001".into()),
+                usb_location: None,
                 manufacturer: Some("Silicon Laboratories".into()),
                 product: Some("CP210x".into()),
                 chip_hint: "Silicon Labs".into(),
@@ -1344,6 +1499,37 @@ mod tests {
         assert_eq!(lvl2, "ok");
         assert_eq!(code2, None);
         assert!(msg2.contains("XP-80C") && msg2.contains("COM6"));
+
+        // Per-device health gives printer, drawer, and display their own status
+        // and reports missing serial even when another adapter with same VID/PID exists.
+        hw.pole_usb_serial = Some("POLE-SN-1".into());
+        let wrong_sn_scan = crate::hardware::discovery::HardwareScanResult {
+            platform: "windows",
+            windows_printers: ok_scan.windows_printers.clone(),
+            serial_ports: vec![crate::hardware::discovery::DetectedSerialPort {
+                port_name: "COM4".into(),
+                is_usb: true,
+                usb_vid: Some(0x10C4),
+                usb_pid: Some(0xEA60),
+                serial_number: Some("OTHER-SN-9".into()),
+                usb_location: None,
+                manufacturer: None,
+                product: None,
+                chip_hint: "CP210x".into(),
+                suggested_role: "pole".into(),
+                suggested_preset_id: None,
+                display_label: "COM4".into(),
+            }],
+            presets: crate::hardware::discovery::presets(),
+        };
+        let devs = evaluate_hardware_devices(&hw, false, &wrong_sn_scan);
+        let pr = devs.iter().find(|d| d.key == "hw_printer").unwrap();
+        let dr = devs.iter().find(|d| d.key == "hw_drawer").unwrap();
+        let po = devs.iter().find(|d| d.key == "hw_pole").unwrap();
+        assert_eq!(pr.level, "ok");
+        assert_eq!(dr.level, "ok");
+        assert_eq!(po.level, "warn");
+        assert!(po.message.contains("POLE-SN-1"));
     }
 
     #[test]

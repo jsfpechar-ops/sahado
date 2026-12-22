@@ -315,9 +315,12 @@
     const poMeta = el("hw-po-transport").value === "serial" ? findSerialMeta(poPort) : null;
     const scMeta = el("hw-sc-mode").value === "serial" ? findSerialMeta(scPort) : null;
 
-    const usbField = (meta, savedKey, field) => {
+    const usbField = (meta, port, savedPortKey, savedKey, field) => {
       if (meta) return meta[field] ?? null;
-      return savedHw[savedKey] ?? null;
+      if (port && port.toLowerCase() === String(savedHw[savedPortKey] || "").toLowerCase()) {
+        return savedHw[savedKey] ?? null;
+      }
+      return null;
     };
 
     return {
@@ -326,33 +329,37 @@
       printer_baud: parseInt(el("hw-pr-baud").value, 10) || 9600,
       printer_cols: parseInt(el("hw-pr-cols").value, 10) || 42,
       codepage: el("hw-pr-cp").value,
-      printer_usb_vid: usbField(prMeta, "printer_usb_vid", "usb_vid"),
-      printer_usb_pid: usbField(prMeta, "printer_usb_pid", "usb_pid"),
-      printer_usb_serial: usbField(prMeta, "printer_usb_serial", "serial_number"),
+      printer_usb_vid: usbField(prMeta, prPort, "printer_port", "printer_usb_vid", "usb_vid"),
+      printer_usb_pid: usbField(prMeta, prPort, "printer_port", "printer_usb_pid", "usb_pid"),
+      printer_usb_serial: usbField(prMeta, prPort, "printer_port", "printer_usb_serial", "serial_number"),
+      printer_usb_location: usbField(prMeta, prPort, "printer_port", "printer_usb_location", "usb_location"),
 
       drawer_mode: el("hw-dr-mode").value,
       drawer_pin: parseInt(el("hw-dr-pin").value, 10) || 0,
       drawer_port: drPort,
       drawer_baud: 9600,
-      drawer_usb_vid: usbField(drMeta, "drawer_usb_vid", "usb_vid"),
-      drawer_usb_pid: usbField(drMeta, "drawer_usb_pid", "usb_pid"),
-      drawer_usb_serial: usbField(drMeta, "drawer_usb_serial", "serial_number"),
+      drawer_usb_vid: usbField(drMeta, drPort, "drawer_port", "drawer_usb_vid", "usb_vid"),
+      drawer_usb_pid: usbField(drMeta, drPort, "drawer_port", "drawer_usb_pid", "usb_pid"),
+      drawer_usb_serial: usbField(drMeta, drPort, "drawer_port", "drawer_usb_serial", "serial_number"),
+      drawer_usb_location: usbField(drMeta, drPort, "drawer_port", "drawer_usb_location", "usb_location"),
 
       pole_transport: el("hw-po-transport").value,
       pole_port: poPort,
       pole_baud: parseInt(el("hw-po-baud").value, 10) || 9600,
       pole_protocol: el("hw-po-proto").value,
       pole_codepage: el("hw-po-cp").value,
-      pole_usb_vid: usbField(poMeta, "pole_usb_vid", "usb_vid"),
-      pole_usb_pid: usbField(poMeta, "pole_usb_pid", "usb_pid"),
-      pole_usb_serial: usbField(poMeta, "pole_usb_serial", "serial_number"),
+      pole_usb_vid: usbField(poMeta, poPort, "pole_port", "pole_usb_vid", "usb_vid"),
+      pole_usb_pid: usbField(poMeta, poPort, "pole_port", "pole_usb_pid", "usb_pid"),
+      pole_usb_serial: usbField(poMeta, poPort, "pole_port", "pole_usb_serial", "serial_number"),
+      pole_usb_location: usbField(poMeta, poPort, "pole_port", "pole_usb_location", "usb_location"),
 
       scanner_mode: el("hw-sc-mode").value,
       scanner_port: scPort,
       scanner_baud: 9600,
-      scanner_usb_vid: usbField(scMeta, "scanner_usb_vid", "usb_vid"),
-      scanner_usb_pid: usbField(scMeta, "scanner_usb_pid", "usb_pid"),
-      scanner_usb_serial: usbField(scMeta, "scanner_usb_serial", "serial_number"),
+      scanner_usb_vid: usbField(scMeta, scPort, "scanner_port", "scanner_usb_vid", "usb_vid"),
+      scanner_usb_pid: usbField(scMeta, scPort, "scanner_port", "scanner_usb_pid", "usb_pid"),
+      scanner_usb_serial: usbField(scMeta, scPort, "scanner_port", "scanner_usb_serial", "serial_number"),
+      scanner_usb_location: usbField(scMeta, scPort, "scanner_port", "scanner_usb_location", "usb_location"),
     };
   }
 
