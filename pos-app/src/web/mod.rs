@@ -251,8 +251,17 @@ pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> V
 
 /// GET /api/setup/status — completeness flags only, never secret values.
 async fn api_setup_status(State(s): State<Arc<AppState>>) -> Json<Value> {
-    let signer_loaded = s.signer.read().unwrap().is_some();
-    Json(setup_completeness(&s.cfg(), signer_loaded))
+    let signer = s.signer.read().unwrap();
+    let cfg = s.cfg();
+    let mut status = setup_completeness(&cfg, signer.is_some());
+    // For the settings start page: what is really done and what is still missing.
+    let mock = cfg.saved_server_flag("mock_hardware").unwrap_or(cfg.server.mock_hardware);
+    status["real_company"] = json!(status["shop_identity_ok"] == true && !cfg.has_test_identity());
+    status["real_cert"] = json!(signer.as_ref().is_some_and(|c| !c.is_playground_cert()));
+    status["real_printer"] = json!(!mock);
+    status["qr_ok"] = json!(crate::qrpay::czech_iban(&cfg.shop.bank_account).is_ok());
+    status["production_blockers"] = json!(production_blockers(&cfg, signer.as_ref(), mock));
+    Json(status)
 }
 
 /// What still has to be fixed before real selling may start (Czech, for the UI).

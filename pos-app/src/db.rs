@@ -437,28 +437,58 @@ pub fn apply_vat_rate_change(conn: &Connection, rates: &VatRates) -> DbResult<bo
     Ok(changed)
 }
 
-/// Seed the 30-button grid with placeholder SKUs if the table is empty.
-/// Rates and the label prefix come from config ([vat] / [ui]) — placeholder
-/// layout: positions 1-20 basic rate, 21-25 reduced, 26-30 exempt (0%).
+/// Fill the 30-button grid with placeholder goods if the table is empty. All of
+/// them get the basic VAT rate: the shop renames them, and a forgotten rate must
+/// not mean too little VAT.
 pub fn seed_buttons(conn: &Connection, rates: &VatRates, label_prefix: &str, default_max_czk: i64) -> DbResult<()> {
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM buttons", [], |r| r.get(0))?;
-    if count > 0 {
-        return Ok(());
+    let placeholder = |pos: i64| format!("{label_prefix} {pos:02}");
+    if count == 0 {
+        for pos in 1..=30i64 {
+            conn.execute(
+                "INSERT INTO buttons (position, label, vat_rate, typical_max_czk, active) VALUES (?1,?2,?3,?4,1)",
+                params![pos, placeholder(pos), rates.basic, default_max_czk],
+            )?;
+        }
+    } else if get_meta(conn, "basic_rate_placeholders")?.is_none() {
+        // Older versions started buttons 21-30 at 12 % and 0 %. Correct, once, those
+        // that nobody has renamed yet.
+        for pos in 21..=30i64 {
+            let old_rate = if pos <= 25 { rates.reduced } else { rates.exempt };
+            conn.execute(
+                "UPDATE buttons SET vat_rate = ?1 WHERE position = ?2 AND label = ?3 AND vat_rate = ?4",
+                params![rates.basic, pos, placeholder(pos), old_rate],
+            )?;
+        }
     }
-    for pos in 1..=30i64 {
-        let vat = if pos <= 20 {
-            rates.basic
-        } else if pos <= 25 {
-            rates.reduced
-        } else {
-            rates.exempt
-        };
-        conn.execute(
-            "INSERT INTO buttons (position, label, vat_rate, typical_max_czk, active) VALUES (?1,?2,?3,?4,1)",
-            params![pos, format!("{label_prefix} {pos:02}"), vat, default_max_czk],
+    set_meta(conn, "basic_rate_placeholders", "1")
+}
+
+/// First start in real mode: take over the goods prepared in test mode (buttons,
+/// groups, barcodes), so nobody has to type them again. Sales are never copied.
+/// Returns true when something was copied.
+pub fn take_goods_from_test_db(conn: &Connection, test_db: &Path) -> DbResult<bool> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM buttons", [], |r| r.get(0))?;
+    if count > 0 || !test_db.is_file() {
+        return Ok(false);
+    }
+    conn.execute("ATTACH DATABASE ?1 AS test_db", params![test_db.to_string_lossy()])?;
+    let copied = (|| -> DbResult<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "INSERT INTO main.buttons (position, label, vat_rate, typical_max_czk, active)
+                 SELECT position, label, vat_rate, typical_max_czk, active FROM test_db.buttons;
+             INSERT OR IGNORE INTO main.barcodes (code, label, vat_rate, price_hale, button_position)
+                 SELECT code, label, vat_rate, price_hale, button_position FROM test_db.barcodes;
+             INSERT OR REPLACE INTO main.app_meta (key, value)
+                 SELECT key, value FROM test_db.app_meta
+                 WHERE key IN ('button_groups', 'vat_basic_rate', 'vat_reduced_rate', 'basic_rate_placeholders');",
         )?;
-    }
-    Ok(())
+        tx.commit()?;
+        Ok(())
+    })();
+    conn.execute_batch("DETACH DATABASE test_db")?;
+    copied.map(|()| true)
 }
 
 /// Most goods groups that fit above the buttons on the cashier screen.
@@ -2145,6 +2175,52 @@ mod tests {
         // Unknown VAT rate is rejected.
         let bad = BarcodeProduct { vat_rate: 99, ..p };
         assert!(upsert_barcode(&conn, &bad, &rates).is_err());
+    }
+
+    #[test]
+    fn goods_from_test_mode_move_to_real_mode_without_sales() {
+        let dir = std::env::temp_dir().join(format!("pos-goods-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rates = VatRates { basic: 21, reduced: 12, exempt: 0 };
+        let test_path = dir.join("test.db");
+        let mut test = open(&test_path).unwrap();
+        migrate(&test).unwrap();
+        seed_buttons(&test, &rates, "Položka", 5000).unwrap();
+        let mut all = list_all_buttons(&test).unwrap();
+        assert!(all.iter().all(|b| b.vat_rate == 21), "nothing starts with a lower VAT");
+        all[2] = AdminButton { label: "Kalhoty".into(), group: Some("Oblečení".into()), ..all[2].clone() };
+        bulk_update_buttons(&mut test, &all, &rates).unwrap();
+        test.execute_batch(
+            "INSERT INTO barcodes VALUES ('859', 'Mýdlo', 21, 2500, 3);
+             INSERT INTO sales (receipt_no, ts, payment_method, total_hale) VALUES (1, '2026-07-15T10:00:00+02:00', 'cash', 100);",
+        )
+        .unwrap();
+
+        let real = open(&dir.join("real.db")).unwrap();
+        migrate(&real).unwrap();
+        assert!(take_goods_from_test_db(&real, &test_path).unwrap());
+        seed_buttons(&real, &rates, "Položka", 5000).unwrap();
+        let moved = list_all_buttons(&real).unwrap();
+        assert_eq!((moved[2].label.as_str(), moved[2].group.as_deref()), ("Kalhoty", Some("Oblečení")));
+        assert_eq!(list_barcodes(&real).unwrap().len(), 1);
+        let sales: i64 = real.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0)).unwrap();
+        assert_eq!(sales, 0);
+        // Only the very first start: later edits in test mode change nothing.
+        assert!(!take_goods_from_test_db(&real, &test_path).unwrap());
+        assert!(!take_goods_from_test_db(&open(&dir.join("x.db")).and_then(|c| { migrate(&c)?; Ok(c) }).unwrap(), &dir.join("missing.db")).unwrap());
+
+        // A database from an older version: only untouched buttons are corrected.
+        real.execute_batch(
+            "DELETE FROM app_meta WHERE key = 'basic_rate_placeholders';
+             UPDATE buttons SET vat_rate = 0 WHERE position IN (26, 27);
+             UPDATE buttons SET label = 'Knihy' WHERE position = 27;",
+        )
+        .unwrap();
+        seed_buttons(&real, &rates, "Položka", 5000).unwrap();
+        let fixed = list_all_buttons(&real).unwrap();
+        assert_eq!((fixed[25].vat_rate, fixed[26].vat_rate), (21, 0));
+        drop((test, real));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

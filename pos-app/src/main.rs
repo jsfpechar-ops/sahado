@@ -295,6 +295,14 @@ async fn async_main(lowspec: bool, config: Config) {
     let db_path = config.db_path();
     let opened = db::open(&db_path).and_then(|conn| {
         db::migrate(&conn)?;
+        if !config.is_playground() {
+            // A problem with the test data must never stop the real register.
+            match db::take_goods_from_test_db(&conn, &config.resolve_path(&config.paths.data_dir).join(&config.paths.db_playground)) {
+                Ok(true) => tracing::info!("goods prepared in test mode were taken over"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("goods from test mode could not be taken over: {e}"),
+            }
+        }
         db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk)?;
         if db::apply_vat_rate_change(&conn, &rates)? {
             tracing::warn!("VAT rates changed: buttons and barcodes moved to {} % / {} %", rates.basic, rates.reduced);
