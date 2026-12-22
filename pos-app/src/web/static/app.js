@@ -1026,8 +1026,42 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+// Storno is two steps: 1) pick a receipt and SEE it, 2) confirm the exact refund.
+let stornoReceiptNo = null;
+
+function resetStornoPreview() {
+  stornoReceiptNo = null;
+  $("storno-preview").textContent = "";
+  $("storno-preview").classList.add("hidden");
+  $("storno-confirm").disabled = true;
+  $("storno-confirm").textContent = "Nejdřív vyberte účtenku";
+}
+
+async function showStornoPreview(no) {
+  resetStornoPreview();
+  if (!no) return;
+  try {
+    const r = await fetch(`/api/receipts/${no}`);
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || "Účtenka nenalezena", true); return; }
+    if (d.is_storno) { toast("Tohle už je storno — nelze stornovat znovu.", true); return; }
+    const cash = d.payment_method === "cash";
+    const back = cash ? Math.round(d.total_hale / 100) * 100 : d.total_hale;
+    $("storno-preview").textContent = d.text || "";
+    $("storno-preview").classList.remove("hidden");
+    $("storno-confirm").textContent = `Stornovat a vrátit ${fmtCzk(back)} ${cash ? "v hotovosti" : "na kartu"}`;
+    $("storno-confirm").disabled = false;
+    stornoReceiptNo = d.receipt_no;
+  } catch (e) {
+    toast("Chyba spojení s pokladnou", true);
+  }
+}
+$("storno-input").oninput = () => resetStornoPreview();
+$("storno-show").onclick = () => showStornoPreview(parseInt($("storno-input").value, 10));
+
 $("btn-storno").onclick = async () => {
   $("storno-input").value = "";
+  resetStornoPreview();
   $("storno-modal").classList.remove("hidden");
   const box = $("storno-recent");
   box.textContent = "načítám poslední účtenky…";
@@ -1049,6 +1083,7 @@ $("btn-storno").onclick = async () => {
       btn.textContent = `č. ${r.receipt_no} · ${time} · ${fmtCzk(r.total_hale)} · ${pay}` + (items ? ` (${items})` : "");
       btn.onclick = () => {
         $("storno-input").value = String(r.receipt_no);
+        showStornoPreview(r.receipt_no);
       };
       box.appendChild(btn);
     }
@@ -1059,7 +1094,7 @@ $("btn-storno").onclick = async () => {
 $("storno-cancel").onclick = () => $("storno-modal").classList.add("hidden");
 let stornoInFlight = false;
 $("storno-confirm").onclick = async () => {
-  const no = parseInt($("storno-input").value, 10);
+  const no = stornoReceiptNo;
   if (!no) return;
   if (stornoInFlight) return;
   stornoInFlight = true;
@@ -1073,12 +1108,14 @@ $("storno-confirm").onclick = async () => {
     const data = await resp.json();
     $("storno-modal").classList.add("hidden");
     if (!resp.ok) { toast(data.error || "Storno selhalo", true); return; }
-    toast(`Storno účtenky ${data.storno_of} → nová č. ${data.receipt_no}`);
+    toast(`Storno účtenky ${data.storno_of} hotovo — doklad č. ${data.receipt_no}`);
+    setLastReceiptNo(data.receipt_no);
+    if (data.print_failed) setFailedPrintBanner(data.receipt_no);
   } catch (e) {
     toast("Chyba spojení s pokladnou", true);
   } finally {
     stornoInFlight = false;
-    $("storno-confirm").disabled = false;
+    resetStornoPreview();
   }
 };
 

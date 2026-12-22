@@ -622,6 +622,13 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         }
     }
     let receipt = render_receipt(&s.cfg(), &sale);
+    // A cash refund needs the drawer, exactly like a cash sale.
+    if sale.payment_method == "cash" {
+        if let Err(e) = s.hardware.kick_drawer() {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("pokladní zásuvka storna {}: {e}", sale.receipt_no));
+            crate::ops::set_status(&s, "hw_drawer", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("zásuvka selhala: {e}"));
+        }
+    }
     // N-6: respect printer_enabled, log failures, update the pole display.
     let mut print_failed = false;
     let mut print_error: Option<String> = None;
