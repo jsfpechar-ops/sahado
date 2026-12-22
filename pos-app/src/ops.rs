@@ -951,9 +951,37 @@ pub fn run_local_daily_backup(state: &Arc<AppState>) -> bool {
     }
 }
 
+/// Minimum idle time (no sales) required before an automatic overnight update
+/// may swap binaries inside the scheduled maintenance window.
+const AUTO_UPDATE_IDLE_SECS: i64 = 600;
+
+/// Pure gate deciding whether an automatic OTA update may apply right now.
+/// Never applies outside the configured maintenance window (even on first boot
+/// with zero sales today), never applies while a checkout occurred within the
+/// last 10 minutes, and never applies while a restore preview session is active.
+pub fn should_apply_auto_update(
+    now_local: OffsetDateTime,
+    window_start: &str,
+    window_end: &str,
+    last_sale_age_secs: Option<i64>,
+    restore_session_active: bool,
+) -> bool {
+    if !in_maintenance_window(now_local, window_start, window_end) {
+        return false;
+    }
+    if restore_session_active {
+        return false;
+    }
+    match last_sale_age_secs {
+        Some(age) if age < AUTO_UPDATE_IDLE_SECS => false,
+        _ => true,
+    }
+}
+
 /// Consolidated ops loop (brief 03): periodic health refresh + local daily
 /// backup + the maintenance-window update logic. Downloads and sha256-verifies
-/// updates in the background, but swaps the binary ONLY inside the maintenance window.
+/// updates in the background, but swaps the binary ONLY inside the maintenance
+/// window when the register is idle and a verified pre-update backup succeeds.
 pub async fn run_ops_loop(state: Arc<AppState>) {
     let interval_secs = {
         let cfg = state.cfg();
@@ -963,7 +991,6 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     let mut last_update_check = 0i64;
     let mut last_local_backup_date = String::new();
     let mut last_local_backup_attempt = 0i64;
-    let mut first_tick = true;
     // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
     probe_eet_connectivity(&state).await;
     loop {
@@ -1022,30 +1049,27 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             }
         }
 
-        // 3. apply the staged, verified update inside the maintenance window,
-        //    or on the first tick when no sales exist yet today.
+        // 3. apply the staged, verified update ONLY inside the scheduled
+        //    maintenance window when the register is idle (never during opening hours).
         if auto_update && crate::updater::has_staged() {
             let (start, end) = {
                 let cfg = state.cfg();
                 (cfg.ops.maintenance_window_start.clone(), cfg.ops.maintenance_window_end.clone())
             };
             let now_local = crate::db::prague_now();
-            let today_ymd = format!(
-                "{:04}-{:02}-{:02}",
-                now_local.year(),
-                now_local.month() as u8,
-                now_local.day()
-            );
-            let today_sales: i64 = {
+            let last_sale_age_secs: Option<i64> = {
                 let db = state.db.lock().unwrap();
-                db.query_row(
-                    "SELECT COUNT(*) FROM sales WHERE substr(ts,1,10)=?1",
-                    params![today_ymd],
-                    |r| r.get(0),
-                )
-                .unwrap_or(1)
+                let ts: Option<String> = db
+                    .query_row("SELECT MAX(ts) FROM sales", [], |r| r.get(0))
+                    .ok()
+                    .flatten();
+                ts.and_then(|s| {
+                    OffsetDateTime::parse(&s, &time::format_description::well_known::Rfc3339).ok()
+                })
+                .map(|dt| (OffsetDateTime::now_utc() - dt).whole_seconds().max(0))
             };
-            if in_maintenance_window(now_local, &start, &end) || (first_tick && today_sales == 0) {
+            let restore_active = state.pending_restore.lock().unwrap().is_some();
+            if should_apply_auto_update(now_local, &start, &end, last_sale_age_secs, restore_active) {
                 tracing::info!("ops loop: applying staged update");
                 match crate::updater::apply_staged(&state).await {
                     Ok(msg) if msg.starts_with("up-to-date") => {
@@ -1069,7 +1093,6 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                 }
             }
         }
-        first_tick = false;
     }
 }
 
@@ -1413,6 +1436,19 @@ mod tests {
         assert!(!in_maintenance_window(at(3, 30), "03:00", "03:60"));
         assert!(!in_maintenance_window(at(3, 30), "", ""));
         assert!(!in_maintenance_window(at(3, 30), "03:00", "03:00")); // empty window
+    }
+
+    #[test]
+    fn auto_update_requires_maintenance_window_and_idle_register() {
+        // Opening hours (09:00) with zero sales must NEVER trigger an auto-update.
+        assert!(!should_apply_auto_update(at(9, 0), "03:00", "05:00", None, false));
+        // Inside maintenance window (03:30) but a sale happened 2 minutes ago -> busy, wait.
+        assert!(!should_apply_auto_update(at(3, 30), "03:00", "05:00", Some(120), false));
+        // Inside maintenance window but a restore preview session is active -> wait.
+        assert!(!should_apply_auto_update(at(3, 30), "03:00", "05:00", Some(3600), true));
+        // Inside maintenance window and idle (>= 10 min since last sale or no sales) -> allowed.
+        assert!(should_apply_auto_update(at(3, 30), "03:00", "05:00", Some(600), false));
+        assert!(should_apply_auto_update(at(3, 30), "03:00", "05:00", None, false));
     }
 
     #[test]

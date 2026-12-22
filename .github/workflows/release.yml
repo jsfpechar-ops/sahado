@@ -71,16 +71,72 @@ jobs:
       - name: Build pos.exe (release)
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Stage artifacts
+      - name: Stage and optionally sign artifacts
+        env:
+          WINDOWS_CODESIGN_PFX_B64: ${{ secrets.WINDOWS_CODESIGN_PFX_B64 }}
+          WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
         shell: pwsh
         run: |
+          $tag = "${{ github.ref_name }}"
           $exe = "target/x86_64-pc-windows-msvc/release/pos.exe"
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item $exe dist/pos.exe
+
+          # Assemble single-download replacement-PC setup bundle (pos.exe +
+          # watchdog + install/uninstall scripts + default config + EET CA certs).
+          $bundleDir = "dist/bundle"
+          New-Item -ItemType Directory -Force "$bundleDir/docs/eet2" | Out-Null
+          Copy-Item dist/pos.exe "$bundleDir/pos.exe"
+          Copy-Item pos-app/config.toml "$bundleDir/config.toml"
+          Copy-Item deploy/watchdog.ps1 "$bundleDir/watchdog.ps1"
+          Copy-Item deploy/install.ps1 "$bundleDir/install.ps1"
+          Copy-Item deploy/uninstall.ps1 "$bundleDir/uninstall.ps1"
+          Copy-Item deploy/audit.ps1 "$bundleDir/audit.ps1"
+          Copy-Item deploy/README.md "$bundleDir/README.md"
+          if (Test-Path docs/eet2) {
+            Copy-Item docs/eet2/*.crt "$bundleDir/docs/eet2/" -ErrorAction SilentlyContinue
+            Copy-Item docs/eet2/*.pem "$bundleDir/docs/eet2/" -ErrorAction SilentlyContinue
+          }
+
+          # Authenticode-sign pos.exe and PowerShell scripts when signing
+          # secrets are configured on the repository.
+          if ($env:WINDOWS_CODESIGN_PFX_B64 -and $env:WINDOWS_CODESIGN_PASSWORD) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CODESIGN_PFX_B64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) {
+              Write-Error "signtool.exe not found while WINDOWS_CODESIGN_PFX_B64 is set"
+              exit 1
+            }
+            $toSign = @(
+              "dist/pos.exe",
+              "$bundleDir/pos.exe",
+              "$bundleDir/watchdog.ps1",
+              "$bundleDir/install.ps1",
+              "$bundleDir/uninstall.ps1"
+            )
+            foreach ($f in $toSign) {
+              & $signtool sign /f $pfxPath /p $env:WINDOWS_CODESIGN_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $f
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+            Write-Host "Authenticode-signed pos.exe and deployment scripts"
+          } else {
+            Write-Warning "WINDOWS_CODESIGN_PFX_B64 / WINDOWS_CODESIGN_PASSWORD not set — publishing unsigned binaries (configure secrets for signed releases)"
+          }
+
+          $bundleZip = "dist/pos-setup-$tag.zip"
+          Compress-Archive -Path "$bundleDir/*" -DestinationPath $bundleZip -Force
+
           # SHA256SUMS in the standard "<hash>  <filename>" format the updater parses
-          $hash = (Get-FileHash dist/pos.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  pos.exe" | Out-File -FilePath dist/SHA256SUMS -Encoding ascii
-          Write-Host "sha256: $hash"
+          $exeHash = (Get-FileHash dist/pos.exe -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash $bundleZip -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$exeHash  pos.exe",
+            "$zipHash  pos-setup-$tag.zip"
+          ) | Out-File -FilePath dist/SHA256SUMS -Encoding ascii
+          Write-Host "pos.exe sha256: $exeHash"
+          Write-Host "pos-setup-$tag.zip sha256: $zipHash"
 
       - name: Publish GitHub Release
         env:
@@ -94,7 +150,8 @@ jobs:
           # No --generate-notes: it shells out to git, but we build from a
           # tarball (no .git) because runner git cannot read sha256 repos.
           # -R is required: without a .git checkout, gh cannot infer the repo.
-          $cmd = @('release', 'create', $tag, 'dist/pos.exe', 'dist/SHA256SUMS', '--title', $tag, '--notes', "pos.exe + SHA256SUMS for $tag", '-R', '${{ github.repository }}')
+          $bundleZip = "dist/pos-setup-$tag.zip"
+          $cmd = @('release', 'create', $tag, 'dist/pos.exe', $bundleZip, 'dist/SHA256SUMS', '--title', $tag, '--notes', "pos.exe, pos-setup-$tag.zip (watchdog + installer + EET CA bundle), and SHA256SUMS for $tag", '-R', '${{ github.repository }}')
           if ($tag -match '-') { $cmd += '--prerelease' }
           gh @cmd
-          Write-Host "Released $tag with pos.exe + SHA256SUMS"
+          Write-Host "Released $tag with pos.exe + $bundleZip + SHA256SUMS"

@@ -1,16 +1,17 @@
 # POS Windows watchdog — keeps C:\POS\pos.exe running, handles planned
-# restarts (exit code 42 from OTA updates or /admin restart), and
-# automatically rolls back to pos.exe.old if a freshly swapped update
-# crashes on startup.
+# restarts (exit code 42 from OTA updates or /admin restart), confirms new
+# OTA versions only after verifying both /api/ready (SQLite + version) and /
+# (cashier UI), and automatically rolls back + quarantines any failing version.
 $ErrorActionPreference = "Continue"
 
-$dir    = if ($PSScriptRoot) { $PSScriptRoot } else { "C:\POS" }
-$exe    = Join-Path $dir "pos.exe"
-$old    = Join-Path $dir "pos.exe.old"
-$failed = Join-Path $dir "pos.exe.failed"
-$marker = Join-Path $dir "update_pending.json"
-$logDir = Join-Path $dir "logs"
-$log    = Join-Path $logDir "watchdog.log"
+$dir        = if ($PSScriptRoot) { $PSScriptRoot } else { "C:\POS" }
+$exe        = Join-Path $dir "pos.exe"
+$old        = Join-Path $dir "pos.exe.old"
+$failed     = Join-Path $dir "pos.exe.failed"
+$marker     = Join-Path $dir "update_pending.json"
+$quarantine = Join-Path $dir "update_quarantine.json"
+$logDir     = Join-Path $dir "logs"
+$log        = Join-Path $logDir "watchdog.log"
 
 if (-not (Test-Path $logDir)) {
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
@@ -29,12 +30,59 @@ function Get-PosPort([string]$baseDir) {
     return 8080
 }
 
-function Test-PosReady([int]$port) {
+function Get-PosReadyInfo([int]$port) {
     try {
         $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/ready" -UseBasicParsing -TimeoutSec 5
-        return ($resp.StatusCode -eq 200)
+        if ($resp.StatusCode -ne 200) { return $null }
+        $body = $resp.Content | ConvertFrom-Json
+        if ($body.ok -eq $true -and $body.db -eq "ok") {
+            return $body
+        }
+        return $null
+    } catch {
+        return $null
+    }
+}
+
+function Test-PosCashierPage([int]$port) {
+    try {
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 5
+        return ($resp.StatusCode -eq 200 -and $resp.Content.Length -gt 200)
     } catch {
         return $false
+    }
+}
+
+function Test-PosReady([int]$port) {
+    $info = Get-PosReadyInfo $port
+    if ($null -eq $info) { return $false }
+    return (Test-PosCashierPage $port)
+}
+
+function Add-QuarantinedVersion([string]$tag, [string]$reason) {
+    if (-not $tag) { return }
+    try {
+        $tags = @()
+        if (Test-Path $quarantine) {
+            $existing = Get-Content -LiteralPath $quarantine -Raw | ConvertFrom-Json
+            if ($existing.quarantined_tags) {
+                $tags = @($existing.quarantined_tags)
+            }
+        }
+        if ($tags -notcontains $tag) {
+            $tags += $tag
+        }
+        $payload = @{
+            quarantined_tags = $tags
+            last_reason      = $reason
+            updated_at       = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ssK")
+        } | ConvertTo-Json -Depth 4
+        $tmp = "$quarantine.tmp"
+        Set-Content -LiteralPath $tmp -Value $payload -Encoding UTF8
+        Move-Item -LiteralPath $tmp -Destination $quarantine -Force
+        Write-WatchdogLog "quarantined failed update version $tag ($reason)"
+    } catch {
+        Write-WatchdogLog "failed to write quarantine file: $($_.Exception.Message)"
     }
 }
 
@@ -74,11 +122,14 @@ while ($true) {
         # Access .Handle so Windows PowerShell 5.1 always caches ExitCode after WaitForExit().
         $null = $proc.Handle
 
-        # Wait up to 30s for /api/ready to answer HTTP 200 (catches startup hangs/deadlocks).
+        # Wait up to 30s for BOTH /api/ready (SQLite ok) AND / (cashier UI) to answer HTTP 200.
+        $readyInfo = $null
         $ready = $false
         $deadline = (Get-Date).AddSeconds(30)
         while (-not $proc.HasExited -and (Get-Date) -lt $deadline) {
-            if (Test-PosReady $port) {
+            $info = Get-PosReadyInfo $port
+            if ($null -ne $info -and (Test-PosCashierPage $port)) {
+                $readyInfo = $info
                 $ready = $true
                 break
             }
@@ -87,11 +138,32 @@ while ($true) {
 
         if (-not $proc.HasExited -and -not $ready) {
             $hungOnStart = $true
-            Write-WatchdogLog "pos.exe (PID $($proc.Id)) did not pass /api/ready within 30s; terminating hung process"
+            Write-WatchdogLog "pos.exe (PID $($proc.Id)) did not pass /api/ready + cashier UI check within 30s; terminating hung process"
             try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
             $proc.WaitForExit(5000) | Out-Null
         } elseif (-not $proc.HasExited) {
-            # Ongoing liveness check: 3 consecutive /api/ready failures (~45s) restarts a frozen process.
+            # External watchdog confirms any swapped OTA update ONLY once the new
+            # version serves the cashier and passes SQLite readiness.
+            if (Test-Path $marker) {
+                try {
+                    $m = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
+                    if ($m.swapped -eq $true) {
+                        if ($readyInfo.version -eq $m.version) {
+                            Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+                            Write-WatchdogLog "confirmed OTA update to $($m.tag) (version $($readyInfo.version)) after /api/ready + cashier UI passed"
+                        } else {
+                            Write-WatchdogLog "OTA version mismatch: marker expected $($m.version), /api/ready reported $($readyInfo.version); triggering rollback"
+                            $hungOnStart = $true
+                            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                            $proc.WaitForExit(5000) | Out-Null
+                        }
+                    }
+                } catch {
+                    Write-WatchdogLog "update marker confirmation failed: $($_.Exception.Message)"
+                }
+            }
+
+            # Ongoing liveness check: 3 consecutive readiness failures (~45s) restarts a frozen process.
             $missed = 0
             while (-not $proc.HasExited) {
                 Start-Sleep -Seconds 15
@@ -100,7 +172,7 @@ while ($true) {
                     $missed = 0
                 } else {
                     $missed++
-                    Write-WatchdogLog "readiness probe /api/ready failed ($missed/3)"
+                    Write-WatchdogLog "readiness probe /api/ready + / failed ($missed/3)"
                     if ($missed -ge 3) {
                         Write-WatchdogLog "pos.exe (PID $($proc.Id)) failed 3 consecutive readiness probes; restarting"
                         try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
@@ -127,18 +199,19 @@ while ($true) {
         continue
     }
 
-    # If a freshly swapped OTA update crashed or hung before passing /api/ready
-    # (and before clearing update_pending.json), automatically roll back to pos.exe.old.
+    # If a freshly swapped OTA update crashed, hung, or failed verification
+    # before watchdog confirmed it, automatically roll back AND quarantine it.
     $rolledBack = $false
     if (($hungOnStart -or $ranSecs -lt 30) -and (Test-Path $marker) -and (Test-Path $old)) {
         try {
             $m = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
             if ($m.swapped -eq $true) {
-                Write-WatchdogLog "pos.exe crashed after ${ranSecs}s (code $code) with pending swapped update $($m.tag); auto-rolling back to pos.exe.old"
+                Write-WatchdogLog "pos.exe failed after ${ranSecs}s (code $code, hung=$hungOnStart) with pending swapped update $($m.tag); auto-rolling back to pos.exe.old"
                 if (Test-Path $failed) { Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue }
                 if (Test-Path $exe) { Move-Item -LiteralPath $exe -Destination $failed -Force }
                 Move-Item -LiteralPath $old -Destination $exe -Force
                 Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+                Add-QuarantinedVersion -tag ([string]$m.tag) -reason "watchdog auto-rollback (code=$code, hung=$hungOnStart, ran=${ranSecs}s)"
                 $rolledBack = $true
             }
         } catch {
