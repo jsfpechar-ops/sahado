@@ -2,6 +2,7 @@
 # restarts (exit code 42 from OTA updates or /admin restart), confirms new
 # OTA versions only after verifying both /api/ready (SQLite + version) and /
 # (cashier UI), and automatically rolls back + quarantines any failing version.
+# A new version stays on trial for 3 days: 3 crashes also bring the old one back.
 $ErrorActionPreference = "Continue"
 
 $dir        = if ($PSScriptRoot) { $PSScriptRoot } else { "C:\POS" }
@@ -10,7 +11,10 @@ $old        = Join-Path $dir "pos.exe.old"
 $failed     = Join-Path $dir "pos.exe.failed"
 $marker     = Join-Path $dir "update_pending.json"
 $quarantine = Join-Path $dir "update_quarantine.json"
+$trial      = Join-Path $dir "update_trial.json"
 $logDir     = Join-Path $dir "logs"
+$trialDays  = 3
+$trialCrashes = 3
 $log        = Join-Path $logDir "watchdog.log"
 
 if (-not (Test-Path $logDir)) {
@@ -117,6 +121,44 @@ function Write-WatchdogLog([string]$msg) {
     } catch {}
 }
 
+function Save-Trial([string]$tag, [string]$since, [int]$crashes) {
+    try {
+        $json = @{ tag = $tag; since = $since; crashes = $crashes } | ConvertTo-Json
+        [IO.File]::WriteAllText($trial, $json, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        Write-WatchdogLog "failed to write trial file: $($_.Exception.Message)"
+    }
+}
+
+# Counts a crash of a recently installed version. Returns its tag when it has
+# crashed too often and the previous version should come back.
+function Add-TrialCrash {
+    if (-not (Test-Path $trial)) { return $null }
+    try {
+        $t = Get-Content -LiteralPath $trial -Raw | ConvertFrom-Json
+        $since = [DateTime]::ParseExact([string]$t.since, "yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture)
+        if (((Get-Date).Date - $since).TotalDays -ge $trialDays -or -not (Test-Path $old)) {
+            Remove-Item -LiteralPath $trial -Force -ErrorAction SilentlyContinue
+            return $null
+        }
+        $crashes = [int]$t.crashes + 1
+        Save-Trial -tag ([string]$t.tag) -since ([string]$t.since) -crashes $crashes
+        Write-WatchdogLog "new version $($t.tag) crashed ($crashes/$trialCrashes in its first $trialDays days)"
+        if ($crashes -ge $trialCrashes) { return [string]$t.tag }
+    } catch {
+        Remove-Item -LiteralPath $trial -Force -ErrorAction SilentlyContinue
+    }
+    return $null
+}
+
+function Restore-PreviousVersion([string]$tag, [string]$reason) {
+    if (Test-Path $failed) { Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $exe) { Move-Item -LiteralPath $exe -Destination $failed -Force }
+    Move-Item -LiteralPath $old -Destination $exe -Force
+    foreach ($f in @($marker, $trial)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    Add-QuarantinedVersion -tag $tag -reason $reason
+}
+
 Write-WatchdogLog "watchdog started (dir=$dir)"
 $backoff = 5
 
@@ -169,6 +211,7 @@ while ($true) {
                     if ($m.swapped -eq $true) {
                         if ($readyInfo.version -eq $m.version) {
                             Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+                            Save-Trial -tag ([string]$m.tag) -since (Get-Date).ToString("yyyy-MM-dd") -crashes 0
                             Write-WatchdogLog "confirmed OTA update to $($m.tag) (version $($readyInfo.version)) after /api/ready + cashier UI passed"
                         } else {
                             Write-WatchdogLog "OTA version mismatch: marker expected $($m.version), /api/ready reported $($readyInfo.version); triggering rollback"
@@ -226,15 +269,25 @@ while ($true) {
             $m = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
             if ($m.swapped -eq $true) {
                 Write-WatchdogLog "pos.exe failed after ${ranSecs}s (code $code, hung=$hungOnStart) with pending swapped update $($m.tag); auto-rolling back to pos.exe.old"
-                if (Test-Path $failed) { Remove-Item -LiteralPath $failed -Force -ErrorAction SilentlyContinue }
-                if (Test-Path $exe) { Move-Item -LiteralPath $exe -Destination $failed -Force }
-                Move-Item -LiteralPath $old -Destination $exe -Force
-                Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
-                Add-QuarantinedVersion -tag ([string]$m.tag) -reason "watchdog auto-rollback (code=$code, hung=$hungOnStart, ran=${ranSecs}s)"
+                Restore-PreviousVersion -tag ([string]$m.tag) -reason "watchdog auto-rollback (code=$code, hung=$hungOnStart, ran=${ranSecs}s)"
                 $rolledBack = $true
             }
         } catch {
             Write-WatchdogLog "auto-rollback check failed: $($_.Exception.Message)"
+        }
+    }
+
+    # It started and was confirmed, but keeps crashing while the shop is selling.
+    if (-not $rolledBack) {
+        $badTag = Add-TrialCrash
+        if ($badTag) {
+            try {
+                Write-WatchdogLog "new version $badTag keeps crashing; going back to pos.exe.old"
+                Restore-PreviousVersion -tag $badTag -reason "crashed $trialCrashes times after installation"
+                $rolledBack = $true
+            } catch {
+                Write-WatchdogLog "going back failed: $($_.Exception.Message)"
+            }
         }
     }
 
