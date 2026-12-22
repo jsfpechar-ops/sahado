@@ -4,7 +4,10 @@ use crate::config::Config;
 use crate::db::Sale;
 use crate::vat::fmt_czk_comma;
 
-/// Render the receipt exactly as it goes to the printer (or mock log).
+/// Render the receipt matching standard 80 mm (48-col) / 58 mm (32-col) Czech
+/// retail thermal layout: centered shop header, 2-line item rows with VAT
+/// letter (A/B/E), bold/double-size `Celkem:` line (enlarged by `build_receipt_bytes`
+/// on thermal printers), 4-column `Přehled DPH` table, cashier & timestamp footer.
 /// In playground mode every receipt is watermarked.
 pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     let mut out = String::new();
@@ -12,92 +15,161 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     let line = "-".repeat(w);
 
     if cfg.is_playground() {
-        out.push_str("*** TESTOVACÍ ÚČTENKA ***\n");
-        out.push_str("*** NEPLATNÝ DOKLAD ***\n");
+        out.push_str(&format!("{}\n", center("*** TESTOVACÍ ÚČTENKA ***", w)));
+        out.push_str(&format!("{}\n", center("*** NEPLATNÝ DOKLAD ***", w)));
     }
-    out.push_str(&format!("{}\n", center(&cfg.shop.name, w)));
-    out.push_str(&format!("{}\n", center(&cfg.shop.address, w)));
-    out.push_str(&format!("IČO: {}  DIČ: {}\n", cfg.shop.ico, cfg.shop.dic));
-    out.push_str(&line.clone());
-    out.push('\n');
-    if sale.is_storno {
-        out.push_str("Opravný daňový doklad (STORNO)\n");
+
+    // --- Header ---
+    for l in wrap_text(&cfg.shop.name, w) {
+        out.push_str(&format!("{}\n", center(&l, w)));
+    }
+    if !cfg.shop.address.trim().is_empty() {
+        for l in wrap_text(&format!("Prov.: {}", cfg.shop.address.trim()), w) {
+            out.push_str(&format!("{}\n", center(&l, w)));
+        }
+    }
+    out.push_str(&format!(
+        "{}\n",
+        center(&format!("IČO: {}  DIČ: {}", cfg.shop.ico, cfg.shop.dic), w)
+    ));
+    out.push_str(&format!("{}\n", center("Váš účet", w)));
+
+    let doc_title = if sale.is_storno {
+        format!("Opravný daňový doklad (STORNO) #{}", sale.receipt_no)
     } else if sale.total_hale.abs() > 1_000_000
         || sale.buyer_ico.is_some()
         || sale.buyer_dic.is_some()
     {
-        out.push_str("Daňový doklad\n");
+        format!("Daňový doklad #{}", sale.receipt_no)
     } else {
-        out.push_str("Zjednodušený daňový doklad\n");
+        format!("Zjednodušený daňový doklad #{}", sale.receipt_no)
+    };
+    for l in wrap_text(&doc_title, w) {
+        out.push_str(&format!("{}\n", center(&l, w)));
     }
-    out.push_str(&format!("Účtenka č.: {}\n", sale.receipt_no));
     if sale.is_storno {
         if let Some(orig) = sale.storno_of {
-            out.push_str(&format!("K účtence č.: {orig}\n"));
+            out.push_str(&format!("{}\n", center(&format!("K účtence č.: {orig}"), w)));
         }
     }
-    out.push_str(&format!("Datum: {}\n", pretty_ts(&sale.ts)));
-    out.push_str(&line.clone());
-    out.push('\n');
+
+    // --- Line items (2-line retail format with VAT letter A/B/E) ---
+    let mut total_qty: i64 = 0;
     for it in &sale.items {
-        let name = if it.label.chars().count() > 20 {
-            let truncated: String = it.label.chars().take(17).collect();
-            format!("{truncated}...")
+        let qty = it.qty.max(1);
+        total_qty += qty;
+        for l in wrap_text(&it.label, w) {
+            out.push_str(&format!("{l}\n"));
+        }
+        let unit_hale = it.line_hale / qty;
+        let vat_letter = if it.vat_rate == 0 {
+            "A"
+        } else if it.vat_rate == cfg.vat.reduced_rate {
+            "B"
         } else {
-            it.label.clone()
+            "E"
         };
-        out.push_str(&format!("{} x{}\n", name, it.qty));
-        out.push_str(&format!(
-            "  {}% DPH    {}\n",
-            it.vat_rate,
-            fmt_czk_comma(it.line_hale)
-        ));
+        let left = format!("  {}ks  x {} CZK/ks", qty, fmt_czk_comma(unit_hale));
+        let right = format!("{} CZK {}", fmt_czk_comma(it.line_hale), vat_letter);
+        out.push_str(&format!("{}\n", left_right(&left, &right, w)));
     }
-    out.push_str(&line.clone());
+
+    out.push_str(&line);
     out.push('\n');
+
+    // --- Totals ---
     out.push_str(&format!(
-        "Základ {}%: {}  DPH: {}\n",
-        cfg.vat.basic_rate,
-        fmt_czk_comma(sale.vat.zaklad_basic),
-        fmt_czk_comma(sale.vat.dph_basic)
+        "{}\n",
+        left_right("Počet položek:", &total_qty.to_string(), w)
     ));
     out.push_str(&format!(
-        "Základ {}%: {}  DPH: {}\n",
-        cfg.vat.reduced_rate,
-        fmt_czk_comma(sale.vat.zaklad_reduced),
-        fmt_czk_comma(sale.vat.dph_reduced)
-    ));
-    if sale.vat.osvobozeno != 0 {
-        out.push_str(&format!(
-            "Osvobozeno 0%: {}\n",
-            fmt_czk_comma(sale.vat.osvobozeno)
-        ));
-    }
-    out.push_str(&line.clone());
-    out.push('\n');
-    out.push_str(&format!(
-        "CELKEM: {} Kč\n",
-        fmt_czk_comma(sale.total_hale)
+        "{}\n",
+        left_right("Celkem:", &format!("{} CZK", fmt_czk_comma(sale.total_hale)), w)
     ));
     let pay = match sale.payment_method.as_str() {
-        "card" => "KARTA",
-        _ => "HOTOVOST",
+        "card" => "Karta",
+        _ => "Hotově",
     };
-    out.push_str(&format!("Placeno: {pay}\n"));
+    out.push_str(&format!("{}\n", left_right("Platba:", pay, w)));
     if let Some(ico) = &sale.buyer_ico {
-        out.push_str(&format!("Odběratel IČO: {ico}\n"));
+        out.push_str(&format!("{}\n", left_right("Odběratel IČO:", ico, w)));
     }
     if let Some(dic) = &sale.buyer_dic {
-        out.push_str(&format!("Odběratel DIČ: {dic}\n"));
+        out.push_str(&format!("{}\n", left_right("Odběratel DIČ:", dic, w)));
     }
+
+    // --- 4-column Přehled DPH table (Sazba | Netto | DPH | Celkem) ---
+    out.push_str(&format!("{}\n", center("Přehled DPH", w)));
+    out.push_str(&format!("{}\n", vat_table_row("Sazba", "Netto", "DPH", "Celkem", w)));
+    if sale.vat.osvobozeno != 0 {
+        out.push_str(&format!(
+            "{}\n",
+            vat_table_row(
+                "A 0%",
+                &fmt_czk_comma(sale.vat.osvobozeno),
+                "0,00",
+                &fmt_czk_comma(sale.vat.osvobozeno),
+                w
+            )
+        ));
+    }
+    if sale.vat.zaklad_reduced != 0 || sale.vat.dph_reduced != 0 {
+        let lbl = format!("B {}%", cfg.vat.reduced_rate);
+        out.push_str(&format!(
+            "{}\n",
+            vat_table_row(
+                &lbl,
+                &fmt_czk_comma(sale.vat.zaklad_reduced),
+                &fmt_czk_comma(sale.vat.dph_reduced),
+                &fmt_czk_comma(sale.vat.zaklad_reduced + sale.vat.dph_reduced),
+                w
+            )
+        ));
+    }
+    if sale.vat.zaklad_basic != 0 || sale.vat.dph_basic != 0 {
+        let lbl = format!("E {}%", cfg.vat.basic_rate);
+        out.push_str(&format!(
+            "{}\n",
+            vat_table_row(
+                &lbl,
+                &fmt_czk_comma(sale.vat.zaklad_basic),
+                &fmt_czk_comma(sale.vat.dph_basic),
+                &fmt_czk_comma(sale.vat.zaklad_basic + sale.vat.dph_basic),
+                w
+            )
+        ));
+    }
+    let netto_sum = sale.vat.osvobozeno + sale.vat.zaklad_reduced + sale.vat.zaklad_basic;
+    let dph_sum = sale.vat.dph_reduced + sale.vat.dph_basic;
+    out.push_str(&format!(
+        "{}\n",
+        vat_table_row(
+            "Součet",
+            &fmt_czk_comma(netto_sum),
+            &fmt_czk_comma(dph_sum),
+            &fmt_czk_comma(sale.total_hale),
+            w
+        )
+    ));
+
+    out.push_str(&line);
+    out.push('\n');
+
+    // --- Footer ---
+    let issuer = if !cfg.shop.provozovatel.trim().is_empty() {
+        cfg.shop.provozovatel.trim()
+    } else {
+        cfg.shop.name.trim()
+    };
+    if !issuer.is_empty() {
+        out.push_str(&format!("Vystavil: {issuer}\n"));
+    }
+    out.push_str(&format!("{}\n", pretty_ts(&sale.ts)));
     match &sale.pok_code {
         Some(pok) => out.push_str(&format!("EET POK: {pok}\n")),
         None => out.push_str("EET: zaúčtováno do 48 h (offline fronta)\n"),
     }
-    out.push_str(&line);
-    out.push('\n');
-    out.push_str(&center("Děkujeme za nákup!", w));
-    out.push('\n');
+    out.push_str(&format!("{}\n", center("Děkujeme za Váš nákup!", w)));
     out
 }
 
@@ -210,6 +282,91 @@ fn center(s: &str, w: usize) -> String {
     format!("{}{}", " ".repeat(pad), s)
 }
 
+/// Align `left` to the left edge and `right` to the right edge of a `w`-column line.
+fn left_right(left: &str, right: &str, w: usize) -> String {
+    let l = left.chars().count();
+    let r = right.chars().count();
+    if l + 1 + r <= w {
+        format!("{}{}{}", left, " ".repeat(w - l - r), right)
+    } else {
+        format!("{left} {right}")
+    }
+}
+
+/// Word-wrap `text` to lines of at most `w` characters (char-safe for Czech UTF-8).
+fn wrap_text(text: &str, w: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        let clen = cur.chars().count();
+        if cur.is_empty() {
+            if wlen <= w {
+                cur.push_str(word);
+            } else {
+                // Hard-split a single overlong token by char boundary.
+                let chars: Vec<char> = word.chars().collect();
+                for chunk in chars.chunks(w.max(1)) {
+                    lines.push(chunk.iter().collect());
+                }
+            }
+        } else if clen + 1 + wlen <= w {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            if wlen <= w {
+                cur.push_str(word);
+            } else {
+                let chars: Vec<char> = word.chars().collect();
+                for chunk in chars.chunks(w.max(1)) {
+                    lines.push(chunk.iter().collect());
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// Format one row of the 4-column `Přehled DPH` table (`Sazba | Netto | DPH | Celkem`).
+fn vat_table_row(col1: &str, col2: &str, col3: &str, col4: &str, w: usize) -> String {
+    let pad_left = |s: &str, width: usize| -> String {
+        let n = s.chars().count();
+        if n >= width {
+            s.to_string()
+        } else {
+            format!("{}{}", s, " ".repeat(width - n))
+        }
+    };
+    let pad_right = |s: &str, width: usize| -> String {
+        let n = s.chars().count();
+        if n >= width {
+            format!(" {s}")
+        } else {
+            format!("{}{}", " ".repeat(width - n), s)
+        }
+    };
+    // Allocate column widths proportionally to paper width (48 cols: 8 + 12 + 11 + 17 = 48).
+    let c1 = 7usize.min(w / 4);
+    let rem = w.saturating_sub(c1);
+    let c2 = (rem * 30) / 100;
+    let c3 = (rem * 28) / 100;
+    let c4 = rem.saturating_sub(c2 + c3);
+    format!(
+        "{}{}{}{}",
+        pad_left(col1, c1),
+        pad_right(col2, c2),
+        pad_right(col3, c3),
+        pad_right(col4, c4),
+    )
+}
+
 /// RFC3339 instant -> "DD.MM.YYYY HH:MM:SS" in Europe/Prague local time
 /// (display only; storage keeps the RFC3339 instant).
 fn pretty_ts(rfc3339: &str) -> String {
@@ -277,13 +434,13 @@ mod tests {
     }
 
     #[test]
-    fn long_czech_label_truncates_without_panic() {
+    fn long_czech_label_wraps_cleanly_without_panic() {
         let cfg = test_cfg();
         let mut sale = test_sale(25_000);
-        sale.items[0].label = "Čerstvé pečivo slané velké".into();
+        sale.items[0].label = "VEEV ONE 1000 POD 2KS BLUE RASP. Čerstvé pečivo".into();
         let receipt = render_receipt(&cfg, &sale);
-        // 26 chars -> 17 chars + ASCII "..." (never a byte-slice panic, never "…").
-        assert!(receipt.contains("Čerstvé pečivo sl..."), "receipt: {receipt}");
+        assert!(receipt.contains("VEEV ONE 1000 POD"), "receipt: {receipt}");
+        assert!(receipt.contains("Čerstvé pečivo"), "receipt: {receipt}");
         assert!(!receipt.contains('…'), "receipt must not contain U+2026: {receipt}");
     }
 
@@ -291,7 +448,7 @@ mod tests {
     fn title_over_10000_kc_is_full_tax_document() {
         let cfg = test_cfg();
         let receipt = render_receipt(&cfg, &test_sale(1_500_000));
-        assert!(receipt.contains("Daňový doklad\n"), "receipt: {receipt}");
+        assert!(receipt.contains("Daňový doklad #1"), "receipt: {receipt}");
         assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
     }
 
@@ -299,7 +456,9 @@ mod tests {
     fn title_small_consumer_sale_is_simplified() {
         let cfg = test_cfg();
         let receipt = render_receipt(&cfg, &test_sale(25_000));
-        assert!(receipt.contains("Zjednodušený daňový doklad"), "receipt: {receipt}");
+        assert!(receipt.contains("Zjednodušený daňový doklad #1"), "receipt: {receipt}");
+        assert!(receipt.contains("Přehled DPH"), "receipt: {receipt}");
+        assert!(receipt.contains("Děkujeme za Váš nákup!"), "receipt: {receipt}");
     }
 
     #[test]
@@ -308,7 +467,7 @@ mod tests {
         let mut sale = test_sale(25_000);
         sale.buyer_dic = Some("CZ12345678".into());
         let receipt = render_receipt(&cfg, &sale);
-        assert!(receipt.contains("Daňový doklad\n"), "receipt: {receipt}");
+        assert!(receipt.contains("Daňový doklad #1"), "receipt: {receipt}");
         assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
     }
 
@@ -321,8 +480,24 @@ mod tests {
         sale.receipt_no = 2;
         let receipt = render_receipt(&cfg, &sale);
         assert!(receipt.contains("Opravný daňový doklad (STORNO)"), "receipt: {receipt}");
-        assert!(receipt.contains("K účtence č.: 1\n"), "receipt: {receipt}");
+        assert!(receipt.contains("#2"), "receipt: {receipt}");
+        assert!(receipt.contains("K účtence č.: 1"), "receipt: {receipt}");
         assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
+    }
+
+    #[test]
+    fn receipt_80mm_48_cols_renders_full_retail_table_and_totals() {
+        let mut cfg = test_cfg();
+        cfg.hardware.printer_cols = 48;
+        cfg.shop.provozovatel = "Luyen Dao Thi".into();
+        let receipt = render_receipt(&cfg, &test_sale(107_700));
+        assert!(receipt.contains(&"-".repeat(48)));
+        assert!(receipt.contains("Počet položek:"));
+        assert!(receipt.contains("Celkem:"));
+        assert!(receipt.contains("1077,00 CZK"));
+        assert!(receipt.contains("Přehled DPH"));
+        assert!(receipt.contains("Vystavil: Luyen Dao Thi"));
+        assert!(receipt.contains("Děkujeme za Váš nákup!"));
     }
 
     #[test]
