@@ -22,6 +22,7 @@
 <header>
   <h1 id="shop-name">POS</h1>
   <div class="header-actions">
+    <button id="btn-drawer" class="ghost">Zásuvka [F8]</button>
     <button id="btn-storno" class="ghost">Storno</button>
     <a href="/admin" class="ghost">Admin</a>
   </div>
@@ -110,6 +111,23 @@
     <div class="modal-actions">
       <button id="done-print" class="ghost">🖨 Tiskni účtenku [F9]</button>
       <button id="done-ok" class="primary">DONE</button>
+    </div>
+  </div>
+</div>
+
+<div id="barcode-modal" class="modal hidden">
+  <div class="modal-box">
+    <h2>Neznámý čárový kód</h2>
+    <p>Kód: <code id="bc-code"></code></p>
+    <label for="bc-label">Název zboží</label>
+    <input id="bc-label" placeholder="např. Coca-Cola 0,5l">
+    <label for="bc-price">Cena (Kč)</label>
+    <input id="bc-price" inputmode="decimal" placeholder="např. 35,00">
+    <label for="bc-button">Skupina / sazba DPH</label>
+    <select id="bc-button"></select>
+    <div class="modal-actions">
+      <button id="bc-save-add" class="primary">Uložit a přidat</button>
+      <button id="bc-cancel" class="ghost">Zrušit</button>
     </div>
   </div>
 </div>

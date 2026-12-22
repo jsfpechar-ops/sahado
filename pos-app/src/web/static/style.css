@@ -105,3 +105,17 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   background: #fff; border: 1px solid #ccc; max-height: 50vh; overflow: auto;
   font-family: monospace; font-size: 12px; padding: 8px; white-space: pre-wrap; text-align: left;
 }
+
+/* --- hardware discovery & live test wizard (/admin & /setup) --- */
+.card select { width: 100%; padding: 8px; border: 1px solid #c9ced6; border-radius: 8px; background: #fff; }
+.hw-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 8px; }
+.hw-toolbar button { margin-top: 0; }
+.hw-section { border-top: 1px solid #eee; padding-top: 10px; margin-top: 12px; }
+.hw-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 12px; }
+.hw-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.hw-actions button { margin-top: 0; }
+.hw-scan-test-box { background: #f8fafc; border: 1px dashed #9db8e8; border-radius: 8px; padding: 10px; margin-top: 10px; }
+.hw-scan-test-box input { margin: 6px 0; }
+.bc-table { width: 100%; border-collapse: collapse; font-size: .9rem; margin-top: 8px; }
+.bc-table th, .bc-table td { border-bottom: 1px solid #eee; padding: 6px 8px; text-align: left; }
+.bc-table button { margin-top: 0; padding: 4px 8px; }

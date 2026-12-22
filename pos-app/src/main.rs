@@ -25,6 +25,8 @@ pub struct AppState {
     pub config: RwLock<Config>,
     pub db: Mutex<Connection>,
     pub hardware: Arc<dyn HardwareAdapter>,
+    /// Live hub for optional serial (COM / USB-VCP) barcode scanners.
+    pub scanner: Arc<hardware::scanner::ScannerHub>,
     /// Active EET signer (None until a valid cert is loaded -> waiting_for_cert).
     pub signer: RwLock<Option<eet::signer::Signer>>,
     /// Last results of cloud-loop actions (health/backup/update), shown on /admin.
@@ -216,15 +218,18 @@ async fn async_main(lowspec: bool, config: Config) {
     let hardware: Arc<dyn HardwareAdapter> = if config.server.mock_hardware {
         Arc::new(hardware::mock::MockHardware::new(&config.log_dir()).expect("mock hw"))
     } else {
-        // Real serial ports come from [hardware] config (L-3).
+        // Real hardware (USB spooler / serial / TCP printer, drawer, pole display)
         Arc::new(hardware::windows_shop::WindowsShopHardware::new(&config.hardware))
     };
+    let scanner = hardware::scanner::ScannerHub::new();
+    scanner.reconfigure(&config.hardware, !config.server.mock_hardware);
 
     let state = Arc::new(AppState {
         http: build_http_client(&config),
         config: RwLock::new(config),
         db: Mutex::new(conn),
         hardware,
+        scanner,
         signer: RwLock::new(None),
         cloud_status: RwLock::new(serde_json::json!({})),
     });

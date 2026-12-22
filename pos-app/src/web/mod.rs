@@ -4,6 +4,7 @@
 pub mod static_assets {
     pub const INDEX_HTML: &str = include_str!("static/index.html");
     pub const APP_JS: &str = include_str!("static/app.js");
+    pub const HW_WIZARD_JS: &str = include_str!("static/hw-wizard.js");
     pub const STYLE_CSS: &str = include_str!("static/style.css");
     pub const ADMIN_HTML: &str = include_str!("static/admin.html");
     pub const SETUP_HTML: &str = include_str!("static/setup.html");
@@ -19,7 +20,7 @@ use axum::{
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
     response::Redirect,
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -30,6 +31,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/hw-wizard.js", get(hw_wizard_js))
         .route("/style.css", get(style_css))
         .route("/admin", get(admin))
         .route("/setup", get(setup_page))
@@ -58,12 +60,24 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/cloudset", get(api_cloud_get).post(api_cloud_post))
         .route("/api/admin/modeset", get(api_mode_get).post(api_mode_post))
         .route("/api/admin/shop", get(api_shop_get).post(api_shop_post))
+        .route("/api/admin/hardware", get(api_hw_get).post(api_hw_post))
+        .route("/api/admin/hardware/scan", get(api_hw_scan))
+        .route("/api/admin/hardware/test-printer", post(api_hw_test_printer))
+        .route("/api/admin/hardware/test-drawer", post(api_hw_test_drawer))
+        .route("/api/admin/hardware/test-pole", post(api_hw_test_pole))
+        .route("/api/admin/hardware/probe-pole", post(api_hw_probe_pole))
+        .route("/api/admin/barcodes", get(api_barcodes_list).post(api_barcodes_upsert))
+        .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
+        .route("/api/barcode/{code}", get(api_barcode_lookup))
+        .route("/api/scanner/poll", get(api_scanner_poll))
+        .route("/api/drawer/open", post(api_drawer_open))
+        .route("/api/display", post(api_pole_display))
         .route("/api/print/{receipt_no}", post(api_print_receipt))
         .layer(axum::middleware::from_fn(csrf_guard))
         .with_state(state)
 }
 
-/// H-10: CSRF guard on every `POST /api/*`. The cashier/admin UI is served from
+/// H-10: CSRF guard on every `POST`/`DELETE /api/*`. The cashier/admin UI is served from
 /// this same origin and always sends `X-Requested-With: pos-ui`; a cross-site
 /// form/fetch cannot set that header without a CORS preflight, which we never
 /// grant. Deliberately NO admin PIN — localhost + this header keeps checkout
@@ -72,7 +86,11 @@ async fn csrf_guard(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if req.method() == axum::http::Method::POST && req.uri().path().starts_with("/api/") {
+    let mutating = matches!(
+        *req.method(),
+        axum::http::Method::POST | axum::http::Method::DELETE | axum::http::Method::PUT
+    );
+    if mutating && req.uri().path().starts_with("/api/") {
         let ok = req
             .headers()
             .get("x-requested-with")
@@ -174,6 +192,13 @@ async fn app_js() -> Response {
     )
         .into_response()
 }
+async fn hw_wizard_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        static_assets::HW_WIZARD_JS,
+    )
+        .into_response()
+}
 async fn style_css() -> Response {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
@@ -186,11 +211,14 @@ async fn admin() -> Html<&'static str> {
 }
 
 async fn api_config(State(s): State<Arc<AppState>>) -> Json<Value> {
+    let cfg = s.cfg();
     Json(json!({
-        "mode": s.cfg().server.mode,
-        "playground": s.cfg().is_playground(),
-        "mock_hardware": s.cfg().server.mock_hardware,
-        "shop": { "name": s.cfg().shop.name, "ico": s.cfg().shop.ico, "dic": s.cfg().shop.dic },
+        "mode": cfg.server.mode,
+        "playground": cfg.is_playground(),
+        "mock_hardware": cfg.server.mock_hardware,
+        "scanner_mode": cfg.hardware.scanner_mode,
+        "drawer_mode": cfg.hardware.drawer_mode,
+        "shop": { "name": cfg.shop.name, "ico": cfg.shop.ico, "dic": cfg.shop.dic },
     }))
 }
 
@@ -215,6 +243,7 @@ struct SaleRequest {
 struct ItemReq {
     position: i64,
     price_czk: String, // user-entered Kč, comma or dot
+    barcode: Option<String>,
 }
 
 async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) -> Response {
@@ -229,19 +258,27 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         if hale <= 0 {
             return (StatusCode::BAD_REQUEST, Json(json!({"error": "částka musí být kladná" }))).into_response();
         }
-        let (label, vat_rate) = {
+        let (position, label, vat_rate) = {
             let db = s.db.lock().unwrap();
-            match db.query_row(
-                "SELECT label, vat_rate FROM buttons WHERE position=?1 AND active=1",
-                rusqlite::params![it.position],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            ) {
-                Ok(v) => v,
-                Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("neznámá položka {}", it.position)}))).into_response(),
+            let from_barcode = it
+                .barcode
+                .as_deref()
+                .and_then(|c| db::lookup_barcode(&db, c).ok().flatten());
+            if let Some(bp) = from_barcode {
+                (bp.button_position, bp.label, bp.vat_rate as i64)
+            } else {
+                match db.query_row(
+                    "SELECT label, vat_rate FROM buttons WHERE position=?1 AND active=1",
+                    rusqlite::params![it.position],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                ) {
+                    Ok((l, v)) => (it.position, l, v),
+                    Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("neznámá položka {}", it.position)}))).into_response(),
+                }
             }
         };
         items.push(SaleItemInput {
-            position: it.position,
+            position,
             label,
             vat_rate: vat_rate as u8,
             qty: 1,
@@ -1021,6 +1058,396 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
     }
 }
 
+// --- Phase 1 hardware discovery, live config, test wizard, drawer, display & laser scanner ---
+
+/// POST /api/drawer/open — manual cash-drawer kick from the cashier UI (e.g. making change).
+async fn api_drawer_open(State(s): State<Arc<AppState>>) -> Response {
+    let hw = s.hardware.clone();
+    let res = tokio::task::spawn_blocking(move || hw.kick_drawer())
+        .await
+        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    match res {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => {
+            crate::ops::record(
+                &s,
+                "warn",
+                crate::ops::Code::HwPrintFail.as_str(),
+                "hardware",
+                &format!("ruční otevření zásuvky: {e}"),
+            );
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DisplayReq {
+    line1: String,
+    line2: String,
+}
+
+/// POST /api/display — live customer pole display update while cashier scans/adds items.
+async fn api_pole_display(State(s): State<Arc<AppState>>, Json(req): Json<DisplayReq>) -> Response {
+    let hw = s.hardware.clone();
+    let l1 = req.line1;
+    let l2 = req.line2;
+    let res = tokio::task::spawn_blocking(move || hw.pole_display(&l1, &l2))
+        .await
+        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Serial(e.to_string())));
+    match res {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ScannerPollQuery {
+    after: Option<u64>,
+    wait_ms: Option<u64>,
+}
+
+/// GET /api/scanner/poll?after=0&wait_ms=15000 — long-poll for optional serial laser scanners.
+async fn api_scanner_poll(
+    State(s): State<Arc<AppState>>,
+    Query(q): Query<ScannerPollQuery>,
+) -> Json<Value> {
+    let after = q.after.unwrap_or_else(|| s.scanner.last_seq());
+    let wait_ms = q.wait_ms.unwrap_or(15_000).min(25_000);
+    let (events, last_seq) = s.scanner.poll_since(after, wait_ms).await;
+    Json(json!({ "events": events, "last_seq": last_seq }))
+}
+
+/// GET /api/barcode/{code} — lookup a scanned barcode for instant cashier checkout.
+async fn api_barcode_lookup(State(s): State<Arc<AppState>>, Path(code): Path<String>) -> Response {
+    let db = s.db.lock().unwrap();
+    match db::lookup_barcode(&db, &code) {
+        Ok(Some(item)) => Json(json!({ "found": true, "item": item })).into_response(),
+        Ok(None) => Json(json!({ "found": false, "code": code.trim() })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn api_barcodes_list(State(s): State<Arc<AppState>>) -> Response {
+    let db = s.db.lock().unwrap();
+    match db::list_barcodes(&db) {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct BarcodeUpsertReq {
+    code: String,
+    label: String,
+    vat_rate: u8,
+    price_czk: Option<String>,
+    button_position: Option<i64>,
+}
+
+async fn api_barcodes_upsert(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<BarcodeUpsertReq>,
+) -> Response {
+    let price_hale = match req.price_czk.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => match parse_czk(p) {
+            Some(h) if h > 0 => Some(h),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("neplatná cena: {p}")})),
+                )
+                    .into_response()
+            }
+        },
+        None => None,
+    };
+    let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
+    let item = db::BarcodeProduct {
+        code: req.code.trim().to_string(),
+        label: req.label.trim().to_string(),
+        vat_rate: req.vat_rate,
+        price_hale,
+        button_position: req.button_position.unwrap_or(1),
+    };
+    let db = s.db.lock().unwrap();
+    match db::upsert_barcode(&db, &item, &rates) {
+        Ok(()) => Json(json!({ "ok": true, "item": item })).into_response(),
+        Err(db::DbError::Invalid(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn api_barcodes_delete(State(s): State<Arc<AppState>>, Path(code): Path<String>) -> Response {
+    let db = s.db.lock().unwrap();
+    match db::delete_barcode(&db, &code) {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// GET /api/admin/hardware — current hardware configuration + built-in presets.
+async fn api_hw_get(State(s): State<Arc<AppState>>) -> Json<Value> {
+    let c = s.cfg();
+    Json(json!({
+        "hardware": c.hardware,
+        "mock_hardware": c.server.mock_hardware,
+        "printer_enabled": c.server.printer_enabled,
+        "presets": crate::hardware::discovery::presets(),
+    }))
+}
+
+/// GET /api/admin/hardware/scan — enumerate connected Windows printers & USB/COM serial ports.
+async fn api_hw_scan() -> Json<Value> {
+    let scan = tokio::task::spawn_blocking(crate::hardware::discovery::scan_hardware)
+        .await
+        .unwrap_or_else(|_| crate::hardware::discovery::HardwareScanResult {
+            platform: std::env::consts::OS,
+            windows_printers: Vec::new(),
+            serial_ports: Vec::new(),
+            presets: crate::hardware::discovery::presets(),
+        });
+    Json(json!(scan))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HardwarePatchReq {
+    printer_transport: Option<String>,
+    printer_port: Option<String>,
+    printer_baud: Option<u32>,
+    printer_usb_vid: Option<Option<u16>>,
+    printer_usb_pid: Option<Option<u16>>,
+    printer_usb_serial: Option<Option<String>>,
+    printer_cols: Option<usize>,
+    codepage: Option<String>,
+
+    drawer_mode: Option<String>,
+    drawer_pin: Option<u8>,
+    drawer_port: Option<String>,
+    drawer_baud: Option<u32>,
+    drawer_usb_vid: Option<Option<u16>>,
+    drawer_usb_pid: Option<Option<u16>>,
+    drawer_usb_serial: Option<Option<String>>,
+
+    pole_transport: Option<String>,
+    pole_port: Option<String>,
+    pole_baud: Option<u32>,
+    pole_protocol: Option<String>,
+    pole_codepage: Option<String>,
+    pole_usb_vid: Option<Option<u16>>,
+    pole_usb_pid: Option<Option<u16>>,
+    pole_usb_serial: Option<Option<String>>,
+
+    scanner_mode: Option<String>,
+    scanner_port: Option<String>,
+    scanner_baud: Option<u32>,
+    scanner_usb_vid: Option<Option<u16>>,
+    scanner_usb_pid: Option<Option<u16>>,
+    scanner_usb_serial: Option<Option<String>>,
+}
+
+fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq) -> crate::config::HardwareCfg {
+    let mut c = base.clone();
+    if let Some(v) = &req.printer_transport { c.printer_transport = v.trim().into(); }
+    if let Some(v) = &req.printer_port { c.printer_port = v.trim().into(); }
+    if let Some(v) = req.printer_baud { c.printer_baud = v; }
+    if let Some(v) = req.printer_usb_vid { c.printer_usb_vid = v; }
+    if let Some(v) = req.printer_usb_pid { c.printer_usb_pid = v; }
+    if let Some(v) = &req.printer_usb_serial { c.printer_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+    if let Some(v) = req.printer_cols { c.printer_cols = v; }
+    if let Some(v) = &req.codepage { c.codepage = v.trim().into(); }
+
+    if let Some(v) = &req.drawer_mode { c.drawer_mode = v.trim().into(); }
+    if let Some(v) = req.drawer_pin { c.drawer_pin = v; }
+    if let Some(v) = &req.drawer_port { c.drawer_port = v.trim().into(); }
+    if let Some(v) = req.drawer_baud { c.drawer_baud = v; }
+    if let Some(v) = req.drawer_usb_vid { c.drawer_usb_vid = v; }
+    if let Some(v) = req.drawer_usb_pid { c.drawer_usb_pid = v; }
+    if let Some(v) = &req.drawer_usb_serial { c.drawer_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+
+    if let Some(v) = &req.pole_transport { c.pole_transport = v.trim().into(); }
+    if let Some(v) = &req.pole_port { c.pole_port = v.trim().into(); }
+    if let Some(v) = req.pole_baud { c.pole_baud = v; }
+    if let Some(v) = &req.pole_protocol { c.pole_protocol = v.trim().into(); }
+    if let Some(v) = &req.pole_codepage { c.pole_codepage = v.trim().into(); }
+    if let Some(v) = req.pole_usb_vid { c.pole_usb_vid = v; }
+    if let Some(v) = req.pole_usb_pid { c.pole_usb_pid = v; }
+    if let Some(v) = &req.pole_usb_serial { c.pole_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+
+    if let Some(v) = &req.scanner_mode { c.scanner_mode = v.trim().into(); }
+    if let Some(v) = &req.scanner_port { c.scanner_port = v.trim().into(); }
+    if let Some(v) = req.scanner_baud { c.scanner_baud = v; }
+    if let Some(v) = req.scanner_usb_vid { c.scanner_usb_vid = v; }
+    if let Some(v) = req.scanner_usb_pid { c.scanner_usb_pid = v; }
+    if let Some(v) = &req.scanner_usb_serial { c.scanner_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+    c
+}
+
+/// POST /api/admin/hardware — persist hardware config and hot-reload live without restart.
+async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePatchReq>) -> Response {
+    let candidate = {
+        let base = s.cfg().hardware.clone();
+        merge_hw_candidate(&base, &req)
+    };
+    if let Err(e) = candidate.validate() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+    let hw_json = serde_json::to_value(&candidate).unwrap_or_else(|_| json!({}));
+    {
+        let mut cfg = s.config.write().unwrap();
+        if let Err(e) = cfg.save_overrides(&json!({ "hardware": hw_json })) {
+            return save_err_response(e);
+        }
+    }
+    let mock = s.cfg().server.mock_hardware;
+    s.hardware.reload_config(&candidate);
+    s.scanner.reconfigure(&candidate, !mock);
+    Json(json!({
+        "ok": true,
+        "hardware": candidate,
+        "mock_hardware": mock,
+        "note": if mock {
+            "Uloženo. Pro aktivaci reálného hardwaru při prodeji vypněte 'Mock hardware' a restartujte pos.exe."
+        } else {
+            "Hardware uložen a okamžitě aktivován bez restartu."
+        }
+    }))
+    .into_response()
+}
+
+/// POST /api/admin/hardware/test-printer — test-print directly to candidate (or saved) printer.
+async fn api_hw_test_printer(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<HardwarePatchReq>,
+) -> Response {
+    let (candidate, shop_name) = {
+        let cfg = s.cfg();
+        (merge_hw_candidate(&cfg.hardware, &req), cfg.shop.name.clone())
+    };
+    if let Err(e) = candidate.validate() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        crate::hardware::windows_shop::test_printer(&candidate, &shop_name)
+    })
+    .await
+    .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    match res {
+        Ok(()) => Json(json!({"ok": true, "msg": "Zkušební účtenka odeslána na tiskárnu."})).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// POST /api/admin/hardware/test-drawer — fire cash-drawer pulse directly on candidate (or saved) config.
+async fn api_hw_test_drawer(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<HardwarePatchReq>,
+) -> Response {
+    let candidate = {
+        let cfg = s.cfg();
+        merge_hw_candidate(&cfg.hardware, &req)
+    };
+    if let Err(e) = candidate.validate() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+    let pin = candidate.drawer_pin;
+    let res = tokio::task::spawn_blocking(move || {
+        crate::hardware::windows_shop::test_drawer(&candidate)
+    })
+    .await
+    .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    match res {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "pin": pin,
+            "msg": format!("Impulz pro otevření zásuvky odeslán (Pin {}).", if pin == 1 { 5 } else { 2 }),
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PoleTestReq {
+    #[serde(flatten)]
+    hw: HardwarePatchReq,
+    line1: Option<String>,
+    line2: Option<String>,
+}
+
+/// POST /api/admin/hardware/test-pole — send a Czech test message to candidate pole display.
+async fn api_hw_test_pole(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<PoleTestReq>,
+) -> Response {
+    let candidate = {
+        let cfg = s.cfg();
+        merge_hw_candidate(&cfg.hardware, &req.hw)
+    };
+    if let Err(e) = candidate.validate() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+    let l1 = req.line1.unwrap_or_else(|| "POS TEST — ČŘŠŽ".into());
+    let l2 = req.line2.unwrap_or_else(|| "Celkem: 123,45 Kč".into());
+    let proto = candidate.pole_protocol.clone();
+    let cp = candidate.effective_pole_codepage().to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::hardware::windows_shop::test_pole(&candidate, &l1, &l2)
+    })
+    .await
+    .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Serial(e.to_string())));
+    match res {
+        Ok(port) => Json(json!({
+            "ok": true,
+            "port": port,
+            "protocol": proto,
+            "codepage": cp,
+            "msg": format!("Test odeslán na displej ({port}, protokol {proto}, kódování {cp})."),
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PoleProbeReq {
+    ports: Option<Vec<String>>,
+    protocol: Option<String>,
+    baud: Option<u32>,
+    codepage: Option<String>,
+    exclude_port: Option<String>,
+}
+
+/// POST /api/admin/hardware/probe-pole — send "POS TEST <COMx>" to every candidate COM port.
+async fn api_hw_probe_pole(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<PoleProbeReq>,
+) -> Response {
+    let protocol = req.protocol.unwrap_or_else(|| s.cfg().hardware.pole_protocol.clone());
+    let baud = req.baud.unwrap_or(9600);
+    let codepage = req.codepage.unwrap_or_else(|| "ascii".into());
+    let exclude = req.exclude_port.unwrap_or_default();
+    let explicit_ports = req.ports;
+
+    let results = tokio::task::spawn_blocking(move || {
+        let ports: Vec<String> = match explicit_ports {
+            Some(p) if !p.is_empty() => p,
+            _ => crate::hardware::discovery::list_serial_ports()
+                .into_iter()
+                .map(|d| d.port_name)
+                .filter(|p| exclude.is_empty() || !p.eq_ignore_ascii_case(&exclude))
+                .collect(),
+        };
+        crate::hardware::windows_shop::probe_pole_ports(&ports, &protocol, baud, &codepage)
+    })
+    .await
+    .unwrap_or_default();
+
+    Json(json!({ "ok": true, "results": results })).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{sanitize_alnum_opt, setup_completeness};
@@ -1149,5 +1576,27 @@ mod tests {
         assert_eq!(v["complete"], false);
         let s = serde_json::to_string(&v).unwrap();
         assert!(!s.contains("\"k\"") && !s.contains("\"p\""), "status leaked cloud secrets: {s}");
+    }
+
+    #[test]
+    fn merge_hw_candidate_overrides_only_provided_fields() {
+        let base = crate::config::HardwareCfg::default();
+        let patch = super::HardwarePatchReq {
+            printer_transport: Some("windows_spooler".into()),
+            printer_port: Some("EPSON TM-T20III".into()),
+            drawer_pin: Some(1),
+            pole_protocol: Some("cd5220".into()),
+            pole_usb_vid: Some(Some(0x0403)),
+            ..Default::default()
+        };
+        let merged = super::merge_hw_candidate(&base, &patch);
+        assert_eq!(merged.printer_transport, "windows_spooler");
+        assert_eq!(merged.printer_port, "EPSON TM-T20III");
+        assert_eq!(merged.drawer_pin, 1);
+        assert_eq!(merged.pole_protocol, "cd5220");
+        assert_eq!(merged.pole_usb_vid, Some(0x0403));
+        // Untouched fields keep base defaults.
+        assert_eq!(merged.pole_port, "COM4");
+        assert_eq!(merged.scanner_mode, "keyboard_wedge");
     }
 }

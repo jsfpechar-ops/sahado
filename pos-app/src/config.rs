@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -48,28 +48,184 @@ fn default_base_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
-/// Real serial hardware (brief 07 Task 2/7). Only used when
-/// server.mock_hardware = false; every field has a default so an existing
-/// config.toml without [hardware] keeps working unchanged.
-#[derive(Debug, Clone, Deserialize)]
+/// Real shop hardware configuration: receipt printer (USB Windows Spooler RAW,
+/// serial COM, or LAN TCP:9100), RJ11 / standalone serial cash drawer,
+/// multi-protocol customer pole display, and laser barcode scanner (USB HID
+/// keyboard wedge or serial COM).
+///
+/// Only used when `server.mock_hardware = false` during checkout (hardware test
+/// endpoints in /admin and /setup can test real hardware at any time). Every
+/// field has a default so existing config.toml files keep working unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HardwareCfg {
-    pub pole_port: String,
-    pub pole_baud: u32,
+    // --- Receipt Printer ---
+    /// "serial" | "windows_spooler" | "tcp" | "none"
+    pub printer_transport: String,
+    /// COM port ("COM3"), Windows printer name ("EPSON TM-T20III Receipt"),
+    /// or TCP host:port ("192.168.1.50:9100").
     pub printer_port: String,
     pub printer_baud: u32,
-    /// "cp852" | "win1250"
+    pub printer_usb_vid: Option<u16>,
+    pub printer_usb_pid: Option<u16>,
+    pub printer_usb_serial: Option<String>,
+    /// Characters per receipt line: 32 (58mm) or 42/48 (80mm).
+    pub printer_cols: usize,
+    /// "cp852" | "win1250" | "ascii" — printer Czech codepage.
     pub codepage: String,
+
+    // --- Cash Drawer ---
+    /// "printer_rj11" (RJ11 pulse via receipt printer) | "serial" (standalone
+    /// USB-RS232 drawer trigger box) | "none"
+    pub drawer_mode: String,
+    /// RJ11 pulse pin: 0 = Pin 2 (standard), 1 = Pin 5 (alternative).
+    pub drawer_pin: u8,
+    /// Standalone COM port when drawer_mode == "serial".
+    pub drawer_port: String,
+    pub drawer_baud: u32,
+    pub drawer_usb_vid: Option<u16>,
+    pub drawer_usb_pid: Option<u16>,
+    pub drawer_usb_serial: Option<String>,
+
+    // --- Customer Pole Display ("price screen") ---
+    /// "serial" | "none"
+    pub pole_transport: String,
+    pub pole_port: String,
+    pub pole_baud: u32,
+    /// "epson" | "cd5220" | "aedex" | "plain"
+    pub pole_protocol: String,
+    /// "cp852" | "win1250" | "ascii" (empty => inherit `codepage`).
+    pub pole_codepage: String,
+    pub pole_usb_vid: Option<u16>,
+    pub pole_usb_pid: Option<u16>,
+    pub pole_usb_serial: Option<String>,
+
+    // --- Laser Barcode Scanner ---
+    /// "keyboard_wedge" (USB HID keyboard emulation — default for 99% of USB
+    /// laser scanners) | "serial" (COM / USB-VCP) | "none"
+    pub scanner_mode: String,
+    pub scanner_port: String,
+    pub scanner_baud: u32,
+    pub scanner_usb_vid: Option<u16>,
+    pub scanner_usb_pid: Option<u16>,
+    pub scanner_usb_serial: Option<String>,
+}
+
+impl HardwareCfg {
+    /// Effective codepage for the customer pole display (falls back to `codepage`).
+    pub fn effective_pole_codepage(&self) -> &str {
+        if self.pole_codepage.trim().is_empty() {
+            &self.codepage
+        } else {
+            &self.pole_codepage
+        }
+    }
+
+    /// Validate enum values and ranges before saving or booting.
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(
+            self.printer_transport.as_str(),
+            "serial" | "windows_spooler" | "tcp" | "none"
+        ) {
+            return Err(format!(
+                "neplatný typ tiskárny: {:?}",
+                self.printer_transport
+            ));
+        }
+        if !(24..=64).contains(&self.printer_cols) {
+            return Err(format!(
+                "šířka účtenky musí být 24 až 64 znaků, zadáno {}",
+                self.printer_cols
+            ));
+        }
+        if !matches!(self.codepage.as_str(), "cp852" | "win1250" | "ascii") {
+            return Err(format!(
+                "neplatné kódování tiskárny: {:?} (povoleno cp852, win1250, ascii)",
+                self.codepage
+            ));
+        }
+        if !matches!(self.drawer_mode.as_str(), "printer_rj11" | "serial" | "none") {
+            return Err(format!(
+                "neplatný režim pokladní zásuvky: {:?}",
+                self.drawer_mode
+            ));
+        }
+        if self.drawer_pin > 1 {
+            return Err(format!(
+                "pin pokladní zásuvky musí být 0 (Pin 2) nebo 1 (Pin 5), zadáno {}",
+                self.drawer_pin
+            ));
+        }
+        if !matches!(self.pole_transport.as_str(), "serial" | "none") {
+            return Err(format!(
+                "neplatný typ zákaznického displeje: {:?}",
+                self.pole_transport
+            ));
+        }
+        if !matches!(
+            self.pole_protocol.as_str(),
+            "epson" | "cd5220" | "aedex" | "plain"
+        ) {
+            return Err(format!(
+                "neplatný protokol zákaznického displeje: {:?}",
+                self.pole_protocol
+            ));
+        }
+        let pcp = self.effective_pole_codepage();
+        if !matches!(pcp, "cp852" | "win1250" | "ascii") {
+            return Err(format!(
+                "neplatné kódování zákaznického displeje: {:?}",
+                pcp
+            ));
+        }
+        if !matches!(
+            self.scanner_mode.as_str(),
+            "keyboard_wedge" | "serial" | "none"
+        ) {
+            return Err(format!(
+                "neplatný režim čtečky čárových kódů: {:?}",
+                self.scanner_mode
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for HardwareCfg {
     fn default() -> Self {
         HardwareCfg {
-            pole_port: "COM4".into(),
-            pole_baud: 9600,
+            printer_transport: "serial".into(),
             printer_port: "COM3".into(),
             printer_baud: 9600,
+            printer_usb_vid: None,
+            printer_usb_pid: None,
+            printer_usb_serial: None,
+            printer_cols: 32,
             codepage: "cp852".into(),
+
+            drawer_mode: "printer_rj11".into(),
+            drawer_pin: 0,
+            drawer_port: String::new(),
+            drawer_baud: 9600,
+            drawer_usb_vid: None,
+            drawer_usb_pid: None,
+            drawer_usb_serial: None,
+
+            pole_transport: "serial".into(),
+            pole_port: "COM4".into(),
+            pole_baud: 9600,
+            pole_protocol: "epson".into(),
+            pole_codepage: String::new(),
+            pole_usb_vid: None,
+            pole_usb_pid: None,
+            pole_usb_serial: None,
+
+            scanner_mode: "keyboard_wedge".into(),
+            scanner_port: String::new(),
+            scanner_baud: 9600,
+            scanner_usb_vid: None,
+            scanner_usb_pid: None,
+            scanner_usb_serial: None,
         }
     }
 }
@@ -369,6 +525,7 @@ impl Config {
             return Err(v(format!("server.mode must be \"playground\" or \"production\", got {:?}", self.server.mode)));
         }
         VatRates::from_cfg(&self.vat).map_err(v)?;
+        self.hardware.validate().map_err(v)?;
         validate_shop_identity(&self.shop.ico, &self.shop.dic).map_err(v)?;
         if !self.eet.eic.is_empty() {
             validate_eic(&self.eet.eic).map_err(v)?;
@@ -621,12 +778,57 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
             if !s.is_empty() { cfg.eet.cert_password = s.into(); }
         }
     }
-    // L-3: real hardware ports/codepage come from config, not hardcoded COMn.
-    if let Some(x) = get("hardware", "pole_port") { if let Some(s) = x.as_str() { cfg.hardware.pole_port = s.into(); } }
-    if let Some(x) = get("hardware", "pole_baud") { if let Some(n) = x.as_u64() { if n <= u32::MAX as u64 { cfg.hardware.pole_baud = n as u32; } } }
+    // Hardware configuration (printer, cash drawer, customer pole display, laser scanner).
+    let apply_opt_u16 = |dst: &mut Option<u16>, key: &str| {
+        if let Some(x) = get("hardware", key) {
+            if x.is_null() {
+                *dst = None;
+            } else if let Some(n) = x.as_u64() {
+                if n <= u16::MAX as u64 { *dst = Some(n as u16); }
+            }
+        }
+    };
+    let apply_opt_str = |dst: &mut Option<String>, key: &str| {
+        if let Some(x) = get("hardware", key) {
+            if x.is_null() {
+                *dst = None;
+            } else if let Some(s) = x.as_str() {
+                *dst = if s.trim().is_empty() { None } else { Some(s.trim().to_string()) };
+            }
+        }
+    };
+    if let Some(x) = get("hardware", "printer_transport") { if let Some(s) = x.as_str() { cfg.hardware.printer_transport = s.into(); } }
     if let Some(x) = get("hardware", "printer_port") { if let Some(s) = x.as_str() { cfg.hardware.printer_port = s.into(); } }
     if let Some(x) = get("hardware", "printer_baud") { if let Some(n) = x.as_u64() { if n <= u32::MAX as u64 { cfg.hardware.printer_baud = n as u32; } } }
+    if let Some(x) = get("hardware", "printer_cols") { if let Some(n) = x.as_u64() { if n <= 64 { cfg.hardware.printer_cols = n as usize; } } }
     if let Some(x) = get("hardware", "codepage") { if let Some(s) = x.as_str() { cfg.hardware.codepage = s.into(); } }
+    apply_opt_u16(&mut cfg.hardware.printer_usb_vid, "printer_usb_vid");
+    apply_opt_u16(&mut cfg.hardware.printer_usb_pid, "printer_usb_pid");
+    apply_opt_str(&mut cfg.hardware.printer_usb_serial, "printer_usb_serial");
+
+    if let Some(x) = get("hardware", "drawer_mode") { if let Some(s) = x.as_str() { cfg.hardware.drawer_mode = s.into(); } }
+    if let Some(x) = get("hardware", "drawer_pin") { if let Some(n) = x.as_u64() { if n <= u8::MAX as u64 { cfg.hardware.drawer_pin = n as u8; } } }
+    if let Some(x) = get("hardware", "drawer_port") { if let Some(s) = x.as_str() { cfg.hardware.drawer_port = s.into(); } }
+    if let Some(x) = get("hardware", "drawer_baud") { if let Some(n) = x.as_u64() { if n <= u32::MAX as u64 { cfg.hardware.drawer_baud = n as u32; } } }
+    apply_opt_u16(&mut cfg.hardware.drawer_usb_vid, "drawer_usb_vid");
+    apply_opt_u16(&mut cfg.hardware.drawer_usb_pid, "drawer_usb_pid");
+    apply_opt_str(&mut cfg.hardware.drawer_usb_serial, "drawer_usb_serial");
+
+    if let Some(x) = get("hardware", "pole_transport") { if let Some(s) = x.as_str() { cfg.hardware.pole_transport = s.into(); } }
+    if let Some(x) = get("hardware", "pole_port") { if let Some(s) = x.as_str() { cfg.hardware.pole_port = s.into(); } }
+    if let Some(x) = get("hardware", "pole_baud") { if let Some(n) = x.as_u64() { if n <= u32::MAX as u64 { cfg.hardware.pole_baud = n as u32; } } }
+    if let Some(x) = get("hardware", "pole_protocol") { if let Some(s) = x.as_str() { cfg.hardware.pole_protocol = s.into(); } }
+    if let Some(x) = get("hardware", "pole_codepage") { if let Some(s) = x.as_str() { cfg.hardware.pole_codepage = s.into(); } }
+    apply_opt_u16(&mut cfg.hardware.pole_usb_vid, "pole_usb_vid");
+    apply_opt_u16(&mut cfg.hardware.pole_usb_pid, "pole_usb_pid");
+    apply_opt_str(&mut cfg.hardware.pole_usb_serial, "pole_usb_serial");
+
+    if let Some(x) = get("hardware", "scanner_mode") { if let Some(s) = x.as_str() { cfg.hardware.scanner_mode = s.into(); } }
+    if let Some(x) = get("hardware", "scanner_port") { if let Some(s) = x.as_str() { cfg.hardware.scanner_port = s.into(); } }
+    if let Some(x) = get("hardware", "scanner_baud") { if let Some(n) = x.as_u64() { if n <= u32::MAX as u64 { cfg.hardware.scanner_baud = n as u32; } } }
+    apply_opt_u16(&mut cfg.hardware.scanner_usb_vid, "scanner_usb_vid");
+    apply_opt_u16(&mut cfg.hardware.scanner_usb_pid, "scanner_usb_pid");
+    apply_opt_str(&mut cfg.hardware.scanner_usb_serial, "scanner_usb_serial");
 }
 
 /// Validate EIČ format: "CZ" + 8..=10 ASCII digits.
@@ -875,6 +1077,70 @@ mod tests {
         // open DB / endpoint before restart)
         assert_eq!(cfg.server.mode, "playground");
         assert!(cfg.server.mock_hardware);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardware_overrides_persist_usb_ids_drawer_pole_scanner_and_validate() {
+        let dir = temp_data_dir("hw");
+        let mut cfg = dev_cfg();
+        cfg.paths.data_dir = dir.to_string_lossy().to_string();
+
+        // Invalid enum values are rejected before writing anything.
+        assert!(cfg
+            .save_overrides(&serde_json::json!({"hardware": {"printer_transport": "carrier_pigeon"}}))
+            .is_err());
+        assert!(cfg
+            .save_overrides(&serde_json::json!({"hardware": {"drawer_pin": 9}}))
+            .is_err());
+        assert!(cfg
+            .save_overrides(&serde_json::json!({"hardware": {"pole_protocol": "bogus"}}))
+            .is_err());
+        assert!(!cfg.overrides_path().exists());
+
+        // Valid full hardware override persists and reloads cleanly.
+        cfg.save_overrides(&serde_json::json!({
+            "hardware": {
+                "printer_transport": "windows_spooler",
+                "printer_port": "EPSON TM-T20III Receipt",
+                "printer_cols": 42,
+                "codepage": "cp852",
+                "drawer_mode": "printer_rj11",
+                "drawer_pin": 1,
+                "pole_transport": "serial",
+                "pole_port": "COM4",
+                "pole_protocol": "cd5220",
+                "pole_codepage": "ascii",
+                "pole_usb_vid": 0x067B,
+                "pole_usb_pid": 0x2303,
+                "pole_usb_serial": "SN-POLE-1",
+                "scanner_mode": "keyboard_wedge"
+            }
+        }))
+        .unwrap();
+
+        let mut fresh = dev_cfg();
+        fresh.paths.data_dir = dir.to_string_lossy().to_string();
+        fresh.apply_overrides_file();
+        assert_eq!(fresh.hardware.printer_transport, "windows_spooler");
+        assert_eq!(fresh.hardware.printer_port, "EPSON TM-T20III Receipt");
+        assert_eq!(fresh.hardware.printer_cols, 42);
+        assert_eq!(fresh.hardware.drawer_pin, 1);
+        assert_eq!(fresh.hardware.pole_protocol, "cd5220");
+        assert_eq!(fresh.hardware.effective_pole_codepage(), "ascii");
+        assert_eq!(fresh.hardware.pole_usb_vid, Some(0x067B));
+        assert_eq!(fresh.hardware.pole_usb_pid, Some(0x2303));
+        assert_eq!(fresh.hardware.pole_usb_serial.as_deref(), Some("SN-POLE-1"));
+        assert_eq!(fresh.hardware.scanner_mode, "keyboard_wedge");
+
+        // Setting USB VID to null clears it cleanly.
+        cfg.save_overrides(&serde_json::json!({"hardware": {"pole_usb_vid": null}}))
+            .unwrap();
+        let mut fresh2 = dev_cfg();
+        fresh2.paths.data_dir = dir.to_string_lossy().to_string();
+        fresh2.apply_overrides_file();
+        assert_eq!(fresh2.hardware.pole_usb_vid, None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

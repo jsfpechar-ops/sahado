@@ -8,7 +8,7 @@ use crate::vat::fmt_czk_comma;
 /// In playground mode every receipt is watermarked.
 pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     let mut out = String::new();
-    let w = 32; // ~32-col thermal width
+    let w = cfg.hardware.printer_cols.clamp(28, 48); // 32 (58mm) or 42/48 (80mm)
     let line = "-".repeat(w);
 
     if cfg.is_playground() {

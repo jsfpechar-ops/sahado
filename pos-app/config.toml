@@ -100,9 +100,26 @@ maintenance_window_end   = "05:00"
 check_interval_secs = 60         # 300 under POS_LOWSPEC=1
 
 [hardware]
-# Real serial hardware (used only when server.mock_hardware = false).
-pole_port     = "COM4"           # customer pole display (USB-RS232)
-pole_baud     = 9600
-printer_port  = "COM3"           # ESC/POS receipt printer (or "USB001")
-printer_baud  = 9600
-codepage      = "cp852"          # "cp852" | "win1250" — Czech diacritics on the printer/display
+# Real shop hardware (configured via /admin or /setup — never hand-edited).
+# Printer: "windows_spooler" (USB Windows printer) | "serial" (COMx) | "tcp" (ip:9100) | "none"
+printer_transport = "serial"
+printer_port      = "COM3"
+printer_baud      = 9600
+printer_cols      = 32           # 32 (58 mm) or 42 (80 mm)
+codepage          = "cp852"      # "cp852" | "win1250" | "ascii"
+
+# Cash drawer: "printer_rj11" (RJ11 via printer) | "serial" (standalone USB-COM) | "none"
+drawer_mode       = "printer_rj11"
+drawer_pin        = 0            # 0 = Pin 2 (default), 1 = Pin 5
+
+# Customer pole display ("price screen"): "serial" | "none"
+pole_transport    = "serial"
+pole_port         = "COM4"
+pole_baud         = 9600
+pole_protocol     = "epson"      # "epson" | "cd5220" | "aedex" | "plain"
+pole_codepage     = ""           # "" = inherit codepage, or "cp852" | "win1250" | "ascii"
+
+# Laser barcode scanner: "keyboard_wedge" (USB HID) | "serial" (COMx) | "none"
+scanner_mode      = "keyboard_wedge"
+scanner_port      = ""
+scanner_baud      = 9600

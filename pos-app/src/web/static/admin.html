@@ -82,6 +82,25 @@
   </div>
 
   <div class="card">
+    <h2>Hardware pokladny (tiskárna, zásuvka, displej, čtečka)</h2>
+    <div id="hw-wizard-root">načítám…</div>
+  </div>
+
+  <div class="card">
+    <h2>Čárové kódy zboží (EAN pro laserovou čtečku)</h2>
+    <p class="muted">Naskenováním známého kódu se zboží okamžitě přidá do košíku. Neznámý kód lze uložit i přímo při prodeji.</p>
+    <div class="hw-grid">
+      <div><label for="adm-bc-code">Čárový kód (EAN)</label><input id="adm-bc-code" placeholder="např. 8594001234567"></div>
+      <div><label for="adm-bc-label">Název zboží</label><input id="adm-bc-label" placeholder="např. Coca-Cola 0,5l"></div>
+      <div><label for="adm-bc-price">Cena v Kč (volitelné)</label><input id="adm-bc-price" inputmode="decimal" placeholder="např. 35,00"></div>
+      <div><label for="adm-bc-btn">Skupina / DPH</label><select id="adm-bc-btn"></select></div>
+    </div>
+    <button id="btn-bc-save" class="primary">Uložit čárový kód</button>
+    <span id="adm-bc-res" class="muted"></span>
+    <div id="adm-bc-list" class="muted" style="margin-top:8px">načítám…</div>
+  </div>
+
+  <div class="card">
     <h2>E-mail účetní (Seznam.cz)</h2>
     <p class="muted">SMTP: smtp.seznam.cz:465 (SSL). Heslo = <b>heslo pro aplikace</b> z ucet.seznam.cz, ne hlavní heslo.</p>
     <label><input type="checkbox" id="mail-enabled"> Zapnout odesílání reportů</label>
@@ -126,10 +145,11 @@
   </div>
 
   <div class="card">
-    <h2>Hardwarová náhled (mock)</h2>
+    <h2>Hardwarová náhled (mock / stav)</h2>
     <pre class="preview" id="hw-preview">načítám…</pre>
   </div>
 </div>
+<script src="/hw-wizard.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 
@@ -266,10 +286,14 @@ async function refreshLive() {
     `EIČ: ${o.cert?.eic ?? "?"} · jednotka: ${o.cert?.evidencni_jednotka ?? "?"} · zařízení: ${o.cert?.pokladni_zarizeni ?? "?"}<br>` +
     `certifikát do: ${o.cert?.cert_not_after ?? "?"} (zbývá ${o.cert_days_left ?? "?"} dní)`;
   const hw = await (await fetch("/api/dev/hardware-preview")).json();
-  $("hw-preview").textContent =
-    `adaptér: ${hw.adapter}\n` +
-    `pokladna (poslední řádek): ${hw.pole_display?.join(" | ") ?? "—"}\n` +
-    `šuplík otevření: ${hw.drawer_kicks ?? 0}\n\n--- poslední účtenka ---\n${hw.last_receipt ?? "—"}\n\n--- log ---\n${hw.log_tail ?? ""}`;
+  if (hw.adapter === "mock") {
+    $("hw-preview").textContent =
+      `adaptér: mock\n` +
+      `pokladna (poslední řádek): ${hw.pole_display?.join(" | ") ?? "—"}\n` +
+      `šuplík otevření: ${hw.drawer_kicks ?? 0}\n\n--- poslední účtenka ---\n${hw.last_receipt ?? "—"}\n\n--- log ---\n${hw.log_tail ?? ""}`;
+  } else {
+    $("hw-preview").textContent = JSON.stringify(hw, null, 2);
+  }
   const cs = await (await fetch("/api/admin/cloud")).json();
   const st = cs.status || {};
   $("cloud-status").innerHTML =
@@ -386,7 +410,92 @@ $("btn-resend").onclick = async () => {
   const d = await r.json();
   $("resend-result").textContent = r.ok ? "Odesláno" : `Chyba: ${d.error}`;
 };
+
+/* --- EAN barcode catalog management --- */
+let adminButtons = [];
+function fmtHale(h) {
+  if (h === null || h === undefined) return "zadá pokladník";
+  return Math.floor(h / 100) + "," + String(Math.abs(h) % 100).padStart(2, "0") + " Kč";
+}
+async function loadBarcodesAdmin() {
+  if (!adminButtons.length) {
+    adminButtons = await (await fetch("/api/buttons")).json();
+    const sel = $("adm-bc-btn");
+    sel.innerHTML = "";
+    for (const b of adminButtons) {
+      const opt = document.createElement("option");
+      opt.value = `${b.position}:${b.vat_rate}`;
+      opt.textContent = `${b.label} (${b.vat_rate} % DPH)`;
+      sel.appendChild(opt);
+    }
+  }
+  const d = await (await fetch("/api/admin/barcodes")).json();
+  const items = d.items || [];
+  const box = $("adm-bc-list");
+  if (!items.length) {
+    box.textContent = "Zatím žádné uložené čárové kódy.";
+    return;
+  }
+  const tbl = document.createElement("table");
+  tbl.className = "bc-table";
+  const hdr = document.createElement("tr");
+  for (const h of ["Kód (EAN)", "Název", "DPH", "Cena", ""]) {
+    const th = document.createElement("th");
+    th.textContent = h;
+    hdr.appendChild(th);
+  }
+  tbl.appendChild(hdr);
+  for (const it of items) {
+    const tr = document.createElement("tr");
+    for (const val of [it.code, it.label, `${it.vat_rate} %`, fmtHale(it.price_hale)]) {
+      const td = document.createElement("td");
+      td.textContent = val;
+      tr.appendChild(td);
+    }
+    const tdAct = document.createElement("td");
+    const del = document.createElement("button");
+    del.className = "ghost";
+    del.textContent = "Smazat";
+    del.onclick = async () => {
+      await fetch(`/api/admin/barcodes/${encodeURIComponent(it.code)}`, {
+        method: "DELETE",
+        headers: { "X-Requested-With": "pos-ui" },
+      });
+      loadBarcodesAdmin();
+    };
+    tdAct.appendChild(del);
+    tr.appendChild(tdAct);
+    tbl.appendChild(tr);
+  }
+  box.innerHTML = "";
+  box.appendChild(tbl);
+}
+$("btn-bc-save").onclick = async () => {
+  const [posStr, vatStr] = ($("adm-bc-btn").value || "1:21").split(":");
+  const r = await fetch("/api/admin/barcodes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+    body: JSON.stringify({
+      code: $("adm-bc-code").value.trim(),
+      label: $("adm-bc-label").value.trim(),
+      price_czk: $("adm-bc-price").value.trim() || null,
+      button_position: parseInt(posStr, 10) || 1,
+      vat_rate: parseInt(vatStr, 10) || 0,
+    }),
+  });
+  const d = await r.json();
+  $("adm-bc-res").className = r.ok ? "ok" : "err";
+  $("adm-bc-res").textContent = r.ok ? "✓ Uloženo." : `Chyba: ${d.error}`;
+  if (r.ok) {
+    $("adm-bc-code").value = "";
+    $("adm-bc-label").value = "";
+    $("adm-bc-price").value = "";
+    loadBarcodesAdmin();
+  }
+};
+
 loadForms();
+loadBarcodesAdmin();
 refreshLive();
 setInterval(refreshLive, 10000);
 </script>
