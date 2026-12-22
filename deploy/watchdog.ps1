@@ -30,12 +30,30 @@ function Get-PosPort([string]$baseDir) {
     return 8080
 }
 
+# True only when a NEW pos.exe is already in place and not yet confirmed. The
+# marker file also exists (swapped=false) while an update is merely downloaded.
+function Test-SwappedUpdate {
+    if (-not (Test-Path $marker)) { return $false }
+    try {
+        $m = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
+        return ($m.swapped -eq $true)
+    } catch {
+        return $false
+    }
+}
+
 function Get-PosReadyInfo([int]$port) {
     try {
         $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/ready" -UseBasicParsing -TimeoutSec 5
         if ($resp.StatusCode -ne 200) { return $null }
         $body = $resp.Content | ConvertFrom-Json
         if ($body.ok -eq $true -and $body.db -eq "ok") {
+            return $body
+        }
+        # pos.exe shows its emergency page on purpose (damaged DB / config).
+        # Keep it running so the shopkeeper can press "Obnovit poslední zálohu".
+        # Never accept this while an update is waiting for confirmation.
+        if ($body.recovery -eq $true -and -not (Test-SwappedUpdate)) {
             return $body
         }
         return $null

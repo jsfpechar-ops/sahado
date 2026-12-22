@@ -11,6 +11,7 @@ mod logfile;
 mod mailer;
 mod ops;
 mod receipt;
+mod recovery;
 mod updater;
 mod vat;
 mod web;
@@ -175,14 +176,78 @@ fn main() {
     // tracing goes to a rotating file instead of stdout.
     let service_mode = std::env::args().any(|a| a == "--service");
     let lowspec = ops::lowspec();
-    // Config loads first: service-mode file logging needs cfg log_dir.
-    let config = Config::load_with_overrides().expect("config.toml must parse and validate");
+    // Config loads first: service-mode file logging needs cfg log_dir. If it
+    // fails, log to the default folder and show the emergency page.
+    let config = match Config::load_with_overrides() {
+        Ok(c) => c,
+        Err(e) => {
+            init_logging(service_mode, exe_dir().join("logs"));
+            // Never print the parser's full error: it echoes config.toml content.
+            let reason = match &e {
+                config::ConfigError::Parse(p) => format!("config.toml: {}", p.message()),
+                other => other.to_string(),
+            };
+            exit_if_update_pending(&reason);
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(recovery::serve(recovery::Recovery {
+                reason,
+                port: guess_port(),
+                db: None,
+            }));
+            std::process::exit(1);
+        }
+    };
+    init_logging(service_mode, config.log_dir());
 
+    // Brief 06: manual runtime so POS_LOWSPEC=1 can cap worker threads at 2.
+    let workers = if lowspec {
+        2
+    } else {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async_main(lowspec, config));
+}
+
+/// A freshly installed update that cannot start must EXIT, so watchdog.ps1 rolls
+/// it back. The emergency page is only for a version that already worked.
+fn exit_if_update_pending(reason: &str) {
+    // The file also exists while an update is only downloaded (swapped=false).
+    let swapped = std::fs::read_to_string(exe_dir().join("update_pending.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .map(|m| m["swapped"] == true)
+        .unwrap_or(false);
+    if swapped {
+        tracing::error!("startup failed with an unconfirmed update: {reason}; exiting for rollback");
+        std::process::exit(1);
+    }
+}
+
+/// Port for the emergency page when config.toml itself cannot be parsed.
+fn guess_port() -> u16 {
+    std::fs::read_to_string(exe_dir().join("config.toml"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| {
+            let (key, value) = l.split_once('=')?;
+            if key.trim() != "port" {
+                return None;
+            }
+            value.split('#').next()?.trim().parse().ok()
+        })
+        .unwrap_or(80)
+}
+
+fn init_logging(service_mode: bool, log_dir: std::path::PathBuf) {
     let env_filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
     };
     if service_mode {
-        let log_dir = config.log_dir();
         if let Err(e) = std::fs::create_dir_all(&log_dir) {
             eprintln!("cannot create log dir {}: {e}", log_dir.display());
         }
@@ -208,19 +273,6 @@ fn main() {
     } else {
         tracing_subscriber::fmt().with_env_filter(env_filter()).init();
     }
-
-    // Brief 06: manual runtime so POS_LOWSPEC=1 can cap worker threads at 2.
-    let workers = if lowspec {
-        2
-    } else {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
-    };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    rt.block_on(async_main(lowspec, config));
 }
 
 async fn async_main(lowspec: bool, config: Config) {
@@ -235,9 +287,29 @@ async fn async_main(lowspec: bool, config: Config) {
 
     // --- storage ---
     let db_path = config.db_path();
-    let conn = db::open(&db_path).expect("open db");
-    db::migrate(&conn).expect("migrate");
-    db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk).expect("seed buttons");
+    let opened = db::open(&db_path).and_then(|conn| {
+        db::migrate(&conn)?;
+        db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk)?;
+        Ok(conn)
+    });
+    let conn = match opened {
+        Ok(c) => c,
+        Err(e) => {
+            let reason = format!("databáze {}: {e}", db_path.display());
+            exit_if_update_pending(&reason);
+            recovery::serve(recovery::Recovery {
+                reason,
+                port: config.server.port,
+                db: Some(recovery::DbPaths {
+                    db_path,
+                    backup_dir: config.backup_dir(),
+                    mode: cloud::backup_mode_tag(&config).to_string(),
+                }),
+            })
+            .await;
+            std::process::exit(1);
+        }
+    };
     upsert_eet_config(&conn, &config);
 
     // --- hardware ---

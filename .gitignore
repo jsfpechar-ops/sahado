@@ -6,6 +6,7 @@ pos-app/update_pending.json
 *.db
 *.db-shm
 *.db-wal
+*.db.damaged-*
 *.p12.bak
 *.exe.new
 *.exe.old
