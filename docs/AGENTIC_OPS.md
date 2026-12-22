@@ -63,8 +63,8 @@ provozovatel. Entered once in the bootstrap wizard, stored in
    restarts the process if it dies. SQLite WAL recovery is already automatic.
    Install script: one `.ps1` run as admin, part of the handoff folder.
 4. **Maintenance-window updates**: ops loop checks for releases, downloads and
-   verifies them in the background, applies only between 03:00–05:00 local (or
-   on next manual restart). `/admin` shows "update ready, applies tonight".
+   verifies them in the background, applies only between 03:00–05:00 local
+   (never on a restart during the day). `/admin` shows "update ready, applies tonight".
    Mid-day behavior unchanged: never swap the binary while trading.
 5. **Remote visibility for the operator (you)**: cloud sidecar dashboard —
    health pings, last backup, EET outbox depth, update status. The shop PC

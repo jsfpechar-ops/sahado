@@ -88,9 +88,9 @@ push_sales = true               # daily totals-only summary to D1
 health_interval_secs = 300
 auto_update = true               # OTA self-update from GitHub Releases
                                  # (repo is hardcoded in src/updater.rs as GITHUB_REPO)
-                                 # Stages in the background; swaps only inside the [ops]
-                                 # maintenance window (03:00–05:00) or on first boot with
-                                 # 0 sales today, with watchdog restart + auto-rollback.
+                                 # Stages in the background; swaps ONLY inside the [ops]
+                                 # maintenance window (03:00–05:00), so the PC must stay
+                                 # on overnight. Watchdog restart + auto-rollback.
 
 [ops]
 # Maintenance window (local time, HH:MM, end exclusive, overnight wrap allowed):

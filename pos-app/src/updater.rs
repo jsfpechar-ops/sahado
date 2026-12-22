@@ -291,6 +291,13 @@ pub fn has_staged() -> bool {
     staged_path().exists()
 }
 
+/// Whole days the downloaded update has been waiting for a night with the PC on.
+pub fn staged_waiting_days() -> Option<u64> {
+    let modified = std::fs::metadata(staged_path()).ok()?.modified().ok()?;
+    let age = std::time::SystemTime::now().duration_since(modified).ok()?;
+    Some(age.as_secs() / 86_400)
+}
+
 /// Download the asset of `release`, verify its sha256, write it to
 /// `<exe>.new` and write the pending-update marker — WITHOUT swapping.
 /// Returns the release tag.

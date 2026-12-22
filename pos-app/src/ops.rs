@@ -1189,6 +1189,24 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             }
         }
 
+        // 2b. The PC is probably switched off every night: ask for one night on.
+        if auto_update {
+            if let Some(days) = crate::updater::staged_waiting_days().filter(|d| *d >= 7) {
+                let msg = format!(
+                    "aktualizace čeká už {days} dní — nechte dnes počítač zapnutý přes noc"
+                );
+                set_status(&state, "update_staged", "warn", None, &msg);
+                let dedup_key = format!("update_waiting_{}", &today[..7]);
+                crate::mailer::send_owner_alert_once(
+                    &state,
+                    &dedup_key,
+                    "Pokladna: nechte dnes počítač zapnutý přes noc",
+                    &format!("Stav: {msg}.\n\nAktualizace se nainstaluje sama mezi 3. a 5. hodinou ráno."),
+                )
+                .await;
+            }
+        }
+
         // 3. apply the staged, verified update ONLY inside the scheduled
         //    maintenance window when the register is idle (never during opening hours).
         if auto_update && crate::updater::has_staged() {
