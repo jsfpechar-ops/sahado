@@ -69,6 +69,19 @@ The dashboard fails **closed**: without `DASHBOARD_KEY` (or `DEVICE_KEY`) set it
 returns `401` for everyone. Sign in with HTTP Basic Auth — any username, password
 = `DASHBOARD_KEY` — or send the `X-Device-Key` header.
 
+### Alerts on your phone (`ALERT_WEBHOOK_URL`)
+
+Without this, alerts are visible only on the dashboard. Set it once:
+
+```sh
+npx wrangler secret put ALERT_WEBHOOK_URL
+```
+
+Paste a private ntfy.sh topic URL (use a long random topic name), or a Slack or
+Discord webhook URL. Sent for: silent shop, old backup, expiring certificate, and
+EET receipts that were rejected or cannot be signed. Each problem is sent once.
+The message contains the device id and counts, never sales data.
+
 ### Watchdog tuning (`STALE_HOURS`)
 
 The cron watchdog raises a `stale` alert when a device has not pinged for

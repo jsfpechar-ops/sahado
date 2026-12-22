@@ -108,6 +108,37 @@ async function authenticateDashboard(request, env) {
   return unauthorized();
 }
 
+// Alert kinds worth waking a person for. Others stay on the dashboard only.
+const NOTIFY_KINDS = new Set(["stale", "backup_stale", "cert_expiring", "eet_blocked"]);
+
+// Send one message to ALERT_WEBHOOK_URL (ntfy.sh topic, Slack or Discord webhook).
+// Never throws: a broken webhook must not break health pings.
+async function notify(env, text) {
+  if (!env.ALERT_WEBHOOK_URL) return;
+  const plain = env.ALERT_WEBHOOK_URL.includes("ntfy");
+  try {
+    await fetch(env.ALERT_WEBHOOK_URL, {
+      method: "POST",
+      headers: { "Content-Type": plain ? "text/plain; charset=utf-8" : JSON_CT },
+      body: plain ? text : JSON.stringify({ text, content: text }),
+    });
+  } catch (_) {}
+}
+
+// One open alert per (device, kind). Notifies only when the alert is NEW.
+async function raiseAlert(env, deviceId, kind, detail) {
+  const res = await env.DB.prepare(
+    `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at)
+     SELECT ?, ?, ?, ?
+     WHERE NOT EXISTS (
+       SELECT 1 FROM alerts WHERE device_id = ? AND kind = ? AND acknowledged = 0
+     )`
+  ).bind(deviceId, kind, detail, nowIso(), deviceId, kind).run();
+  if ((res?.meta?.changes ?? 0) > 0 && NOTIFY_KINDS.has(kind)) {
+    await notify(env, `Pokladna ${deviceId}: ${detail}`);
+  }
+}
+
 // First sight of a device_id: insert into devices (idempotent).
 async function ensureDevice(env, deviceId) {
   const now = nowIso();
@@ -165,6 +196,18 @@ async function handleHealth(request, env, deviceId) {
   if (typeof body.cert_days_left === "number" && body.cert_days_left >= 14) {
     await env.DB.prepare(
       "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'cert_expiring' AND acknowledged = 0"
+    ).bind(deviceId).run();
+  }
+  // Receipts the tax office rejected, or that cannot be signed, never fix
+  // themselves — a person has to act.
+  const failed = body.outbox_failed ?? 0;
+  const waitingForCert = body.outbox_waiting_for_cert ?? 0;
+  if (failed > 0 || waitingForCert > 0) {
+    await raiseAlert(env, deviceId, "eet_blocked",
+      `EET: ${failed} odmítnutých účtenek, ${waitingForCert} čeká na certifikát`);
+  } else {
+    await env.DB.prepare(
+      "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'eet_blocked' AND acknowledged = 0"
     ).bind(deviceId).run();
   }
   // Store latest subsystem health + recent warn/error ops_events for remote
@@ -533,23 +576,13 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       const now = Date.now();
-      const nowStr = nowIso();
       const { results: rows } = await env.DB.prepare(
         `SELECT d.device_id, d.last_seen, h.cert_days_left, h.outbox_retry,
                 (SELECT MAX(uploaded_at) FROM backups b WHERE b.device_id = d.device_id) AS last_backup_at
          FROM devices d LEFT JOIN health h ON h.device_id = d.device_id`
       ).all();
 
-      const raise = async (deviceId, kind, detail) => {
-        await env.DB.prepare(
-          `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at)
-           SELECT ?, ?, ?, ?
-           WHERE NOT EXISTS (
-             SELECT 1 FROM alerts
-             WHERE device_id = ? AND kind = ? AND acknowledged = 0
-           )`
-        ).bind(deviceId, kind, detail, nowStr, deviceId, kind).run();
-      };
+      const raise = (deviceId, kind, detail) => raiseAlert(env, deviceId, kind, detail);
 
       // M-9: shops power off the PC in the evening — 30 min was far too
       // eager. Default to 18 h (overnight shutdown must not page anyone).
