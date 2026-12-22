@@ -95,6 +95,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Block DNS rebinding: a web page can point its own domain at 127.0.0.1 and then
+/// talk to the register as "same origin". It cannot fake the Host header, so only
+/// our own names and plain IP addresses are accepted.
+fn is_local_host_name(host_header: &str) -> bool {
+    let host = host_header.trim().to_ascii_lowercase();
+    if host.starts_with('[') {
+        return host.contains(']'); // [::1] or [::1]:8080
+    }
+    let name = host.split(':').next().unwrap_or("");
+    name == "localhost" || name == "pokladna.local" || name.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
 /// H-10: CSRF guard on every `POST`/`DELETE /api/*`. The cashier/admin UI is served from
 /// this same origin and always sends `X-Requested-With: pos-ui`; a cross-site
 /// form/fetch cannot set that header without a CORS preflight, which we never
@@ -104,6 +116,18 @@ async fn csrf_guard(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !is_local_host_name(host) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "pokladnu otevírejte jen na adrese http://pokladna.local"})),
+        )
+            .into_response();
+    }
     let mutating = matches!(
         *req.method(),
         axum::http::Method::POST | axum::http::Method::DELETE | axum::http::Method::PUT
@@ -2370,6 +2394,16 @@ async fn api_hw_probe_pole(
 #[cfg(test)]
 mod tests {
     use super::{sanitize_alnum_opt, setup_completeness};
+
+    #[test]
+    fn only_local_names_and_ip_addresses_are_accepted_as_host() {
+        for ok in ["localhost", "localhost:8080", "127.0.0.1:8080", "pokladna.local", "Pokladna.Local:80", "[::1]:80", "192.168.1.20"] {
+            assert!(super::is_local_host_name(ok), "{ok}");
+        }
+        for bad in ["", "evil.example", "evil.example:80", "pokladna.local.evil.example", "127.0.0.1.evil.example"] {
+            assert!(!super::is_local_host_name(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn sanitize_alnum_opt_whitespace_is_none() {
