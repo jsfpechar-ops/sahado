@@ -588,6 +588,7 @@ mod tests {
                 buyer_dic: buyer_dic.map(|d| d.to_string()),
                 is_storno: storno,
                 storno_of,
+                checkout_id: None,
             },
             &rates,
         )

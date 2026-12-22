@@ -183,7 +183,20 @@
     <button id="btn-backups">Seznam vzdálených záloh</button>
     <div id="backups-list"></div>
     <label>Heslo k záloze (pro obnovení)</label><input id="restore-pass" type="password">
-    <button id="btn-restore">Obnovit poslední zálohu (přepíše DB!)</button>
+    <button id="btn-restore-preview">Načíst náhled poslední zálohy</button>
+    <div id="restore-preview-box" class="hidden" style="margin-top:8px;padding:10px;border:1px solid #d0d7de;border-radius:8px;background:#f8fafc">
+      <div id="restore-preview-text"></div>
+      <div id="restore-loss-wrap" class="hidden" style="margin-top:8px;color:#b91c1c;font-weight:600">
+        <label style="font-weight:600;color:#b91c1c"><input type="checkbox" id="restore-allow-loss"> Rozumím, že záloha je starší než živá databáze a přepíše novější účtenky (číslování dalších účtenek zůstane nad současným maximem).</label>
+      </div>
+      <div id="restore-cfg-wrap" class="hidden" style="margin-top:6px">
+        <label><input type="checkbox" id="restore-cfg-check"> Obnovit i nastavení obchodu a COM/USB vazby hardwaru (hesla a EET certifikát je nutné zadat zvlášť).</label>
+      </div>
+      <div style="margin-top:8px">
+        <button id="btn-restore" class="danger">Potvrdit obnovení databáze</button>
+        <button id="btn-restore-cancel" class="ghost">Zrušit</button>
+      </div>
+    </div>
     <div id="restore-result"></div>
     <hr>
     <div id="update-status"></div>
@@ -219,7 +232,11 @@ const OPS_KEY_LABELS = {
   db: "Databáze (SQLite)",
   disk: "Volné místo na disku",
   ram: "Volná paměť (RAM)",
-  hardware: "Hardware pokladny",
+  hardware: "Hardware pokladny (souhrn)",
+  hw_printer: "Tiskárna účtenek",
+  hw_drawer: "Pokladní zásuvka",
+  hw_pole: "Zákaznický displej",
+  hw_scanner: "Čtečka čárových kódů",
   eet_online: "Internet / připojení k EET",
   eet_signer: "EET podpis",
   eet_pending: "EET fronta — čeká",
@@ -227,6 +244,7 @@ const OPS_KEY_LABELS = {
   eet_waiting: "EET fronta — čeká na certifikát",
   eet_failed: "EET fronta — trvale odmítnuto",
   eet_cert_expiry: "EET certifikát — expirace",
+  local_backup: "Lokální denní záloha",
   last_backup: "Poslední záloha",
   last_health: "Poslední health ping",
   last_sales_push: "Poslední souhrn tržeb",
@@ -455,12 +473,69 @@ $("btn-backups").onclick = async () => {
   const d = await r.json();
   $("backups-list").innerHTML = (d.backups || []).map(b => `${b.name} (${b.size ?? b.size_bytes} B, ${b.uploaded_at})`).join("<br>") || "žádné zálohy";
 };
-$("btn-restore").onclick = async () => {
-  if (!confirm("Opravdu obnovit poslední zálohu? Živá databáze bude přepsána!")) return;
-  const r = await fetch("/api/admin/restore-latest", { method: "POST", headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
-    body: JSON.stringify({ passphrase: $("restore-pass").value, confirm: true }) });
+let pendingRestore = null;
+$("btn-restore-preview").onclick = async () => {
+  $("restore-result").textContent = "Stahuji a kontroluji poslední zálohu…";
+  $("restore-preview-box").classList.add("hidden");
+  pendingRestore = null;
+  const r = await fetch("/api/admin/restore-preview", {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
+    body: JSON.stringify({ passphrase: $("restore-pass").value }),
+  });
   const d = await r.json();
-  $("restore-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
+  if (!r.ok) {
+    $("restore-result").textContent = `Chyba: ${d.error}`;
+    return;
+  }
+  pendingRestore = d;
+  const snapDate = d.snapshot?.backup_created_at || d.snapshot?.last_sale_ts || "neznámé";
+  const liveDate = d.live?.last_sale_ts || "žádné prodeje";
+  $("restore-preview-text").innerHTML =
+    `<b>Záloha (${d.mode}):</b> <code>${d.backup_name}</code><br>` +
+    `Datum zálohy: <b>${snapDate}</b> · účtenek: <b>${d.snapshot.sale_count}</b> · poslední č.: <b>${d.snapshot.last_receipt_no}</b><br>` +
+    `Živá DB nyní: účtenek: <b>${d.live.sale_count}</b> · poslední č.: <b>${d.live.last_receipt_no}</b> (${liveDate})`;
+  $("restore-allow-loss").checked = false;
+  $("restore-loss-wrap").classList.toggle("hidden", !d.would_lose_sales);
+  $("restore-cfg-wrap").classList.toggle("hidden", !d.has_config_snapshot);
+  $("restore-cfg-check").checked = Boolean(d.has_config_snapshot && d.live.sale_count === 0);
+  $("restore-preview-box").classList.remove("hidden");
+  $("restore-result").textContent = "Zkontrolujte údaje výše a potvrďte obnovení (platnost náhledu 5 min).";
+};
+$("btn-restore-cancel").onclick = () => {
+  pendingRestore = null;
+  $("restore-preview-box").classList.add("hidden");
+  $("restore-result").textContent = "";
+};
+$("btn-restore").onclick = async () => {
+  if (!pendingRestore?.restore_token) {
+    $("restore-result").textContent = "Nejprve načtěte náhled poslední zálohy.";
+    return;
+  }
+  if (pendingRestore.would_lose_sales && !$("restore-allow-loss").checked) {
+    $("restore-result").textContent = "Záloha je starší než živá databáze — zaškrtněte nejprve souhlas s přepsáním novějších účtenek.";
+    return;
+  }
+  if (!confirm(`Opravdu obnovit zálohu ${pendingRestore.backup_name}? Živá databáze bude přepsána (bezpečnostní kopie bude uložena).`)) return;
+  const r = await fetch("/api/admin/restore-latest", {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
+    body: JSON.stringify({
+      restore_token: pendingRestore.restore_token,
+      confirm: true,
+      allow_data_loss: $("restore-allow-loss").checked,
+      restore_config: $("restore-cfg-check").checked,
+    }),
+  });
+  const d = await r.json();
+  if (r.ok) {
+    pendingRestore = null;
+    $("restore-preview-box").classList.add("hidden");
+    $("restore-result").textContent = d.msg;
+    refreshLive();
+  } else {
+    $("restore-result").textContent = `Chyba: ${d.error}`;
+  }
 };
 $("btn-update-check").onclick = async () => {
   const r = await fetch("/api/admin/update");

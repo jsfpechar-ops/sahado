@@ -8,7 +8,7 @@
 //! laser scanners (Honeywell/Zebra/Datalogic/Virtuos in serial mode).
 
 use crate::config::HardwareCfg;
-use crate::hardware::discovery::resolve_serial_port;
+use crate::hardware::discovery::{resolve_serial_port_strict, SerialIdentity};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::Read;
@@ -111,11 +111,12 @@ impl ScannerHub {
         let vid = cfg.scanner_usb_vid;
         let pid = cfg.scanner_usb_pid;
         let serial = cfg.scanner_usb_serial.clone();
+        let location = cfg.scanner_usb_location.clone();
 
         std::thread::Builder::new()
             .name("pos-serial-scanner".into())
             .spawn(move || {
-                serial_reader_loop(hub, stop, port, baud, vid, pid, serial);
+                serial_reader_loop(hub, stop, port, baud, vid, pid, serial, location);
             })
             .ok();
     }
@@ -142,13 +143,28 @@ fn serial_reader_loop(
     vid: Option<u16>,
     pid: Option<u16>,
     usb_serial: Option<String>,
+    usb_location: Option<String>,
 ) {
     tracing::info!("serial barcode scanner worker started for {configured_port} @ {baud}");
     let mut line = String::new();
     let mut buf = [0u8; 128];
 
     while !stop.load(Ordering::SeqCst) {
-        let port_name = resolve_serial_port(&configured_port, vid, pid, usb_serial.as_deref());
+        let Ok(port_name) = resolve_serial_port_strict(SerialIdentity {
+            configured_port: &configured_port,
+            vid,
+            pid,
+            serial: usb_serial.as_deref(),
+            location: usb_location.as_deref(),
+        }) else {
+            for _ in 0..8 {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            continue;
+        };
         let Ok(mut port) = serialport::new(&port_name, baud)
             .timeout(Duration::from_millis(250))
             .open()

@@ -69,6 +69,7 @@ pub struct HardwareCfg {
     pub printer_usb_vid: Option<u16>,
     pub printer_usb_pid: Option<u16>,
     pub printer_usb_serial: Option<String>,
+    pub printer_usb_location: Option<String>,
     /// Characters per receipt line: 32 (58mm) or 42/48 (80mm).
     pub printer_cols: usize,
     /// "cp852" | "win1250" | "ascii" — printer Czech codepage.
@@ -86,6 +87,7 @@ pub struct HardwareCfg {
     pub drawer_usb_vid: Option<u16>,
     pub drawer_usb_pid: Option<u16>,
     pub drawer_usb_serial: Option<String>,
+    pub drawer_usb_location: Option<String>,
 
     // --- Customer Pole Display ("price screen") ---
     /// "serial" | "none"
@@ -99,6 +101,7 @@ pub struct HardwareCfg {
     pub pole_usb_vid: Option<u16>,
     pub pole_usb_pid: Option<u16>,
     pub pole_usb_serial: Option<String>,
+    pub pole_usb_location: Option<String>,
 
     // --- Laser Barcode Scanner ---
     /// "keyboard_wedge" (USB HID keyboard emulation — default for 99% of USB
@@ -109,6 +112,7 @@ pub struct HardwareCfg {
     pub scanner_usb_vid: Option<u16>,
     pub scanner_usb_pid: Option<u16>,
     pub scanner_usb_serial: Option<String>,
+    pub scanner_usb_location: Option<String>,
 }
 
 impl HardwareCfg {
@@ -200,6 +204,7 @@ impl Default for HardwareCfg {
             printer_usb_vid: None,
             printer_usb_pid: None,
             printer_usb_serial: None,
+            printer_usb_location: None,
             printer_cols: 32,
             codepage: "cp852".into(),
 
@@ -210,6 +215,7 @@ impl Default for HardwareCfg {
             drawer_usb_vid: None,
             drawer_usb_pid: None,
             drawer_usb_serial: None,
+            drawer_usb_location: None,
 
             pole_transport: "serial".into(),
             pole_port: "COM4".into(),
@@ -219,6 +225,7 @@ impl Default for HardwareCfg {
             pole_usb_vid: None,
             pole_usb_pid: None,
             pole_usb_serial: None,
+            pole_usb_location: None,
 
             scanner_mode: "keyboard_wedge".into(),
             scanner_port: String::new(),
@@ -226,6 +233,7 @@ impl Default for HardwareCfg {
             scanner_usb_vid: None,
             scanner_usb_pid: None,
             scanner_usb_serial: None,
+            scanner_usb_location: None,
         }
     }
 }
@@ -805,6 +813,7 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     apply_opt_u16(&mut cfg.hardware.printer_usb_vid, "printer_usb_vid");
     apply_opt_u16(&mut cfg.hardware.printer_usb_pid, "printer_usb_pid");
     apply_opt_str(&mut cfg.hardware.printer_usb_serial, "printer_usb_serial");
+    apply_opt_str(&mut cfg.hardware.printer_usb_location, "printer_usb_location");
 
     if let Some(x) = get("hardware", "drawer_mode") { if let Some(s) = x.as_str() { cfg.hardware.drawer_mode = s.into(); } }
     if let Some(x) = get("hardware", "drawer_pin") { if let Some(n) = x.as_u64() { if n <= u8::MAX as u64 { cfg.hardware.drawer_pin = n as u8; } } }
@@ -813,6 +822,7 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     apply_opt_u16(&mut cfg.hardware.drawer_usb_vid, "drawer_usb_vid");
     apply_opt_u16(&mut cfg.hardware.drawer_usb_pid, "drawer_usb_pid");
     apply_opt_str(&mut cfg.hardware.drawer_usb_serial, "drawer_usb_serial");
+    apply_opt_str(&mut cfg.hardware.drawer_usb_location, "drawer_usb_location");
 
     if let Some(x) = get("hardware", "pole_transport") { if let Some(s) = x.as_str() { cfg.hardware.pole_transport = s.into(); } }
     if let Some(x) = get("hardware", "pole_port") { if let Some(s) = x.as_str() { cfg.hardware.pole_port = s.into(); } }
@@ -822,6 +832,7 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     apply_opt_u16(&mut cfg.hardware.pole_usb_vid, "pole_usb_vid");
     apply_opt_u16(&mut cfg.hardware.pole_usb_pid, "pole_usb_pid");
     apply_opt_str(&mut cfg.hardware.pole_usb_serial, "pole_usb_serial");
+    apply_opt_str(&mut cfg.hardware.pole_usb_location, "pole_usb_location");
 
     if let Some(x) = get("hardware", "scanner_mode") { if let Some(s) = x.as_str() { cfg.hardware.scanner_mode = s.into(); } }
     if let Some(x) = get("hardware", "scanner_port") { if let Some(s) = x.as_str() { cfg.hardware.scanner_port = s.into(); } }
@@ -829,6 +840,7 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     apply_opt_u16(&mut cfg.hardware.scanner_usb_vid, "scanner_usb_vid");
     apply_opt_u16(&mut cfg.hardware.scanner_usb_pid, "scanner_usb_pid");
     apply_opt_str(&mut cfg.hardware.scanner_usb_serial, "scanner_usb_serial");
+    apply_opt_str(&mut cfg.hardware.scanner_usb_location, "scanner_usb_location");
 }
 
 /// Validate EIČ format: "CZ" + 8..=10 ASCII digits.

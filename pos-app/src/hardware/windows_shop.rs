@@ -10,7 +10,7 @@
 //! Compiles cleanly on all platforms; self-healing on unplug/USB replug; hot-reloadable
 //! via `reload_config()` without restarting `pos.exe`.
 
-use super::discovery::resolve_serial_port;
+use super::discovery::{resolve_serial_port_strict, SerialIdentity};
 use super::winspool::write_raw_to_printer;
 use super::{HardwareAdapter, HardwareError};
 use crate::config::HardwareCfg;
@@ -292,17 +292,11 @@ fn write_tcp_raw(addr_str: &str, bytes: &[u8]) -> Result<(), HardwareError> {
 
 /// Stateless one-shot write to a serial port (used by hardware test / probe endpoints).
 fn write_serial_oneshot(
-    port: &str,
+    id: SerialIdentity<'_>,
     baud: u32,
-    vid: Option<u16>,
-    pid: Option<u16>,
-    serial: Option<&str>,
     bytes: &[u8],
 ) -> Result<String, HardwareError> {
-    if port.trim().is_empty() {
-        return Err(HardwareError::Serial("sériový port není vybrán".into()));
-    }
-    let resolved = resolve_serial_port(port, vid, pid, serial);
+    let resolved = resolve_serial_port_strict(id).map_err(HardwareError::Serial)?;
     let mut handle = serialport::new(&resolved, baud.max(1200))
         .timeout(Duration::from_millis(500))
         .open()
@@ -322,11 +316,14 @@ pub fn send_printer_raw(cfg: &HardwareCfg, doc_name: &str, bytes: &[u8]) -> Resu
         "tcp" => write_tcp_raw(&cfg.printer_port, bytes),
         _ => {
             write_serial_oneshot(
-                &cfg.printer_port,
+                SerialIdentity {
+                    configured_port: &cfg.printer_port,
+                    vid: cfg.printer_usb_vid,
+                    pid: cfg.printer_usb_pid,
+                    serial: cfg.printer_usb_serial.as_deref(),
+                    location: cfg.printer_usb_location.as_deref(),
+                },
                 cfg.printer_baud,
-                cfg.printer_usb_vid,
-                cfg.printer_usb_pid,
-                cfg.printer_usb_serial.as_deref(),
                 bytes,
             )?;
             Ok(())
@@ -352,11 +349,14 @@ pub fn test_drawer(cfg: &HardwareCfg) -> Result<(), HardwareError> {
         "none" => Err(HardwareError::Printer("pokladní zásuvka je vypnutá ('Bez zásuvky')".into())),
         "serial" => {
             write_serial_oneshot(
-                &cfg.drawer_port,
+                SerialIdentity {
+                    configured_port: &cfg.drawer_port,
+                    vid: cfg.drawer_usb_vid,
+                    pid: cfg.drawer_usb_pid,
+                    serial: cfg.drawer_usb_serial.as_deref(),
+                    location: cfg.drawer_usb_location.as_deref(),
+                },
                 cfg.drawer_baud,
-                cfg.drawer_usb_vid,
-                cfg.drawer_usb_pid,
-                cfg.drawer_usb_serial.as_deref(),
                 &kick,
             )?;
             Ok(())
@@ -379,11 +379,14 @@ pub fn test_pole(cfg: &HardwareCfg, line1: &str, line2: &str) -> Result<String, 
     }
     let bytes = build_pole_bytes(line1, line2, &cfg.pole_protocol, cfg.effective_pole_codepage());
     write_serial_oneshot(
-        &cfg.pole_port,
+        SerialIdentity {
+            configured_port: &cfg.pole_port,
+            vid: cfg.pole_usb_vid,
+            pid: cfg.pole_usb_pid,
+            serial: cfg.pole_usb_serial.as_deref(),
+            location: cfg.pole_usb_location.as_deref(),
+        },
         cfg.pole_baud,
-        cfg.pole_usb_vid,
-        cfg.pole_usb_pid,
-        cfg.pole_usb_serial.as_deref(),
         &bytes,
     )
 }
@@ -410,7 +413,17 @@ pub fn probe_pole_ports(
             let l1 = format!("POS TEST {port}");
             let l2 = "Vidite tento text?";
             let bytes = build_pole_bytes(&l1, l2, protocol, codepage);
-            match write_serial_oneshot(port, baud, None, None, None, &bytes) {
+            match write_serial_oneshot(
+                SerialIdentity {
+                    configured_port: port,
+                    vid: None,
+                    pid: None,
+                    serial: None,
+                    location: None,
+                },
+                baud,
+                &bytes,
+            ) {
                 Ok(p) => PoleProbeResult {
                     port_name: p,
                     ok: true,
@@ -448,19 +461,10 @@ impl WindowsShopHardware {
         }
     }
 
-    fn open_serial(
-        port: &str,
-        baud: u32,
-        vid: Option<u16>,
-        pid: Option<u16>,
-        serial: Option<&str>,
-    ) -> Result<CachedPort, HardwareError> {
-        if port.trim().is_empty() {
-            return Err(HardwareError::Serial("sériový port není nastaven".into()));
-        }
-        let resolved = resolve_serial_port(port, vid, pid, serial);
-        if resolved != port {
-            tracing::info!("USB auto-rebind: {port} -> {resolved}");
+    fn open_serial(id: SerialIdentity<'_>, baud: u32) -> Result<CachedPort, HardwareError> {
+        let resolved = resolve_serial_port_strict(id).map_err(HardwareError::Serial)?;
+        if !resolved.eq_ignore_ascii_case(id.configured_port) {
+            tracing::info!("USB auto-rebind: {} -> {resolved}", id.configured_port);
         }
         let handle = serialport::new(&resolved, baud.max(1200))
             .timeout(Duration::from_millis(500))
@@ -473,27 +477,24 @@ impl WindowsShopHardware {
     }
 
     /// Write bytes to a cached serial port; on failure drop the handle and
-    /// immediately try one USB-rebind retry (handles USB cable replug cleanly).
+    /// immediately try one verified USB-rebind retry (handles USB cable replug cleanly).
     fn write_serial_selfhealing(
         slot: &Mutex<Option<CachedPort>>,
-        port: &str,
+        id: SerialIdentity<'_>,
         baud: u32,
-        vid: Option<u16>,
-        pid: Option<u16>,
-        serial: Option<&str>,
         bytes: &[u8],
     ) -> Result<(), HardwareError> {
         let mut guard = slot.lock().unwrap();
         if guard.is_none() {
-            *guard = Some(Self::open_serial(port, baud, vid, pid, serial)?);
+            *guard = Some(Self::open_serial(id, baud)?);
         }
         let cached = guard.as_mut().unwrap();
         if let Err(e) = cached.handle.write_all(bytes) {
             let old_name = cached.resolved_name.clone();
-            tracing::warn!("hardware write failed on {old_name}, attempting reopen/rebind: {e}");
+            tracing::warn!("hardware write failed on {old_name}, attempting verified reopen/rebind: {e}");
             *guard = None;
-            // Immediate single retry with USB rebind so a replugged cable works on the first sale.
-            let mut reopened = Self::open_serial(port, baud, vid, pid, serial)?;
+            // Immediate single retry with verified USB rebind so a replugged cable works on the first sale.
+            let mut reopened = Self::open_serial(id, baud)?;
             reopened
                 .handle
                 .write_all(bytes)
@@ -513,11 +514,14 @@ impl WindowsShopHardware {
             "tcp" => write_tcp_raw(&cfg.printer_port, bytes),
             _ => Self::write_serial_selfhealing(
                 &self.printer,
-                &cfg.printer_port,
+                SerialIdentity {
+                    configured_port: &cfg.printer_port,
+                    vid: cfg.printer_usb_vid,
+                    pid: cfg.printer_usb_pid,
+                    serial: cfg.printer_usb_serial.as_deref(),
+                    location: cfg.printer_usb_location.as_deref(),
+                },
                 cfg.printer_baud,
-                cfg.printer_usb_vid,
-                cfg.printer_usb_pid,
-                cfg.printer_usb_serial.as_deref(),
                 bytes,
             ),
         }
@@ -541,11 +545,14 @@ impl HardwareAdapter for WindowsShopHardware {
             "none" => Ok(()),
             "serial" => Self::write_serial_selfhealing(
                 &self.drawer,
-                &cfg.drawer_port,
+                SerialIdentity {
+                    configured_port: &cfg.drawer_port,
+                    vid: cfg.drawer_usb_vid,
+                    pid: cfg.drawer_usb_pid,
+                    serial: cfg.drawer_usb_serial.as_deref(),
+                    location: cfg.drawer_usb_location.as_deref(),
+                },
                 cfg.drawer_baud,
-                cfg.drawer_usb_vid,
-                cfg.drawer_usb_pid,
-                cfg.drawer_usb_serial.as_deref(),
                 &kick,
             ),
             _ => {
@@ -570,11 +577,14 @@ impl HardwareAdapter for WindowsShopHardware {
         );
         Self::write_serial_selfhealing(
             &self.pole,
-            &cfg.pole_port,
+            SerialIdentity {
+                configured_port: &cfg.pole_port,
+                vid: cfg.pole_usb_vid,
+                pid: cfg.pole_usb_pid,
+                serial: cfg.pole_usb_serial.as_deref(),
+                location: cfg.pole_usb_location.as_deref(),
+            },
             cfg.pole_baud,
-            cfg.pole_usb_vid,
-            cfg.pole_usb_pid,
-            cfg.pole_usb_serial.as_deref(),
             &bytes,
         )
     }

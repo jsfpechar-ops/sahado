@@ -36,10 +36,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/admin", get(admin))
         .route("/setup", get(setup_page))
+        .route("/api/ready", get(api_ready))
         .route("/api/setup/status", get(api_setup_status))
         .route("/api/config", get(api_config))
         .route("/api/buttons", get(api_buttons))
         .route("/api/sale", post(api_sale))
+        .route("/api/sale/by-checkout/{checkout_id}", get(api_sale_by_checkout))
         .route("/api/storno", post(api_storno))
         .route("/api/dev/hardware-preview", get(api_hw_preview))
         .route("/api/admin/outbox", get(api_outbox))
@@ -55,6 +57,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/diagnostics.txt", get(api_diagnostics_txt))
         .route("/api/admin/backup-now", post(api_backup_now))
         .route("/api/admin/backups", get(api_backups_list))
+        .route("/api/admin/restore-preview", post(api_restore_preview))
         .route("/api/admin/restore-latest", post(api_restore_latest))
         .route("/api/admin/update", get(api_update_check))
         .route("/api/admin/update/apply", post(api_update_apply))
@@ -139,6 +142,34 @@ fn sanitize_alnum_opt(raw: Option<String>, field: &str) -> Result<Option<String>
 
 async fn index() -> Html<&'static str> {
     Html(static_assets::INDEX_HTML)
+}
+
+/// GET /api/ready — lightweight readiness probe for watchdog.ps1.
+/// Confirms both HTTP serving and SQLite mutex/query responsiveness.
+async fn api_ready(State(s): State<Arc<AppState>>) -> Response {
+    let db_ok = {
+        let db = s.db.lock().unwrap();
+        db.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+            .map(|v| v == 1)
+    };
+    match db_ok {
+        Ok(true) => Json(json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "mode": s.cfg().server.mode,
+        }))
+        .into_response(),
+        Ok(false) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "error": "database check failed"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 // --- brief 04: first-run bootstrap wizard (/setup) ---
@@ -250,6 +281,7 @@ struct SaleRequest {
     payment_method: String, // "cash" | "card"
     buyer_ico: Option<String>,
     buyer_dic: Option<String>,
+    checkout_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -336,15 +368,32 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         buyer_dic,
         is_storno: false,
         storno_of: None,
+        checkout_id: req.checkout_id.clone(),
     };
-    let mut sale = {
+    let (mut sale, already_existed) = {
         let mut db = s.db.lock().unwrap();
         let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
-        match db::commit_sale(&mut db, &input, &rates) {
-            Ok(s) => s,
+        match db::commit_sale_idempotent(&mut db, &input, &rates) {
+            Ok(pair) => pair,
+            Err(db::DbError::Invalid(msg)) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+            }
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };
+
+    if already_existed {
+        let receipt = render_receipt(&s.cfg(), &sale);
+        return Json(json!({
+            "ok": true, "duplicate": true,
+            "receipt_no": sale.receipt_no, "total_hale": sale.total_hale,
+            "kh_section": sale.kh_section, "pok": sale.pok_code,
+            "playground": s.cfg().is_playground(),
+            "receipt": receipt,
+            "print_failed": false,
+        }))
+        .into_response();
+    }
 
     // Fast bounded EET send attempt (non-blocking checkout), then hardware.
     // C-8a: populate sale.pok_code BEFORE rendering the receipt, so an online
@@ -367,14 +416,24 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
     let receipt = render_receipt(&s.cfg(), &sale);
     // EET: sale is recorded electronically either way; paper print only when enabled.
     // Hardware failures are non-fatal (sale already committed) but recorded as HW_PRINT_FAIL.
+    let mut print_failed = false;
+    let mut print_error: Option<String> = None;
     if s.cfg().server.printer_enabled {
         if let Err(e) = s.hardware.print_receipt(&receipt) {
+            print_failed = true;
+            print_error = Some(e.to_string());
             crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("tiskárna účtenky {}: {e}", sale.receipt_no));
+            crate::ops::set_status(&s, "hw_printer", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("tisk účtenky {} selhal: {e}", sale.receipt_no));
+        } else {
+            crate::ops::set_status(&s, "hw_printer", "ok", None, "tiskárna OK");
         }
     }
     if sale.payment_method == "cash" {
         if let Err(e) = s.hardware.kick_drawer() {
             crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("pokladní zásuvka účtenky {}: {e}", sale.receipt_no));
+            crate::ops::set_status(&s, "hw_drawer", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("zásuvka selhala: {e}"));
+        } else {
+            crate::ops::set_status(&s, "hw_drawer", "ok", None, "zásuvka OK");
         }
     }
     if let Err(e) = s.hardware.pole_display(
@@ -382,12 +441,54 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         &format!("{} Kč", crate::vat::fmt_czk_comma(sale.total_hale)),
     ) {
         crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no));
+        crate::ops::set_status(&s, "hw_pole", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("displej selhal: {e}"));
+    } else if s.cfg().hardware.pole_transport != "none" {
+        crate::ops::set_status(&s, "hw_pole", "ok", None, "displej OK");
     }
 
     let pok = sale.pok_code.clone();
     Json(json!({
-        "ok": true, "receipt_no": sale.receipt_no, "total_hale": sale.total_hale,
+        "ok": true, "duplicate": false,
+        "receipt_no": sale.receipt_no, "total_hale": sale.total_hale,
         "kh_section": sale.kh_section, "pok": pok, "playground": s.cfg().is_playground(),
+        "receipt": receipt,
+        "print_failed": print_failed, "print_error": print_error,
+    }))
+    .into_response()
+}
+
+/// GET /api/sale/by-checkout/{checkout_id} — reconnect lookup so a browser that
+/// lost the POST /api/sale response recovers the original receipt instead of
+/// recording a duplicate sale.
+async fn api_sale_by_checkout(
+    State(s): State<Arc<AppState>>,
+    Path(checkout_id): Path<String>,
+) -> Response {
+    let found = {
+        let db = s.db.lock().unwrap();
+        match db::get_sale_by_checkout_id(&db, &checkout_id) {
+            Ok(v) => v,
+            Err(db::DbError::Invalid(msg)) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+            }
+            Err(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))
+                    .into_response()
+            }
+        }
+    };
+    let Some(sale) = found else {
+        return Json(json!({"found": false})).into_response();
+    };
+    let receipt = render_receipt(&s.cfg(), &sale);
+    Json(json!({
+        "found": true,
+        "ok": true,
+        "receipt_no": sale.receipt_no,
+        "total_hale": sale.total_hale,
+        "kh_section": sale.kh_section,
+        "pok": sale.pok_code,
+        "playground": s.cfg().is_playground(),
         "receipt": receipt,
     }))
     .into_response()
@@ -424,6 +525,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         buyer_dic: original.buyer_dic.clone(),
         is_storno: true,
         storno_of: Some(original.receipt_no),
+        checkout_id: None,
     };
     let mut sale = {
         let mut db = s.db.lock().unwrap();
@@ -453,21 +555,59 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
     }
     let receipt = render_receipt(&s.cfg(), &sale);
     // N-6: respect printer_enabled, log failures, update the pole display.
+    let mut print_failed = false;
+    let mut print_error: Option<String> = None;
     if s.cfg().server.printer_enabled {
-        if let Err(e) = s.hardware.print_receipt(&receipt) {
-            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("tiskárna účtenky {}: {e}", sale.receipt_no));
+        match s.hardware.print_receipt(&receipt) {
+            Ok(()) => crate::ops::set_status(&s, "hw_printer", "ok", None, "tisk OK"),
+            Err(e) => {
+                print_failed = true;
+                print_error = Some(e.to_string());
+                crate::ops::set_status(
+                    &s,
+                    "hw_printer",
+                    "warn",
+                    Some(crate::ops::Code::HwPrintFail.as_str()),
+                    &format!("tiskárna selhala: {e}"),
+                );
+                crate::ops::record(
+                    &s,
+                    "warn",
+                    crate::ops::Code::HwPrintFail.as_str(),
+                    "hardware",
+                    &format!("tiskárna účtenky {}: {e}", sale.receipt_no),
+                );
+            }
         }
     }
-    if let Err(e) = s.hardware.pole_display(
+    match s.hardware.pole_display(
         &format!("Storno {}", sale.receipt_no),
         &format!("{} Kč", crate::vat::fmt_czk_comma(sale.total_hale)),
     ) {
-        crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no));
+        Ok(()) => crate::ops::set_status(&s, "hw_pole", "ok", None, "displej OK"),
+        Err(e) => {
+            crate::ops::set_status(
+                &s,
+                "hw_pole",
+                "warn",
+                Some(crate::ops::Code::HwPrintFail.as_str()),
+                &format!("displej selhal: {e}"),
+            );
+            crate::ops::record(
+                &s,
+                "warn",
+                crate::ops::Code::HwPrintFail.as_str(),
+                "hardware",
+                &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no),
+            );
+        }
     }
     Json(json!({
         "ok": true, "storno_of": req.receipt_no, "receipt_no": sale.receipt_no,
         "total_hale": sale.total_hale, "kh_section": sale.kh_section,
         "pok": sale.pok_code, "receipt": receipt,
+        "print_failed": print_failed,
+        "print_error": print_error,
     }))
     .into_response()
 }
@@ -724,6 +864,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
         buyer_dic: None,
         is_storno: false,
         storno_of: None,
+        checkout_id: None,
     };
     let sale = {
         let mut db = s.db.lock().unwrap();
@@ -894,7 +1035,15 @@ async fn api_backup_now(State(s): State<Arc<AppState>>) -> Response {
 async fn api_backups_list(State(s): State<Arc<AppState>>) -> Response {
     let (url, dev_id, dev_key) = {
         let c = s.cfg();
-        (format!("{}/api/backups", c.cloud.worker_url.trim_end_matches('/')), c.cloud.device_id.clone(), c.cloud.device_key.clone())
+        let mode = crate::cloud::backup_mode_tag(&c);
+        (
+            format!(
+                "{}/api/backups?mode={mode}",
+                c.cloud.worker_url.trim_end_matches('/')
+            ),
+            c.cloud.device_id.clone(),
+            c.cloud.device_key.clone(),
+        )
     };
     let req = s.http_client().get(&url)
         .header("X-Device-Id", dev_id)
@@ -910,18 +1059,62 @@ async fn api_backups_list(State(s): State<Arc<AppState>>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct RestoreReq {
+struct RestorePreviewReq {
     passphrase: String,
+}
+
+async fn api_restore_preview(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<RestorePreviewReq>,
+) -> Response {
+    if !s.cfg().cloud.enabled {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "cloud.enabled=false"}))).into_response();
+    }
+    if req.passphrase.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Zadejte heslo k záloze."}))).into_response();
+    }
+    match crate::cloud::preview_latest_restore(&s, &req.passphrase).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreReq {
+    #[serde(default)]
+    restore_token: String,
     confirm: bool,
+    #[serde(default)]
+    allow_data_loss: bool,
+    #[serde(default)]
+    restore_config: bool,
 }
 
 async fn api_restore_latest(State(s): State<Arc<AppState>>, Json(req): Json<RestoreReq>) -> Response {
-    if !req.confirm {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "nastav confirm=true — obnovení přepíše živou databázi"}))).into_response();
+    if !req.confirm || req.restore_token.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Obnovení vyžaduje nejprve načíst náhled zálohy (/api/admin/restore-preview) a potvrdit confirm=true s restore_token."
+            })),
+        )
+            .into_response();
     }
-    match crate::cloud::restore_latest(&s, &req.passphrase).await {
-        Ok(msg) => Json(json!({"ok": true, "msg": msg})).into_response(),
-        Err(e) => {
+    match crate::cloud::commit_staged_restore(
+        &s,
+        crate::cloud::RestoreCommitOptions {
+            token: req.restore_token.trim().to_string(),
+            allow_data_loss: req.allow_data_loss,
+            restore_config: req.restore_config,
+        },
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(crate::cloud::RestoreError::DataLossBlocked(e)) => {
+            (StatusCode::CONFLICT, Json(json!({"error": e, "would_lose_sales": true}))).into_response()
+        }
+        Err(crate::cloud::RestoreError::Other(e)) => {
             crate::ops::record(
                 &s,
                 "error",
@@ -1139,8 +1332,20 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
     };
     let receipt = render_receipt(&s.cfg(), &sale);
     match s.hardware.print_receipt(&receipt) {
-        Ok(()) => Json(json!({"ok": true, "receipt_no": no})).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Ok(()) => {
+            crate::ops::set_status(&s, "hw_printer", "ok", None, "tisk OK");
+            Json(json!({"ok": true, "receipt_no": no})).into_response()
+        }
+        Err(e) => {
+            crate::ops::set_status(
+                &s,
+                "hw_printer",
+                "warn",
+                Some(crate::ops::Code::HwPrintFail.as_str()),
+                &format!("tiskárna selhala: {e}"),
+            );
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
+        }
     }
 }
 
@@ -1153,8 +1358,18 @@ async fn api_drawer_open(State(s): State<Arc<AppState>>) -> Response {
         .await
         .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
     match res {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            crate::ops::set_status(&s, "hw_drawer", "ok", None, "zásuvka OK");
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => {
+            crate::ops::set_status(
+                &s,
+                "hw_drawer",
+                "warn",
+                Some(crate::ops::Code::HwPrintFail.as_str()),
+                &format!("zásuvka selhala: {e}"),
+            );
             crate::ops::record(
                 &s,
                 "warn",
@@ -1200,8 +1415,20 @@ async fn api_pole_display(State(s): State<Arc<AppState>>, Json(req): Json<Displa
         .await
         .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Serial(e.to_string())));
     match res {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Ok(()) => {
+            crate::ops::set_status(&s, "hw_pole", "ok", None, "displej OK");
+            Json(json!({"ok": true})).into_response()
+        }
+        Err(e) => {
+            crate::ops::set_status(
+                &s,
+                "hw_pole",
+                "warn",
+                Some(crate::ops::Code::HwPrintFail.as_str()),
+                &format!("displej selhal: {e}"),
+            );
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
+        }
     }
 }
 
@@ -1566,6 +1793,7 @@ struct HardwarePatchReq {
     printer_usb_vid: Option<Option<u16>>,
     printer_usb_pid: Option<Option<u16>>,
     printer_usb_serial: Option<Option<String>>,
+    printer_usb_location: Option<Option<String>>,
     printer_cols: Option<usize>,
     codepage: Option<String>,
 
@@ -1576,6 +1804,7 @@ struct HardwarePatchReq {
     drawer_usb_vid: Option<Option<u16>>,
     drawer_usb_pid: Option<Option<u16>>,
     drawer_usb_serial: Option<Option<String>>,
+    drawer_usb_location: Option<Option<String>>,
 
     pole_transport: Option<String>,
     pole_port: Option<String>,
@@ -1585,6 +1814,7 @@ struct HardwarePatchReq {
     pole_usb_vid: Option<Option<u16>>,
     pole_usb_pid: Option<Option<u16>>,
     pole_usb_serial: Option<Option<String>>,
+    pole_usb_location: Option<Option<String>>,
 
     scanner_mode: Option<String>,
     scanner_port: Option<String>,
@@ -1592,6 +1822,7 @@ struct HardwarePatchReq {
     scanner_usb_vid: Option<Option<u16>>,
     scanner_usb_pid: Option<Option<u16>>,
     scanner_usb_serial: Option<Option<String>>,
+    scanner_usb_location: Option<Option<String>>,
 }
 
 fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq) -> crate::config::HardwareCfg {
@@ -1602,6 +1833,7 @@ fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq)
     if let Some(v) = req.printer_usb_vid { c.printer_usb_vid = v; }
     if let Some(v) = req.printer_usb_pid { c.printer_usb_pid = v; }
     if let Some(v) = &req.printer_usb_serial { c.printer_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+    if let Some(v) = &req.printer_usb_location { c.printer_usb_location = v.clone().filter(|s| !s.trim().is_empty()); }
     if let Some(v) = req.printer_cols { c.printer_cols = v; }
     if let Some(v) = &req.codepage { c.codepage = v.trim().into(); }
 
@@ -1612,6 +1844,7 @@ fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq)
     if let Some(v) = req.drawer_usb_vid { c.drawer_usb_vid = v; }
     if let Some(v) = req.drawer_usb_pid { c.drawer_usb_pid = v; }
     if let Some(v) = &req.drawer_usb_serial { c.drawer_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+    if let Some(v) = &req.drawer_usb_location { c.drawer_usb_location = v.clone().filter(|s| !s.trim().is_empty()); }
 
     if let Some(v) = &req.pole_transport { c.pole_transport = v.trim().into(); }
     if let Some(v) = &req.pole_port { c.pole_port = v.trim().into(); }
@@ -1621,6 +1854,7 @@ fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq)
     if let Some(v) = req.pole_usb_vid { c.pole_usb_vid = v; }
     if let Some(v) = req.pole_usb_pid { c.pole_usb_pid = v; }
     if let Some(v) = &req.pole_usb_serial { c.pole_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+    if let Some(v) = &req.pole_usb_location { c.pole_usb_location = v.clone().filter(|s| !s.trim().is_empty()); }
 
     if let Some(v) = &req.scanner_mode { c.scanner_mode = v.trim().into(); }
     if let Some(v) = &req.scanner_port { c.scanner_port = v.trim().into(); }
@@ -1628,6 +1862,7 @@ fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq)
     if let Some(v) = req.scanner_usb_vid { c.scanner_usb_vid = v; }
     if let Some(v) = req.scanner_usb_pid { c.scanner_usb_pid = v; }
     if let Some(v) = &req.scanner_usb_serial { c.scanner_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
+    if let Some(v) = &req.scanner_usb_location { c.scanner_usb_location = v.clone().filter(|s| !s.trim().is_empty()); }
     c
 }
 
