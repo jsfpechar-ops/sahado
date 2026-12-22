@@ -41,6 +41,20 @@ pub fn open(path: &Path) -> DbResult<Connection> {
     Ok(conn)
 }
 
+/// Run one schema upgrade step inside a single transaction. `PRAGMA user_version`
+/// is transactional in SQLite, so after a power cut the step is either complete
+/// (new version number) or did not happen at all.
+fn run_migration(conn: &Connection, sql: &str) -> DbResult<()> {
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let result = conn
+        .execute_batch(sql)
+        .and_then(|_| conn.execute_batch("COMMIT;"));
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK;");
+    }
+    Ok(result?)
+}
+
 pub fn migrate(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(
         r#"
@@ -117,7 +131,8 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
     // VAT rates come from config instead of being hardcoded in the schema.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 2 {
-        conn.execute_batch(
+        run_migration(
+            conn,
             r#"
             CREATE TABLE buttons_v2 (
                 position        INTEGER PRIMARY KEY CHECK (position BETWEEN 1 AND 30),
@@ -138,7 +153,8 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
     // subsystem (ops_status) and a ring buffer of diagnostic events (ops_events).
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 3 {
-        conn.execute_batch(
+        run_migration(
+            conn,
             r#"
             CREATE TABLE IF NOT EXISTS ops_status (
                 key        TEXT PRIMARY KEY,           -- e.g. "eet_outbox", "last_backup", "last_health"
@@ -166,7 +182,8 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
     // adding it here only, so fresh DBs never hit "duplicate column name".
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 4 {
-        conn.execute_batch(
+        run_migration(
+            conn,
             r#"
             ALTER TABLE sales ADD COLUMN storno_of INTEGER REFERENCES sales(receipt_no);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_storno_of
@@ -199,7 +216,8 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
     // Schema v5: barcode catalog for USB HID / serial laser barcode scanners.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 5 {
-        conn.execute_batch(
+        run_migration(
+            conn,
             r#"
             CREATE TABLE IF NOT EXISTS barcodes (
                 code            TEXT PRIMARY KEY,
@@ -218,7 +236,8 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
     // non-secret config snapshot for safe restore).
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 6 {
-        conn.execute_batch(
+        run_migration(
+            conn,
             r#"
             ALTER TABLE sales ADD COLUMN checkout_id TEXT;
             CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_checkout_id
@@ -238,7 +257,8 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
     // ('resolved' status + resolved_at / resolution_note).
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 7 {
-        conn.execute_batch(
+        run_migration(
+            conn,
             r#"
             CREATE TABLE eet_outbox_v7 (
                 id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -276,7 +296,8 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
     // powered-off days or multi-day SMTP outages never drop reports.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 8 {
-        conn.execute_batch(
+        run_migration(
+            conn,
             r#"
             CREATE TABLE IF NOT EXISTS pending_reports (
                 report_key       TEXT PRIMARY KEY,
@@ -1580,6 +1601,26 @@ mod tests {
         assert_eq!(kh_section(1_500_000, &blank), "A.5");
         // Exactly 10 000 Kč is not over the limit.
         assert_eq!(kh_section(1_000_000, &dic), "A.5");
+    }
+
+    #[test]
+    fn failed_migration_step_leaves_no_trace() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (a INTEGER); PRAGMA user_version = 5;").unwrap();
+        // Second statement fails -> the first one must be rolled back too.
+        let res = run_migration(
+            &conn,
+            "ALTER TABLE t ADD COLUMN b TEXT; CREATE TABLE t (x INTEGER); PRAGMA user_version = 6;",
+        );
+        assert!(res.is_err());
+        let cols: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('t')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cols, 1, "column b must not survive a failed step");
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 5);
+        // And the connection is usable afterwards (no open transaction).
+        run_migration(&conn, "ALTER TABLE t ADD COLUMN b TEXT; PRAGMA user_version = 6;").unwrap();
     }
 
     #[test]
