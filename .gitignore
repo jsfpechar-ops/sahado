@@ -1,6 +1,6 @@
 /target
 pos-app/settings_overrides.json
-settings_overrides.json
+settings_overrides.json*
 update_pending.json
 pos-app/update_pending.json
 *.db

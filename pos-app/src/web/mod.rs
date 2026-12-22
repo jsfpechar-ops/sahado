@@ -267,6 +267,7 @@ async fn api_config(State(s): State<Arc<AppState>>) -> Json<Value> {
         "printer_enabled": cfg.server.printer_enabled,
         "scanner_mode": cfg.hardware.scanner_mode,
         "drawer_mode": cfg.hardware.drawer_mode,
+        "settings_lost": cfg.settings_lost,
         "shop": { "name": cfg.shop.name, "ico": cfg.shop.ico, "dic": cfg.shop.dic },
     }))
 }
@@ -301,7 +302,25 @@ struct ItemReq {
     vat_rate: Option<i64>,
 }
 
+/// Refuse to sell while the saved settings are unreadable (see config.rs
+/// `settings_lost`) — otherwise real sales would land in the test database.
+fn settings_lost_response(s: &AppState) -> Option<Response> {
+    if !s.cfg().settings_lost {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Nastavení pokladny je poškozené. Neprodávejte a zavolejte podporu."})),
+        )
+            .into_response(),
+    )
+}
+
 async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) -> Response {
+    if let Some(resp) = settings_lost_response(&s) {
+        return resp;
+    }
     if req.payment_method != "cash" && req.payment_method != "card" {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "bad payment_method"}))).into_response();
     }
@@ -518,6 +537,9 @@ struct StornoRequest {
 }
 
 async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoRequest>) -> Response {
+    if let Some(resp) = settings_lost_response(&s) {
+        return resp;
+    }
     let original = {
         let db = s.db.lock().unwrap();
         match db::get_sale(&db, req.receipt_no) {

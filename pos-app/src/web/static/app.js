@@ -98,6 +98,10 @@ async function loadConfig() {
   state.config = await (await fetch("/api/config")).json();
   $("shop-name").textContent = state.config.shop.name;
   if (state.config.playground) $("banner").classList.remove("hidden");
+  if (state.config.settings_lost) {
+    $("banner").textContent = "NEPRODÁVEJTE — nastavení pokladny je poškozené. Zavolejte podporu.";
+    $("banner").classList.remove("hidden");
+  }
   renderPrinterToggle();
   if (state.config.scanner_mode === "serial") startSerialScannerLoop();
 }

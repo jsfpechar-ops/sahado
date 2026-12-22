@@ -264,6 +264,16 @@ async fn async_main(lowspec: bool, config: Config) {
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's
     // updated_at, so /api/admin/ops response shape stays unchanged (brief 02).
     ops::set_status(&state, "boot", "ok", None, "pos.exe start");
+    let settings_problem = state.cfg().settings_problem.clone();
+    match settings_problem {
+        Some(msg) => {
+            let level = if state.cfg().settings_lost { "error" } else { "warn" };
+            tracing::error!("{msg}");
+            ops::record(&state, level, "SETTINGS_DAMAGED", "config", &msg);
+            ops::set_status(&state, "settings", level, Some("SETTINGS_DAMAGED"), &msg);
+        }
+        None => ops::set_status(&state, "settings", "ok", None, "nastavení načteno"),
+    }
 
     // record cert expiry into eet_config for the admin page / alerts
     {
