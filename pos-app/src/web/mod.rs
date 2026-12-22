@@ -66,8 +66,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/hardware/test-drawer", post(api_hw_test_drawer))
         .route("/api/admin/hardware/test-pole", post(api_hw_test_pole))
         .route("/api/admin/hardware/probe-pole", post(api_hw_probe_pole))
+        .route("/api/admin/buttons", get(api_admin_buttons_get).post(api_admin_buttons_post))
         .route("/api/admin/barcodes", get(api_barcodes_list).post(api_barcodes_upsert))
+        .route("/api/admin/barcodes/import", post(api_barcodes_import))
+        .route("/api/admin/barcodes/export.csv", get(api_barcodes_export))
         .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
+        .route("/api/admin/daily-report", get(api_daily_report))
+        .route("/api/admin/daily-report/print", post(api_daily_report_print))
+        .route("/api/receipts", get(api_receipts_list))
+        .route("/api/receipts/{receipt_no}", get(api_receipt_detail))
         .route("/api/barcode/{code}", get(api_barcode_lookup))
         .route("/api/scanner/poll", get(api_scanner_poll))
         .route("/api/drawer/open", post(api_drawer_open))
@@ -1186,6 +1193,248 @@ async fn api_barcodes_delete(State(s): State<Arc<AppState>>, Path(code): Path<St
         Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct BarcodeImportReq {
+    csv: String,
+}
+
+/// POST /api/admin/barcodes/import — bulk-import EAN barcodes from CSV text.
+async fn api_barcodes_import(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<BarcodeImportReq>,
+) -> Response {
+    if req.csv.len() > 4 * 1024 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error": "CSV soubor je příliš velký (max 4 MB)"})),
+        )
+            .into_response();
+    }
+    let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
+    let mut db = s.db.lock().unwrap();
+    match db::import_barcodes_csv(&mut db, &req.csv, &rates) {
+        Ok(res) => Json(json!({
+            "ok": true,
+            "imported": res.imported,
+            "skipped": res.skipped,
+            "errors": res.errors,
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// GET /api/admin/barcodes/export.csv — download saved EAN barcodes as Excel-ready CSV.
+async fn api_barcodes_export(State(s): State<Arc<AppState>>) -> Response {
+    let csv = {
+        let db = s.db.lock().unwrap();
+        match db::export_barcodes_csv(&db) {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
+        }
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"carove_kody.csv\"",
+            ),
+        ],
+        csv,
+    )
+        .into_response()
+}
+
+// --- SKU / Button editor (/admin) ---
+
+/// GET /api/admin/buttons — all 30 cashier buttons (active & inactive) + allowed VAT rates.
+async fn api_admin_buttons_get(State(s): State<Arc<AppState>>) -> Response {
+    let vat = {
+        let c = s.cfg();
+        vec![c.vat.basic_rate, c.vat.reduced_rate, 0]
+    };
+    let db = s.db.lock().unwrap();
+    match db::list_all_buttons(&db) {
+        Ok(buttons) => Json(json!({ "buttons": buttons, "vat_rates": vat })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ButtonsPostReq {
+    buttons: Vec<db::AdminButton>,
+}
+
+/// POST /api/admin/buttons — atomically save edited cashier buttons.
+async fn api_admin_buttons_post(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<ButtonsPostReq>,
+) -> Response {
+    let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
+    let mut db = s.db.lock().unwrap();
+    match db::bulk_update_buttons(&mut db, &req.buttons, &rates) {
+        Ok(updated) => Json(json!({ "ok": true, "updated": updated })).into_response(),
+        Err(db::DbError::Invalid(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+// --- Daily Closure / Z-Report ("Denní uzávěrka") + Recent Receipts ---
+
+#[derive(Deserialize)]
+struct DateQuery {
+    date: Option<String>,
+}
+
+/// GET /api/admin/daily-report?date=YYYY-MM-DD — Z-report metrics + formatted thermal text.
+async fn api_daily_report(State(s): State<Arc<AppState>>, Query(q): Query<DateQuery>) -> Response {
+    let ymd = q
+        .date
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(db::prague_today_ymd);
+    let report = {
+        let db = s.db.lock().unwrap();
+        match db::daily_report(&db, &ymd) {
+            Ok(r) => r,
+            Err(db::DbError::Invalid(msg)) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
+        }
+    };
+    let cfg = s.cfg();
+    let text = crate::receipt::render_z_report(&cfg, &report);
+    Json(json!({
+        "report": report,
+        "text": text,
+        "vat_rates": { "basic": cfg.vat.basic_rate, "reduced": cfg.vat.reduced_rate },
+    }))
+    .into_response()
+}
+
+#[derive(Default, Deserialize)]
+struct DailyPrintReq {
+    date: Option<String>,
+}
+
+/// POST /api/admin/daily-report/print — print the thermal Z-report (never kicks cash drawer).
+async fn api_daily_report_print(
+    State(s): State<Arc<AppState>>,
+    body: Option<Json<DailyPrintReq>>,
+) -> Response {
+    let ymd = body
+        .and_then(|Json(r)| r.date)
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(db::prague_today_ymd);
+    let report = {
+        let db = s.db.lock().unwrap();
+        match db::daily_report(&db, &ymd) {
+            Ok(r) => r,
+            Err(db::DbError::Invalid(msg)) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
+        }
+    };
+    let text = crate::receipt::render_z_report(&s.cfg(), &report);
+    let hw = s.hardware.clone();
+    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
+        .await
+        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    match res {
+        Ok(()) => Json(json!({ "ok": true, "date": ymd, "msg": format!("Denní uzávěrka za {ymd} odeslána na tiskárnu.") })).into_response(),
+        Err(e) => {
+            crate::ops::record(
+                &s,
+                "warn",
+                crate::ops::Code::HwPrintFail.as_str(),
+                "hardware",
+                &format!("tisk denní uzávěrky {ymd}: {e}"),
+            );
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ReceiptsQuery {
+    date: Option<String>,
+    limit: Option<usize>,
+}
+
+/// GET /api/receipts?date=YYYY-MM-DD&limit=50 — recent receipts list (newest first).
+async fn api_receipts_list(
+    State(s): State<Arc<AppState>>,
+    Query(q): Query<ReceiptsQuery>,
+) -> Response {
+    let date_filter = q
+        .date
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    let limit = q.limit.unwrap_or(50);
+    let db = s.db.lock().unwrap();
+    match db::list_receipts(&db, date_filter, limit) {
+        Ok(receipts) => Json(json!({ "receipts": receipts })).into_response(),
+        Err(db::DbError::Invalid(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// GET /api/receipts/{receipt_no} — rendered plain-text preview for one receipt.
+async fn api_receipt_detail(
+    State(s): State<Arc<AppState>>,
+    Path(no): Path<i64>,
+) -> Response {
+    let sale = {
+        let db = s.db.lock().unwrap();
+        match db::get_sale(&db, no) {
+            Ok(Some(sale)) => sale,
+            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "účtenka nenalezena"}))).into_response(),
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        }
+    };
+    let text = render_receipt(&s.cfg(), &sale);
+    Json(json!({
+        "receipt_no": sale.receipt_no,
+        "ts": sale.ts,
+        "payment_method": sale.payment_method,
+        "total_hale": sale.total_hale,
+        "is_storno": sale.is_storno,
+        "storno_of": sale.storno_of,
+        "pok_code": sale.pok_code,
+        "text": text,
+    }))
+    .into_response()
 }
 
 /// GET /api/admin/hardware — current hardware configuration + built-in presets.

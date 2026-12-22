@@ -101,6 +101,106 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     out
 }
 
+/// Plain-text thermal Daily Closure / Z-Report ("Denní uzávěrka") for a Czech
+/// calendar day. Shows exact net cash expected in the cash drawer, net card
+/// sales, stornos, VAT breakdown by configured rates, and EET queue state.
+pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String {
+    let mut out = String::new();
+    let w = cfg.hardware.printer_cols.clamp(28, 48);
+    let line = "-".repeat(w);
+    let eq = "=".repeat(w);
+
+    if cfg.is_playground() {
+        out.push_str("*** TEST REŽIM (PLAYGROUND) ***\n");
+    }
+    out.push_str(&format!("{}\n", center("DENNÍ UZÁVĚRKA (Z-REPORT)", w)));
+    out.push_str(&format!("{}\n", center(&cfg.shop.name, w)));
+    out.push_str(&format!("IČO: {}  DIČ: {}\n", cfg.shop.ico, cfg.shop.dic));
+    out.push_str(&format!("Datum: {}\n", report.date));
+    out.push_str(&format!("Vytvořeno: {}\n", pretty_ts(&crate::db::now_rfc3339())));
+    out.push_str(&eq);
+    out.push('\n');
+
+    let range = match (report.first_receipt_no, report.last_receipt_no) {
+        (Some(a), Some(b)) => format!("č. {a} – {b}"),
+        _ => "žádné účtenky".into(),
+    };
+    out.push_str(&format!("Doklady: {range}\n"));
+    out.push_str(&format!(
+        "Prodeje: {}  |  Storna: {}\n",
+        report.sale_count, report.storno_count
+    ));
+    out.push_str(&line);
+    out.push('\n');
+
+    out.push_str(&format!(
+        "HOTOVOST tržby:  {:>10} Kč\n",
+        fmt_czk_comma(report.cash_sales_hale)
+    ));
+    if report.cash_storno_hale != 0 {
+        out.push_str(&format!(
+            "HOTOVOST storna: {:>10} Kč\n",
+            fmt_czk_comma(report.cash_storno_hale)
+        ));
+    }
+    out.push_str(&format!(
+        "HOTOVOST V KASE: {:>10} Kč\n",
+        fmt_czk_comma(report.cash_net_hale)
+    ));
+    out.push_str(&line);
+    out.push('\n');
+
+    out.push_str(&format!(
+        "KARTA tržby:     {:>10} Kč\n",
+        fmt_czk_comma(report.card_sales_hale)
+    ));
+    if report.card_storno_hale != 0 {
+        out.push_str(&format!(
+            "KARTA storna:    {:>10} Kč\n",
+            fmt_czk_comma(report.card_storno_hale)
+        ));
+    }
+    out.push_str(&format!(
+        "KARTA čistá:     {:>10} Kč\n",
+        fmt_czk_comma(report.card_net_hale)
+    ));
+    out.push_str(&eq);
+    out.push('\n');
+    out.push_str(&format!(
+        "CELKEM ČISTÁ:    {:>10} Kč\n",
+        fmt_czk_comma(report.total_net_hale)
+    ));
+    out.push_str(&line);
+    out.push('\n');
+
+    out.push_str("Rozpis DPH (čistý):\n");
+    out.push_str(&format!(
+        "  {}% zákl: {}  DPH: {}\n",
+        cfg.vat.basic_rate,
+        fmt_czk_comma(report.vat.zaklad_basic),
+        fmt_czk_comma(report.vat.dph_basic)
+    ));
+    out.push_str(&format!(
+        "  {}% zákl: {}  DPH: {}\n",
+        cfg.vat.reduced_rate,
+        fmt_czk_comma(report.vat.zaklad_reduced),
+        fmt_czk_comma(report.vat.dph_reduced)
+    ));
+    if report.vat.osvobozeno != 0 {
+        out.push_str(&format!(
+            "  0% osvobozeno: {}\n",
+            fmt_czk_comma(report.vat.osvobozeno)
+        ));
+    }
+    out.push_str(&line);
+    out.push('\n');
+    out.push_str(&format!(
+        "EET odesláno: {}  |  ve frontě: {}\n",
+        report.eet_sent_count, report.eet_pending_count
+    ));
+    out
+}
+
 fn center(s: &str, w: usize) -> String {
     let len = s.chars().count();
     if len >= w {
@@ -233,5 +333,43 @@ mod tests {
         assert_eq!(pretty_ts("2026-07-15T10:00:00Z"), "15.07.2026 12:00:00");
         // Unparseable input passes through unchanged.
         assert_eq!(pretty_ts("nonsense"), "nonsense");
+    }
+
+    #[test]
+    fn z_report_renders_cash_drawer_card_and_vat_totals() {
+        let cfg = test_cfg();
+        let rep = crate::db::DailyReport {
+            date: "2026-12-22".into(),
+            sale_count: 10,
+            storno_count: 1,
+            first_receipt_no: Some(1),
+            last_receipt_no: Some(11),
+            cash_sales_hale: 150_000,
+            cash_storno_hale: -10_000,
+            cash_net_hale: 140_000,
+            card_sales_hale: 85_000,
+            card_storno_hale: 0,
+            card_net_hale: 85_000,
+            total_net_hale: 225_000,
+            vat: VatSummary {
+                zaklad_basic: 100_000,
+                dph_basic: 21_000,
+                zaklad_reduced: 92_857,
+                dph_reduced: 11_143,
+                osvobozeno: 0,
+                celkem: 225_000,
+            },
+            eet_sent_count: 11,
+            eet_pending_count: 0,
+        };
+        let txt = render_z_report(&cfg, &rep);
+        assert!(txt.contains("DENNÍ UZÁVĚRKA (Z-REPORT)"));
+        assert!(txt.contains("HOTOVOST V KASE:"));
+        assert!(txt.contains("1400,00 Kč"));
+        assert!(txt.contains("KARTA čistá:"));
+        assert!(txt.contains("850,00 Kč"));
+        assert!(txt.contains("CELKEM ČISTÁ:"));
+        assert!(txt.contains("2250,00 Kč"));
+        assert!(txt.contains("EET odesláno: 11"));
     }
 }

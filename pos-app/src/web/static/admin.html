@@ -25,6 +25,23 @@
     <div id="ops-log" class="ops-log">načítám…</div>
   </div>
 
+  <div class="card" id="z-card">
+    <h2>Denní uzávěrka (Z-report) &amp; historie účtenek</h2>
+    <div class="hw-toolbar">
+      <input type="date" id="z-date" style="width:auto">
+      <button type="button" id="btn-z-load" class="ghost">Načíst den</button>
+      <button type="button" id="btn-z-print" class="primary">🖨 Vytisknout uzávěrku</button>
+      <span id="z-result" class="muted"></span>
+    </div>
+    <div id="z-kpis" class="z-kpis">načítám…</div>
+    <details style="margin-top:8px">
+      <summary style="cursor:pointer;font-size:.9rem">Náhled tiskové uzávěrky (Z-report)</summary>
+      <pre id="z-preview" class="receipt-preview" style="margin-top:6px"></pre>
+    </details>
+    <h3>Účtenky za vybraný den</h3>
+    <div id="z-receipts" class="muted">načítám…</div>
+  </div>
+
   <div class="card">
     <h2>EET 2.0 — stav fronty (outbox)</h2>
     <div id="outbox">načítám…</div>
@@ -87,6 +104,21 @@
   </div>
 
   <div class="card">
+    <h2>Tlačítka pokladny (30 SKU)</h2>
+    <p class="muted">Přejmenujte tlačítka na skutečné zboží, nastavte sazbu DPH a ochranný limit částky (proti překlepu). Změny se na pokladně projeví okamžitě po obnovení stránky.</p>
+    <div class="sku-scroll">
+      <table class="bc-table" id="sku-table">
+        <thead><tr><th>#</th><th>Název tlačítka</th><th>DPH %</th><th>Max Kč</th><th>Aktivní</th></tr></thead>
+        <tbody id="sku-tbody"><tr><td colspan="5" class="muted">načítám…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="hw-actions">
+      <button type="button" id="btn-sku-save" class="primary">Uložit všechna tlačítka</button>
+      <span id="sku-result" class="muted"></span>
+    </div>
+  </div>
+
+  <div class="card">
     <h2>Čárové kódy zboží (EAN pro laserovou čtečku)</h2>
     <p class="muted">Naskenováním známého kódu se zboží okamžitě přidá do košíku. Neznámý kód lze uložit i přímo při prodeji.</p>
     <div class="hw-grid">
@@ -95,8 +127,19 @@
       <div><label for="adm-bc-price">Cena v Kč (volitelné)</label><input id="adm-bc-price" inputmode="decimal" placeholder="např. 35,00"></div>
       <div><label for="adm-bc-btn">Skupina / DPH</label><select id="adm-bc-btn"></select></div>
     </div>
-    <button id="btn-bc-save" class="primary">Uložit čárový kód</button>
-    <span id="adm-bc-res" class="muted"></span>
+    <div class="hw-actions">
+      <button id="btn-bc-save" class="primary">Uložit čárový kód</button>
+      <span id="adm-bc-res" class="muted"></span>
+    </div>
+    <hr style="margin:12px 0;border:none;border-top:1px solid #eee">
+    <h3>Hromadný import / export (CSV pro Excel)</h3>
+    <p class="muted">Formát řádku: <code>kod;nazev;dph;cena_kc;skupina</code> (např. <code>8594001234567;Coca-Cola 0,5l;12;35,00;21</code>). Sloupce cena a skupina jsou volitelné.</p>
+    <div class="hw-actions">
+      <input type="file" id="adm-bc-csv" accept=".csv,.txt" style="width:auto">
+      <button type="button" id="btn-bc-import" class="ghost">Importovat CSV</button>
+      <a href="/api/admin/barcodes/export.csv" class="ghost" style="padding:8px 14px;border:1px solid #c9ced6;border-radius:8px;text-decoration:none;color:#1c1c1c">Stáhnout CSV</a>
+      <span id="adm-bc-csv-res" class="muted"></span>
+    </div>
     <div id="adm-bc-list" class="muted" style="margin-top:8px">načítám…</div>
   </div>
 
@@ -147,6 +190,17 @@
   <div class="card">
     <h2>Hardwarová náhled (mock / stav)</h2>
     <pre class="preview" id="hw-preview">načítám…</pre>
+  </div>
+</div>
+
+<div id="adm-receipt-modal" class="modal hidden">
+  <div class="modal-box done-box">
+    <h2 id="adm-rcpt-title">Účtenka</h2>
+    <pre id="adm-rcpt-text" class="receipt-preview"></pre>
+    <div class="modal-actions">
+      <button type="button" id="adm-rcpt-print" class="ghost">🖨 Tisknout</button>
+      <button type="button" id="adm-rcpt-close" class="primary">Zavřít</button>
+    </div>
   </div>
 </div>
 <script src="/hw-wizard.js"></script>
@@ -494,10 +548,300 @@ $("btn-bc-save").onclick = async () => {
   }
 };
 
+$("btn-bc-import").onclick = async () => {
+  const f = $("adm-bc-csv").files[0];
+  if (!f) {
+    $("adm-bc-csv-res").className = "err";
+    $("adm-bc-csv-res").textContent = "Vyberte prosím CSV soubor.";
+    return;
+  }
+  $("adm-bc-csv-res").className = "muted";
+  $("adm-bc-csv-res").textContent = "importuji…";
+  const csv = await f.text();
+  const r = await fetch("/api/admin/barcodes/import", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+    body: JSON.stringify({ csv }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    $("adm-bc-csv-res").className = "err";
+    $("adm-bc-csv-res").textContent = `Chyba: ${d.error}`;
+    return;
+  }
+  $("adm-bc-csv-res").className = d.skipped ? "warn" : "ok";
+  const extra = d.errors?.length ? ` (${d.errors.slice(0, 3).join("; ")})` : "";
+  $("adm-bc-csv-res").textContent = `✓ Naimportováno: ${d.imported}, přeskočeno: ${d.skipped}${extra}`;
+  $("adm-bc-csv").value = "";
+  loadBarcodesAdmin();
+};
+
+/* --- 30-SKU Cashier Button Editor (loaded once; never wiped by 10 s live refresh) --- */
+async function loadSkuEditor() {
+  const d = await (await fetch("/api/admin/buttons")).json();
+  const buttons = d.buttons || [];
+  const rates = d.vat_rates || [21, 12, 0];
+  const tb = $("sku-tbody");
+  tb.innerHTML = "";
+  for (const b of buttons) {
+    const tr = document.createElement("tr");
+    tr.dataset.pos = String(b.position);
+
+    const tdPos = document.createElement("td");
+    tdPos.textContent = String(b.position);
+    tr.appendChild(tdPos);
+
+    const tdLbl = document.createElement("td");
+    const inpLbl = document.createElement("input");
+    inpLbl.type = "text";
+    inpLbl.maxLength = 40;
+    inpLbl.value = b.label;
+    inpLbl.className = "sku-label";
+    tdLbl.appendChild(inpLbl);
+    tr.appendChild(tdLbl);
+
+    const tdVat = document.createElement("td");
+    const selVat = document.createElement("select");
+    selVat.className = "sku-vat";
+    for (const rate of rates) {
+      const opt = document.createElement("option");
+      opt.value = String(rate);
+      opt.textContent = `${rate} %`;
+      if (rate === b.vat_rate) opt.selected = true;
+      selVat.appendChild(opt);
+    }
+    tdVat.appendChild(selVat);
+    tr.appendChild(tdVat);
+
+    const tdMax = document.createElement("td");
+    const inpMax = document.createElement("input");
+    inpMax.type = "number";
+    inpMax.min = "1";
+    inpMax.max = "1000000";
+    inpMax.value = String(b.typical_max_czk);
+    inpMax.className = "sku-max";
+    tdMax.appendChild(inpMax);
+    tr.appendChild(tdMax);
+
+    const tdAct = document.createElement("td");
+    const cbAct = document.createElement("input");
+    cbAct.type = "checkbox";
+    cbAct.checked = !!b.active;
+    cbAct.className = "sku-active";
+    tdAct.appendChild(cbAct);
+    tr.appendChild(tdAct);
+
+    tb.appendChild(tr);
+  }
+}
+
+$("btn-sku-save").onclick = async () => {
+  const rows = [...document.querySelectorAll("#sku-tbody tr")];
+  const buttons = rows.map((tr) => ({
+    position: parseInt(tr.dataset.pos, 10),
+    label: tr.querySelector(".sku-label").value.trim(),
+    vat_rate: parseInt(tr.querySelector(".sku-vat").value, 10),
+    typical_max_czk: parseInt(tr.querySelector(".sku-max").value, 10) || 5000,
+    active: tr.querySelector(".sku-active").checked,
+  }));
+  $("sku-result").className = "muted";
+  $("sku-result").textContent = "ukládám…";
+  const r = await fetch("/api/admin/buttons", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+    body: JSON.stringify({ buttons }),
+  });
+  const d = await r.json().catch(() => ({}));
+  $("sku-result").className = r.ok ? "ok" : "err";
+  $("sku-result").textContent = r.ok ? `✓ Uloženo ${d.updated} tlačítek.` : `Chyba: ${d.error}`;
+  if (r.ok) {
+    adminButtons = [];
+    loadBarcodesAdmin();
+  }
+};
+
+/* --- Daily Closure / Z-Report ("Denní uzávěrka") + Recent Receipts --- */
+function fmtCzkSigned(h) {
+  const sign = h < 0 ? "-" : "";
+  const a = Math.abs(h || 0);
+  return sign + Math.floor(a / 100) + "," + String(a % 100).padStart(2, "0") + " Kč";
+}
+
+let previewReceiptNo = null;
+$("adm-rcpt-close").onclick = () => $("adm-receipt-modal").classList.add("hidden");
+$("adm-rcpt-print").onclick = async () => {
+  if (!previewReceiptNo) return;
+  const r = await fetch(`/api/print/${previewReceiptNo}`, {
+    method: "POST",
+    headers: { "X-Requested-With": "pos-ui" },
+  });
+  const d = await r.json().catch(() => ({}));
+  alert(r.ok ? `Účtenka č. ${previewReceiptNo} odeslána na tiskárnu.` : `Tisk selhal: ${d.error}`);
+};
+
+async function openReceiptPreview(no) {
+  const r = await fetch(`/api/receipts/${no}`);
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) return alert(`Chyba: ${d.error}`);
+  previewReceiptNo = no;
+  $("adm-rcpt-title").textContent = `Účtenka č. ${no}` + (d.is_storno ? " (STORNO)" : "");
+  $("adm-rcpt-text").textContent = d.text || "";
+  $("adm-receipt-modal").classList.remove("hidden");
+}
+
+async function loadDailyReport() {
+  const dateParam = $("z-date").value ? `?date=${encodeURIComponent($("z-date").value)}` : "";
+  const r = await fetch(`/api/admin/daily-report${dateParam}`);
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    $("z-result").className = "err";
+    $("z-result").textContent = `Chyba: ${d.error}`;
+    return;
+  }
+  const rep = d.report;
+  if (!$("z-date").value) $("z-date").value = rep.date;
+  $("z-preview").textContent = d.text || "";
+
+  const kpis = [
+    ["Hotovost v kase (čistá)", fmtCzkSigned(rep.cash_net_hale)],
+    ["Karta (čistá)", fmtCzkSigned(rep.card_net_hale)],
+    ["Celkem tržby", fmtCzkSigned(rep.total_net_hale)],
+    ["Doklady", `${rep.sale_count} prodejů · ${rep.storno_count} storn`],
+  ];
+  const kpiBox = $("z-kpis");
+  kpiBox.innerHTML = "";
+  for (const [lbl, val] of kpis) {
+    const card = document.createElement("div");
+    card.className = "z-kpi";
+    const l = document.createElement("div");
+    l.className = "z-lbl";
+    l.textContent = lbl;
+    const v = document.createElement("div");
+    v.className = "z-val";
+    v.textContent = val;
+    card.appendChild(l);
+    card.appendChild(v);
+    kpiBox.appendChild(card);
+  }
+
+  const rr = await fetch(`/api/receipts?date=${encodeURIComponent(rep.date)}&limit=100`);
+  const rd = await rr.json().catch(() => ({}));
+  const list = rd.receipts || [];
+  const box = $("z-receipts");
+  if (!list.length) {
+    box.textContent = `Za den ${rep.date} zatím nejsou žádné účtenky.`;
+    return;
+  }
+  const tbl = document.createElement("table");
+  tbl.className = "bc-table";
+  const hdr = document.createElement("tr");
+  for (const h of ["č.", "Čas", "Položky", "Platba", "Částka", "EET", "Akce"]) {
+    const th = document.createElement("th");
+    th.textContent = h;
+    hdr.appendChild(th);
+  }
+  tbl.appendChild(hdr);
+  for (const it of list) {
+    const tr = document.createElement("tr");
+    const time = (it.ts || "").slice(11, 19);
+    const pay = it.payment_method === "card" ? "Karta" : "Hotovost";
+    const label = it.is_storno
+      ? `STORNO č. ${it.storno_of ?? "?"} (${it.item_summary})`
+      : it.item_summary;
+    const eet = it.pok_code ? "POK OK" : "fronta";
+    for (const val of [String(it.receipt_no), time, label, pay, fmtCzkSigned(it.total_hale), eet]) {
+      const td = document.createElement("td");
+      td.textContent = val;
+      tr.appendChild(td);
+    }
+    const tdAct = document.createElement("td");
+    tdAct.style.whiteSpace = "nowrap";
+
+    const btnView = document.createElement("button");
+    btnView.className = "ghost";
+    btnView.textContent = "Náhled";
+    btnView.onclick = () => openReceiptPreview(it.receipt_no);
+    tdAct.appendChild(btnView);
+
+    const btnPr = document.createElement("button");
+    btnPr.className = "ghost";
+    btnPr.style.marginLeft = "4px";
+    btnPr.textContent = "Tisk";
+    btnPr.onclick = async () => {
+      const pr = await fetch(`/api/print/${it.receipt_no}`, {
+        method: "POST",
+        headers: { "X-Requested-With": "pos-ui" },
+      });
+      const pd = await pr.json().catch(() => ({}));
+      $("z-result").className = pr.ok ? "ok" : "err";
+      $("z-result").textContent = pr.ok
+        ? `✓ Účtenka č. ${it.receipt_no} odeslána na tiskárnu.`
+        : `Chyba tisku: ${pd.error}`;
+    };
+    tdAct.appendChild(btnPr);
+
+    if (!it.is_storno && !it.already_stornoed) {
+      const btnSt = document.createElement("button");
+      btnSt.className = "ghost";
+      btnSt.style.marginLeft = "4px";
+      btnSt.textContent = "Storno";
+      btnSt.onclick = async () => {
+        if (!confirm(`Opravdu stornovat účtenku č. ${it.receipt_no} (${fmtCzkSigned(it.total_hale)})?`)) return;
+        const sr = await fetch("/api/storno", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+          body: JSON.stringify({ receipt_no: it.receipt_no }),
+        });
+        const sd = await sr.json().catch(() => ({}));
+        $("z-result").className = sr.ok ? "ok" : "err";
+        $("z-result").textContent = sr.ok
+          ? `✓ Storno účtenky č. ${it.receipt_no} → nový doklad č. ${sd.receipt_no}.`
+          : `Storno selhalo: ${sd.error}`;
+        loadDailyReport();
+      };
+      tdAct.appendChild(btnSt);
+    } else if (it.already_stornoed) {
+      const tag = document.createElement("span");
+      tag.className = "muted";
+      tag.style.marginLeft = "6px";
+      tag.textContent = "stornováno";
+      tdAct.appendChild(tag);
+    }
+
+    tr.appendChild(tdAct);
+    tbl.appendChild(tr);
+  }
+  box.innerHTML = "";
+  box.appendChild(tbl);
+}
+
+$("btn-z-load").onclick = () => {
+  $("z-result").textContent = "";
+  loadDailyReport();
+};
+$("z-date").onchange = () => loadDailyReport();
+$("btn-z-print").onclick = async () => {
+  $("z-result").className = "muted";
+  $("z-result").textContent = "tisknu uzávěrku…";
+  const r = await fetch("/api/admin/daily-report/print", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+    body: JSON.stringify({ date: $("z-date").value || null }),
+  });
+  const d = await r.json().catch(() => ({}));
+  $("z-result").className = r.ok ? "ok" : "err";
+  $("z-result").textContent = r.ok ? `✓ ${d.msg}` : `Chyba tisku: ${d.error}`;
+};
+
 loadForms();
+loadSkuEditor();
 loadBarcodesAdmin();
+loadDailyReport();
 refreshLive();
-setInterval(refreshLive, 10000);
+setInterval(() => {
+  refreshLive();
+  loadDailyReport();
+}, 10000);
 </script>
 </body>
 </html>
