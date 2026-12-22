@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::db::Sale;
-use crate::vat::fmt_czk_comma;
+use crate::vat::{cash_rounding_hale, fmt_czk_comma};
 
 /// Render the receipt matching standard 80 mm (48-col) / 58 mm (32-col) Czech
 /// retail thermal layout: centered shop header, 2-line item rows with VAT
@@ -86,6 +86,17 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
         "{}\n",
         left_right("Celkem:", &format!("{} CZK", fmt_czk_comma(sale.total_hale)), w)
     ));
+    let rounding = cash_rounding_hale(sale.total_hale, &sale.payment_method);
+    if rounding != 0 {
+        out.push_str(&format!(
+            "{}\n",
+            left_right("Zaokrouhlení:", &format!("{} CZK", fmt_czk_comma(rounding)), w)
+        ));
+        out.push_str(&format!(
+            "{}\n",
+            left_right("K úhradě:", &format!("{} CZK", fmt_czk_comma(sale.total_hale + rounding)), w)
+        ));
+    }
     let pay = match sale.payment_method.as_str() {
         "card" => "Karta",
         _ => "Hotově",
@@ -215,9 +226,15 @@ pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String 
             fmt_czk_comma(report.cash_storno_hale)
         ));
     }
+    if report.cash_rounding_hale != 0 {
+        out.push_str(&format!(
+            "Zaokrouhlení:    {:>10} Kč\n",
+            fmt_czk_comma(report.cash_rounding_hale)
+        ));
+    }
     out.push_str(&format!(
         "HOTOVOST V KASE: {:>10} Kč\n",
-        fmt_czk_comma(report.cash_net_hale)
+        fmt_czk_comma(report.cash_net_hale + report.cash_rounding_hale)
     ));
     out.push_str(&line);
     out.push('\n');
@@ -453,6 +470,18 @@ mod tests {
     }
 
     #[test]
+    fn cash_receipt_shows_rounding_and_card_receipt_does_not() {
+        let cfg = test_cfg();
+        let mut sale = test_sale(12_345);
+        let cash = render_receipt(&cfg, &sale);
+        assert!(cash.contains("123,45 CZK"), "receipt: {cash}");
+        assert!(cash.contains("Zaokrouhlení:"), "receipt: {cash}");
+        assert!(cash.contains("-0,45 CZK") && cash.contains("123,00 CZK"), "receipt: {cash}");
+        sale.payment_method = "card".into();
+        assert!(!render_receipt(&cfg, &sale).contains("Zaokrouhlení:"));
+    }
+
+    #[test]
     fn title_small_consumer_sale_is_simplified() {
         let cfg = test_cfg();
         let receipt = render_receipt(&cfg, &test_sale(25_000));
@@ -522,6 +551,7 @@ mod tests {
             cash_sales_hale: 150_000,
             cash_storno_hale: -10_000,
             cash_net_hale: 140_000,
+            cash_rounding_hale: -33,
             card_sales_hale: 85_000,
             card_storno_hale: 0,
             card_net_hale: 85_000,
@@ -540,7 +570,7 @@ mod tests {
         let txt = render_z_report(&cfg, &rep);
         assert!(txt.contains("DENNÍ UZÁVĚRKA (Z-REPORT)"));
         assert!(txt.contains("HOTOVOST V KASE:"));
-        assert!(txt.contains("1400,00 Kč"));
+        assert!(txt.contains("1399,67 Kč"), "drawer = net cash + rounding: {txt}");
         assert!(txt.contains("KARTA čistá:"));
         assert!(txt.contains("850,00 Kč"));
         assert!(txt.contains("CELKEM ČISTÁ:"));

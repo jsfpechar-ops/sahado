@@ -497,9 +497,10 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             crate::ops::set_status(&s, "hw_drawer", "ok", None, "zásuvka OK");
         }
     }
+    let payable = sale.total_hale + crate::vat::cash_rounding_hale(sale.total_hale, &sale.payment_method);
     if let Err(e) = s.hardware.pole_display(
         &format!("Účtenka {}", sale.receipt_no),
-        &format!("{} Kč", crate::vat::fmt_czk_comma(sale.total_hale)),
+        &format!("{} Kč", crate::vat::fmt_czk_comma(payable)),
     ) {
         crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no));
         crate::ops::set_status(&s, "hw_pole", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("displej selhal: {e}"));
@@ -649,7 +650,12 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
     }
     match s.hardware.pole_display(
         &format!("Storno {}", sale.receipt_no),
-        &format!("{} Kč", crate::vat::fmt_czk_comma(sale.total_hale)),
+        &format!(
+            "{} Kč",
+            crate::vat::fmt_czk_comma(
+                sale.total_hale + crate::vat::cash_rounding_hale(sale.total_hale, &sale.payment_method)
+            )
+        ),
     ) {
         Ok(()) => crate::ops::set_status(&s, "hw_pole", "ok", None, "displej OK"),
         Err(e) => {

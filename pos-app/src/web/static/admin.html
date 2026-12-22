@@ -887,7 +887,7 @@ async function loadDailyReport() {
   $("z-preview").textContent = d.text || "";
 
   const kpis = [
-    ["Hotovost v kase (čistá)", fmtCzkSigned(rep.cash_net_hale)],
+    ["Hotovost v kase (čistá)", fmtCzkSigned(rep.cash_net_hale + (rep.cash_rounding_hale || 0))],
     ["Karta (čistá)", fmtCzkSigned(rep.card_net_hale)],
     ["Celkem tržby", fmtCzkSigned(rep.total_net_hale)],
     ["Doklady", `${rep.sale_count} prodejů · ${rep.storno_count} storn`],

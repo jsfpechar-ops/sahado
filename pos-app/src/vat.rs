@@ -122,6 +122,17 @@ pub fn self_check(rates: &VatRates) -> Result<(), String> {
     Ok(())
 }
 
+/// Rounding of a CASH payment to whole koruna, in signed haléře (0 for card).
+/// 0,50 Kč and more rounds up; a storno rounds exactly opposite to its sale.
+/// It is NOT part of the VAT base: `total_hale` in the ledger stays exact.
+pub fn cash_rounding_hale(total_hale: i64, payment_method: &str) -> i64 {
+    if payment_method != "cash" {
+        return 0;
+    }
+    let rounded = (total_hale.abs() + 50) / 100 * 100;
+    rounded * total_hale.signum() - total_hale
+}
+
 /// Format haléře as Czech koruna with decimal comma: 125000 -> "1250,00".
 pub fn fmt_czk_comma(hale: i64) -> String {
     let sign = if hale < 0 { "-" } else { "" };
@@ -188,6 +199,19 @@ mod tests {
     fn vat_0_is_exempt() {
         let (z, d) = split_vat_inclusive(5_555, 0);
         assert_eq!((z, d), (5_555, 0));
+    }
+
+    #[test]
+    fn cash_rounds_to_whole_koruna_and_storno_mirrors_it() {
+        assert_eq!(cash_rounding_hale(1_500_033, "cash"), -33);
+        assert_eq!(cash_rounding_hale(4_950, "cash"), 50);
+        assert_eq!(cash_rounding_hale(4_949, "cash"), -49);
+        assert_eq!(cash_rounding_hale(5_000, "cash"), 0);
+        assert_eq!(cash_rounding_hale(4_950, "card"), 0);
+        for t in [1, 49, 50, 51, 99, 100, 4_950, 1_500_033] {
+            assert_eq!(cash_rounding_hale(-t, "cash"), -cash_rounding_hale(t, "cash"));
+            assert_eq!((t + cash_rounding_hale(t, "cash")) % 100, 0);
+        }
     }
 
     #[test]

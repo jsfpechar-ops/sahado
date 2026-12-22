@@ -1200,6 +1200,8 @@ pub struct DailyReport {
     pub cash_sales_hale: i64,
     pub cash_storno_hale: i64,
     pub cash_net_hale: i64,
+    /// Sum of cash rounding to whole koruna; drawer = cash_net + cash_rounding.
+    pub cash_rounding_hale: i64,
     pub card_sales_hale: i64,
     pub card_storno_hale: i64,
     pub card_net_hale: i64,
@@ -1258,7 +1260,10 @@ pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
             COALESCE(SUM(osvobozeno0_hale), 0),
             COALESCE(SUM(total_hale), 0),
             COALESCE(SUM(CASE WHEN pok_code IS NOT NULL AND pok_code != '' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN pok_code IS NULL OR pok_code = '' THEN 1 ELSE 0 END), 0)
+            COALESCE(SUM(CASE WHEN pok_code IS NULL OR pok_code = '' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN payment_method = 'cash'
+                THEN (CASE WHEN total_hale < 0 THEN -1 ELSE 1 END) * ((ABS(total_hale) + 50) / 100) * 100 - total_hale
+                ELSE 0 END), 0)
            FROM sales
            WHERE substr(ts, 1, 10) = ?1"#,
         params![ymd],
@@ -1277,6 +1282,7 @@ pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
                 cash_sales_hale: cash_sales,
                 cash_storno_hale: cash_storno,
                 cash_net_hale: cash_sales + cash_storno,
+                cash_rounding_hale: r.get(16)?,
                 card_sales_hale: card_sales,
                 card_storno_hale: card_storno,
                 card_net_hale: card_sales + card_storno,
@@ -1616,6 +1622,27 @@ mod tests {
         assert_eq!(kh_section(1_500_000, &blank), "A.5");
         // Exactly 10 000 Kč is not over the limit.
         assert_eq!(kh_section(1_000_000, &dic), "A.5");
+    }
+
+    #[test]
+    fn daily_report_sql_rounding_matches_rust_rounding() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let mut expected = 0;
+        for (i, hale) in [12_345, 4_950, 4_949, 100, 1].into_iter().enumerate() {
+            commit_sale(&mut conn, &sale_input(hale), &rates).unwrap();
+            expected += crate::vat::cash_rounding_hale(hale, "cash");
+            if i == 0 {
+                let mut st = sale_input(-hale);
+                st.is_storno = true;
+                st.storno_of = Some(1);
+                commit_sale(&mut conn, &st, &rates).unwrap();
+                expected += crate::vat::cash_rounding_hale(-hale, "cash");
+            }
+        }
+        let rep = daily_report(&conn, &prague_today_ymd()).unwrap();
+        assert_eq!(rep.cash_rounding_hale, expected);
+        assert_eq!((rep.cash_net_hale + rep.cash_rounding_hale) % 100, 0);
     }
 
     #[test]

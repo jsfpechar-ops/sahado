@@ -159,6 +159,13 @@ function cartTotalHale() {
   return state.cart.reduce((s, it) => s + Math.round(parseFloat(it.price_czk.replace(",", ".")) * 100), 0);
 }
 
+// Amount the customer really pays: cash is rounded to whole koruna, card is
+// exact. Must match cash_rounding_hale() in src/vat.rs.
+function payableHale(method) {
+  const total = cartTotalHale();
+  return method === "cash" ? Math.round(total / 100) * 100 : total;
+}
+
 function fmtItemCount(n) {
   if (n === 1) return "1 položka";
   if (n >= 2 && n <= 4) return `${n} položky`;
@@ -583,8 +590,13 @@ function renderPaperPreview() {
   addLine("Počet položek:", String(state.cart.length), false);
   addLine("Celkem:", fmtCzk(total), true);
   if (p && p.method === "cash") {
+    const payable = payableHale("cash");
+    if (payable !== total) {
+      addLine("Zaokrouhlení:", fmtCzk(payable - total), false);
+      addLine("K úhradě:", fmtCzk(payable), true);
+    }
     addLine("Přijato:", fmtCzk(p.received), false);
-    if (p.received > total) addLine("Vrátit:", fmtCzk(p.received - total), false);
+    if (p.received > payable) addLine("Vrátit:", fmtCzk(p.received - payable), false);
   }
   addLine("Platba:", p && p.method === "card" ? "Karta" : "Hotově", false);
 
@@ -618,19 +630,21 @@ function renderPaperPreview() {
 
 function openPayModal(method) {
   if (!state.cart.length) return;
-  const total = cartTotalHale();
+  const total = payableHale(method || "cash");
   // Default received = exact total so cashier can tap Confirm immediately for exact cash,
   // or tap any coin/banknote (first tap starts counting from 0).
   state.pendingPay = { method: method || "cash", received: total, tapped: false };
-  $("pay-total").textContent = fmtCzk(total);
   $("pay-modal").classList.remove("hidden");
   updatePayModal();
 }
 
 function updatePayModal() {
-  const total = cartTotalHale();
   const p = state.pendingPay;
   if (!p) return;
+  const total = payableHale(p.method);
+  // Until the cashier taps a coin or note, "received" follows the exact amount.
+  if (!p.tapped) p.received = total;
+  $("pay-total").textContent = fmtCzk(total);
   $("cash-pad").classList.toggle("hidden", p.method !== "cash");
   $("pm-cash").classList.toggle("selected", p.method === "cash");
   $("pm-card").classList.toggle("selected", p.method === "card");
@@ -661,7 +675,7 @@ $("pm-card").onclick = () => {
 };
 $("btn-exact").onclick = () => {
   if (!state.pendingPay) return;
-  state.pendingPay.received = cartTotalHale();
+  state.pendingPay.received = payableHale(state.pendingPay.method);
   state.pendingPay.tapped = false;
   updatePayModal();
 };
