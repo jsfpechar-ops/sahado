@@ -57,6 +57,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/diagnostics.txt", get(api_diagnostics_txt))
         .route("/api/admin/backup-now", post(api_backup_now))
         .route("/api/admin/backups", get(api_backups_list))
+        .route("/api/admin/restore-preview", post(api_restore_preview))
         .route("/api/admin/restore-latest", post(api_restore_latest))
         .route("/api/admin/update", get(api_update_check))
         .route("/api/admin/update/apply", post(api_update_apply))
@@ -1034,7 +1035,15 @@ async fn api_backup_now(State(s): State<Arc<AppState>>) -> Response {
 async fn api_backups_list(State(s): State<Arc<AppState>>) -> Response {
     let (url, dev_id, dev_key) = {
         let c = s.cfg();
-        (format!("{}/api/backups", c.cloud.worker_url.trim_end_matches('/')), c.cloud.device_id.clone(), c.cloud.device_key.clone())
+        let mode = crate::cloud::backup_mode_tag(&c);
+        (
+            format!(
+                "{}/api/backups?mode={mode}",
+                c.cloud.worker_url.trim_end_matches('/')
+            ),
+            c.cloud.device_id.clone(),
+            c.cloud.device_key.clone(),
+        )
     };
     let req = s.http_client().get(&url)
         .header("X-Device-Id", dev_id)
@@ -1050,18 +1059,62 @@ async fn api_backups_list(State(s): State<Arc<AppState>>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct RestoreReq {
+struct RestorePreviewReq {
     passphrase: String,
+}
+
+async fn api_restore_preview(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<RestorePreviewReq>,
+) -> Response {
+    if !s.cfg().cloud.enabled {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "cloud.enabled=false"}))).into_response();
+    }
+    if req.passphrase.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Zadejte heslo k záloze."}))).into_response();
+    }
+    match crate::cloud::preview_latest_restore(&s, &req.passphrase).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreReq {
+    #[serde(default)]
+    restore_token: String,
     confirm: bool,
+    #[serde(default)]
+    allow_data_loss: bool,
+    #[serde(default)]
+    restore_config: bool,
 }
 
 async fn api_restore_latest(State(s): State<Arc<AppState>>, Json(req): Json<RestoreReq>) -> Response {
-    if !req.confirm {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "nastav confirm=true — obnovení přepíše živou databázi"}))).into_response();
+    if !req.confirm || req.restore_token.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "Obnovení vyžaduje nejprve načíst náhled zálohy (/api/admin/restore-preview) a potvrdit confirm=true s restore_token."
+            })),
+        )
+            .into_response();
     }
-    match crate::cloud::restore_latest(&s, &req.passphrase).await {
-        Ok(msg) => Json(json!({"ok": true, "msg": msg})).into_response(),
-        Err(e) => {
+    match crate::cloud::commit_staged_restore(
+        &s,
+        crate::cloud::RestoreCommitOptions {
+            token: req.restore_token.trim().to_string(),
+            allow_data_loss: req.allow_data_loss,
+            restore_config: req.restore_config,
+        },
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(crate::cloud::RestoreError::DataLossBlocked(e)) => {
+            (StatusCode::CONFLICT, Json(json!({"error": e, "would_lose_sales": true}))).into_response()
+        }
+        Err(crate::cloud::RestoreError::Other(e)) => {
             crate::ops::record(
                 &s,
                 "error",

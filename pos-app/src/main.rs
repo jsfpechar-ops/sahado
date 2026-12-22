@@ -31,6 +31,8 @@ pub struct AppState {
     pub signer: RwLock<Option<eet::signer::Signer>>,
     /// Last results of cloud-loop actions (health/backup/update), shown on /admin.
     pub cloud_status: RwLock<serde_json::Value>,
+    /// Short-lived staged restore session created by POST /api/admin/restore-preview.
+    pub pending_restore: Mutex<Option<cloud::PendingRestore>>,
     http: reqwest::Client,
 }
 
@@ -229,6 +231,7 @@ async fn async_main(lowspec: bool, config: Config) {
         scanner,
         signer: RwLock::new(None),
         cloud_status: RwLock::new(serde_json::json!({})),
+        pending_restore: Mutex::new(None),
     });
     reload_signer(&state);
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's

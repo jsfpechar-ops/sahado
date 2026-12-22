@@ -1261,6 +1261,7 @@ mod tests {
             scanner: crate::hardware::scanner::ScannerHub::new(),
             signer: RwLock::new(None),
             cloud_status: RwLock::new(json!({})),
+            pending_restore: Mutex::new(None),
             http: reqwest::Client::new(),
         })
     }

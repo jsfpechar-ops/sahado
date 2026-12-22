@@ -263,6 +263,16 @@ async function handleSalesGet(url, env, deviceId) {
   return json({ rows: results ?? [] });
 }
 
+function modeFilterSql(mode) {
+  if (mode === "playground") {
+    return " AND name LIKE '%\\_playground\\_%' ESCAPE '\\'";
+  }
+  if (mode === "production") {
+    return " AND name NOT LIKE '%\\_playground\\_%' ESCAPE '\\'";
+  }
+  return "";
+}
+
 async function handleBackupPost(request, url, env, deviceId) {
   const name = url.searchParams.get("name");
   if (!name || !SAFE_NAME_RE.test(name)) {
@@ -286,10 +296,12 @@ async function handleBackupPost(request, url, env, deviceId) {
   await env.DB.prepare(
     "INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at) VALUES (?, ?, ?, ?, ?)"
   ).bind(deviceId, name, ciphertext.byteLength, sha256, nowIso()).run();
-  // H-14: prune beyond the newest 60 backups for this device — delete the R2
-  // object only when no kept row shares its name, then drop the D1 row.
+  // Prune per mode bucket (playground vs production) so playground tests never
+  // evict production snapshots from the 60-backup retention window.
+  const isPlayground = name.includes("_playground_");
+  const modeSql = modeFilterSql(isPlayground ? "playground" : "production");
   const { results: rows } = await env.DB.prepare(
-    "SELECT id, name FROM backups WHERE device_id = ? ORDER BY id DESC"
+    `SELECT id, name FROM backups WHERE device_id = ?${modeSql} ORDER BY id DESC`
   ).bind(deviceId).all();
   const all = rows ?? [];
   const kept = all.slice(0, BACKUPS_KEPT);
@@ -304,13 +316,18 @@ async function handleBackupPost(request, url, env, deviceId) {
   return json({ ok: true, name, size: ciphertext.byteLength });
 }
 
-async function handleBackupLatest(env, deviceId) {
+async function handleBackupLatest(url, env, deviceId) {
+  const mode = url.searchParams.get("mode");
+  if (mode && mode !== "playground" && mode !== "production") {
+    return err(400, "query param mode must be playground or production");
+  }
+  const modeSql = modeFilterSql(mode);
   // H-14: ask D1 (paginated, authoritative) instead of an unpaginated R2 list.
   const row = await env.DB.prepare(
-    "SELECT name, sha256 FROM backups WHERE device_id = ? ORDER BY id DESC LIMIT 1"
+    `SELECT name, sha256 FROM backups WHERE device_id = ?${modeSql} ORDER BY id DESC LIMIT 1`
   ).bind(deviceId).first();
   if (!row) {
-    return err(404, "no backups for this device");
+    return err(404, mode ? `no ${mode} backups for this device` : "no backups for this device");
   }
   const object = await env.BACKUPS_BUCKET.get(`${deviceId}/${row.name}`);
   if (!object) {
@@ -326,9 +343,14 @@ async function handleBackupLatest(env, deviceId) {
   });
 }
 
-async function handleBackupsList(env, deviceId) {
+async function handleBackupsList(url, env, deviceId) {
+  const mode = url.searchParams.get("mode");
+  if (mode && mode !== "playground" && mode !== "production") {
+    return err(400, "query param mode must be playground or production");
+  }
+  const modeSql = modeFilterSql(mode);
   const { results } = await env.DB.prepare(
-    "SELECT name, size_bytes AS size, uploaded_at FROM backups WHERE device_id = ? ORDER BY uploaded_at DESC"
+    `SELECT name, size_bytes AS size, uploaded_at FROM backups WHERE device_id = ?${modeSql} ORDER BY uploaded_at DESC`
   ).bind(deviceId).all();
   return json({ backups: results ?? [] });
 }
@@ -488,9 +510,9 @@ export default {
           case "POST /api/backup":
             return await handleBackupPost(request, url, env, deviceId);
           case "GET /api/backup/latest":
-            return await handleBackupLatest(env, deviceId);
+            return await handleBackupLatest(url, env, deviceId);
           case "GET /api/backups":
-            return await handleBackupsList(env, deviceId);
+            return await handleBackupsList(url, env, deviceId);
           default:
             return err(404, "not found");
         }
