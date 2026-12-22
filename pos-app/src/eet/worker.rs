@@ -30,7 +30,10 @@ pub fn eet_datetime(ts_rfc3339: &str) -> String {
 }
 
 fn backoff_seconds(attempts: i64) -> i64 {
-    let base = 30i64 * 2i64.saturating_pow(attempts.max(0) as u32);
+    // Cap the exponent: 30 * 2^7 = 3840 s already exceeds the 1 h ceiling.
+    // Without the cap the multiplication overflows from attempt 59 and aborts
+    // the whole register (release profile uses panic=abort).
+    let base = 30i64 * 2i64.pow(attempts.clamp(0, 7) as u32);
     base.min(3600)
 }
 
@@ -791,6 +794,19 @@ mod tests {
     use crate::db::{
         self, commit_sale_idempotent_with_identity, EetIdentity, SaleInput, SaleItemInput,
     };
+
+    #[test]
+    fn backoff_never_overflows_for_any_attempt_count() {
+        assert_eq!(backoff_seconds(0), 30);
+        assert_eq!(backoff_seconds(1), 60);
+        assert_eq!(backoff_seconds(6), 1920);
+        for attempts in [7, 58, 59, 60, 61, 62, 63, 64, 1_000, i64::MAX] {
+            assert_eq!(backoff_seconds(attempts), 3600, "attempts={attempts}");
+            // The exact computation claim_outbox_row does must stay in range.
+            let _ = OffsetDateTime::now_utc() + time::Duration::seconds(backoff_seconds(attempts));
+        }
+        assert_eq!(backoff_seconds(-5), 30);
+    }
 
     fn test_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
