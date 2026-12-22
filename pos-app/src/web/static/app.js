@@ -220,6 +220,7 @@ function renderCart() {
 $("btn-clear-cart").onclick = () => {
   if (!state.cart.length) return;
   state.cart = [];
+  clearPendingCheckout();
   renderCart();
   updatePoleDisplay("Celkem", "0,00 Kč");
 };
@@ -646,6 +647,134 @@ $("pay-cancel").onclick = () => {
 $("pay-confirm").onclick = () => commitSale();
 
 let saleInFlight = false;
+let reconcileInFlight = false;
+let lastReceiptNo = (() => {
+  try {
+    const v = parseInt(localStorage.getItem("pos_last_receipt_no") || "", 10);
+    return Number.isFinite(v) && v > 0 ? v : null;
+  } catch (e) { return null; }
+})();
+let failedPrintReceiptNo = null;
+
+function setLastReceiptNo(no) {
+  if (!no) return;
+  lastReceiptNo = no;
+  try { localStorage.setItem("pos_last_receipt_no", String(no)); } catch (e) {}
+}
+
+async function hydrateLastReceiptNo() {
+  if (lastReceiptNo) return;
+  try {
+    const r = await fetch("/api/receipts?limit=1");
+    if (!r.ok) return;
+    const d = await r.json();
+    const first = (d.receipts || [])[0];
+    if (first && first.receipt_no) setLastReceiptNo(first.receipt_no);
+  } catch (e) {}
+}
+
+function makeCheckoutId() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") {
+    return window.crypto.randomUUID();
+  }
+  return "chk-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+}
+
+function cartSignature(cart, buyerIco, buyerDic) {
+  return JSON.stringify({
+    items: (cart || []).map((it) => [it.position, it.price_czk, it.barcode || "", it.label_suffix || ""]),
+    ico: buyerIco || "",
+    dic: buyerDic || "",
+  });
+}
+
+function loadPendingCheckout() {
+  try {
+    const raw = localStorage.getItem("pos_pending_checkout");
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && parsed.checkout_id ? parsed : null;
+  } catch (e) { return null; }
+}
+
+function savePendingCheckout(obj) {
+  try { localStorage.setItem("pos_pending_checkout", JSON.stringify(obj)); } catch (e) {}
+}
+
+function clearPendingCheckout() {
+  try { localStorage.removeItem("pos_pending_checkout"); } catch (e) {}
+}
+
+function setFailedPrintBanner(receiptNo) {
+  failedPrintReceiptNo = receiptNo || null;
+  const bar = $("print-fail-bar");
+  const txt = $("print-fail-text");
+  if (!bar) return;
+  if (failedPrintReceiptNo) {
+    txt.textContent = `Prodej uložen (účtenka č. ${failedPrintReceiptNo}). Vytisknout účtenku`;
+    bar.classList.remove("hidden");
+  } else {
+    bar.classList.add("hidden");
+  }
+}
+
+function showCompletedSale(data, recovered) {
+  setLastReceiptNo(data.receipt_no);
+  clearPendingCheckout();
+  state.cart = [];
+  $("buyer-ico").value = "";
+  $("buyer-dic").value = "";
+  $("toggle-b2b").checked = false;
+  $("b2b-fields").classList.add("hidden");
+  renderCart();
+
+  const suffix = data.pok ? "POK OK" : "EET ve frontě";
+  const prefix = recovered ? "Prodej již byl uložen — " : "";
+  $("done-title").textContent = `${prefix}Účtenka č. ${data.receipt_no} — ${suffix}`;
+  $("done-receipt").textContent = data.receipt || "";
+  const warn = $("done-print-warn");
+  if (data.print_failed) {
+    warn.textContent = "Prodej uložen. Vytisknout účtenku";
+    warn.classList.remove("hidden");
+    setFailedPrintBanner(data.receipt_no);
+  } else {
+    warn.classList.add("hidden");
+    setFailedPrintBanner(null);
+  }
+  $("done-print").dataset.receiptNo = String(data.receipt_no);
+  $("done-modal").classList.remove("hidden");
+}
+
+async function reconcilePendingCheckout() {
+  if (saleInFlight || reconcileInFlight) return;
+  const pending = loadPendingCheckout();
+  if (!pending) return;
+  reconcileInFlight = true;
+  try {
+    const resp = await fetch(`/api/sale/by-checkout/${encodeURIComponent(pending.checkout_id)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data.found) {
+      showCompletedSale(data, true);
+      toast(`Prodej nalezen — účtenka č. ${data.receipt_no}`);
+    } else if (!state.cart.length && Array.isArray(pending.cart) && pending.cart.length) {
+      state.cart = pending.cart;
+      if (pending.buyer_ico || pending.buyer_dic) {
+        $("toggle-b2b").checked = true;
+        $("b2b-fields").classList.remove("hidden");
+        $("buyer-ico").value = pending.buyer_ico || "";
+        $("buyer-dic").value = pending.buyer_dic || "";
+      }
+      renderCart();
+    }
+  } catch (e) {
+    // Still offline — will retry on next health check.
+  } finally {
+    reconcileInFlight = false;
+  }
+}
+window.reconcilePendingCheckout = reconcilePendingCheckout;
+
 async function commitSale() {
   const p = state.pendingPay;
   if (!p || !state.cart.length) return;
@@ -654,7 +783,24 @@ async function commitSale() {
   $("pay-confirm").disabled = true;
   $("btn-pay").disabled = true;
   $("pay-modal").classList.add("hidden");
+
+  const buyer_ico = $("toggle-b2b").checked ? $("buyer-ico").value.trim() || null : null;
+  const buyer_dic = $("toggle-b2b").checked ? $("buyer-dic").value.trim() || null : null;
+  const sig = cartSignature(state.cart, buyer_ico, buyer_dic);
+  const existing = loadPendingCheckout();
+  const checkout_id = existing && existing.sig === sig ? existing.checkout_id : makeCheckoutId();
+  savePendingCheckout({
+    checkout_id,
+    sig,
+    cart: state.cart.slice(),
+    payment_method: p.method,
+    buyer_ico,
+    buyer_dic,
+    ts: Date.now(),
+  });
+
   const body = {
+    checkout_id,
     items: state.cart.map((it) => ({
       position: it.position,
       price_czk: it.price_czk,
@@ -662,8 +808,8 @@ async function commitSale() {
       label_suffix: it.label_suffix || null,
     })),
     payment_method: p.method,
-    buyer_ico: $("toggle-b2b").checked ? $("buyer-ico").value.trim() || null : null,
-    buyer_dic: $("toggle-b2b").checked ? $("buyer-dic").value.trim() || null : null,
+    buyer_ico,
+    buyer_dic,
   };
   try {
     const resp = await fetch("/api/sale", {
@@ -672,18 +818,15 @@ async function commitSale() {
       body: JSON.stringify(body),
     });
     const data = await resp.json();
-    if (!resp.ok) { toast(data.error || "Chyba prodeje", true); return; }
-    lastReceiptNo = data.receipt_no;
-    $("done-title").textContent = `Účtenka č. ${data.receipt_no} — ${data.pok ? "POK OK" : "EET ve frontě"}`;
-    $("done-receipt").textContent = data.receipt || "";
-    $("done-modal").classList.remove("hidden");
-    state.cart = [];
-    $("buyer-ico").value = "";
-    $("buyer-dic").value = "";
-    $("toggle-b2b").checked = false;
-    $("b2b-fields").classList.add("hidden");
+    if (!resp.ok) {
+      clearPendingCheckout();
+      toast(data.error || "Chyba prodeje", true);
+      return;
+    }
+    showCompletedSale(data, !!data.duplicate);
   } catch (e) {
-    toast("Chyba spojení s pokladnou", true);
+    toast("Chyba spojení s pokladnou — ověřuji uložení prodeje…", true);
+    setTimeout(() => reconcilePendingCheckout(), 2000);
   } finally {
     saleInFlight = false;
     state.pendingPay = null;
@@ -692,18 +835,36 @@ async function commitSale() {
   }
 }
 
-let lastReceiptNo = null;
+async function printReceipt(receiptNo) {
+  const target = receiptNo || lastReceiptNo;
+  if (!target) return false;
+  try {
+    const r = await fetch(`/api/print/${target}`, {
+      method: "POST",
+      headers: { "X-Requested-With": "pos-ui" },
+    });
+    const d = await r.json().catch(() => ({}));
+    toast(r.ok ? `Účtenka ${target} odeslána na tiskárnu` : (d.error || "Tisk selhal"), !r.ok);
+    if (r.ok && failedPrintReceiptNo === target) {
+      setFailedPrintBanner(null);
+      $("done-print-warn").classList.add("hidden");
+    }
+    return r.ok;
+  } catch (e) {
+    toast("Chyba spojení s pokladnou", true);
+    return false;
+  }
+}
+
 async function printLast() {
-  if (!lastReceiptNo) return;
-  const r = await fetch(`/api/print/${lastReceiptNo}`, {
-    method: "POST",
-    headers: { "X-Requested-With": "pos-ui" },
-  });
-  const d = await r.json();
-  toast(r.ok ? `Účtenka ${lastReceiptNo} odeslána na tiskárnu` : (d.error || "Tisk selhal"), !r.ok);
+  return printReceipt(lastReceiptNo);
 }
 $("done-ok").onclick = () => $("done-modal").classList.add("hidden");
-$("done-print").onclick = () => printLast();
+$("done-print").onclick = () => {
+  const n = parseInt($("done-print").dataset.receiptNo || "", 10);
+  printReceipt(Number.isFinite(n) ? n : lastReceiptNo);
+};
+$("print-fail-retry").onclick = () => printReceipt(failedPrintReceiptNo);
 $("btn-drawer").onclick = () => openCashDrawer();
 $("btn-printer-toggle").onclick = () => togglePrinter();
 
@@ -857,4 +1018,6 @@ $("storno-confirm").onclick = async () => {
 loadConfig().then(loadButtons).then(() => {
   renderCart();
   syncPriceInput();
+  hydrateLastReceiptNo();
+  reconcilePendingCheckout();
 });

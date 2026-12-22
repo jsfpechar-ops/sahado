@@ -418,6 +418,7 @@ mod tests {
                 buyer_dic: None,
                 is_storno: storno_of.is_some(),
                 storno_of,
+                checkout_id: None,
             },
             &rates,
         )

@@ -212,6 +212,41 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v6: idempotent checkout_id on sales (prevents duplicate sales on
+    // lost HTTP responses) + app_meta key-value table (receipt_no_floor, mode,
+    // non-secret config snapshot for safe restore).
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 6 {
+        conn.execute_batch(
+            r#"
+            ALTER TABLE sales ADD COLUMN checkout_id TEXT;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_checkout_id
+                ON sales(checkout_id) WHERE checkout_id IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            PRAGMA user_version = 6;
+            "#,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn get_meta(conn: &Connection, key: &str) -> DbResult<Option<String>> {
+    match conn.query_row("SELECT value FROM app_meta WHERE key = ?1", params![key], |r| r.get(0)) {
+        Ok(v) => Ok(Some(v)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn set_meta(conn: &Connection, key: &str, value: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO app_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
     Ok(())
 }
 
@@ -626,6 +661,9 @@ pub struct SaleInput {
     pub buyer_dic: Option<String>,
     pub is_storno: bool,
     pub storno_of: Option<i64>, // receipt_no of the original sale (stornos only)
+    /// Optional client-generated idempotency key; prevents duplicate sales when
+    /// a response is lost and the browser retries the same checkout.
+    pub checkout_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -723,19 +761,64 @@ pub fn kh_section(total_hale: i64, buyer_dic: &Option<String>) -> String {
     }
 }
 
+fn normalize_checkout_id(raw: Option<&str>) -> DbResult<Option<String>> {
+    let Some(s) = raw else { return Ok(None) };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(DbError::Invalid("neplatné ID platby (checkout_id)".into()));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 /// Commit a sale and its EET outbox row in ONE SQLite transaction.
 /// Receipt numbering is gap-free sequential per database (per mode).
 /// `rates` are the configured VAT rates — an item with a rate outside the
 /// configured set is rejected before anything is written.
 pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -> DbResult<Sale> {
+    commit_sale_idempotent(conn, input, rates).map(|(sale, _)| sale)
+}
+
+/// Idempotent variant of `commit_sale`: when `input.checkout_id` matches an
+/// already-committed sale, returns `(existing_sale, true)` without inserting a
+/// duplicate sale or EET outbox row.
+pub fn commit_sale_idempotent(
+    conn: &mut Connection,
+    input: &SaleInput,
+    rates: &VatRates,
+) -> DbResult<(Sale, bool)> {
     if input.items.is_empty() {
         return Err(DbError::Invalid("prázdný nákup".into()));
     }
     if input.payment_method != "cash" && input.payment_method != "card" {
         return Err(DbError::Invalid("neplatný způsob platby".into()));
     }
+    let checkout_id = normalize_checkout_id(input.checkout_id.as_deref())?;
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    if let Some(ref cid) = checkout_id {
+        let existing_no: Option<i64> = tx
+            .query_row(
+                "SELECT receipt_no FROM sales WHERE checkout_id = ?1",
+                params![cid],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(no) = existing_no {
+            drop(tx);
+            if let Some(sale) = get_sale(conn, no)? {
+                return Ok((sale, true));
+            }
+            return Err(DbError::Invalid("uložená účtenka nebyla nalezena".into()));
+        }
+    }
 
     // Double-storno guard: the original must exist, must not itself be a
     // storno, and must not already have been stornoed.
@@ -767,10 +850,20 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -
         }
     }
 
-    let receipt_no: i64 =
-        tx.query_row("SELECT COALESCE(MAX(receipt_no), 0) + 1 FROM sales", [], |r| {
+    let max_existing: i64 =
+        tx.query_row("SELECT COALESCE(MAX(receipt_no), 0) FROM sales", [], |r| {
             r.get(0)
         })?;
+    let floor: i64 = tx
+        .query_row(
+            "SELECT value FROM app_meta WHERE key = 'receipt_no_floor'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let receipt_no = max_existing.max(floor) + 1;
     let ts = now_rfc3339();
 
     let lines: Vec<(i64, u8)> = input.items.iter().map(|i| (i.line_hale, i.vat_rate)).collect();
@@ -785,8 +878,8 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -
         r#"INSERT INTO sales
            (receipt_no, ts, payment_method, total_hale,
             zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
-            buyer_ico, buyer_dic, is_storno, kh_section, storno_of)
-           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"#,
+            buyer_ico, buyer_dic, is_storno, kh_section, storno_of, checkout_id)
+           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"#,
         params![
             receipt_no,
             ts,
@@ -802,6 +895,7 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -
             input.is_storno as i64,
             kh,
             input.storno_of,
+            checkout_id,
         ],
     )?;
     let sale_id = tx.last_insert_rowid();
@@ -827,21 +921,43 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -
 
     tx.commit()?;
 
-    Ok(Sale {
-        id: sale_id,
-        receipt_no,
-        ts,
-        payment_method: input.payment_method.clone(),
-        total_hale: total,
-        vat,
-        buyer_ico: input.buyer_ico.clone(),
-        buyer_dic: input.buyer_dic.clone(),
-        is_storno: input.is_storno,
-        kh_section: kh,
-        pok_code: None,
-        storno_of: input.storno_of,
-        items: input.items.clone(),
-    })
+    Ok((
+        Sale {
+            id: sale_id,
+            receipt_no,
+            ts,
+            payment_method: input.payment_method.clone(),
+            total_hale: total,
+            vat,
+            buyer_ico: input.buyer_ico.clone(),
+            buyer_dic: input.buyer_dic.clone(),
+            is_storno: input.is_storno,
+            kh_section: kh,
+            pok_code: None,
+            storno_of: input.storno_of,
+            items: input.items.clone(),
+        },
+        false,
+    ))
+}
+
+pub fn get_sale_by_checkout_id(conn: &Connection, checkout_id: &str) -> DbResult<Option<Sale>> {
+    let Some(cid) = normalize_checkout_id(Some(checkout_id))? else {
+        return Ok(None);
+    };
+    let receipt_no: Option<i64> = match conn.query_row(
+        "SELECT receipt_no FROM sales WHERE checkout_id = ?1",
+        params![cid],
+        |r| r.get(0),
+    ) {
+        Ok(no) => Some(no),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    match receipt_no {
+        Some(no) => get_sale(conn, no),
+        None => Ok(None),
+    }
 }
 
 pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
@@ -1177,6 +1293,7 @@ mod tests {
             buyer_dic: None,
             is_storno: false,
             storno_of: None,
+            checkout_id: None,
         }
     }
 
@@ -1283,12 +1400,12 @@ mod tests {
 
     #[test]
     fn migration_v4_adds_storno_of_and_failed_status() {
-        // Fresh DB reaches latest schema (v5) with storno_of + barcodes present.
+        // Fresh DB reaches latest schema (v6) with storno_of + barcodes + checkout_id present.
         let conn = test_conn();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -1357,7 +1474,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -1485,6 +1602,7 @@ mod tests {
                 buyer_dic: None,
                 is_storno: false,
                 storno_of: None,
+                checkout_id: None,
             },
             &rates,
         )
@@ -1498,6 +1616,7 @@ mod tests {
                 buyer_dic: None,
                 is_storno: false,
                 storno_of: None,
+                checkout_id: None,
             },
             &rates,
         )
@@ -1512,6 +1631,7 @@ mod tests {
                 buyer_dic: None,
                 is_storno: true,
                 storno_of: Some(s1.receipt_no),
+                checkout_id: None,
             },
             &rates,
         )
@@ -1536,5 +1656,49 @@ mod tests {
         assert!(list[2].already_stornoed);
         assert!(!list[1].already_stornoed);
         assert_eq!(list[1].item_summary, "Káva");
+    }
+
+    #[test]
+    fn commit_sale_idempotent_deduplicates_same_checkout_id() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let mut input = sale_input(25_000);
+        input.checkout_id = Some("chk-12345678-abcd".into());
+
+        let (first, dup1) = commit_sale_idempotent(&mut conn, &input, &rates).unwrap();
+        assert!(!dup1);
+        assert_eq!(first.receipt_no, 1);
+
+        // Retrying the exact same checkout_id after a lost response must return
+        // the original receipt without creating a second sale or outbox row.
+        let (second, dup2) = commit_sale_idempotent(&mut conn, &input, &rates).unwrap();
+        assert!(dup2);
+        assert_eq!(second.receipt_no, first.receipt_no);
+        assert_eq!(second.id, first.id);
+
+        let sales_count: i64 = conn.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0)).unwrap();
+        let outbox_count: i64 = conn.query_row("SELECT COUNT(*) FROM eet_outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(sales_count, 1);
+        assert_eq!(outbox_count, 1);
+
+        // Lookup by checkout_id recovers the saved receipt.
+        let found = get_sale_by_checkout_id(&conn, "chk-12345678-abcd").unwrap().unwrap();
+        assert_eq!(found.receipt_no, 1);
+        assert!(get_sale_by_checkout_id(&conn, "chk-nonexistent").unwrap().is_none());
+
+        // Distinct checkout_id records a new sale normally.
+        input.checkout_id = Some("chk-other".into());
+        let (third, dup3) = commit_sale_idempotent(&mut conn, &input, &rates).unwrap();
+        assert!(!dup3);
+        assert_eq!(third.receipt_no, 2);
+    }
+
+    #[test]
+    fn receipt_no_floor_prevents_numbering_regression() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        set_meta(&conn, "receipt_no_floor", "42").unwrap();
+        let s = commit_sale(&mut conn, &sale_input(10_000), &rates).unwrap();
+        assert_eq!(s.receipt_no, 43);
     }
 }

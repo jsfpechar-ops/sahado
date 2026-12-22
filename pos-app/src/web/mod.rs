@@ -40,6 +40,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/config", get(api_config))
         .route("/api/buttons", get(api_buttons))
         .route("/api/sale", post(api_sale))
+        .route("/api/sale/by-checkout/{checkout_id}", get(api_sale_by_checkout))
         .route("/api/storno", post(api_storno))
         .route("/api/dev/hardware-preview", get(api_hw_preview))
         .route("/api/admin/outbox", get(api_outbox))
@@ -250,6 +251,7 @@ struct SaleRequest {
     payment_method: String, // "cash" | "card"
     buyer_ico: Option<String>,
     buyer_dic: Option<String>,
+    checkout_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -336,15 +338,32 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         buyer_dic,
         is_storno: false,
         storno_of: None,
+        checkout_id: req.checkout_id.clone(),
     };
-    let mut sale = {
+    let (mut sale, already_existed) = {
         let mut db = s.db.lock().unwrap();
         let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
-        match db::commit_sale(&mut db, &input, &rates) {
-            Ok(s) => s,
+        match db::commit_sale_idempotent(&mut db, &input, &rates) {
+            Ok(pair) => pair,
+            Err(db::DbError::Invalid(msg)) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+            }
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };
+
+    if already_existed {
+        let receipt = render_receipt(&s.cfg(), &sale);
+        return Json(json!({
+            "ok": true, "duplicate": true,
+            "receipt_no": sale.receipt_no, "total_hale": sale.total_hale,
+            "kh_section": sale.kh_section, "pok": sale.pok_code,
+            "playground": s.cfg().is_playground(),
+            "receipt": receipt,
+            "print_failed": false,
+        }))
+        .into_response();
+    }
 
     // Fast bounded EET send attempt (non-blocking checkout), then hardware.
     // C-8a: populate sale.pok_code BEFORE rendering the receipt, so an online
@@ -367,14 +386,24 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
     let receipt = render_receipt(&s.cfg(), &sale);
     // EET: sale is recorded electronically either way; paper print only when enabled.
     // Hardware failures are non-fatal (sale already committed) but recorded as HW_PRINT_FAIL.
+    let mut print_failed = false;
+    let mut print_error: Option<String> = None;
     if s.cfg().server.printer_enabled {
         if let Err(e) = s.hardware.print_receipt(&receipt) {
+            print_failed = true;
+            print_error = Some(e.to_string());
             crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("tiskárna účtenky {}: {e}", sale.receipt_no));
+            crate::ops::set_status(&s, "hw_printer", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("tisk účtenky {} selhal: {e}", sale.receipt_no));
+        } else {
+            crate::ops::set_status(&s, "hw_printer", "ok", None, "tiskárna OK");
         }
     }
     if sale.payment_method == "cash" {
         if let Err(e) = s.hardware.kick_drawer() {
             crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("pokladní zásuvka účtenky {}: {e}", sale.receipt_no));
+            crate::ops::set_status(&s, "hw_drawer", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("zásuvka selhala: {e}"));
+        } else {
+            crate::ops::set_status(&s, "hw_drawer", "ok", None, "zásuvka OK");
         }
     }
     if let Err(e) = s.hardware.pole_display(
@@ -382,12 +411,54 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         &format!("{} Kč", crate::vat::fmt_czk_comma(sale.total_hale)),
     ) {
         crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no));
+        crate::ops::set_status(&s, "hw_pole", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("displej selhal: {e}"));
+    } else if s.cfg().hardware.pole_transport != "none" {
+        crate::ops::set_status(&s, "hw_pole", "ok", None, "displej OK");
     }
 
     let pok = sale.pok_code.clone();
     Json(json!({
-        "ok": true, "receipt_no": sale.receipt_no, "total_hale": sale.total_hale,
+        "ok": true, "duplicate": false,
+        "receipt_no": sale.receipt_no, "total_hale": sale.total_hale,
         "kh_section": sale.kh_section, "pok": pok, "playground": s.cfg().is_playground(),
+        "receipt": receipt,
+        "print_failed": print_failed, "print_error": print_error,
+    }))
+    .into_response()
+}
+
+/// GET /api/sale/by-checkout/{checkout_id} — reconnect lookup so a browser that
+/// lost the POST /api/sale response recovers the original receipt instead of
+/// recording a duplicate sale.
+async fn api_sale_by_checkout(
+    State(s): State<Arc<AppState>>,
+    Path(checkout_id): Path<String>,
+) -> Response {
+    let found = {
+        let db = s.db.lock().unwrap();
+        match db::get_sale_by_checkout_id(&db, &checkout_id) {
+            Ok(v) => v,
+            Err(db::DbError::Invalid(msg)) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+            }
+            Err(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))
+                    .into_response()
+            }
+        }
+    };
+    let Some(sale) = found else {
+        return Json(json!({"found": false})).into_response();
+    };
+    let receipt = render_receipt(&s.cfg(), &sale);
+    Json(json!({
+        "found": true,
+        "ok": true,
+        "receipt_no": sale.receipt_no,
+        "total_hale": sale.total_hale,
+        "kh_section": sale.kh_section,
+        "pok": sale.pok_code,
+        "playground": s.cfg().is_playground(),
         "receipt": receipt,
     }))
     .into_response()
@@ -424,6 +495,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         buyer_dic: original.buyer_dic.clone(),
         is_storno: true,
         storno_of: Some(original.receipt_no),
+        checkout_id: None,
     };
     let mut sale = {
         let mut db = s.db.lock().unwrap();
@@ -724,6 +796,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
         buyer_dic: None,
         is_storno: false,
         storno_of: None,
+        checkout_id: None,
     };
     let sale = {
         let mut db = s.db.lock().unwrap();

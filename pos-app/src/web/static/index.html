@@ -8,6 +8,10 @@
 </head>
 <body class="pos-body">
 <div id="banner" class="banner hidden">TEST REŽIM — EET PLAYGROUND (NEPRODUKČNÍ DATA)</div>
+<div id="print-fail-bar" class="banner ops-banner hidden">
+  <span id="print-fail-text">Prodej uložen. Vytisknout účtenku</span>
+  <button type="button" id="print-fail-retry" class="topbar-btn" style="margin-left:10px;background:#1c1c1c;color:#fff">Vytisknout účtenku</button>
+</div>
 
 <div id="setup-notice" class="modal hidden">
   <div class="modal-box">
@@ -191,9 +195,10 @@
 <div id="done-modal" class="modal hidden">
   <div class="modal-box done-box">
     <h2 id="done-title">Prodej dokončen</h2>
+    <p id="done-print-warn" class="hidden" style="background:#fff3cd;color:#664d03;border:1px solid #ffecb5;border-radius:6px;padding:8px 10px;margin:8px 0;font-weight:600">Prodej uložen. Vytisknout účtenku</p>
     <pre id="done-receipt" class="receipt-preview"></pre>
     <div class="modal-actions">
-      <button id="done-print" class="ghost">🖨 Tisknout účtenku [F9]</button>
+      <button id="done-print" class="ghost">🖨 Vytisknout účtenku [F9]</button>
       <button id="done-ok" class="primary">HOTOVO [Enter]</button>
     </div>
   </div>
@@ -229,6 +234,9 @@ async function checkOpsHealth() {
     pill.className = "signal-pill " + (sig.level === "error" ? "err" : sig.level === "warn" ? "warn" : "ok");
     txt.textContent = sig.label || "EET OK";
     pill.title = sig.detail || "";
+    if (typeof window.reconcilePendingCheckout === "function") {
+      window.reconcilePendingCheckout();
+    }
   } catch (e) {
     pill.className = "signal-pill err";
     txt.textContent = "Pokladna offline";
