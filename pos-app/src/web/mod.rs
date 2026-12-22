@@ -36,6 +36,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/admin", get(admin))
         .route("/setup", get(setup_page))
+        .route("/api/ready", get(api_ready))
         .route("/api/setup/status", get(api_setup_status))
         .route("/api/config", get(api_config))
         .route("/api/buttons", get(api_buttons))
@@ -140,6 +141,34 @@ fn sanitize_alnum_opt(raw: Option<String>, field: &str) -> Result<Option<String>
 
 async fn index() -> Html<&'static str> {
     Html(static_assets::INDEX_HTML)
+}
+
+/// GET /api/ready — lightweight readiness probe for watchdog.ps1.
+/// Confirms both HTTP serving and SQLite mutex/query responsiveness.
+async fn api_ready(State(s): State<Arc<AppState>>) -> Response {
+    let db_ok = {
+        let db = s.db.lock().unwrap();
+        db.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+            .map(|v| v == 1)
+    };
+    match db_ok {
+        Ok(true) => Json(json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "mode": s.cfg().server.mode,
+        }))
+        .into_response(),
+        Ok(false) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "error": "database check failed"})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 // --- brief 04: first-run bootstrap wizard (/setup) ---

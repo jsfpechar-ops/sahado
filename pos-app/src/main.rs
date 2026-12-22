@@ -210,9 +210,6 @@ async fn async_main(lowspec: bool, config: Config) {
     db::migrate(&conn).expect("migrate");
     db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk).expect("seed buttons");
     upsert_eet_config(&conn, &config);
-    let today = db::prague_now()
-        .format(&time::macros::format_description!("[year]-[month]-[day]"))
-        .unwrap_or_default();
 
     // --- hardware ---
     let hardware: Arc<dyn HardwareAdapter> = if config.server.mock_hardware {
@@ -237,11 +234,6 @@ async fn async_main(lowspec: bool, config: Config) {
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's
     // updated_at, so /api/admin/ops response shape stays unchanged (brief 02).
     ops::set_status(&state, "boot", "ok", None, "pos.exe start");
-
-    if let Err(e) = db::daily_backup(&state.db.lock().unwrap(), &state.cfg().backup_dir(), &today) {
-        tracing::warn!("daily backup failed: {e}");
-        ops::record(&state, "error", ops::Code::DbBackupFail.as_str(), "db", &format!("denní záloha selhala: {e}"));
-    }
 
     // record cert expiry into eet_config for the admin page / alerts
     {

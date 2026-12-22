@@ -748,9 +748,58 @@ pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
     out
 }
 
-/// Consolidated ops loop (brief 03): periodic health refresh + the
-/// maintenance-window update logic. Downloads and sha256-verifies updates in
-/// the background, but swaps the binary ONLY inside the maintenance window.
+/// Run one local daily backup without holding `state.db` across error logging.
+/// A backup failure never blocks startup or checkout — it logs DB_BACKUP_FAIL
+/// and sets `local_backup` to warn so support is alerted.
+pub fn run_local_daily_backup(state: &Arc<AppState>) -> bool {
+    let (backup_dir, mode) = {
+        let cfg = state.cfg();
+        let mode = if cfg.is_playground() { "playground" } else { "production" };
+        (cfg.backup_dir(), mode)
+    };
+    let today = crate::db::prague_today_ymd();
+    let tag = format!("{mode}_{today}");
+    // Scope the DB mutex guard strictly around the backup call so it is ALWAYS
+    // dropped before ops::record / ops::set_status acquire the same mutex.
+    let res = {
+        let db = state.db.lock().unwrap();
+        crate::db::daily_backup(&db, &backup_dir, &tag)
+    };
+    match res {
+        Ok(()) => {
+            set_status(
+                state,
+                "local_backup",
+                "ok",
+                None,
+                &format!("lokální záloha OK ({today})"),
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("daily backup failed: {e}");
+            record(
+                state,
+                "error",
+                Code::DbBackupFail.as_str(),
+                "db",
+                &format!("denní záloha selhala: {e}"),
+            );
+            set_status(
+                state,
+                "local_backup",
+                "warn",
+                Some(Code::DbBackupFail.as_str()),
+                &format!("lokální záloha selhala: {e}"),
+            );
+            false
+        }
+    }
+}
+
+/// Consolidated ops loop (brief 03): periodic health refresh + local daily
+/// backup + the maintenance-window update logic. Downloads and sha256-verifies
+/// updates in the background, but swaps the binary ONLY inside the maintenance window.
 pub async fn run_ops_loop(state: Arc<AppState>) {
     let interval_secs = {
         let cfg = state.cfg();
@@ -758,6 +807,8 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     };
     tracing::info!("ops loop started (check interval {interval_secs}s)");
     let mut last_update_check = 0i64;
+    let mut last_local_backup_date = String::new();
+    let mut last_local_backup_attempt = 0i64;
     let mut first_tick = true;
     // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
     probe_eet_connectivity(&state).await;
@@ -768,11 +819,25 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
         crate::eet::worker::refresh_outbox_ops_status(&state);
         check_memory_health(&state);
         probe_eet_connectivity(&state).await;
+
+        // 1b. Routine local daily backup during uptime (outside startup so a
+        //     slow or failed backup can never delay or hang boot).
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let today = crate::db::prague_today_ymd();
+        if last_local_backup_date != today && now - last_local_backup_attempt >= 900 {
+            last_local_backup_attempt = now;
+            let s2 = state.clone();
+            if tokio::task::spawn_blocking(move || run_local_daily_backup(&s2))
+                .await
+                .unwrap_or(false)
+            {
+                last_local_backup_date = today;
+            }
+        }
         let auto_update = state.cfg().cloud.auto_update;
 
         // 2. update check every 6h: download + sha256-verify into <exe>.new
         //    (staging only — no swap outside the maintenance window).
-        let now = OffsetDateTime::now_utc().unix_timestamp();
         if auto_update && now - last_update_check >= 6 * 3600 {
             last_update_check = now;
             match crate::updater::download_staged(&state).await {
@@ -1345,5 +1410,35 @@ mod tests {
         // Critical RAM -> RED; low RAM -> AMBER
         assert_eq!(evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "error", "ok", "ok", "ok").0, "error");
         assert_eq!(evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "warn", "ok", "ok", "ok").0, "warn");
+    }
+
+    #[test]
+    fn local_daily_backup_failure_records_error_without_deadlocking() {
+        let state = test_state();
+        // Point backup_dir at a regular file so create_dir_all fails deterministically.
+        let blocker = std::env::temp_dir().join(format!(
+            "pos_backup_blocker_{}",
+            std::process::id()
+        ));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.base_dir = std::path::PathBuf::from("/");
+            cfg.paths.data_dir = blocker.to_string_lossy().to_string();
+            cfg.paths.backup_dir = "sub".into();
+        }
+        // Previously deadlocked because db mutex was held while calling ops::record.
+        let ok = run_local_daily_backup(&state);
+        let _ = std::fs::remove_file(&blocker);
+        assert!(!ok);
+
+        let snap = status_snapshot(&state);
+        let arr = snap.as_array().unwrap();
+        let row = arr.iter().find(|r| r["key"] == "local_backup").expect("local_backup status present");
+        assert_eq!(row["level"], "warn");
+        assert_eq!(row["code"], "DB_BACKUP_FAIL");
+
+        let evs = events(&state, 10, Some(Code::DbBackupFail.as_str()));
+        assert_eq!(evs.as_array().unwrap().len(), 1);
     }
 }
