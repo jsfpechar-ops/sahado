@@ -6,8 +6,10 @@
 <title>POS pokladna</title>
 <link rel="stylesheet" href="/style.css">
 </head>
-<body>
+<body class="pos-body">
 <div id="banner" class="banner hidden">TEST REŽIM — EET PLAYGROUND (NEPRODUKČNÍ DATA)</div>
+<div id="ops-banner" class="banner ops-banner hidden">Systém potřebuje pozornost — <a href="/admin">Admin</a></div>
+
 <div id="setup-notice" class="modal hidden">
   <div class="modal-box">
     <h2>Nastavení není dokončeno</h2>
@@ -18,53 +20,90 @@
     </div>
   </div>
 </div>
-<div id="ops-banner" class="banner ops-banner hidden">Systém potřebuje pozornost — <a href="/admin">Admin</a></div>
-<header>
-  <h1 id="shop-name">POS</h1>
-  <div class="header-actions">
-    <button id="btn-drawer" class="ghost">Zásuvka [F8]</button>
-    <button id="btn-storno" class="ghost">Storno</button>
-    <a href="/admin" class="ghost">Admin</a>
+
+<header class="pos-topbar">
+  <div class="topbar-left">
+    <h1 id="shop-name">POS</h1>
+  </div>
+  <div class="topbar-right">
+    <button id="btn-storno" class="topbar-btn">Storno</button>
+    <span id="pos-clock" class="topbar-clock">--:--</span>
+    <a href="/admin" class="topbar-btn">Admin</a>
   </div>
 </header>
 
-<main>
-  <section id="grid" class="grid" aria-label="Položky"></section>
+<main class="pos-layout">
+  <div class="pos-left">
+    <div class="pos-strip">
+      <button id="btn-drawer" class="drawer-icon-btn" title="Otevřít pokladní zásuvku [F8]" aria-label="Otevřít pokladní zásuvku">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="11" width="18" height="9" rx="2"/>
+          <path d="M5 11V7a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v4"/>
+          <path d="M9 15h6"/>
+          <circle cx="12" cy="17.5" r="0.8" fill="currentColor"/>
+        </svg>
+        <span>Zásuvka</span>
+      </button>
+      <div class="strip-hint" id="display-line1">Zadejte částku → klikněte položku</div>
+      <div class="strip-calc" id="price-display">0,00</div>
+    </div>
+    <section id="grid" class="grid" aria-label="Položky"></section>
+  </div>
 
-  <section id="panel" class="panel">
-    <div class="display">
-      <div id="display-line1">—</div>
-      <div id="display-line2">0,00 Kč</div>
+  <aside id="panel" class="pos-right">
+    <div class="cart-header">
+      <div class="cart-header-total">Celkem: <b id="display-line2">0,00 Kč</b></div>
+      <div class="cart-header-right">
+        <span id="item-count">0 položek</span>
+        <button id="btn-clear-cart" class="cart-clear-btn" title="Vyprázdnit nákup" aria-label="Vyprázdnit nákup">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="3 6 5 6 21 6"/>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+            <path d="M10 11v6M14 11v6"/>
+          </svg>
+        </button>
+      </div>
     </div>
 
     <div id="cart" class="cart"></div>
 
-    <div class="keypad">
-      <input id="price-input" inputmode="decimal" placeholder="Zadejte částku (např. 85 nebo 1,5 × 99) → klikněte položku" readonly>
-      <div class="keys">
-        <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
-        <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
-        <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
-        <button data-k="0">0</button><button data-k=",">,</button><button data-k="back">⌫</button>
-        <button data-k="×" class="key-mul">× (množství × cena)</button>
-        <button data-k="clear" class="key-clr">C</button>
-      </div>
-    </div>
-
-    <div class="pay-row">
+    <div class="b2b-strip">
       <label class="b2b"><input type="checkbox" id="toggle-b2b"> Zadat IČO/DIČ (B2B)</label>
       <div id="b2b-fields" class="hidden">
         <input id="buyer-ico" placeholder="IČO odběratele">
         <input id="buyer-dic" placeholder="DIČ odběratele">
       </div>
-      <div class="pay-buttons">
-        <button id="btn-cash" class="pay cash" disabled>HOTOVOST</button>
-        <button id="btn-card" class="pay card" disabled>KARTA</button>
-      </div>
     </div>
-  </section>
+
+    <div class="gk-keypad">
+      <button data-k="×" class="gk-op" title="Množství × cena (např. 1,5 × 99)">×</button>
+      <button data-k="7">7</button>
+      <button data-k="8">8</button>
+      <button data-k="9">9</button>
+
+      <button data-k="clear" class="gk-clr" title="Smazat zadání [Esc]">C</button>
+      <button data-k="4">4</button>
+      <button data-k="5">5</button>
+      <button data-k="6">6</button>
+
+      <button data-k="00" class="gk-op">00</button>
+      <button data-k="1">1</button>
+      <button data-k="2">2</button>
+      <button data-k="3">3</button>
+
+      <button data-k="," class="gk-op">,</button>
+      <button data-k="0" class="gk-zero">0</button>
+      <button data-k="back" class="gk-op" title="Smazat znak [Backspace]">⌫</button>
+    </div>
+
+    <button id="btn-pay" class="gk-pay-bar" disabled>
+      <span>ZAPLATIT</span>
+      <span id="pay-bar-total">0,00 Kč</span>
+    </button>
+  </aside>
 </main>
 
+<!-- Fat-finger guardrail confirm -->
 <div id="modal" class="modal hidden">
   <div class="modal-box">
     <p id="modal-text"></p>
@@ -75,6 +114,7 @@
   </div>
 </div>
 
+<!-- Storno modal with clickable recent receipts -->
 <div id="storno-modal" class="modal hidden">
   <div class="modal-box">
     <h2>Storno účtenky</h2>
@@ -88,36 +128,66 @@
   </div>
 </div>
 
-<div id="pay-modal" class="modal hidden">
-  <div class="modal-box pay-box">
-    <h2>Platba</h2>
-    <div class="pay-total">CELKEM <b id="pay-total">0,00 Kč</b></div>
-    <div class="pay-methods">
-      <button id="pm-cash" class="pay cash">HOTOVOST</button>
-      <button id="pm-card" class="pay card">KARTA</button>
+<!-- Full-screen GoKasa-style Checkout / Payment screen -->
+<div id="pay-modal" class="checkout-overlay hidden">
+  <div class="checkout-topbar">
+    <span>Platba</span>
+    <button id="pay-cancel" class="checkout-close" title="Zavřít [Esc]" aria-label="Zavřít">✕</button>
+  </div>
+  <div class="checkout-body">
+    <div class="checkout-left">
+      <div class="paper-receipt">
+        <div class="paper-receipt-head">Náhled účtenky</div>
+        <div id="pay-receipt-items" class="paper-receipt-items"></div>
+        <div id="pay-receipt-footer" class="paper-receipt-footer"></div>
+      </div>
     </div>
-    <div id="cash-pad" class="cash-pad hidden">
-      <div class="denoms" id="denoms"></div>
-      <div class="change-row">Přijato: <b id="received">0,00 Kč</b> · Zpět: <b id="change">0,00 Kč</b></div>
-    </div>
-    <div class="modal-actions">
-      <button id="pay-confirm" class="primary" disabled>POTVRDIT PLATBU</button>
-      <button id="pay-cancel" class="ghost">Zrušit</button>
+
+    <div class="checkout-right">
+      <div class="checkout-total-row">
+        <span class="checkout-total-lbl">CELKEM</span>
+        <span class="checkout-total-val" id="pay-total">0,00 Kč</span>
+      </div>
+
+      <div class="checkout-methods">
+        <button id="pm-cash" class="pm-pill selected">Hotově [C]</button>
+        <button id="pm-card" class="pm-pill">Karta [K]</button>
+      </div>
+
+      <div id="cash-pad" class="checkout-cash">
+        <div class="czk-coins" id="czk-coins"></div>
+        <div class="czk-notes" id="czk-notes"></div>
+
+        <div class="received-bar">
+          <button type="button" id="btn-exact" class="rcv-tool" title="Přesná částka">Přesně</button>
+          <div class="rcv-amount" id="received">0,00</div>
+          <button type="button" id="btn-rcv-clear" class="rcv-tool" title="Vynulovat přijato">✕</button>
+        </div>
+
+        <div class="change-strip">
+          <span class="change-lbl">VRÁTIT</span>
+          <span class="change-val" id="change">0,00 Kč</span>
+        </div>
+      </div>
+
+      <button id="pay-confirm" class="checkout-confirm" disabled>POTVRDIT PLATBU</button>
     </div>
   </div>
 </div>
 
+<!-- Done modal after committed sale -->
 <div id="done-modal" class="modal hidden">
   <div class="modal-box done-box">
     <h2 id="done-title">Prodej dokončen</h2>
     <pre id="done-receipt" class="receipt-preview"></pre>
     <div class="modal-actions">
-      <button id="done-print" class="ghost">🖨 Tiskni účtenku [F9]</button>
-      <button id="done-ok" class="primary">DONE</button>
+      <button id="done-print" class="ghost">🖨 Tisknout účtenku [F9]</button>
+      <button id="done-ok" class="primary">HOTOVO [Enter]</button>
     </div>
   </div>
 </div>
 
+<!-- Unknown barcode quick-register modal -->
 <div id="barcode-modal" class="modal hidden">
   <div class="modal-box">
     <h2>Neznámý čárový kód</h2>
@@ -138,25 +208,21 @@
 <div id="toast" class="toast hidden"></div>
 <script src="/app.js"></script>
 <script>
-/* Nezávadný provozní banner: při health != ok se nad pokladnou objeví varování
-   s odkazem do /admin. Nikdy neblokuje prodej. */
 async function checkOpsHealth() {
   try {
     const o = await (await fetch("/api/admin/ops")).json();
     document.getElementById("ops-banner").classList.toggle("hidden", !o.health || o.health === "ok");
-  } catch (e) { /* výpadek sítě nesmí ovlivnit pokladnu */ }
+  } catch (e) {}
 }
 checkOpsHealth();
 setInterval(checkOpsHealth, 10000);
 
-/* Brief 04: v produkci při nedokončeném nastavení se zobrazí upozornění
-   s odkazem na /setup. V playground režimu se nikdy nezobrazuje. */
 (async function checkSetup() {
   try {
     const st = await (await fetch("/api/setup/status")).json();
     if (st.mode !== "production" || st.complete) return;
     document.getElementById("setup-notice").classList.remove("hidden");
-  } catch (e) { /* výpadek nesmí ovlivnit pokladnu */ }
+  } catch (e) {}
 })();
 document.getElementById("setup-notice-dismiss").onclick = () =>
   document.getElementById("setup-notice").classList.add("hidden");
