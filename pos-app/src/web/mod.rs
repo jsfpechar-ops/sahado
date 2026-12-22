@@ -83,6 +83,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
         .route("/api/admin/daily-report", get(api_daily_report))
         .route("/api/admin/daily-report/print", post(api_daily_report_print))
+        .route("/api/ares/{ico}", get(api_ares))
         .route("/api/receipts", get(api_receipts_list))
         .route("/api/receipts/{receipt_no}", get(api_receipt_detail))
         .route("/api/barcode/{code}", get(api_barcode_lookup))
@@ -335,6 +336,8 @@ struct SaleRequest {
     payment_method: String, // "cash" | "card"
     buyer_ico: Option<String>,
     buyer_dic: Option<String>,
+    buyer_name: Option<String>,
+    buyer_address: Option<String>,
     checkout_id: Option<String>,
 }
 
@@ -348,6 +351,32 @@ struct ItemReq {
     /// VAT rate the cashier SAW on screen. When sent, it must match the rate the
     /// server is about to book, otherwise the sale is refused.
     vat_rate: Option<i64>,
+}
+
+/// Buyer name / address: single line, no CSV separators, sensible length.
+fn clean_buyer_text(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?
+        .chars()
+        .map(|c| if c.is_control() || c == ';' { ' ' } else { c })
+        .take(200)
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// GET /api/ares/{ico} — company name, address and DIČ from the public register.
+async fn api_ares(State(s): State<Arc<AppState>>, Path(ico): Path<String>) -> Response {
+    let Some(ico) = crate::ares::normalize_ico(&ico) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "IČO musí mít 8 číslic"}))).into_response();
+    };
+    match crate::ares::lookup(&s.http_client(), &ico).await {
+        Ok(Some(c)) => Json(json!({"found": true, "company": c})).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "Firma s tímto IČO v ARES není. Zkontrolujte číslo."}))).into_response(),
+        Err(e) => {
+            tracing::warn!("ARES lookup failed: {e}");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": "ARES teď neodpovídá. Vyplňte název a sídlo ručně."}))).into_response()
+        }
+    }
 }
 
 /// Refuse to sell while the saved settings are unreadable (see config.rs
@@ -442,12 +471,25 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     };
+    let buyer_name = clean_buyer_text(req.buyer_name.as_deref());
+    let buyer_address = clean_buyer_text(req.buyer_address.as_deref());
+    let any_buyer = buyer_ico.is_some() || buyer_dic.is_some() || buyer_name.is_some() || buyer_address.is_some();
+    let total: i64 = items.iter().map(|i| i.line_hale).sum();
+    if total > db::FULL_DOCUMENT_LIMIT_HALE && any_buyer && (buyer_name.is_none() || buyer_address.is_none()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Nad 10 000 Kč musí mít doklad pro firmu název i sídlo odběratele. Načtěte firmu z ARES, nebo zvolte jen účtenku."})),
+        )
+            .into_response();
+    }
 
     let input = SaleInput {
         items,
         payment_method: req.payment_method.clone(),
         buyer_ico,
         buyer_dic,
+        buyer_name,
+        buyer_address,
         is_storno: false,
         storno_of: None,
         checkout_id: req.checkout_id.clone(),
@@ -611,6 +653,8 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         payment_method: original.payment_method.clone(),
         buyer_ico: original.buyer_ico.clone(),
         buyer_dic: original.buyer_dic.clone(),
+        buyer_name: original.buyer_name.clone(),
+        buyer_address: original.buyer_address.clone(),
         is_storno: true,
         storno_of: Some(original.receipt_no),
         checkout_id: None,
@@ -1192,6 +1236,8 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
         payment_method: "cash".into(),
         buyer_ico: None,
         buyer_dic: None,
+        buyer_name: None,
+        buyer_address: None,
         is_storno: false,
         storno_of: None,
         checkout_id: None,
@@ -2388,6 +2434,13 @@ async fn api_hw_probe_pole(
 #[cfg(test)]
 mod tests {
     use super::{sanitize_alnum_opt, setup_completeness};
+
+    #[test]
+    fn buyer_text_is_single_line_without_csv_separators() {
+        assert_eq!(super::clean_buyer_text(Some(" Firma;\n s.r.o. ")).as_deref(), Some("Firma s.r.o."));
+        assert_eq!(super::clean_buyer_text(Some("  \n")), None);
+        assert_eq!(super::clean_buyer_text(None), None);
+    }
 
     #[test]
     fn only_local_names_and_ip_addresses_are_accepted_as_host() {

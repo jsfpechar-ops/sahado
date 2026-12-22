@@ -867,6 +867,8 @@ mod tests {
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,
+                buyer_name: None,
+                buyer_address: None,
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,

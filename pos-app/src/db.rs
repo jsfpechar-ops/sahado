@@ -329,6 +329,20 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v10: buyer name and registered address, required on a full tax
+    // document (§ 29 ZDPH).
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 10 {
+        run_migration(
+            conn,
+            r#"
+            ALTER TABLE sales ADD COLUMN buyer_name TEXT;
+            ALTER TABLE sales ADD COLUMN buyer_address TEXT;
+            PRAGMA user_version = 10;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -788,6 +802,8 @@ pub struct SaleInput {
     pub payment_method: String, // "cash" | "card"
     pub buyer_ico: Option<String>,
     pub buyer_dic: Option<String>,
+    pub buyer_name: Option<String>,
+    pub buyer_address: Option<String>,
     pub is_storno: bool,
     pub storno_of: Option<i64>, // receipt_no of the original sale (stornos only)
     /// Optional client-generated idempotency key; prevents duplicate sales when
@@ -805,6 +821,8 @@ pub struct Sale {
     pub vat: VatSummary,
     pub buyer_ico: Option<String>,
     pub buyer_dic: Option<String>,
+    pub buyer_name: Option<String>,
+    pub buyer_address: Option<String>,
     pub is_storno: bool,
     pub kh_section: String,
     pub pok_code: Option<String>,
@@ -813,6 +831,13 @@ pub struct Sale {
 }
 
 impl Sale {
+    /// Buyer identified well enough for a full tax document (§ 29 ZDPH: name and
+    /// registered address; IČO alone is not enough).
+    pub fn has_full_buyer(&self) -> bool {
+        let filled = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        filled(&self.buyer_name) && filled(&self.buyer_address)
+    }
+
     /// Money really received from (or returned to) the customer: cash rounded to
     /// whole koruna, card exact. This is the amount EET requires in `celk_trzba`
     /// ("částka skutečně přijatá poplatníkem", EET_popis_polozek, item 12).
@@ -889,6 +914,9 @@ pub fn format_utc_iso(dt: OffsetDateTime) -> String {
 pub fn now_utc_iso() -> String {
     format_utc_iso(OffsetDateTime::now_utc())
 }
+
+/// Over this amount (incl. VAT) a simplified tax document is not allowed.
+pub const FULL_DOCUMENT_LIMIT_HALE: i64 = 1_000_000;
 
 /// KH rule (Czech Kontrolní hlášení): section A.4 requires BOTH > 10 000 Kč
 /// incl. VAT AND a non-empty buyer DIČ (dic_odb); everything else is A.5.
@@ -1069,8 +1097,9 @@ pub fn commit_sale_idempotent_with_identity(
         r#"INSERT INTO sales
            (receipt_no, ts, payment_method, total_hale,
             zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
-            buyer_ico, buyer_dic, is_storno, kh_section, storno_of, checkout_id)
-           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"#,
+            buyer_ico, buyer_dic, is_storno, kh_section, storno_of, checkout_id,
+            buyer_name, buyer_address)
+           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"#,
         params![
             receipt_no,
             ts,
@@ -1087,6 +1116,8 @@ pub fn commit_sale_idempotent_with_identity(
             kh,
             input.storno_of,
             checkout_id,
+            input.buyer_name,
+            input.buyer_address,
         ],
     )?;
     let sale_id = tx.last_insert_rowid();
@@ -1161,6 +1192,8 @@ pub fn commit_sale_idempotent_with_identity(
             vat,
             buyer_ico: input.buyer_ico.clone(),
             buyer_dic: input.buyer_dic.clone(),
+            buyer_name: input.buyer_name.clone(),
+            buyer_address: input.buyer_address.clone(),
             is_storno: input.is_storno,
             kh_section: kh,
             pok_code: None,
@@ -1194,7 +1227,8 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
     let mut stmt = conn.prepare(
         r#"SELECT id, receipt_no, ts, payment_method, total_hale,
                   zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
-                  buyer_ico, buyer_dic, is_storno, kh_section, pok_code, storno_of
+                  buyer_ico, buyer_dic, is_storno, kh_section, pok_code, storno_of,
+                  buyer_name, buyer_address
            FROM sales WHERE receipt_no = ?1"#,
     )?;
     let mut rows = stmt.query(params![receipt_no])?;
@@ -1234,6 +1268,8 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
         kh_section: row.get(13)?,
         pok_code: row.get(14)?,
         storno_of: row.get(15)?,
+        buyer_name: row.get(16)?,
+        buyer_address: row.get(17)?,
         items,
     }))
 }
@@ -1575,6 +1611,8 @@ mod tests {
             payment_method: "cash".into(),
             buyer_ico: None,
             buyer_dic: None,
+            buyer_name: None,
+            buyer_address: None,
             is_storno: false,
             storno_of: None,
             checkout_id: None,
@@ -1764,12 +1802,12 @@ mod tests {
 
     #[test]
     fn migration_v4_adds_storno_of_and_failed_status() {
-        // Fresh DB reaches latest schema (v9) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
+        // Fresh DB reaches latest schema (v10) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
         let conn = test_conn();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -1838,7 +1876,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -1964,6 +2002,8 @@ mod tests {
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,
+                buyer_name: None,
+                buyer_address: None,
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,
@@ -1978,6 +2018,8 @@ mod tests {
                 payment_method: "card".into(),
                 buyer_ico: None,
                 buyer_dic: None,
+                buyer_name: None,
+                buyer_address: None,
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,
@@ -1993,6 +2035,8 @@ mod tests {
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,
+                buyer_name: None,
+                buyer_address: None,
                 is_storno: true,
                 storno_of: Some(s1.receipt_no),
                 checkout_id: None,

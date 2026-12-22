@@ -22,11 +22,13 @@ function fmtPriceInput(hale) {
   return Math.floor(a / 100) + "," + String(a % 100).padStart(2, "0");
 }
 
+let toastTimer = null;
 function toast(msg, isErr) {
   const t = $("toast");
   t.textContent = msg;
   t.className = "toast" + (isErr ? " err" : "");
-  setTimeout(() => t.classList.add("hidden"), 4000);
+  clearTimeout(toastTimer); // an older message must not hide this one early
+  toastTimer = setTimeout(() => t.classList.add("hidden"), isErr ? 7000 : 4000);
   t.classList.remove("hidden");
 }
 
@@ -221,18 +223,97 @@ function renderCart() {
   $("pay-bar-total").textContent = formatted;
   $("item-count").textContent = fmtItemCount(state.cart.length);
   $("btn-pay").disabled = state.cart.length === 0;
-  // B2B rule: > 10 000 Kč -> suggest IČO/DIČ
-  if (total > 1000000 && !$("toggle-b2b").checked) {
-    $("toggle-b2b").checked = true;
-    $("b2b-fields").classList.remove("hidden");
+  if (total <= FULL_DOCUMENT_LIMIT_HALE) documentChoice = null;
+}
+
+/* --- Buyer details + the "over 10 000 Kč" question --- */
+// Over this amount a tax document needs the buyer's name and address.
+const FULL_DOCUMENT_LIMIT_HALE = 1000000;
+let documentChoice = null; // null = not asked yet | "firm" | "receipt"
+
+const BUYER_FIELDS = { buyer_ico: "buyer-ico", buyer_dic: "buyer-dic", buyer_name: "buyer-name", buyer_address: "buyer-address" };
+
+function getBuyer() {
+  const on = $("toggle-b2b").checked;
+  const out = {};
+  for (const [key, id] of Object.entries(BUYER_FIELDS)) out[key] = (on && $(id).value.trim()) || null;
+  return out;
+}
+
+function setBuyer(buyer) {
+  const any = Object.keys(BUYER_FIELDS).some((k) => buyer && buyer[k]);
+  for (const [key, id] of Object.entries(BUYER_FIELDS)) $(id).value = (buyer && buyer[key]) || "";
+  showBuyerFields(any);
+}
+
+function showBuyerFields(on) {
+  $("toggle-b2b").checked = on;
+  $("b2b-fields").classList.toggle("hidden", !on);
+}
+
+// Returns true when payment may continue.
+function documentTypeDecided() {
+  if (cartTotalHale() <= FULL_DOCUMENT_LIMIT_HALE) return true;
+  if ($("toggle-b2b").checked) documentChoice = "firm";
+  if (!documentChoice) {
+    $("firm-modal").classList.remove("hidden");
+    return false;
+  }
+  if (documentChoice === "firm") {
+    const b = getBuyer();
+    if (!b.buyer_name || !b.buyer_address) {
+      toast("Zadejte IČO a stiskněte „Načíst z ARES“, nebo vyplňte název a sídlo.", true);
+      $(b.buyer_ico ? "buyer-name" : "buyer-ico").focus();
+      return false;
+    }
+  }
+  return true;
+}
+
+$("firm-yes").onclick = () => {
+  $("firm-modal").classList.add("hidden");
+  documentChoice = "firm";
+  showBuyerFields(true);
+  $("buyer-ico").focus();
+};
+$("firm-no").onclick = () => {
+  $("firm-modal").classList.add("hidden");
+  setBuyer(null);
+  documentChoice = "receipt";
+  openPayModal("cash");
+};
+
+async function loadFromAres() {
+  const ico = $("buyer-ico").value.trim();
+  if (!ico) { $("buyer-ico").focus(); return; }
+  $("btn-ares").disabled = true;
+  $("btn-ares").textContent = "Načítám…";
+  try {
+    const r = await fetch(`/api/ares/${encodeURIComponent(ico)}`);
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || "ARES teď neodpovídá. Vyplňte údaje ručně.", true); return; }
+    const c = d.company;
+    setBuyer({ buyer_ico: c.ico, buyer_dic: c.dic, buyer_name: c.name, buyer_address: c.address });
+    if (c.ended) toast("POZOR: tato firma podle ARES už zanikla.", true);
+    $("buyer-ico").blur();
+  } catch (e) {
+    toast("Chyba spojení s pokladnou", true);
+  } finally {
+    $("btn-ares").disabled = false;
+    $("btn-ares").textContent = "Načíst z ARES";
   }
 }
+$("btn-ares").onclick = () => loadFromAres();
+$("buyer-ico").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); loadFromAres(); } };
+// Another IČO means another company: never keep the previous one's details.
+$("buyer-ico").oninput = () => { for (const id of ["buyer-name", "buyer-address", "buyer-dic"]) $(id).value = ""; };
 
 $("btn-clear-cart").onclick = () => {
   if (!state.cart.length) return;
   // Do NOT clear the pending checkout here: if the last sale was saved but its
   // answer got lost, the reconnect check still has to find it.
   state.cart = [];
+  setBuyer(null);
   renderCart();
   updatePoleDisplay("Celkem", "0,00 Kč");
 };
@@ -346,7 +427,8 @@ function addItemForButton(button) {
 }
 
 $("toggle-b2b").onchange = (e) => {
-  $("b2b-fields").classList.toggle("hidden", !e.target.checked);
+  showBuyerFields(e.target.checked);
+  documentChoice = e.target.checked ? "firm" : null;
 };
 
 /* --- Laser barcode scanner handling (USB HID keyboard wedge + optional serial COM) --- */
@@ -630,6 +712,7 @@ function renderPaperPreview() {
 
 function openPayModal(method) {
   if (!state.cart.length) return;
+  if (!documentTypeDecided()) return;
   const total = payableHale(method || "cash");
   // Default received = exact total so cashier can tap Confirm immediately for exact cash,
   // or tap any coin/banknote (first tap starts counting from 0).
@@ -725,11 +808,10 @@ function makeCheckoutId() {
   return "chk-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
 }
 
-function cartSignature(cart, buyerIco, buyerDic) {
+function cartSignature(cart, buyer) {
   return JSON.stringify({
     items: (cart || []).map((it) => [it.position, it.price_czk, it.barcode || "", it.label_suffix || ""]),
-    ico: buyerIco || "",
-    dic: buyerDic || "",
+    buyer: Object.keys(BUYER_FIELDS).map((k) => (buyer && buyer[k]) || ""),
   });
 }
 
@@ -767,10 +849,8 @@ function showCompletedSale(data, recovered) {
   setLastReceiptNo(data.receipt_no);
   clearPendingCheckout();
   state.cart = [];
-  $("buyer-ico").value = "";
-  $("buyer-dic").value = "";
-  $("toggle-b2b").checked = false;
-  $("b2b-fields").classList.add("hidden");
+  setBuyer(null);
+  documentChoice = null;
   renderCart();
 
   const suffix = data.pok ? "POK OK" : "EET ve frontě";
@@ -802,7 +882,7 @@ async function reconcilePendingCheckout(restoreCart = false) {
     if (!resp.ok) return;
     const data = await resp.json();
     if (data.found) {
-      const currentSig = cartSignature(state.cart, pending.buyer_ico, pending.buyer_dic);
+      const currentSig = cartSignature(state.cart, pending);
       if (!state.cart.length || currentSig === pending.sig) {
         showCompletedSale(data, true);
       } else {
@@ -813,12 +893,7 @@ async function reconcilePendingCheckout(restoreCart = false) {
       toast(`Předchozí prodej byl uložen — účtenka č. ${data.receipt_no}`);
     } else if (restoreCart && !state.cart.length && Array.isArray(pending.cart) && pending.cart.length) {
       state.cart = pending.cart;
-      if (pending.buyer_ico || pending.buyer_dic) {
-        $("toggle-b2b").checked = true;
-        $("b2b-fields").classList.remove("hidden");
-        $("buyer-ico").value = pending.buyer_ico || "";
-        $("buyer-dic").value = pending.buyer_dic || "";
-      }
+      setBuyer(pending);
       renderCart();
     }
   } catch (e) {
@@ -838,9 +913,8 @@ async function commitSale() {
   $("btn-pay").disabled = true;
   $("pay-modal").classList.add("hidden");
 
-  const buyer_ico = $("toggle-b2b").checked ? $("buyer-ico").value.trim() || null : null;
-  const buyer_dic = $("toggle-b2b").checked ? $("buyer-dic").value.trim() || null : null;
-  const sig = cartSignature(state.cart, buyer_ico, buyer_dic);
+  const buyer = getBuyer();
+  const sig = cartSignature(state.cart, buyer);
   const existing = loadPendingCheckout();
   const checkout_id = existing && existing.sig === sig ? existing.checkout_id : makeCheckoutId();
   savePendingCheckout({
@@ -848,8 +922,7 @@ async function commitSale() {
     sig,
     cart: state.cart.slice(),
     payment_method: p.method,
-    buyer_ico,
-    buyer_dic,
+    ...buyer,
     ts: Date.now(),
   });
 
@@ -863,8 +936,7 @@ async function commitSale() {
       vat_rate: it.vat_rate,
     })),
     payment_method: p.method,
-    buyer_ico,
-    buyer_dic,
+    ...buyer,
   };
   try {
     const resp = await fetch("/api/sale", {

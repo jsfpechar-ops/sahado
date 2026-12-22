@@ -128,7 +128,8 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 
 .b2b-strip { padding: 6px 12px; border-top: 1px solid #eee; background: #fafafa; flex: none; }
 .b2b { font-size: .82rem; display: flex; gap: 6px; align-items: center; color: #555; cursor: pointer; }
-#b2b-fields { display: flex; gap: 6px; margin-top: 6px; }
+#b2b-fields { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+#b2b-fields .b2b-wide { flex: 1 1 100%; }
 #b2b-fields input { flex: 1; padding: 6px 8px; border: 1px solid #c9ced6; border-radius: 6px; font-size: .88rem; }
 
 .gk-keypad {
@@ -278,7 +279,7 @@ button.ghost, a.ghost { background: none; border: 1px solid #c9ced6; border-radi
 }
 
 .toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #222; color: #fff; padding: 12px 20px; border-radius: 10px; z-index: 50; }
-.toast.err { background: #b00020; }
+.toast.err { background: #b00020; color: #fff; }
 
 .admin { max-width: 860px; margin: 16px auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
 .card { background: #fff; border: 1px solid #ddd; border-radius: 12px; padding: 16px; }

@@ -4,6 +4,13 @@ One brief per finding, in the order they must be done. F26 is not in the audit r
 it was found while the briefs were being written. Every edit was first made in
 a copy of the repository at commit `6211403`, and the briefs were generated from it.
 
+> **Status 2026-12-22: applied on this branch**, except 17 (F17), which waits for a
+> Windows PC with the real printer. 15 (F15) was replaced by a fuller solution after
+> the accountant answered: buyer name and address with ARES lookup, and "Doklad o
+> prodeji" for consumers over 10 000 Kč. **Do not apply brief 15.** The accountant also
+> corrected 10 (F09): EET gets the rounded cash amount, as the official EET document
+> says. The notes about EET inside brief 10 are out of date.
+
 ## Give the executor this prompt
 
 > Work in the repository root. Do exactly one brief from

@@ -34,13 +34,17 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     ));
     out.push_str(&format!("{}\n", center("Váš účet", w)));
 
-    let doc_title = if sale.is_storno {
+    let over_limit = sale.total_hale.abs() > crate::db::FULL_DOCUMENT_LIMIT_HALE;
+    let full_document = sale.has_full_buyer();
+    let doc_title = if sale.is_storno && over_limit && !full_document {
+        format!("STORNO dokladu o prodeji #{}", sale.receipt_no)
+    } else if sale.is_storno {
         format!("Opravný daňový doklad (STORNO) #{}", sale.receipt_no)
-    } else if sale.total_hale.abs() > 1_000_000
-        || sale.buyer_ico.is_some()
-        || sale.buyer_dic.is_some()
-    {
+    } else if full_document {
         format!("Daňový doklad #{}", sale.receipt_no)
+    } else if over_limit {
+        // Consumer purchase over 10 000 Kč: not a tax document at all.
+        format!("Doklad o prodeji #{}", sale.receipt_no)
     } else {
         format!("Zjednodušený daňový doklad #{}", sale.receipt_no)
     };
@@ -76,6 +80,14 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
         let left = format!("  {}ks  x {} CZK/ks", qty, fmt_czk_comma(unit_hale));
         let right = format!("{} CZK {}", fmt_czk_comma(it.line_hale), vat_letter);
         out.push_str(&format!("{}\n", left_right(&left, &right, w)));
+        if full_document {
+            // § 29 ZDPH: unit price without VAT.
+            let (unit_net, _) = crate::vat::split_vat_inclusive(unit_hale, it.vat_rate);
+            out.push_str(&format!(
+                "{}\n",
+                left_right("  cena/ks bez DPH", &format!("{} CZK", fmt_czk_comma(unit_net)), w)
+            ));
+        }
     }
 
     out.push_str(&line);
@@ -106,6 +118,16 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
         _ => "Hotově",
     };
     out.push_str(&format!("{}\n", left_right("Platba:", pay, w)));
+    if let Some(name) = &sale.buyer_name {
+        for l in wrap_text(&format!("Odběratel: {name}"), w) {
+            out.push_str(&format!("{l}\n"));
+        }
+    }
+    if let Some(address) = &sale.buyer_address {
+        for l in wrap_text(&format!("Sídlo: {address}"), w) {
+            out.push_str(&format!("{l}\n"));
+        }
+    }
     if let Some(ico) = &sale.buyer_ico {
         out.push_str(&format!("{}\n", left_right("Odběratel IČO:", ico, w)));
     }
@@ -444,6 +466,8 @@ mod tests {
             },
             buyer_ico: None,
             buyer_dic: None,
+            buyer_name: None,
+            buyer_address: None,
             is_storno: false,
             kh_section: "A.5".into(),
             pok_code: None,
@@ -480,12 +504,37 @@ mod tests {
         assert!(!receipt.contains('…'), "receipt must not contain U+2026: {receipt}");
     }
 
+    fn with_buyer(mut sale: Sale) -> Sale {
+        sale.buyer_ico = Some("12345678".into());
+        sale.buyer_dic = Some("CZ12345678".into());
+        sale.buyer_name = Some("Odběratel s.r.o.".into());
+        sale.buyer_address = Some("Dlouhá 1, 11000 Praha 1".into());
+        sale
+    }
+
     #[test]
-    fn title_over_10000_kc_is_full_tax_document() {
+    fn over_10000_kc_only_a_full_buyer_makes_a_tax_document() {
         let cfg = test_cfg();
-        let receipt = render_receipt(&cfg, &test_sale(1_500_000));
-        assert!(receipt.contains("Daňový doklad #1"), "receipt: {receipt}");
-        assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
+        let consumer = render_receipt(&cfg, &test_sale(1_500_000));
+        assert!(consumer.contains("Doklad o prodeji #1"), "receipt: {consumer}");
+        assert!(!consumer.to_lowercase().contains("daňový doklad"), "receipt: {consumer}");
+        assert!(!consumer.contains("bez DPH"), "receipt: {consumer}");
+
+        let firm = render_receipt(&cfg, &with_buyer(test_sale(1_210_000)));
+        assert!(firm.contains("Daňový doklad #1") && !firm.contains("Zjednodušený"), "receipt: {firm}");
+        for part in ["Odběratel: Odběratel s.r.o.", "Sídlo: Dlouhá 1", "CZ12345678", "10000,00 CZK"] {
+            assert!(firm.contains(part), "missing {part}: {firm}");
+        }
+    }
+
+    #[test]
+    fn storno_of_a_consumer_receipt_over_10000_is_not_a_tax_document() {
+        let cfg = test_cfg();
+        let mut sale = test_sale(-1_500_000);
+        sale.is_storno = true;
+        sale.storno_of = Some(1);
+        assert!(!render_receipt(&cfg, &sale).to_lowercase().contains("daňový doklad"));
+        assert!(render_receipt(&cfg, &with_buyer(sale)).contains("Opravný daňový doklad"));
     }
 
     #[test]
@@ -524,11 +573,13 @@ mod tests {
     #[test]
     fn title_b2b_buyer_is_full_tax_document() {
         let cfg = test_cfg();
-        let mut sale = test_sale(25_000);
-        sale.buyer_dic = Some("CZ12345678".into());
-        let receipt = render_receipt(&cfg, &sale);
+        let receipt = render_receipt(&cfg, &with_buyer(test_sale(25_000)));
         assert!(receipt.contains("Daňový doklad #1"), "receipt: {receipt}");
         assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
+        // IČO/DIČ without name and address stays a simplified document.
+        let mut sale = test_sale(25_000);
+        sale.buyer_dic = Some("CZ12345678".into());
+        assert!(render_receipt(&cfg, &sale).contains("Zjednodušený daňový doklad #1"));
     }
 
     #[test]

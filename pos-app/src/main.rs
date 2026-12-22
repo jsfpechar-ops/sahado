@@ -1,6 +1,7 @@
 //! POS appliance entry point: config -> SQLite (WAL) -> hardware -> EET worker
 //! -> mailer scheduler -> axum on 127.0.0.1:8080 (playground default).
 
+mod ares;
 mod cloud;
 mod config;
 mod crypto;
