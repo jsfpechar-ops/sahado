@@ -1,6 +1,7 @@
 //! POS appliance entry point: config -> SQLite (WAL) -> hardware -> EET worker
 //! -> mailer scheduler -> axum on 127.0.0.1:8080 (playground default).
 
+mod ares;
 mod cloud;
 mod config;
 mod crypto;
@@ -10,7 +11,9 @@ mod hardware;
 mod logfile;
 mod mailer;
 mod ops;
+mod qrpay;
 mod receipt;
+mod recovery;
 mod updater;
 mod vat;
 mod web;
@@ -35,6 +38,10 @@ pub struct AppState {
     pub pending_restore: Mutex<Option<cloud::PendingRestore>>,
     http: reqwest::Client,
 }
+
+/// Limit for one big transfer (backup, update). The client-wide 30 s limit covers
+/// the WHOLE request, so a 40 MB backup would need a 10 Mbit/s upload line.
+pub const BIG_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 impl AppState {
     pub fn http_client(&self) -> reqwest::Client {
@@ -175,14 +182,78 @@ fn main() {
     // tracing goes to a rotating file instead of stdout.
     let service_mode = std::env::args().any(|a| a == "--service");
     let lowspec = ops::lowspec();
-    // Config loads first: service-mode file logging needs cfg log_dir.
-    let config = Config::load_with_overrides().expect("config.toml must parse and validate");
+    // Config loads first: service-mode file logging needs cfg log_dir. If it
+    // fails, log to the default folder and show the emergency page.
+    let config = match Config::load_with_overrides() {
+        Ok(c) => c,
+        Err(e) => {
+            init_logging(service_mode, exe_dir().join("logs"));
+            // Never print the parser's full error: it echoes config.toml content.
+            let reason = match &e {
+                config::ConfigError::Parse(p) => format!("config.toml: {}", p.message()),
+                other => other.to_string(),
+            };
+            exit_if_update_pending(&reason);
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(recovery::serve(recovery::Recovery {
+                reason,
+                port: guess_port(),
+                db: None,
+            }));
+            std::process::exit(1);
+        }
+    };
+    init_logging(service_mode, config.log_dir());
 
+    // Brief 06: manual runtime so POS_LOWSPEC=1 can cap worker threads at 2.
+    let workers = if lowspec {
+        2
+    } else {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async_main(lowspec, config));
+}
+
+/// A freshly installed update that cannot start must EXIT, so watchdog.ps1 rolls
+/// it back. The emergency page is only for a version that already worked.
+fn exit_if_update_pending(reason: &str) {
+    // The file also exists while an update is only downloaded (swapped=false).
+    let swapped = std::fs::read_to_string(exe_dir().join("update_pending.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .map(|m| m["swapped"] == true)
+        .unwrap_or(false);
+    if swapped {
+        tracing::error!("startup failed with an unconfirmed update: {reason}; exiting for rollback");
+        std::process::exit(1);
+    }
+}
+
+/// Port for the emergency page when config.toml itself cannot be parsed.
+fn guess_port() -> u16 {
+    std::fs::read_to_string(exe_dir().join("config.toml"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| {
+            let (key, value) = l.split_once('=')?;
+            if key.trim() != "port" {
+                return None;
+            }
+            value.split('#').next()?.trim().parse().ok()
+        })
+        .unwrap_or(80)
+}
+
+fn init_logging(service_mode: bool, log_dir: std::path::PathBuf) {
     let env_filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
     };
     if service_mode {
-        let log_dir = config.log_dir();
         if let Err(e) = std::fs::create_dir_all(&log_dir) {
             eprintln!("cannot create log dir {}: {e}", log_dir.display());
         }
@@ -208,19 +279,6 @@ fn main() {
     } else {
         tracing_subscriber::fmt().with_env_filter(env_filter()).init();
     }
-
-    // Brief 06: manual runtime so POS_LOWSPEC=1 can cap worker threads at 2.
-    let workers = if lowspec {
-        2
-    } else {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
-    };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    rt.block_on(async_main(lowspec, config));
 }
 
 async fn async_main(lowspec: bool, config: Config) {
@@ -235,9 +293,40 @@ async fn async_main(lowspec: bool, config: Config) {
 
     // --- storage ---
     let db_path = config.db_path();
-    let conn = db::open(&db_path).expect("open db");
-    db::migrate(&conn).expect("migrate");
-    db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk).expect("seed buttons");
+    let opened = db::open(&db_path).and_then(|conn| {
+        db::migrate(&conn)?;
+        if !config.is_playground() {
+            // A problem with the test data must never stop the real register.
+            match db::take_goods_from_test_db(&conn, &config.resolve_path(&config.paths.data_dir).join(&config.paths.db_playground)) {
+                Ok(true) => tracing::info!("goods prepared in test mode were taken over"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("goods from test mode could not be taken over: {e}"),
+            }
+        }
+        db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk)?;
+        if db::apply_vat_rate_change(&conn, &rates)? {
+            tracing::warn!("VAT rates changed: buttons and barcodes moved to {} % / {} %", rates.basic, rates.reduced);
+        }
+        Ok(conn)
+    });
+    let conn = match opened {
+        Ok(c) => c,
+        Err(e) => {
+            let reason = format!("databáze {}: {e}", db_path.display());
+            exit_if_update_pending(&reason);
+            recovery::serve(recovery::Recovery {
+                reason,
+                port: config.server.port,
+                db: Some(recovery::DbPaths {
+                    db_path,
+                    backup_dir: config.backup_dir(),
+                    mode: cloud::backup_mode_tag(&config).to_string(),
+                }),
+            })
+            .await;
+            std::process::exit(1);
+        }
+    };
     upsert_eet_config(&conn, &config);
 
     // --- hardware ---
@@ -264,6 +353,16 @@ async fn async_main(lowspec: bool, config: Config) {
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's
     // updated_at, so /api/admin/ops response shape stays unchanged (brief 02).
     ops::set_status(&state, "boot", "ok", None, "pos.exe start");
+    let settings_problem = state.cfg().settings_problem.clone();
+    match settings_problem {
+        Some(msg) => {
+            let level = if state.cfg().settings_lost { "error" } else { "warn" };
+            tracing::error!("{msg}");
+            ops::record(&state, level, "SETTINGS_DAMAGED", "config", &msg);
+            ops::set_status(&state, "settings", level, Some("SETTINGS_DAMAGED"), &msg);
+        }
+        None => ops::set_status(&state, "settings", "ok", None, "nastavení načteno"),
+    }
 
     // record cert expiry into eet_config for the admin page / alerts
     {

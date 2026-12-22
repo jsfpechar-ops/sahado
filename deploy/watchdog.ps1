@@ -1,4 +1,4 @@
-# POS Windows watchdog — keeps C:\POS\pos.exe running, handles planned
+﻿# POS Windows watchdog — keeps C:\POS\pos.exe running, handles planned
 # restarts (exit code 42 from OTA updates or /admin restart), confirms new
 # OTA versions only after verifying both /api/ready (SQLite + version) and /
 # (cashier UI), and automatically rolls back + quarantines any failing version.
@@ -30,12 +30,30 @@ function Get-PosPort([string]$baseDir) {
     return 8080
 }
 
+# True only when a NEW pos.exe is already in place and not yet confirmed. The
+# marker file also exists (swapped=false) while an update is merely downloaded.
+function Test-SwappedUpdate {
+    if (-not (Test-Path $marker)) { return $false }
+    try {
+        $m = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
+        return ($m.swapped -eq $true)
+    } catch {
+        return $false
+    }
+}
+
 function Get-PosReadyInfo([int]$port) {
     try {
         $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/ready" -UseBasicParsing -TimeoutSec 5
         if ($resp.StatusCode -ne 200) { return $null }
         $body = $resp.Content | ConvertFrom-Json
         if ($body.ok -eq $true -and $body.db -eq "ok") {
+            return $body
+        }
+        # pos.exe shows its emergency page on purpose (damaged DB / config).
+        # Keep it running so the shopkeeper can press "Obnovit poslední zálohu".
+        # Never accept this while an update is waiting for confirmation.
+        if ($body.recovery -eq $true -and -not (Test-SwappedUpdate)) {
             return $body
         }
         return $null
@@ -78,7 +96,8 @@ function Add-QuarantinedVersion([string]$tag, [string]$reason) {
             updated_at       = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ssK")
         } | ConvertTo-Json -Depth 4
         $tmp = "$quarantine.tmp"
-        Set-Content -LiteralPath $tmp -Value $payload -Encoding UTF8
+        # UTF-8 WITHOUT byte-order mark (Set-Content -Encoding UTF8 would add one).
+        [IO.File]::WriteAllText($tmp, $payload, (New-Object System.Text.UTF8Encoding($false)))
         Move-Item -LiteralPath $tmp -Destination $quarantine -Force
         Write-WatchdogLog "quarantined failed update version $tag ($reason)"
     } catch {

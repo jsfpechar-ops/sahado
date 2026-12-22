@@ -40,6 +40,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/setup/status", get(api_setup_status))
         .route("/api/config", get(api_config))
         .route("/api/buttons", get(api_buttons))
+        .route("/api/qr-payment", get(api_qr_payment))
+        .route("/api/qr-payment/next", get(api_qr_next))
+        .route("/api/qr-payment/print", post(api_qr_print))
         .route("/api/sale", post(api_sale))
         .route("/api/sale/by-checkout/{checkout_id}", get(api_sale_by_checkout))
         .route("/api/storno", post(api_storno))
@@ -52,6 +55,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/cert/rollback", post(api_rollback_cert))
         .route("/api/admin/test-sale", post(api_test_sale))
         .route("/api/admin/resend-month/{ym}", post(api_resend_month))
+        .route("/api/admin/ucetni-export/{ym}", get(api_ucetni_export))
         .route("/api/admin/cloud", get(api_cloud_status))
         .route("/api/admin/ops", get(api_ops))
         .route("/api/admin/ops/events", get(api_ops_events))
@@ -83,6 +87,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
         .route("/api/admin/daily-report", get(api_daily_report))
         .route("/api/admin/daily-report/print", post(api_daily_report_print))
+        .route("/api/ares/{ico}", get(api_ares))
         .route("/api/receipts", get(api_receipts_list))
         .route("/api/receipts/{receipt_no}", get(api_receipt_detail))
         .route("/api/barcode/{code}", get(api_barcode_lookup))
@@ -95,6 +100,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Block DNS rebinding: a web page can point its own domain at 127.0.0.1 and then
+/// talk to the register as "same origin". It cannot fake the Host header, so only
+/// our own names and plain IP addresses are accepted.
+fn is_local_host_name(host_header: &str) -> bool {
+    let host = host_header.trim().to_ascii_lowercase();
+    if host.starts_with('[') {
+        return host.contains(']'); // [::1] or [::1]:8080
+    }
+    let name = host.split(':').next().unwrap_or("");
+    name == "localhost" || name == "pokladna.local" || name.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
 /// H-10: CSRF guard on every `POST`/`DELETE /api/*`. The cashier/admin UI is served from
 /// this same origin and always sends `X-Requested-With: pos-ui`; a cross-site
 /// form/fetch cannot set that header without a CORS preflight, which we never
@@ -104,6 +121,18 @@ async fn csrf_guard(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !is_local_host_name(host) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "pokladnu otevírejte jen na adrese http://pokladna.local"})),
+        )
+            .into_response();
+    }
     let mutating = matches!(
         *req.method(),
         axum::http::Method::POST | axum::http::Method::DELETE | axum::http::Method::PUT
@@ -205,9 +234,12 @@ pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> V
         || !cfg.cloud.worker_url.is_empty()
         || !cfg.cloud.device_key.is_empty()
         || !cfg.cloud.backup_passphrase.is_empty();
-    let complete = shop_identity_ok && eet_cert_ok;
+    // In production the shipped test identity or simulated hardware is NOT "done".
+    let production_ok = cfg.is_playground() || (!cfg.has_test_identity() && !cfg.server.mock_hardware);
+    let complete = shop_identity_ok && eet_cert_ok && production_ok;
     json!({
         "complete": complete,
+        "production_ok": production_ok,
         "mode": cfg.server.mode,
         "shop_identity_ok": shop_identity_ok,
         "eet_cert_ok": eet_cert_ok,
@@ -220,15 +252,45 @@ pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> V
 
 /// GET /api/setup/status — completeness flags only, never secret values.
 async fn api_setup_status(State(s): State<Arc<AppState>>) -> Json<Value> {
-    let signer_loaded = s.signer.read().unwrap().is_some();
-    Json(setup_completeness(&s.cfg(), signer_loaded))
+    let signer = s.signer.read().unwrap();
+    let cfg = s.cfg();
+    let mut status = setup_completeness(&cfg, signer.is_some());
+    // For the settings start page: what is really done and what is still missing.
+    let mock = cfg.saved_server_flag("mock_hardware").unwrap_or(cfg.server.mock_hardware);
+    status["real_company"] = json!(status["shop_identity_ok"] == true && !cfg.has_test_identity());
+    status["real_cert"] = json!(signer.as_ref().is_some_and(|c| !c.is_playground_cert()));
+    status["real_printer"] = json!(!mock);
+    status["qr_ok"] = json!(crate::qrpay::czech_iban(&cfg.shop.bank_account).is_ok());
+    status["production_blockers"] = json!(production_blockers(&cfg, signer.as_ref(), mock));
+    Json(status)
 }
 
-/// GET /setup — serve the wizard unless setup is already complete (then 302 /).
+/// What still has to be fixed before real selling may start (Czech, for the UI).
+fn production_blockers(
+    cfg: &crate::config::Config,
+    signer: Option<&crate::eet::signer::Signer>,
+    mock_hardware: bool,
+) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if crate::config::validate_shop_identity(&cfg.shop.ico, &cfg.shop.dic).is_err() || cfg.has_test_identity() {
+        missing.push("vyplňte skutečné IČO, DIČ a EIČ (teď jsou tam testovací)");
+    }
+    match signer {
+        None => missing.push("nahrajte EET certifikát"),
+        Some(s) if s.is_playground_cert() => missing.push("nahrajte ostrý EET certifikát (teď je tam testovací)"),
+        Some(_) => {}
+    }
+    if mock_hardware {
+        missing.push("nastavte a uložte tiskárnu a zásuvku (teď se jen simulují)");
+    }
+    missing
+}
+
+/// GET /setup — serve the wizard until the register is live in production.
 async fn setup_page(State(s): State<Arc<AppState>>) -> Response {
     let signer_loaded = s.signer.read().unwrap().is_some();
     let status = setup_completeness(&s.cfg(), signer_loaded);
-    if status["complete"].as_bool().unwrap_or(false) {
+    if status["complete"].as_bool().unwrap_or(false) && !s.cfg().is_playground() {
         return Redirect::to("/").into_response();
     }
     Html(static_assets::SETUP_HTML).into_response()
@@ -267,8 +329,59 @@ async fn api_config(State(s): State<Arc<AppState>>) -> Json<Value> {
         "printer_enabled": cfg.server.printer_enabled,
         "scanner_mode": cfg.hardware.scanner_mode,
         "drawer_mode": cfg.hardware.drawer_mode,
+        "settings_lost": cfg.settings_lost,
+        "qr_enabled": crate::qrpay::czech_iban(&cfg.shop.bank_account).is_ok(),
         "shop": { "name": cfg.shop.name, "ico": cfg.shop.ico, "dic": cfg.shop.dic },
     }))
+}
+
+#[derive(Deserialize)]
+struct QrQuery {
+    amount_hale: i64,
+    /// Variable symbol: the number of the receipt being paid.
+    vs: Option<i64>,
+}
+
+/// GET /api/qr-payment?amount_hale=… — bank payment code for the customer's phone.
+async fn api_qr_payment(State(s): State<Arc<AppState>>, Query(q): Query<QrQuery>) -> Response {
+    let cfg = s.cfg();
+    let picture = match crate::qrpay::czech_iban(&cfg.shop.bank_account) {
+        Ok(iban) if q.amount_hale > 0 && q.amount_hale <= crate::vat::MAX_AMOUNT_HALE => {
+            crate::qrpay::payment_svg(&iban, q.amount_hale, q.vs, &cfg.shop.name)
+        }
+        Ok(_) => Err("Neplatná částka.".into()),
+        Err(e) => Err(e),
+    };
+    match picture {
+        Ok(svg) => ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-store")], svg).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+/// GET /api/qr-payment/next — receipt number (= variable symbol) of the next sale.
+async fn api_qr_next(State(s): State<Arc<AppState>>) -> Response {
+    let db = s.db.lock().unwrap();
+    match db::next_receipt_no(&db) {
+        Ok(no) => Json(json!({"receipt_no": no})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// POST /api/qr-payment/print — the same code on paper, before the customer pays.
+async fn api_qr_print(State(s): State<Arc<AppState>>, Json(q): Json<QrQuery>) -> Response {
+    let (text, code) = {
+        let cfg = s.cfg();
+        let iban = match crate::qrpay::czech_iban(&cfg.shop.bank_account) {
+            Ok(iban) if q.amount_hale > 0 && q.amount_hale <= crate::vat::MAX_AMOUNT_HALE => iban,
+            Ok(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": "Neplatná částka."}))).into_response(),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        };
+        (crate::receipt::render_payment_slip(&cfg, q.amount_hale, q.vs), crate::qrpay::payment_text(&iban, q.amount_hale, q.vs, &cfg.shop.name))
+    };
+    match s.hardware.print_payment_slip(&text, &code) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+    }
 }
 
 async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
@@ -277,15 +390,20 @@ async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
     Json(json!(buttons.iter().map(|b| json!({
         "position": b.position, "label": b.label,
         "vat_rate": b.vat_rate, "typical_max_czk": b.typical_max_czk,
+        "group": b.group,
     })).collect::<Vec<_>>()))
 }
 
 #[derive(Deserialize)]
 struct SaleRequest {
     items: Vec<ItemReq>,
-    payment_method: String, // "cash" | "card"
+    payment_method: String, // "cash" | "card" | "qr"
     buyer_ico: Option<String>,
     buyer_dic: Option<String>,
+    buyer_name: Option<String>,
+    buyer_address: Option<String>,
+    /// Cash handed over by the customer, when the cashier entered it.
+    cash_given_hale: Option<i64>,
     checkout_id: Option<String>,
 }
 
@@ -296,10 +414,57 @@ struct ItemReq {
     barcode: Option<String>,
     /// Optional multiplier note (e.g. "1,5 × 99 Kč") appended to the item label.
     label_suffix: Option<String>,
+    /// VAT rate the cashier SAW on screen. When sent, it must match the rate the
+    /// server is about to book, otherwise the sale is refused.
+    vat_rate: Option<i64>,
+}
+
+/// Buyer name / address: single line, no CSV separators, sensible length.
+fn clean_buyer_text(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?
+        .chars()
+        .map(|c| if c.is_control() || c == ';' { ' ' } else { c })
+        .take(200)
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// GET /api/ares/{ico} — company name, address and DIČ from the public register.
+async fn api_ares(State(s): State<Arc<AppState>>, Path(ico): Path<String>) -> Response {
+    let Some(ico) = crate::ares::normalize_ico(&ico) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "IČO musí mít 8 číslic"}))).into_response();
+    };
+    match crate::ares::lookup(&s.http_client(), &ico).await {
+        Ok(Some(c)) => Json(json!({"found": true, "company": c})).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "Firma s tímto IČO neexistuje. Zkontrolujte číslo."}))).into_response(),
+        Err(e) => {
+            tracing::warn!("ARES lookup failed: {e}");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": "Seznam firem teď neodpovídá. Vyplňte název a sídlo ručně."}))).into_response()
+        }
+    }
+}
+
+/// Refuse to sell while the saved settings are unreadable (see config.rs
+/// `settings_lost`) — otherwise real sales would land in the test database.
+fn settings_lost_response(s: &AppState) -> Option<Response> {
+    if !s.cfg().settings_lost {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Nastavení pokladny je poškozené. Neprodávejte a zavolejte podporu."})),
+        )
+            .into_response(),
+    )
 }
 
 async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) -> Response {
-    if req.payment_method != "cash" && req.payment_method != "card" {
+    if let Some(resp) = settings_lost_response(&s) {
+        return resp;
+    }
+    if !["cash", "card", "qr"].contains(&req.payment_method.as_str()) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "bad payment_method"}))).into_response();
     }
     let mut items = Vec::new();
@@ -329,6 +494,13 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
                 }
             }
         };
+        if let Some(shown) = it.vat_rate {
+            if shown != vat_rate {
+                return (StatusCode::CONFLICT, Json(json!({"error": format!(
+                    "Sazba DPH u položky „{label}“ nesouhlasí (obrazovka {shown} %, pokladna {vat_rate} %). Obnovte stránku klávesou F5 a zadejte nákup znovu."
+                )}))).into_response();
+            }
+        }
         let suffix = it
             .label_suffix
             .as_deref()
@@ -351,6 +523,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             vat_rate: vat_rate as u8,
             qty: 1,
             line_hale: hale,
+            orig_item_id: None,
         });
     }
     if items.is_empty() {
@@ -365,12 +538,36 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     };
+    let buyer_name = clean_buyer_text(req.buyer_name.as_deref());
+    let buyer_address = clean_buyer_text(req.buyer_address.as_deref());
+    let any_buyer = buyer_ico.is_some() || buyer_dic.is_some() || buyer_name.is_some() || buyer_address.is_some();
+    let total: i64 = items.iter().map(|i| i.line_hale).sum();
+    if total > db::FULL_DOCUMENT_LIMIT_HALE && any_buyer && (buyer_name.is_none() || buyer_address.is_none()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Nad 10 000 Kč musí mít doklad pro firmu název i sídlo odběratele. Najděte firmu podle IČO, nebo zvolte jen účtenku."})),
+        )
+            .into_response();
+    }
 
+    let cash = req.payment_method == "cash";
+    if cash && total > db::CASH_LIMIT_HALE {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Nad 270 000 Kč nelze platit hotově (zákon č. 254/2004 Sb.). Zvolte platbu kartou."})),
+        )
+            .into_response();
+    }
     let input = SaleInput {
         items,
         payment_method: req.payment_method.clone(),
         buyer_ico,
         buyer_dic,
+        buyer_name,
+        buyer_address,
+        storno_reason: None,
+        refund_account: None,
+        cash_given_hale: req.cash_given_hale.filter(|g| cash && *g >= total && *g <= crate::vat::MAX_AMOUNT_HALE),
         is_storno: false,
         storno_of: None,
         checkout_id: req.checkout_id.clone(),
@@ -415,7 +612,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         )
         .unwrap_or(0)
     };
-    if outbox_id > 0 {
+    if outbox_id > 0 && eet_worker::checkout_may_wait_for_eet() {
         if let Ok(pok) = eet_worker::send_outbox_row(&s, outbox_id).await {
             sale.pok_code = Some(pok);
         }
@@ -446,7 +643,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
     }
     if let Err(e) = s.hardware.pole_display(
         &format!("Účtenka {}", sale.receipt_no),
-        &format!("{} Kč", crate::vat::fmt_czk_comma(sale.total_hale)),
+        &format!("{} Kč", crate::vat::fmt_czk_comma(sale.received_hale())),
     ) {
         crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej zákazníka účtenky {}: {e}", sale.receipt_no));
         crate::ops::set_status(&s, "hw_pole", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("displej selhal: {e}"));
@@ -505,35 +702,83 @@ async fn api_sale_by_checkout(
 #[derive(Deserialize)]
 struct StornoRequest {
     receipt_no: i64,
+    reason: Option<String>,
+    /// What to return; omitted = everything that is still left on the receipt.
+    items: Option<Vec<RefundPart>>,
+    /// Customer's account for a refund of a QR payment.
+    refund_account: Option<String>,
+    /// Same idempotency key as for sales: a retry never refunds twice.
+    checkout_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RefundPart {
+    item_id: i64,
+    amount_hale: i64,
 }
 
 async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoRequest>) -> Response {
+    if let Some(resp) = settings_lost_response(&s) {
+        return resp;
+    }
+    let reason = clean_buyer_text(req.reason.as_deref()).unwrap_or_else(|| db::STORNO_REASONS[0].to_string());
     let original = {
         let db = s.db.lock().unwrap();
         match db::get_sale(&db, req.receipt_no) {
             Ok(Some(sale)) => sale,
-            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "účtenka nenalezena"}))).into_response(),
+            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "Účtenka s tímto číslem není."}))).into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };
-    let input = SaleInput {
-        items: original
-            .items
-            .iter()
-            .map(|i| SaleItemInput {
+    let refund_account = match req.refund_account.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        Some(typed) if original.payment_method == "qr" => match crate::qrpay::refund_account(typed) {
+            Ok(account) => Some(account),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        },
+        _ => None,
+    };
+    let refundable = {
+        let db = s.db.lock().unwrap();
+        db::refundable_items(&db, req.receipt_no).unwrap_or_default()
+    };
+    let wanted = |id: i64| match &req.items {
+        None => i64::MAX,
+        Some(parts) => parts.iter().filter(|p| p.item_id == id).map(|p| p.amount_hale.max(0)).sum(),
+    };
+    let items: Vec<SaleItemInput> = refundable
+        .iter()
+        .filter_map(|i| {
+            let back = match wanted(i.item_id) {
+                i64::MAX => i.remaining_hale,
+                n => n, // too much is refused in the database transaction
+            };
+            (back > 0).then(|| SaleItemInput {
                 position: i.position,
-                label: i.label.clone(),
+                label: if back < i.line_hale { format!("{} (část)", i.label) } else { i.label.clone() },
                 vat_rate: i.vat_rate,
-                qty: i.qty,
-                line_hale: -i.line_hale,
+                qty: 1,
+                line_hale: -back,
+                orig_item_id: Some(i.item_id),
             })
-            .collect(),
+        })
+        .collect();
+    if items.is_empty() {
+        let msg = if req.items.is_some() { "vyberte, co se vrací" } else { "tato účtenka již byla stornována" };
+        return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response();
+    }
+    let input = SaleInput {
+        items,
         payment_method: original.payment_method.clone(),
         buyer_ico: original.buyer_ico.clone(),
         buyer_dic: original.buyer_dic.clone(),
+        buyer_name: original.buyer_name.clone(),
+        buyer_address: original.buyer_address.clone(),
+        storno_reason: Some(reason),
+        refund_account,
+        cash_given_hale: None,
         is_storno: true,
         storno_of: Some(original.receipt_no),
-        checkout_id: None,
+        checkout_id: req.checkout_id.clone(),
     };
     let mut sale = {
         let cfg = s.cfg();
@@ -542,7 +787,14 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         drop(cfg);
         let mut db = s.db.lock().unwrap();
         match db::commit_sale_idempotent_with_identity(&mut db, &input, &rates, Some(&eet_id)) {
-            Ok((s, _)) => s,
+            Ok((sale, false)) => sale,
+            Ok((sale, true)) => {
+                return Json(json!({
+                    "ok": true, "duplicate": true, "storno_of": sale.storno_of, "receipt_no": sale.receipt_no,
+                    "total_hale": sale.total_hale, "pok": sale.pok_code, "print_failed": false,
+                }))
+                .into_response()
+            }
             Err(db::DbError::Invalid(msg)) => {
                 return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response()
             }
@@ -559,12 +811,19 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         .unwrap_or(0)
     };
     // C-8a: POK before rendering (a storno now returns its real pok, not null).
-    if outbox_id > 0 {
+    if outbox_id > 0 && eet_worker::checkout_may_wait_for_eet() {
         if let Ok(pok) = eet_worker::send_outbox_row(&s, outbox_id).await {
             sale.pok_code = Some(pok);
         }
     }
     let receipt = render_receipt(&s.cfg(), &sale);
+    // A cash refund needs the drawer, exactly like a cash sale.
+    if sale.payment_method == "cash" {
+        if let Err(e) = s.hardware.kick_drawer() {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("pokladní zásuvka storna {}: {e}", sale.receipt_no));
+            crate::ops::set_status(&s, "hw_drawer", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("zásuvka selhala: {e}"));
+        }
+    }
     // N-6: respect printer_enabled, log failures, update the pole display.
     let mut print_failed = false;
     let mut print_error: Option<String> = None;
@@ -593,7 +852,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
     }
     match s.hardware.pole_display(
         &format!("Storno {}", sale.receipt_no),
-        &format!("{} Kč", crate::vat::fmt_czk_comma(sale.total_hale)),
+        &format!("{} Kč", crate::vat::fmt_czk_comma(sale.received_hale())),
     ) {
         Ok(()) => crate::ops::set_status(&s, "hw_pole", "ok", None, "displej OK"),
         Err(e) => {
@@ -788,6 +1047,21 @@ async fn api_post_settings(State(s): State<Arc<AppState>>, Json(req): Json<Setti
         "pokladni_zarizeni": pz,
     });
     if let Some(pw) = req.cert_password.as_deref().filter(|p| !p.is_empty()) {
+        // Try the password on the installed certificate BEFORE saving it. A typo
+        // must never replace a working password and stop EET signing.
+        let cert_path = {
+            let cfg = s.cfg();
+            cfg.resolve_path(&cfg.eet.cert_path)
+        };
+        if let Ok(bytes) = std::fs::read(&cert_path) {
+            if let Err(e) = crate::eet::signer::Signer::from_p12(&bytes, pw) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("Heslo k certifikátu nesedí, nic nebylo uloženo ({e}).")})),
+                )
+                    .into_response();
+            }
+        }
         eet_patch["cert_password"] = json!(pw);
     }
     // Persist to the overrides file FIRST (validated atomically inside
@@ -1074,7 +1348,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
     if !s.cfg().is_playground() {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({"error": "Testovací prodej lze spustit pouze v režimu PLAYGROUND"})),
+            Json(json!({"error": "Zkušební účtenku jde poslat jen ve zkušebním režimu."})),
         )
             .into_response();
     }
@@ -1086,10 +1360,16 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
             vat_rate: s.cfg().vat.basic_rate,
             qty: 1,
             line_hale: 100,
+            orig_item_id: None,
         }],
         payment_method: "cash".into(),
         buyer_ico: None,
         buyer_dic: None,
+        buyer_name: None,
+        buyer_address: None,
+        storno_reason: None,
+        refund_account: None,
+        cash_given_hale: None,
         is_storno: false,
         storno_of: None,
         checkout_id: None,
@@ -1118,26 +1398,62 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// "YYYY-MM" -> (year, month) in a sane range.
+fn parse_year_month(ym: &str) -> Option<(i32, u8)> {
+    let (y, m) = ym.split_once('-')?;
+    let (y, m) = (y.parse::<i32>().ok()?, m.parse::<u8>().ok()?);
+    ((2020..=2100).contains(&y) && (1..=12).contains(&m)).then_some((y, m))
+}
+
+/// GET /api/admin/ucetni-export/{ym} — one row per document for the accountant.
+/// `?detail=1` lists every A.5 receipt separately instead of daily totals.
+async fn api_ucetni_export(
+    State(s): State<Arc<AppState>>,
+    Path(ym): Path<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let detail = q.get("detail").is_some_and(|v| v == "1");
+    let Some((y, m)) = parse_year_month(&ym) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
+    };
+    let csv = {
+        let db = s.db.lock().unwrap();
+        crate::mailer::build_ucetni_doklady_csv(&db, y, m, detail)
+    };
+    match csv {
+        Ok(csv) => (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"ucetni_doklady_{y:04}-{m:02}{}.csv\"", if detail { "_podrobne" } else { "" })),
+            ],
+            csv,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>) -> Response {
     // ym = "YYYY-MM"
     let parts: Vec<&str> = ym.split('-').collect();
     if parts.len() != 2 {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "use YYYY-MM"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     }
     let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u8>()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "use YYYY-MM"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
     // M-7: validate the range before touching the DB/mailer.
     if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "neplatný měsíc — použijte YYYY-MM"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     }
-    let (csv1, csv2) = {
+    let (csv1, csv2, csv3) = {
         let db = s.db.lock().unwrap();
         let a = crate::mailer::build_prehled_dph_csv(&db, y, m);
         let b = crate::mailer::build_doklady_a4_csv(&db, y, m);
-        match (a, b) {
-            (Ok(a), Ok(b)) => (a, b),
-            (Err(e), _) | (_, Err(e)) => {
+        let c = crate::mailer::build_ucetni_doklady_csv(&db, y, m, false);
+        match (a, b, c) {
+            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
             }
         }
@@ -1150,6 +1466,7 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
         vec![
             (format!("prehled_DPH_{ym}.csv"), csv1.into_bytes()),
             (format!("doklady_A4_nad_10000_{ym}.csv"), csv2.into_bytes()),
+            (format!("ucetni_doklady_{ym}.csv"), csv3.into_bytes()),
         ],
     )
     .await
@@ -1205,7 +1522,7 @@ async fn api_restart(State(s): State<Arc<AppState>>) -> Json<Value> {
     });
     Json(json!({
         "ok": true,
-        "msg": "Pokladna se restartuje (v režimu služby naběhne do 5 s)…",
+        "msg": "Pokladna se restartuje, chvilku počkejte…",
     }))
 }
 
@@ -1502,6 +1819,24 @@ async fn api_mode_post(State(s): State<Arc<AppState>>, Json(req): Json<ModePost>
             return (StatusCode::BAD_REQUEST, Json(json!({"error": "mode musí být playground nebo production"}))).into_response();
         }
     }
+    if req.mode.as_deref() == Some("production") {
+        let missing = {
+            let cfg = s.cfg();
+            let signer = s.signer.read().unwrap();
+            let mock = req
+                .mock_hardware
+                .or_else(|| cfg.saved_server_flag("mock_hardware"))
+                .unwrap_or(cfg.server.mock_hardware);
+            production_blockers(&cfg, signer.as_ref(), mock)
+        };
+        if !missing.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("Ostrý provoz zatím nelze zapnout: {}.", missing.join("; "))})),
+            )
+                .into_response();
+        }
+    }
     let mut patch = json!({"server": {}});
     if let Some(v) = req.mode { patch["server"]["mode"] = json!(v); }
     if let Some(v) = req.mock_hardware { patch["server"]["mock_hardware"] = json!(v); }
@@ -1509,7 +1844,7 @@ async fn api_mode_post(State(s): State<Arc<AppState>>, Json(req): Json<ModePost>
     let mut cfg = s.config.write().unwrap();
     match cfg.save_overrides(&patch) {
         Ok(()) => Json(json!({"ok": true, "restart_required": true,
-            "note": "Režim a hardware se projeví až po restartu pos.exe (jiná databáze/endpoint)."})).into_response(),
+            "note": "Změna začne platit, až pokladnu restartujete."})).into_response(),
         Err(e) => save_err_response(e),
     }
 }
@@ -1519,6 +1854,8 @@ async fn api_shop_get(State(s): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "name": c.shop.name, "address": c.shop.address, "ico": c.shop.ico, "dic": c.shop.dic,
         "provozovatel": c.shop.provozovatel, "provozovna_cislo": c.shop.provozovna_cislo,
+        "sidlo": c.shop.sidlo, "zapis_rejstrik": c.shop.zapis_rejstrik,
+        "bank_account": c.shop.bank_account,
     }))
 }
 
@@ -1530,6 +1867,9 @@ struct ShopPost {
     dic: Option<String>,
     provozovatel: Option<String>,
     provozovna_cislo: Option<String>,
+    sidlo: Option<String>,
+    zapis_rejstrik: Option<String>,
+    bank_account: Option<String>,
 }
 
 async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>) -> Response {
@@ -1539,12 +1879,23 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
     let mut patch = json!({"shop": {}});
+    if let Some(v) = req.bank_account {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            if let Err(e) = crate::qrpay::czech_iban(&v) {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+            }
+        }
+        patch["shop"]["bank_account"] = json!(v);
+    }
     if let Some(v) = req.name { patch["shop"]["name"] = json!(v); }
     if let Some(v) = req.address { patch["shop"]["address"] = json!(v); }
     if let Some(v) = req.ico { patch["shop"]["ico"] = json!(v); }
     if let Some(v) = req.dic { patch["shop"]["dic"] = json!(v); }
     if let Some(v) = req.provozovatel { patch["shop"]["provozovatel"] = json!(v); }
     if let Some(v) = req.provozovna_cislo { patch["shop"]["provozovna_cislo"] = json!(v); }
+    if let Some(v) = req.sidlo { patch["shop"]["sidlo"] = json!(v); }
+    if let Some(v) = req.zapis_rejstrik { patch["shop"]["zapis_rejstrik"] = json!(v); }
     let mut cfg = s.config.write().unwrap();
     match cfg.save_overrides(&patch) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
@@ -1560,7 +1911,7 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
         // C-11c: {receipt_no} is the public receipt number, not the row id.
         match db::get_sale(&db, no) {
             Ok(Some(s)) => s,
-            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "účtenka nenalezena"}))).into_response(),
+            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "Účtenka s tímto číslem není."}))).into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };
@@ -1977,12 +2328,17 @@ async fn api_receipt_detail(
         let db = s.db.lock().unwrap();
         match db::get_sale(&db, no) {
             Ok(Some(sale)) => sale,
-            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "účtenka nenalezena"}))).into_response(),
+            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "Účtenka s tímto číslem není."}))).into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };
     let text = render_receipt(&s.cfg(), &sale);
+    let refundable = {
+        let db = s.db.lock().unwrap();
+        db::refundable_items(&db, no).unwrap_or_default()
+    };
     Json(json!({
+        "items": refundable,
         "receipt_no": sale.receipt_no,
         "ts": sale.ts,
         "payment_method": sale.payment_method,
@@ -2112,7 +2468,9 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
     let hw_json = serde_json::to_value(&candidate).unwrap_or_else(|_| json!({}));
     {
         let mut cfg = s.config.write().unwrap();
-        if let Err(e) = cfg.save_overrides(&json!({ "hardware": hw_json })) {
+        // Saving real devices means real selling: switch the simulation off
+        // (takes effect after the next restart).
+        if let Err(e) = cfg.save_overrides(&json!({ "hardware": hw_json, "server": {"mock_hardware": false} })) {
             return save_err_response(e);
         }
     }
@@ -2124,9 +2482,9 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
         "hardware": candidate,
         "mock_hardware": mock,
         "note": if mock {
-            "Uloženo. Pro aktivaci reálného hardwaru při prodeji vypněte 'Mock hardware' a restartujte pos.exe."
+            "Uloženo. Skutečná tiskárna a zásuvka se začnou používat po restartu pokladny."
         } else {
-            "Hardware uložen a okamžitě aktivován bez restartu."
+            "Uloženo. Můžete hned zkusit tisk."
         }
     }))
     .into_response()
@@ -2268,6 +2626,23 @@ mod tests {
     use super::{sanitize_alnum_opt, setup_completeness};
 
     #[test]
+    fn buyer_text_is_single_line_without_csv_separators() {
+        assert_eq!(super::clean_buyer_text(Some(" Firma;\n s.r.o. ")).as_deref(), Some("Firma s.r.o."));
+        assert_eq!(super::clean_buyer_text(Some("  \n")), None);
+        assert_eq!(super::clean_buyer_text(None), None);
+    }
+
+    #[test]
+    fn only_local_names_and_ip_addresses_are_accepted_as_host() {
+        for ok in ["localhost", "localhost:8080", "127.0.0.1:8080", "pokladna.local", "Pokladna.Local:80", "[::1]:80", "192.168.1.20"] {
+            assert!(super::is_local_host_name(ok), "{ok}");
+        }
+        for bad in ["", "evil.example", "evil.example:80", "pokladna.local.evil.example", "127.0.0.1.evil.example"] {
+            assert!(!super::is_local_host_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn sanitize_alnum_opt_whitespace_is_none() {
         assert_eq!(sanitize_alnum_opt(Some("  ".into()), "IČO"), Ok(None));
         assert_eq!(sanitize_alnum_opt(None, "IČO"), Ok(None));
@@ -2295,6 +2670,25 @@ mod tests {
 
     fn dev_cfg() -> crate::config::Config {
         toml::from_str(include_str!("../../config.toml")).expect("embedded config.toml must parse")
+    }
+
+    #[test]
+    fn production_needs_real_identity_certificate_and_hardware() {
+        let mut cfg = dev_cfg();
+        let p12 = std::fs::read("docs/eet2/CA_EET-Playground-CZ00000019.p12").unwrap();
+        let test_signer = crate::eet::signer::Signer::from_p12(&p12, "aaaa1111").unwrap();
+        // Everything shipped by default is blocked: identity + cert + simulation.
+        assert_eq!(super::production_blockers(&cfg, Some(&test_signer), true).len(), 3);
+        cfg.shop.ico = "12345678".into();
+        cfg.shop.dic = "CZ12345678".into();
+        cfg.eet.eic = "CZ12345678".into();
+        assert_eq!(super::production_blockers(&cfg, Some(&test_signer), false).len(), 1);
+        assert_eq!(super::production_blockers(&cfg, None, false).len(), 1);
+
+        // Already in production with test values -> never reported as complete.
+        let mut prod = dev_cfg();
+        prod.server.mode = "production".into();
+        assert_eq!(setup_completeness(&prod, true)["complete"], false);
     }
 
     #[test]
@@ -2359,6 +2753,10 @@ mod tests {
     fn setup_status_production_requires_accountant_email() {
         let mut cfg = dev_cfg();
         cfg.server.mode = "production".into();
+        cfg.server.mock_hardware = false;
+        cfg.shop.ico = "12345678".into();
+        cfg.shop.dic = "CZ12345678".into();
+        cfg.eet.eic = "CZ12345678".into();
         cfg.mail.enabled = true;
         cfg.mail.smtp_user = "pos@seznam.cz".into();
         cfg.mail.smtp_password = "x".into();

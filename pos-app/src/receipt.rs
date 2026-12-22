@@ -2,174 +2,250 @@
 
 use crate::config::Config;
 use crate::db::Sale;
-use crate::vat::fmt_czk_comma;
+use crate::vat::{cash_rounding_hale, fmt_czk_comma};
 
-/// Render the receipt matching standard 80 mm (48-col) / 58 mm (32-col) Czech
-/// retail thermal layout: centered shop header, 2-line item rows with VAT
-/// letter (A/B/E), bold/double-size `Celkem:` line (enlarged by `build_receipt_bytes`
-/// on thermal printers), 4-column `Přehled DPH` table, cashier & timestamp footer.
+/// Which of the three legal document types a sale is printed as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocKind {
+    /// Up to 10 000 Kč incl. VAT, no buyer details needed (§ 30a ZDPH).
+    Simplified,
+    /// Over 10 000 Kč without a buyer: consumer receipt, NOT a tax document.
+    SaleReceipt,
+    /// Buyer identified by name and address (§ 29 ZDPH).
+    Full,
+}
+
+/// A refund always has the type of the receipt it corrects.
+pub fn doc_kind(sale: &Sale) -> DocKind {
+    if sale.has_full_buyer() {
+        DocKind::Full
+    } else if sale.orig_total_hale.unwrap_or(sale.total_hale).abs() > crate::db::FULL_DOCUMENT_LIMIT_HALE {
+        DocKind::SaleReceipt
+    } else {
+        DocKind::Simplified
+    }
+}
+
+/// Render the receipt for 80 mm (42/48-col) and 58 mm (32-col) paper. Contents
+/// follow the accountant's templates for the three document types; the
+/// `K ÚHRADĚ:` line is enlarged by `build_receipt_bytes` on thermal printers.
 /// In playground mode every receipt is watermarked.
 pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
-    let mut out = String::new();
-    let w = cfg.hardware.printer_cols.clamp(28, 48); // 32 (58mm) or 42/48 (80mm)
-    let line = "-".repeat(w);
+    let w = cfg.hardware.printer_cols.clamp(28, 48);
+    let kind = doc_kind(sale);
+    let mut lines: Vec<String> = Vec::new();
+    let centered = |lines: &mut Vec<String>, text: &str| {
+        if !text.trim().is_empty() {
+            lines.extend(wrap_text(text, w).iter().map(|l| center(l, w)));
+        }
+    };
+    let wrapped = |lines: &mut Vec<String>, text: &str| lines.extend(wrap_text(text, w));
+    // Label left, value right; when both do not fit, the value gets its own line.
+    let pair = |lines: &mut Vec<String>, left: &str, right: &str| {
+        if left.chars().count() + 1 + right.chars().count() <= w {
+            lines.push(left_right(left, right, w));
+        } else {
+            lines.push(left.to_string());
+            lines.push(left_right("", right, w));
+        }
+    };
+    let kc = |hale: i64| format!("{} Kč", fmt_czk_comma(hale));
+    let (dash, eq) = ("-".repeat(w), "=".repeat(w));
 
     if cfg.is_playground() {
-        out.push_str(&format!("{}\n", center("*** TESTOVACÍ ÚČTENKA ***", w)));
-        out.push_str(&format!("{}\n", center("*** NEPLATNÝ DOKLAD ***", w)));
+        centered(&mut lines, "*** TESTOVACÍ ÚČTENKA ***");
+        centered(&mut lines, "*** NEPLATNÝ DOKLAD ***");
     }
 
-    // --- Header ---
-    for l in wrap_text(&cfg.shop.name, w) {
-        out.push_str(&format!("{}\n", center(&l, w)));
+    // --- Seller (§ 29/1a,b ZDPH, § 435 OZ) ---
+    let shop = &cfg.shop;
+    centered(&mut lines, &shop.name);
+    let seat = if shop.sidlo.trim().is_empty() { &shop.address } else { &shop.sidlo };
+    centered(&mut lines, seat);
+    centered(&mut lines, &format!("IČO: {}  DIČ: {}", shop.ico, shop.dic));
+    centered(&mut lines, &shop.zapis_rejstrik);
+    let branch = [shop.provozovna_cislo.trim(), if shop.sidlo.trim().is_empty() { "" } else { shop.address.trim() }]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" - ");
+    if !branch.is_empty() {
+        centered(&mut lines, &format!("Provozovna: {branch}"));
     }
-    if !cfg.shop.address.trim().is_empty() {
-        for l in wrap_text(&format!("Prov.: {}", cfg.shop.address.trim()), w) {
-            out.push_str(&format!("{}\n", center(&l, w)));
+
+    // --- Title and number ---
+    lines.push(eq.clone());
+    centered(&mut lines, match (sale.is_storno, kind) {
+        (false, DocKind::Simplified) => "ZJEDNODUŠENÝ DAŇOVÝ DOKLAD",
+        (false, DocKind::SaleReceipt) => "DOKLAD O PRODEJI",
+        (false, DocKind::Full) => "DAŇOVÝ DOKLAD",
+        (true, DocKind::Simplified) => "STORNO - OPRAVNÝ DAŇOVÝ DOKLAD",
+        (true, DocKind::SaleReceipt) => "STORNO DOKLADU O PRODEJI",
+        (true, DocKind::Full) => "OPRAVNÝ DAŇOVÝ DOKLAD",
+    });
+    if kind == DocKind::SaleReceipt {
+        centered(&mut lines, "(Neslouží jako daňový doklad)");
+    }
+    centered(&mut lines, &format!("Číslo: {}", sale.receipt_no));
+    if let Some(orig) = sale.storno_of.filter(|_| sale.is_storno) {
+        centered(&mut lines, &format!("K dokladu č.: {orig}"));
+        let reason = sale.storno_reason.as_deref().unwrap_or(crate::db::STORNO_REASONS[0]);
+        centered(&mut lines, &format!("Důvod: {reason}"));
+    }
+    lines.push(eq.clone());
+
+    // --- Buyer (§ 29/1c,d ZDPH). Without name and address only IČO/DIČ, if typed. ---
+    if kind == DocKind::Full {
+        lines.push("ODBĚRATEL:".into());
+        wrapped(&mut lines, sale.buyer_name.as_deref().unwrap_or(""));
+        wrapped(&mut lines, sale.buyer_address.as_deref().unwrap_or(""));
+    }
+    let ids = [("IČO", &sale.buyer_ico), ("DIČ", &sale.buyer_dic)]
+        .iter()
+        .filter_map(|(l, v)| v.as_deref().map(|v| format!("{l}: {v}")))
+        .collect::<Vec<_>>()
+        .join("  ");
+    if !ids.is_empty() {
+        let prefix = if kind == DocKind::Full { "" } else { "Odběratel " };
+        wrapped(&mut lines, &format!("{prefix}{ids}"));
+        lines.push(dash.clone());
+    } else if kind == DocKind::Full {
+        lines.push(dash.clone());
+    }
+
+    // --- Dates (at the counter issue date = taxable supply date) ---
+    let ts = pretty_ts(&sale.ts);
+    let day = ts.split(' ').next().unwrap_or(&ts).to_string();
+    match (sale.is_storno, kind) {
+        (true, _) => pair(&mut lines, "Datum opravy:", &ts),
+        (false, DocKind::SaleReceipt) => pair(&mut lines, "Datum prodeje:", &ts),
+        (false, DocKind::Simplified) => {
+            pair(&mut lines, "Vystaveno:", &ts);
+            pair(&mut lines, "DUZP:", &day);
+        }
+        (false, DocKind::Full) => {
+            pair(&mut lines, "Datum vystavení:", &ts);
+            pair(&mut lines, "Datum uskut. plnění:", &day);
         }
     }
-    out.push_str(&format!(
-        "{}\n",
-        center(&format!("IČO: {}  DIČ: {}", cfg.shop.ico, cfg.shop.dic), w)
-    ));
-    out.push_str(&format!("{}\n", center("Váš účet", w)));
+    lines.push(dash.clone());
 
-    let doc_title = if sale.is_storno {
-        format!("Opravný daňový doklad (STORNO) #{}", sale.receipt_no)
-    } else if sale.total_hale.abs() > 1_000_000
-        || sale.buyer_ico.is_some()
-        || sale.buyer_dic.is_some()
-    {
-        format!("Daňový doklad #{}", sale.receipt_no)
-    } else {
-        format!("Zjednodušený daňový doklad #{}", sale.receipt_no)
-    };
-    for l in wrap_text(&doc_title, w) {
-        out.push_str(&format!("{}\n", center(&l, w)));
-    }
-    if sale.is_storno {
-        if let Some(orig) = sale.storno_of {
-            out.push_str(&format!("{}\n", center(&format!("K účtence č.: {orig}"), w)));
-        }
-    }
-
-    // --- Line items (2-line retail format with VAT letter A/B/E) ---
-    let mut total_qty: i64 = 0;
+    // --- Items ---
     for it in &sale.items {
         let qty = it.qty.max(1);
-        total_qty += qty;
-        for l in wrap_text(&it.label, w) {
-            out.push_str(&format!("{l}\n"));
-        }
         let unit_hale = it.line_hale / qty;
-        let vat_letter = if it.vat_rate == 0 {
-            "A"
-        } else if it.vat_rate == cfg.vat.reduced_rate {
-            "B"
-        } else {
-            "E"
-        };
-        let left = format!("  {}ks  x {} CZK/ks", qty, fmt_czk_comma(unit_hale));
-        let right = format!("{} CZK {}", fmt_czk_comma(it.line_hale), vat_letter);
-        out.push_str(&format!("{}\n", left_right(&left, &right, w)));
+        wrapped(&mut lines, &it.label);
+        let qty_text = format!("  {qty} ks x {}", fmt_czk_comma(unit_hale));
+        match kind {
+            DocKind::Simplified => {
+                pair(&mut lines, &format!("  {qty} ks  {} %", it.vat_rate), &kc(it.line_hale));
+            }
+            DocKind::SaleReceipt => pair(&mut lines, &qty_text, &kc(it.line_hale)),
+            DocKind::Full => {
+                // Unit price without VAT is mandatory (§ 29/1i ZDPH).
+                let (unit_net, _) = crate::vat::split_vat_inclusive(unit_hale, it.vat_rate);
+                let (net, _) = crate::vat::split_vat_inclusive(it.line_hale, it.vat_rate);
+                lines.push(format!("  {qty} ks x {} bez DPH", kc(unit_net)));
+                pair(&mut lines, &format!("  základ {} %", it.vat_rate), &kc(net));
+                pair(&mut lines, "  celkem s DPH", &kc(it.line_hale));
+            }
+        }
     }
-
-    out.push_str(&line);
-    out.push('\n');
+    lines.push(dash.clone());
 
     // --- Totals ---
-    out.push_str(&format!(
-        "{}\n",
-        left_right("Počet položek:", &total_qty.to_string(), w)
-    ));
-    out.push_str(&format!(
-        "{}\n",
-        left_right("Celkem:", &format!("{} CZK", fmt_czk_comma(sale.total_hale)), w)
-    ));
-    let pay = match sale.payment_method.as_str() {
-        "card" => "Karta",
+    let rounding = cash_rounding_hale(sale.total_hale, &sale.payment_method);
+    pair(&mut lines, if kind == DocKind::Full { "Celkem s DPH:" } else { "Celkem za položky:" }, &kc(sale.total_hale));
+    if rounding != 0 {
+        pair(&mut lines, "Zaokrouhlení (hotovost):", &kc(rounding));
+    }
+    lines.push(eq.clone());
+    pair(&mut lines, if sale.is_storno { "VRÁCENO:" } else { "K ÚHRADĚ:" }, &kc(sale.received_hale()));
+    lines.push(eq.clone());
+    pair(&mut lines, "Způsob úhrady:", match sale.payment_method.as_str() {
+        "card" => "Kartou",
+        "qr" if sale.is_storno => "Převodem na účet",
+        "qr" => "QR platba",
         _ => "Hotově",
-    };
-    out.push_str(&format!("{}\n", left_right("Platba:", pay, w)));
-    if let Some(ico) = &sale.buyer_ico {
-        out.push_str(&format!("{}\n", left_right("Odběratel IČO:", ico, w)));
+    });
+    if let Some(account) = &sale.refund_account {
+        wrapped(&mut lines, &format!("Účet: {account}"));
     }
-    if let Some(dic) = &sale.buyer_dic {
-        out.push_str(&format!("{}\n", left_right("Odběratel DIČ:", dic, w)));
+    if let Some(given) = sale.cash_given_hale.filter(|g| *g > sale.received_hale() && !sale.is_storno) {
+        pair(&mut lines, "Přijato:", &kc(given));
+        pair(&mut lines, "Vráceno:", &kc(given - sale.received_hale()));
     }
 
-    // --- 4-column Přehled DPH table (Sazba | Netto | DPH | Celkem) ---
-    out.push_str(&format!("{}\n", center("Přehled DPH", w)));
-    out.push_str(&format!("{}\n", vat_table_row("Sazba", "Netto", "DPH", "Celkem", w)));
-    if sale.vat.osvobozeno != 0 {
-        out.push_str(&format!(
-            "{}\n",
-            vat_table_row(
-                "A 0%",
-                &fmt_czk_comma(sale.vat.osvobozeno),
-                "0,00",
-                &fmt_czk_comma(sale.vat.osvobozeno),
-                w
-            )
-        ));
+    // --- VAT recapitulation: not on a consumer receipt, so nobody mistakes it
+    //     for a tax document. Rates come from the sale, not from today's config. ---
+    if kind != DocKind::SaleReceipt {
+        let current = crate::config::VatRates { basic: cfg.vat.basic_rate, reduced: cfg.vat.reduced_rate, exempt: 0 };
+        let used = sale.rates_used(&current);
+        let (basic_rate, reduced_rate) = (used.basic, used.reduced);
+        lines.push(String::new());
+        lines.push("REKAPITULACE DPH:".into());
+        lines.push(vat_table_row("Sazba", "Základ", "DPH", "Celkem", w));
+        let v = &sale.vat;
+        for (label, base, vat) in [
+            (format!("{basic_rate} %"), v.zaklad_basic, v.dph_basic),
+            (format!("{reduced_rate} %"), v.zaklad_reduced, v.dph_reduced),
+            ("0 %".to_string(), v.osvobozeno, 0),
+        ] {
+            if base != 0 || vat != 0 {
+                lines.push(vat_table_row(
+                    &label,
+                    &fmt_czk_comma(base),
+                    &fmt_czk_comma(vat),
+                    &fmt_czk_comma(base + vat),
+                    w,
+                ));
+            }
+        }
+        // Never a 0 % VAT row: rounding is outside VAT, not an exempt supply.
+        if rounding != 0 {
+            pair(&mut lines, "Zaokrouhlení (mimo DPH)", &fmt_czk_comma(rounding));
+        }
     }
-    if sale.vat.zaklad_reduced != 0 || sale.vat.dph_reduced != 0 {
-        let lbl = format!("B {}%", cfg.vat.reduced_rate);
-        out.push_str(&format!(
-            "{}\n",
-            vat_table_row(
-                &lbl,
-                &fmt_czk_comma(sale.vat.zaklad_reduced),
-                &fmt_czk_comma(sale.vat.dph_reduced),
-                &fmt_czk_comma(sale.vat.zaklad_reduced + sale.vat.dph_reduced),
-                w
-            )
-        ));
-    }
-    if sale.vat.zaklad_basic != 0 || sale.vat.dph_basic != 0 {
-        let lbl = format!("E {}%", cfg.vat.basic_rate);
-        out.push_str(&format!(
-            "{}\n",
-            vat_table_row(
-                &lbl,
-                &fmt_czk_comma(sale.vat.zaklad_basic),
-                &fmt_czk_comma(sale.vat.dph_basic),
-                &fmt_czk_comma(sale.vat.zaklad_basic + sale.vat.dph_basic),
-                w
-            )
-        ));
-    }
-    let netto_sum = sale.vat.osvobozeno + sale.vat.zaklad_reduced + sale.vat.zaklad_basic;
-    let dph_sum = sale.vat.dph_reduced + sale.vat.dph_basic;
-    out.push_str(&format!(
-        "{}\n",
-        vat_table_row(
-            "Součet",
-            &fmt_czk_comma(netto_sum),
-            &fmt_czk_comma(dph_sum),
-            &fmt_czk_comma(sale.total_hale),
-            w
-        )
-    ));
 
-    out.push_str(&line);
+    // Proof that a larger cash refund was really paid out.
+    if sale.is_storno && sale.payment_method == "cash" && kind != DocKind::Simplified {
+        lines.push(String::new());
+        lines.push("Hotovost převzal(a):".into());
+        lines.push(String::new());
+        lines.push("_".repeat(w.min(32)));
+    }
+
+    // --- Footer: voluntary EET data for matching with DIS+ ---
+    lines.push(dash);
+    if !shop.provozovatel.trim().is_empty() {
+        wrapped(&mut lines, &format!("Vystavil: {}", shop.provozovatel.trim()));
+    }
+    wrapped(&mut lines, &format!("EET 2.0 poř. č. tržby: {}", sale.receipt_no));
+    wrapped(&mut lines, &format!("Pokladna: {}", cfg.eet.pokladni_zarizeni));
+    wrapped(&mut lines, &format!("Evidovaná částka: {}", kc(sale.received_hale())));
+    wrapped(&mut lines, &format!("POK: {}", sale.pok_code.as_deref().unwrap_or("bude doplněn po odeslání")));
+    if !sale.is_storno {
+        centered(&mut lines, "Děkujeme za Váš nákup!");
+    }
+
+    let mut out = lines.join("\n");
     out.push('\n');
+    out
+}
 
-    // --- Footer ---
-    let issuer = if !cfg.shop.provozovatel.trim().is_empty() {
-        cfg.shop.provozovatel.trim()
-    } else {
-        cfg.shop.name.trim()
-    };
-    if !issuer.is_empty() {
-        out.push_str(&format!("Vystavil: {issuer}\n"));
+/// Text above the printed QR payment code. It must never pass for a receipt.
+pub fn render_payment_slip(cfg: &Config, amount_hale: i64, symbol: Option<i64>) -> String {
+    let w = cfg.hardware.printer_cols.clamp(28, 48);
+    let line = "-".repeat(w);
+    let mut out = String::new();
+    for row in ["PLATBA QR KÓDEM", "Toto není účtenka"] {
+        out.push_str(&format!("{}\n", center(row, w)));
     }
-    out.push_str(&format!("{}\n", pretty_ts(&sale.ts)));
-    match &sale.pok_code {
-        Some(pok) => out.push_str(&format!("EET POK: {pok}\n")),
-        None => out.push_str("EET: zaúčtováno do 48 h (offline fronta)\n"),
+    out.push_str(&format!("{line}\nCELKEM: {} Kč\n{line}\n", fmt_czk_comma(amount_hale)));
+    if let Some(symbol) = symbol {
+        out.push_str(&format!("{}\n", center(&format!("Variabilní symbol: {symbol}"), w)));
     }
-    out.push_str(&format!("{}\n", center("Děkujeme za Váš nákup!", w)));
+    out.push_str(&format!("{}\n", center("Naskenujte v bance v telefonu", w)));
     out
 }
 
@@ -215,9 +291,15 @@ pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String 
             fmt_czk_comma(report.cash_storno_hale)
         ));
     }
+    if report.cash_rounding_hale != 0 {
+        out.push_str(&format!(
+            "Zaokrouhlení:    {:>10} Kč\n",
+            fmt_czk_comma(report.cash_rounding_hale)
+        ));
+    }
     out.push_str(&format!(
         "HOTOVOST V KASE: {:>10} Kč\n",
-        fmt_czk_comma(report.cash_net_hale)
+        fmt_czk_comma(report.cash_net_hale + report.cash_rounding_hale)
     ));
     out.push_str(&line);
     out.push('\n');
@@ -236,6 +318,9 @@ pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String 
         "KARTA čistá:     {:>10} Kč\n",
         fmt_czk_comma(report.card_net_hale)
     ));
+    if report.qr_net_hale != 0 {
+        out.push_str(&format!("QR PLATBY:       {:>10} Kč\n", fmt_czk_comma(report.qr_net_hale)));
+    }
     out.push_str(&eq);
     out.push('\n');
     out.push_str(&format!(
@@ -334,7 +419,7 @@ fn wrap_text(text: &str, w: usize) -> Vec<String> {
     lines
 }
 
-/// Format one row of the 4-column `Přehled DPH` table (`Sazba | Netto | DPH | Celkem`).
+/// Format one row of the 4-column VAT table (`Sazba | Základ | DPH | Celkem`).
 fn vat_table_row(col1: &str, col2: &str, col3: &str, col4: &str, w: usize) -> String {
     let pad_left = |s: &str, width: usize| -> String {
         let n = s.chars().count();
@@ -358,13 +443,24 @@ fn vat_table_row(col1: &str, col2: &str, col3: &str, col4: &str, w: usize) -> St
     let c2 = (rem * 30) / 100;
     let c3 = (rem * 28) / 100;
     let c4 = rem.saturating_sub(c2 + c3);
-    format!(
+    let row = format!(
         "{}{}{}{}",
         pad_left(col1, c1),
         pad_right(col2, c2),
         pad_right(col3, c3),
         pad_right(col4, c4),
-    )
+    );
+    if row.chars().count() <= w {
+        return row;
+    }
+    // Large amounts on 58 mm paper: one value per line instead of a broken table.
+    [
+        col1.to_string(),
+        left_right("  základ", col2, w),
+        left_right("  DPH", col3, w),
+        left_right("  celkem", col4, w),
+    ]
+    .join("\n")
 }
 
 /// RFC3339 instant -> "DD.MM.YYYY HH:MM:SS" in Europe/Prague local time
@@ -393,6 +489,7 @@ mod tests {
 
     fn test_sale(total_hale: i64) -> Sale {
         Sale {
+            orig_total_hale: None,
             id: 1,
             receipt_no: 1,
             ts: "2026-07-15T10:00:00+02:00".into(),
@@ -408,6 +505,11 @@ mod tests {
             },
             buyer_ico: None,
             buyer_dic: None,
+            buyer_name: None,
+            buyer_address: None,
+            storno_reason: None,
+            refund_account: None,
+            cash_given_hale: None,
             is_storno: false,
             kh_section: "A.5".into(),
             pok_code: None,
@@ -418,6 +520,7 @@ mod tests {
                 vat_rate: 21,
                 qty: 1,
                 line_hale: total_hale,
+                orig_item_id: None,
             }],
         }
     }
@@ -444,60 +547,135 @@ mod tests {
         assert!(!receipt.contains('…'), "receipt must not contain U+2026: {receipt}");
     }
 
-    #[test]
-    fn title_over_10000_kc_is_full_tax_document() {
-        let cfg = test_cfg();
-        let receipt = render_receipt(&cfg, &test_sale(1_500_000));
-        assert!(receipt.contains("Daňový doklad #1"), "receipt: {receipt}");
-        assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
-    }
-
-    #[test]
-    fn title_small_consumer_sale_is_simplified() {
-        let cfg = test_cfg();
-        let receipt = render_receipt(&cfg, &test_sale(25_000));
-        assert!(receipt.contains("Zjednodušený daňový doklad #1"), "receipt: {receipt}");
-        assert!(receipt.contains("Přehled DPH"), "receipt: {receipt}");
-        assert!(receipt.contains("Děkujeme za Váš nákup!"), "receipt: {receipt}");
-    }
-
-    #[test]
-    fn title_b2b_buyer_is_full_tax_document() {
-        let cfg = test_cfg();
-        let mut sale = test_sale(25_000);
+    fn with_buyer(mut sale: Sale) -> Sale {
+        sale.buyer_ico = Some("12345678".into());
         sale.buyer_dic = Some("CZ12345678".into());
-        let receipt = render_receipt(&cfg, &sale);
-        assert!(receipt.contains("Daňový doklad #1"), "receipt: {receipt}");
-        assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
+        sale.buyer_name = Some("Odběratel s.r.o.".into());
+        sale.buyer_address = Some("Dlouhá 1, 11000 Praha 1".into());
+        sale
     }
 
-    #[test]
-    fn title_storno_is_corrective_document_with_original_ref() {
-        let cfg = test_cfg();
-        let mut sale = test_sale(-25_000);
+    fn storno(mut sale: Sale) -> Sale {
         sale.is_storno = true;
         sale.storno_of = Some(1);
         sale.receipt_no = 2;
-        let receipt = render_receipt(&cfg, &sale);
-        assert!(receipt.contains("Opravný daňový doklad (STORNO)"), "receipt: {receipt}");
-        assert!(receipt.contains("#2"), "receipt: {receipt}");
-        assert!(receipt.contains("K účtence č.: 1"), "receipt: {receipt}");
-        assert!(!receipt.contains("Zjednodušený"), "receipt: {receipt}");
+        sale.storno_reason = Some("Reklamace".into());
+        sale
+    }
+
+    fn check(text: &str, yes: &[&str], no: &[&str]) {
+        for s in yes {
+            assert!(text.contains(s), "missing {s:?} in:\n{text}");
+        }
+        for s in no {
+            assert!(!text.contains(s), "unexpected {s:?} in:\n{text}");
+        }
     }
 
     #[test]
-    fn receipt_80mm_48_cols_renders_full_retail_table_and_totals() {
+    fn simplified_document_has_everything_from_the_accountants_template_1() {
         let mut cfg = test_cfg();
+        cfg.shop.sidlo = "Václavské náměstí 1, 110 00 Praha 1".into();
+        cfg.shop.zapis_rejstrik = "Zapsána v OR u MS v Praze, odd. C, vl. 12345".into();
+        cfg.shop.provozovna_cislo = "01".into();
         cfg.hardware.printer_cols = 48;
-        cfg.shop.provozovatel = "Luyen Dao Thi".into();
-        let receipt = render_receipt(&cfg, &test_sale(107_700));
-        assert!(receipt.contains(&"-".repeat(48)));
-        assert!(receipt.contains("Počet položek:"));
-        assert!(receipt.contains("Celkem:"));
-        assert!(receipt.contains("1077,00 CZK"));
-        assert!(receipt.contains("Přehled DPH"));
-        assert!(receipt.contains("Vystavil: Luyen Dao Thi"));
-        assert!(receipt.contains("Děkujeme za Váš nákup!"));
+        let mut sale = test_sale(3_540);
+        sale.cash_given_hale = Some(5_000);
+        let txt = render_receipt(&cfg, &sale);
+        check(&txt, &[
+            "Václavské náměstí 1", "odd. C, vl. 12345", "Provozovna: 01 - Testovaci 1",
+            "ZJEDNODUŠENÝ DAŇOVÝ DOKLAD", "Číslo: 1", "DUZP:", "1 ks  21 %", "REKAPITULACE DPH:",
+            "Zaokrouhlení (mimo DPH)", "Zaokrouhlení (hotovost):", "-0,40 Kč", "K ÚHRADĚ:", "35,00 Kč", "Přijato:", "50,00 Kč",
+            "Vráceno:", "15,00 Kč", "poř. č. tržby: 1", "Evidovaná částka: 35,00 Kč",
+        ], &["ODBĚRATEL", "Neslouží", "FIK", "BKP"]);
+    }
+
+    #[test]
+    fn empty_shop_fields_leave_no_blank_line_in_the_header() {
+        let txt = render_receipt(&test_cfg(), &test_sale(3_540));
+        assert!(!txt.split("====").next().unwrap().contains("\n\n"), "{txt}");
+    }
+
+    #[test]
+    fn consumer_receipt_over_10000_is_clearly_not_a_tax_document() {
+        let txt = render_receipt(&test_cfg(), &test_sale(1_278_940));
+        check(&txt, &["DOKLAD O PRODEJI", "(Neslouží jako daňový doklad)", "12789,40 Kč", "12789,00 Kč"],
+            &["REKAPITULACE", "21 %", "bez DPH", "ZJEDNODUŠENÝ"]);
+    }
+
+    #[test]
+    fn limit_is_tested_before_cash_rounding() {
+        // 10 000,01 in cash is paid as 10 000,00 but already is over the limit.
+        check(&render_receipt(&test_cfg(), &test_sale(1_000_001)), &["DOKLAD O PRODEJI", "10000,00 Kč"], &["ZJEDNODUŠENÝ"]);
+        check(&render_receipt(&test_cfg(), &test_sale(1_000_000)), &["ZJEDNODUŠENÝ"], &[]);
+    }
+
+    #[test]
+    fn full_document_has_buyer_unit_price_without_vat_and_recapitulation() {
+        let txt = render_receipt(&test_cfg(), &with_buyer(test_sale(1_210_000)));
+        check(&txt, &[
+            "DAŇOVÝ DOKLAD", "ODBĚRATEL:", "Odběratel s.r.o.", "Dlouhá 1, 11000 Praha 1", "CZ12345678",
+            "Datum uskut. plnění:", "1 ks x 10000,00 Kč bez DPH", "REKAPITULACE DPH:",
+        ], &["ZJEDNODUŠENÝ", "Neslouží"]);
+        // The same document may be requested under the limit as well.
+        check(&render_receipt(&test_cfg(), &with_buyer(test_sale(25_000))), &["ODBĚRATEL:"], &["ZJEDNODUŠENÝ"]);
+        // IČO/DIČ alone is not enough for a full document.
+        let mut sale = test_sale(25_000);
+        sale.buyer_dic = Some("CZ12345678".into());
+        check(&render_receipt(&test_cfg(), &sale), &["ZJEDNODUŠENÝ DAŇOVÝ DOKLAD", "DIČ: CZ12345678"], &["ODBĚRATEL:"]);
+    }
+
+    #[test]
+    fn storno_titles_follow_the_original_document_type() {
+        let cfg = test_cfg();
+        let simple = render_receipt(&cfg, &storno(test_sale(-3_540)));
+        check(&simple, &["STORNO - OPRAVNÝ DAŇOVÝ DOKLAD", "K dokladu č.: 1", "Důvod: Reklamace", "VRÁCENO:", "-35,00 Kč"],
+            &["Děkujeme", "převzal"]);
+        let consumer = render_receipt(&cfg, &storno(test_sale(-1_500_000)));
+        check(&consumer, &["STORNO DOKLADU O PRODEJI", "Neslouží", "Hotovost převzal(a):"], &["OPRAVNÝ", "REKAPITULACE"]);
+        let full = render_receipt(&cfg, &storno(with_buyer(test_sale(-1_500_000))));
+        check(&full, &["OPRAVNÝ DAŇOVÝ DOKLAD", "ODBĚRATEL:", "Datum opravy:", "REKAPITULACE DPH:"], &["STORNO", "Neslouží"]);
+    }
+
+    #[test]
+    fn small_refund_of_a_large_consumer_receipt_is_not_a_tax_document() {
+        let mut sale = storno(test_sale(-10_000));
+        sale.orig_total_hale = Some(1_249_040);
+        check(&render_receipt(&test_cfg(), &sale), &["STORNO DOKLADU O PRODEJI"], &["OPRAVNÝ"]);
+    }
+
+    #[test]
+    fn card_receipt_has_no_rounding() {
+        let mut sale = test_sale(12_345);
+        sale.payment_method = "card".into();
+        check(&render_receipt(&test_cfg(), &sale), &["123,45 Kč", "Kartou"], &["Zaokr"]);
+    }
+
+    #[test]
+    fn reprint_after_vat_change_shows_original_rates() {
+        let mut cfg = test_cfg();
+        cfg.vat.reduced_rate = 15; // today's rate
+        let mut sale = test_sale(11_200);
+        sale.items[0].vat_rate = 12; // rate at the time of sale
+        sale.vat = VatSummary { zaklad_reduced: 10_000, dph_reduced: 1_200, celkem: 11_200, ..Default::default() };
+        check(&render_receipt(&cfg, &sale), &["12 %"], &["15 %"]);
+    }
+
+    #[test]
+    fn no_line_is_wider_than_the_paper() {
+        for cols in [32, 42, 48] {
+            let mut cfg = test_cfg();
+            cfg.hardware.printer_cols = cols;
+            cfg.shop.zapis_rejstrik = "Zapsána v OR u MS v Praze, odd. C, vl. 12345".into();
+            for sale in [
+                test_sale(3_540), test_sale(12_345_678), with_buyer(test_sale(12_345_678)),
+                storno(test_sale(-12_345_678)), storno(with_buyer(test_sale(-12_345_678))),
+            ] {
+                for l in render_receipt(&cfg, &sale).lines() {
+                    assert!(l.chars().count() <= cols, "{cols} cols: {l:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -522,9 +700,11 @@ mod tests {
             cash_sales_hale: 150_000,
             cash_storno_hale: -10_000,
             cash_net_hale: 140_000,
+            cash_rounding_hale: -33,
             card_sales_hale: 85_000,
             card_storno_hale: 0,
             card_net_hale: 85_000,
+            qr_net_hale: 0,
             total_net_hale: 225_000,
             vat: VatSummary {
                 zaklad_basic: 100_000,
@@ -540,7 +720,7 @@ mod tests {
         let txt = render_z_report(&cfg, &rep);
         assert!(txt.contains("DENNÍ UZÁVĚRKA (Z-REPORT)"));
         assert!(txt.contains("HOTOVOST V KASE:"));
-        assert!(txt.contains("1400,00 Kč"));
+        assert!(txt.contains("1399,67 Kč"), "drawer = net cash + rounding: {txt}");
         assert!(txt.contains("KARTA čistá:"));
         assert!(txt.contains("850,00 Kč"));
         assert!(txt.contains("CELKEM ČISTÁ:"));

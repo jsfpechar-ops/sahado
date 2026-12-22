@@ -12,6 +12,10 @@ pub enum ConfigError {
     Validate(String),
 }
 
+/// Official EET playground identities. They must never be used in production.
+const TEST_ICO: &str = "00000019";
+const TEST_EICS: [&str; 3] = ["CZ00000019", "CZ683555118", "CZ8551015704"];
+
 /// Bump when config.toml's shape changes; older binaries refuse newer configs.
 pub const SUPPORTED_CONFIG_VERSION: u32 = 1;
 
@@ -42,6 +46,13 @@ pub struct Config {
     /// Skipped during deserialization so unit tests keep base_dir = ".".
     #[serde(skip, default = "default_base_dir")]
     pub base_dir: PathBuf,
+    /// Set when settings_overrides.json could not be read normally at boot.
+    #[serde(skip)]
+    pub settings_problem: Option<String>,
+    /// True when BOTH copies of the saved settings are unreadable: selling is
+    /// blocked, because the register would otherwise run with test defaults.
+    #[serde(skip)]
+    pub settings_lost: bool,
 }
 
 fn default_base_dir() -> PathBuf {
@@ -425,6 +436,16 @@ pub struct ShopCfg {
     pub provozovatel: String,
     #[serde(default)]
     pub provozovna_cislo: String,
+    /// Registered seat, when different from the shop address (`address`).
+    #[serde(default)]
+    pub sidlo: String,
+    /// Register entry printed on receipts (§ 435 OZ), e.g. "Zapsána v OR u MS v
+    /// Praze, odd. C, vl. 12345" or "Zapsán v živnostenském rejstříku".
+    #[serde(default)]
+    pub zapis_rejstrik: String,
+    /// Account for QR payments, as typed. Empty = QR payment is not offered.
+    #[serde(default)]
+    pub bank_account: String,
     pub default_typical_max_czk: i64,
 }
 
@@ -572,6 +593,14 @@ impl Config {
         Ok(())
     }
 
+    /// Shop identity still set to the test values shipped in config.toml?
+    pub fn has_test_identity(&self) -> bool {
+        self.shop.ico.trim() == TEST_ICO
+            || TEST_EICS.iter().any(|t| {
+                self.eet.eic.trim().eq_ignore_ascii_case(t) || self.shop.dic.trim().eq_ignore_ascii_case(t)
+            })
+    }
+
     pub fn is_playground(&self) -> bool {
         self.server.mode.eq_ignore_ascii_case("playground")
     }
@@ -641,10 +670,33 @@ impl Config {
     }
 
     pub fn apply_overrides_file(&mut self) {
-        if let Ok(text) = std::fs::read_to_string(self.overrides_path()) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+        let path = self.overrides_path();
+        match read_saved_settings(&path) {
+            SavedSettings::Missing => {}
+            SavedSettings::Good(v) => apply_override_json(self, &v),
+            SavedSettings::FromBackup(v) => {
                 apply_override_json(self, &v);
+                self.settings_problem = Some(format!(
+                    "soubor nastavení {} byl poškozený — použita záložní kopie",
+                    path.display()
+                ));
             }
+            SavedSettings::Damaged => {
+                self.settings_lost = true;
+                self.settings_problem = Some(format!(
+                    "soubor nastavení {} i jeho záložní kopie jsou poškozené — prodej je zastaven",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    /// Value of a `server.*` boolean as SAVED on disk. It can differ from RAM,
+    /// because mode/mock_hardware only take effect after a restart.
+    pub fn saved_server_flag(&self, key: &str) -> Option<bool> {
+        match read_saved_settings(&self.overrides_path()) {
+            SavedSettings::Good(v) | SavedSettings::FromBackup(v) => v["server"][key].as_bool(),
+            _ => None,
         }
     }
 
@@ -657,10 +709,15 @@ impl Config {
     /// old mode until restart, so live state can never split-brain (C-2).
     pub fn save_overrides(&mut self, patch: &serde_json::Value) -> Result<(), ConfigError> {
         let p = self.overrides_path();
-        let mut cur: serde_json::Value = std::fs::read_to_string(&p)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
+        let mut cur: serde_json::Value = match read_saved_settings(&p) {
+            SavedSettings::Good(v) | SavedSettings::FromBackup(v) => v,
+            SavedSettings::Missing => serde_json::json!({}),
+            SavedSettings::Damaged => {
+                // Keep the damaged file for support before starting over.
+                let _ = std::fs::copy(&p, p.with_extension("json.damaged"));
+                serde_json::json!({})
+            }
+        };
         let mut patch = patch.clone();
         strip_empty_secrets(&mut patch);
         merge_json(&mut cur, &patch);
@@ -668,15 +725,11 @@ impl Config {
         let mut candidate = self.clone();
         apply_override_json(&mut candidate, &cur);
         candidate.validate()?;
-        // Atomic write: tmp file + rename, falling back to a direct write.
+        // Power-cut safe write: flush to disk BEFORE the rename, then keep an
+        // identical second copy that boot falls back to.
         let text = serde_json::to_string_pretty(&cur).unwrap_or_default();
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
-            // written atomically
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::write(&p, &text)?;
-        }
+        write_file_durably(&p, text.as_bytes())?;
+        write_file_durably(&settings_backup_path(&p), text.as_bytes())?;
         // Apply to RAM, but preserve mode/hardware: those only take effect
         // after restart (the open DB and EET endpoint must not split-brain).
         let prev_mode = self.server.mode.clone();
@@ -694,6 +747,52 @@ impl Config {
     pub fn log_dir(&self) -> PathBuf {
         self.resolve_path(&self.paths.data_dir).join(&self.paths.log_dir)
     }
+}
+
+enum SavedSettings {
+    Missing,
+    Good(serde_json::Value),
+    FromBackup(serde_json::Value),
+    Damaged,
+}
+
+fn settings_backup_path(p: &std::path::Path) -> PathBuf {
+    p.with_extension("json.bak")
+}
+
+fn read_saved_settings(p: &std::path::Path) -> SavedSettings {
+    let parse = |path: &std::path::Path| -> Option<serde_json::Value> {
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+            .ok()
+            .filter(|v| v.is_object())
+    };
+    let bak = settings_backup_path(p);
+    if let Some(v) = parse(p) {
+        return SavedSettings::Good(v);
+    }
+    if let Some(v) = parse(&bak) {
+        return SavedSettings::FromBackup(v);
+    }
+    if p.exists() || bak.exists() {
+        SavedSettings::Damaged
+    } else {
+        SavedSettings::Missing
+    }
+}
+
+/// Write `<file>.tmp`, flush it to the physical disk, then rename over `path`.
+fn write_file_durably(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
 }
 
 fn merge_json(base: &mut serde_json::Value, patch: &serde_json::Value) {
@@ -790,6 +889,9 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
         (&mut cfg.shop.dic, "dic"),
         (&mut cfg.shop.provozovatel, "provozovatel"),
         (&mut cfg.shop.provozovna_cislo, "provozovna_cislo"),
+        (&mut cfg.shop.sidlo, "sidlo"),
+        (&mut cfg.shop.zapis_rejstrik, "zapis_rejstrik"),
+        (&mut cfg.shop.bank_account, "bank_account"),
     ] {
         if let Some(x) = get("shop", key) {
             if let Some(s) = x.as_str() { *dst = s.into(); }
@@ -1044,6 +1146,53 @@ mod tests {
         );
         assert_eq!(cfg.backup_dir(), PathBuf::from("/opt/pos/data/backups"));
         assert_eq!(cfg.log_dir(), PathBuf::from("/opt/pos/data/logs"));
+    }
+
+    #[test]
+    fn damaged_settings_fall_back_to_backup_then_block_selling() {
+        let dir = std::env::temp_dir().join(format!("pos_cfg_damaged_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh = || {
+            let mut c: Config = toml::from_str(include_str!("../config.toml")).unwrap();
+            c.base_dir = dir.clone();
+            c
+        };
+        let mut cfg = fresh();
+        cfg.save_overrides(&serde_json::json!({"server": {"mode": "production"}})).unwrap();
+        let main = cfg.overrides_path();
+        let bak = super::settings_backup_path(&main);
+        assert!(main.exists() && bak.exists());
+
+        // Main file emptied by a power cut -> the backup copy is used.
+        std::fs::write(&main, b"").unwrap();
+        let mut c = fresh();
+        c.apply_overrides_file();
+        assert_eq!(c.server.mode, "production");
+        assert!(c.settings_problem.is_some());
+        assert!(!c.settings_lost);
+
+        // Saving again repairs the main file and loses nothing.
+        c.save_overrides(&serde_json::json!({"shop": {"name": "Nova"}})).unwrap();
+        let mut c = fresh();
+        c.apply_overrides_file();
+        assert_eq!((c.server.mode.as_str(), c.shop.name.as_str()), ("production", "Nova"));
+        assert!(c.settings_problem.is_none());
+
+        // Both copies zero-filled -> selling is blocked, no silent test mode.
+        std::fs::write(&main, [0u8; 64]).unwrap();
+        std::fs::write(&bak, [0u8; 64]).unwrap();
+        let mut c = fresh();
+        c.apply_overrides_file();
+        assert!(c.settings_lost);
+
+        // No files at all = a normal first start.
+        std::fs::remove_file(&main).unwrap();
+        std::fs::remove_file(&bak).unwrap();
+        let mut c = fresh();
+        c.apply_overrides_file();
+        assert!(!c.settings_lost && c.settings_problem.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

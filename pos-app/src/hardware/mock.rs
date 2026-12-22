@@ -71,6 +71,10 @@ impl HardwareAdapter for MockHardware {
         self.append(&buf)
     }
 
+    fn print_payment_slip(&self, text: &str, qr_text: &str) -> Result<(), HardwareError> {
+        self.append(&format!("[PAYMENT_SLIP]\n{text}[QR: {qr_text}]\n[/PAYMENT_SLIP]\n"))
+    }
+
     fn kick_drawer(&self) -> Result<(), HardwareError> {
         {
             let mut st = self.state.lock().unwrap();

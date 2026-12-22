@@ -12,8 +12,10 @@ It provides, for each registered POS device:
 
 ## API contract (used by `pos-app/src/cloud.rs`)
 
-Every `/api/*` request must carry headers `X-Device-Id` and `X-Device-Key`
-(compared against the `DEVICE_KEY` secret with a timing-safe comparison).
+Every `/api/*` request must carry headers `X-Device-Id` and `X-Device-Key`.
+Each shop has its own key, derived from the `DEVICE_KEY` master secret:
+`MASTER_KEY=<master> node device-key.mjs <device-id>`. Never paste the master key
+into a shop PC.
 `X-Device-Id` must match `^[A-Za-z0-9._-]+$` and be at most 64 characters.
 Unknown device ids are registered in D1 on first sight.
 
@@ -55,19 +57,37 @@ npm install                      # only devDependency: wrangler
 wrangler login
 wrangler d1 create pos-helper-db          # copy the printed database_id into wrangler.toml
 wrangler d1 execute pos-helper-db --file=schema.sql
-wrangler r2 bucket create pos-backups
-wrangler secret put DEVICE_KEY           # the shared device key pos-app sends as X-Device-Key
-wrangler secret put DASHBOARD_KEY        # optional: dashboard login; falls back to DEVICE_KEY when unset
+wrangler r2 bucket create pos-backups-shop-01   # one per shop, see wrangler.toml
+wrangler secret put DEVICE_KEY           # MASTER key; shops get keys from device-key.mjs
+wrangler secret put DASHBOARD_KEY        # optional: turns the web dashboard on
 wrangler deploy
 ```
 
 Local development: `npm run dev` (or `wrangler dev`).
 
+### Shops and buckets
+
+`wrangler.toml` prepares five shops: `shop-01` … `shop-05`, each with its own
+bucket. For a sixth, add a `[[r2_buckets]]` block with binding `BACKUPS_SHOP_06`
+and run `./setup.sh --keep-secrets`. A device id without a bucket is refused.
+
 ### Dashboard access (`GET /`)
 
-The dashboard fails **closed**: without `DASHBOARD_KEY` (or `DEVICE_KEY`) set it
-returns `401` for everyone. Sign in with HTTP Basic Auth — any username, password
+Without `DASHBOARD_KEY` the dashboard does not exist (`404`). Sign in with HTTP Basic Auth — any username, password
 = `DASHBOARD_KEY` — or send the `X-Device-Key` header.
+
+### Alerts on your phone (`ALERT_WEBHOOK_URL`)
+
+Without this, alerts are visible only on the dashboard. Set it once:
+
+```sh
+npx wrangler secret put ALERT_WEBHOOK_URL
+```
+
+Paste a private ntfy.sh topic URL (use a long random topic name), or a Slack or
+Discord webhook URL. Sent for: silent shop, old backup, expiring certificate, and
+EET receipts that were rejected or cannot be signed. Each problem is sent once.
+The message contains the device id and counts, never sales data.
 
 ### Watchdog tuning (`STALE_HOURS`)
 

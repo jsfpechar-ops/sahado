@@ -1,11 +1,12 @@
 /target
 pos-app/settings_overrides.json
-settings_overrides.json
+settings_overrides.json*
 update_pending.json
 pos-app/update_pending.json
 *.db
 *.db-shm
 *.db-wal
+*.db.damaged-*
 *.p12.bak
 *.exe.new
 *.exe.old
@@ -16,3 +17,4 @@ pos-app/backups/
 logs/
 pos-app/logs/
 *.log
+node_modules/

@@ -97,6 +97,12 @@ fn quarantine_path() -> PathBuf {
     exe_dir().join(QUARANTINE)
 }
 
+/// watchdog.ps1 runs in Windows PowerShell 5.1, whose UTF-8 files start with an
+/// invisible byte-order mark that serde_json rejects.
+fn parse_json_file_text(text: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+}
+
 fn normalize_version_tag(tag: &str) -> String {
     tag.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase()
 }
@@ -111,7 +117,7 @@ fn is_quarantined_at(path: &Path, tag: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+    let Ok(v) = parse_json_file_text(&text) else {
         return false;
     };
     let wanted = normalize_version_tag(tag);
@@ -141,7 +147,7 @@ fn quarantine_tag_at(path: &Path, tag: &str, reason: &str) -> Result<(), String>
     }
     let mut tags: Vec<String> = std::fs::read_to_string(path)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|t| parse_json_file_text(&t).ok())
         .and_then(|v| {
             v["quarantined_tags"].as_array().map(|a| {
                 a.iter()
@@ -285,6 +291,13 @@ pub fn has_staged() -> bool {
     staged_path().exists()
 }
 
+/// Whole days the downloaded update has been waiting for a night with the PC on.
+pub fn staged_waiting_days() -> Option<u64> {
+    let modified = std::fs::metadata(staged_path()).ok()?.modified().ok()?;
+    let age = std::time::SystemTime::now().duration_since(modified).ok()?;
+    Some(age.as_secs() / 86_400)
+}
+
 /// Download the asset of `release`, verify its sha256, write it to
 /// `<exe>.new` and write the pending-update marker — WITHOUT swapping.
 /// Returns the release tag.
@@ -296,6 +309,7 @@ async fn stage_release(state: &AppState, release: &ReleaseInfo) -> Result<String
     let req = state
         .http_client()
         .get(&release.asset_url)
+        .timeout(crate::BIG_TRANSFER_TIMEOUT)
         .header("User-Agent", "pos-app-updater");
     let resp = apply_github_auth(req)
         .send()
@@ -566,6 +580,20 @@ mod tests {
         assert_eq!(parse_version("nonsense"), None);
     }
 
+    /// Windows PowerShell 5.1 reads a .ps1 file without a byte-order mark as ANSI.
+    /// The dashes in Czech texts then turn into quotes and the script cannot run.
+    #[test]
+    fn windows_scripts_start_with_utf8_byte_order_mark() {
+        let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy");
+        for name in ["install.ps1", "uninstall.ps1", "watchdog.ps1", "audit.ps1"] {
+            let bytes = std::fs::read(deploy.join(name)).unwrap();
+            assert!(
+                bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+                "{name} must be saved as UTF-8 WITH byte-order mark"
+            );
+        }
+    }
+
     #[test]
     fn sha256_mismatch_refuses() {
         let bytes = b"pos-binary-bytes";
@@ -658,6 +686,12 @@ mod tests {
         assert!(is_quarantined_at(&qpath, "v0.3.1"));
         assert!(is_quarantined_at(&qpath, "0.3.1"));
         assert!(!is_quarantined_at(&qpath, "v0.3.2"));
+
+        // Same file as written by Windows PowerShell 5.1 (with byte-order mark).
+        std::fs::write(&qpath, "\u{feff}{\"quarantined_tags\":[\"v0.4.0\"]}").unwrap();
+        assert!(is_quarantined_at(&qpath, "v0.4.0"));
+        quarantine_tag_at(&qpath, "v0.4.1", "x").unwrap();
+        assert!(is_quarantined_at(&qpath, "v0.4.0"), "older entry must be kept");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

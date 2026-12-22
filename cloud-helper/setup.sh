@@ -69,19 +69,21 @@ node -e '
 echo "==> Applying D1 schema (schema.sql, idempotent)..."
 "$WRANGLER" d1 execute pos-helper-db --remote --yes --file=schema.sql
 
-echo "==> Ensuring R2 bucket 'pos-backups' exists..."
-if ! R2_OUT="$("$WRANGLER" r2 bucket create pos-backups 2>&1)"; then
-  if echo "$R2_OUT" | grep -qi "already exists"; then
-    echo "    R2 bucket 'pos-backups' already exists."
-  else
-    echo "$R2_OUT" >&2
-    echo "" >&2
-    echo "Tip: if R2 is not enabled on your Cloudflare account yet, open" >&2
-    echo "https://dash.cloudflare.com -> R2 Object Storage -> enable free tier once," >&2
-    echo "then re-run ./setup.sh" >&2
-    exit 1
+for BUCKET in $(grep -Eo '^bucket_name = "[^"]+"' wrangler.toml | cut -d'"' -f2); do
+  echo "==> Ensuring R2 bucket '$BUCKET' exists..."
+  if ! R2_OUT="$("$WRANGLER" r2 bucket create "$BUCKET" 2>&1)"; then
+    if echo "$R2_OUT" | grep -qi "already exists"; then
+      echo "    R2 bucket '$BUCKET' already exists."
+    else
+      echo "$R2_OUT" >&2
+      echo "" >&2
+      echo "Tip: if R2 is not enabled on your Cloudflare account yet, open" >&2
+      echo "https://dash.cloudflare.com -> R2 Object Storage -> enable free tier once," >&2
+      echo "then re-run ./setup.sh" >&2
+      exit 1
+    fi
   fi
-fi
+done
 
 DEVICE_KEY=""
 DASHBOARD_KEY=""
@@ -108,12 +110,14 @@ echo "========================================================================"
 echo "  Paste these into /admin -> Cloud (or /setup) on each shop PC:"
 echo ""
 echo "    Worker URL        : ${WORKER_URL:-https://pos-helper.<your-subdomain>.workers.dev}"
-echo "    ID zařízení       : zizkov-01   (pick a unique name per shop)"
-if [[ -n "$DEVICE_KEY" ]]; then
-  echo "    Device key        : $DEVICE_KEY"
-else
-  echo "    Device key        : (unchanged — your previously saved DEVICE_KEY)"
-fi
+echo "    One row per shop PC (ID zařízení  /  Device key):"
+for N in 01 02 03 04 05; do
+  if [[ -n "$DEVICE_KEY" ]]; then
+    echo "      shop-$N  /  $(MASTER_KEY="$DEVICE_KEY" node device-key.mjs "shop-$N")"
+  else
+    echo "      shop-$N  /  (unchanged)"
+  fi
+done
 echo "    Backup passphrase : <pick a strong passphrase per shop & write in safe>"
 echo ""
 echo "  Your remote logs & backup dashboard:"
@@ -122,7 +126,9 @@ echo "    Username          : admin (any username works)"
 if [[ -n "$DASHBOARD_KEY" ]]; then
   echo "    Password          : $DASHBOARD_KEY"
   echo ""
-  echo "  SAVE DEVICE_KEY AND DASHBOARD_KEY IN YOUR PASSWORD MANAGER NOW!"
+  echo "    MASTER KEY        : $DEVICE_KEY   (never paste this into a shop PC)"
+  echo ""
+  echo "  SAVE THE MASTER KEY (DEVICE_KEY) AND DASHBOARD_KEY IN YOUR PASSWORD MANAGER NOW!"
   echo "  (They will not be shown again; re-run with ./setup.sh --keep-secrets"
   echo "   for future Worker updates without rotating keys.)"
 fi

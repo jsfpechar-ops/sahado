@@ -61,7 +61,7 @@ impl VatSummary {
         for &(total, rate) in lines {
             if !rates.is_allowed(rate) {
                 return Err(format!(
-                    "vat_rate {rate} is not one of the configured rates ({}, {}, {})",
+                    "sazba DPH {rate} % už neplatí (platné sazby: {} %, {} %, {} %) — opravte ji u tlačítka nebo čárového kódu v /admin",
                     rates.basic, rates.reduced, rates.exempt
                 ));
             }
@@ -84,6 +84,30 @@ impl VatSummary {
             }
         }
         Ok(s)
+    }
+
+    /// Exact opposite of an already booked sale. A storno must return precisely
+    /// the VAT that was booked, even if the VAT rates have changed since.
+    pub fn negated(&self) -> VatSummary {
+        VatSummary {
+            zaklad_basic: -self.zaklad_basic,
+            dph_basic: -self.dph_basic,
+            zaklad_reduced: -self.zaklad_reduced,
+            dph_reduced: -self.dph_reduced,
+            osvobozeno: -self.osvobozeno,
+            celkem: -self.celkem,
+        }
+    }
+
+    pub fn minus(&self, o: &VatSummary) -> VatSummary {
+        VatSummary {
+            zaklad_basic: self.zaklad_basic - o.zaklad_basic,
+            dph_basic: self.dph_basic - o.dph_basic,
+            zaklad_reduced: self.zaklad_reduced - o.zaklad_reduced,
+            dph_reduced: self.dph_reduced - o.dph_reduced,
+            osvobozeno: self.osvobozeno - o.osvobozeno,
+            celkem: self.celkem - o.celkem,
+        }
     }
 
     /// Invariant: Zaklad + DPH == Celkem, per bucket and in total.
@@ -120,6 +144,17 @@ pub fn self_check(rates: &VatRates) -> Result<(), String> {
         return Err("VAT self-check failed: summary inconsistent".into());
     }
     Ok(())
+}
+
+/// Rounding of a CASH payment to whole koruna, in signed haléře (0 for card).
+/// 0,50 Kč and more rounds up; a storno rounds exactly opposite to its sale.
+/// It is NOT part of the VAT base: `total_hale` in the ledger stays exact.
+pub fn cash_rounding_hale(total_hale: i64, payment_method: &str) -> i64 {
+    if payment_method != "cash" {
+        return 0;
+    }
+    let rounded = (total_hale.abs() + 50) / 100 * 100;
+    rounded * total_hale.signum() - total_hale
 }
 
 /// Format haléře as Czech koruna with decimal comma: 125000 -> "1250,00".
@@ -188,6 +223,19 @@ mod tests {
     fn vat_0_is_exempt() {
         let (z, d) = split_vat_inclusive(5_555, 0);
         assert_eq!((z, d), (5_555, 0));
+    }
+
+    #[test]
+    fn cash_rounds_to_whole_koruna_and_storno_mirrors_it() {
+        assert_eq!(cash_rounding_hale(1_500_033, "cash"), -33);
+        assert_eq!(cash_rounding_hale(4_950, "cash"), 50);
+        assert_eq!(cash_rounding_hale(4_949, "cash"), -49);
+        assert_eq!(cash_rounding_hale(5_000, "cash"), 0);
+        assert_eq!(cash_rounding_hale(4_950, "card"), 0);
+        for t in [1, 49, 50, 51, 99, 100, 4_950, 1_500_033] {
+            assert_eq!(cash_rounding_hale(-t, "cash"), -cash_rounding_hale(t, "cash"));
+            assert_eq!((t + cash_rounding_hale(t, "cash")) % 100, 0);
+        }
     }
 
     #[test]

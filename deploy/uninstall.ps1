@@ -1,4 +1,4 @@
-# POS Windows Scheduled Task — uninstall. Run as Administrator.
+﻿# POS Windows Scheduled Task — uninstall. Run as Administrator.
 # Odinstalace naplánované úlohy POS (a případné staré sc.exe služby).
 # Spustit jako Administrátor.
 $ErrorActionPreference = "Continue"

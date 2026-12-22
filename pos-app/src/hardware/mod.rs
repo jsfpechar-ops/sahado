@@ -30,6 +30,8 @@ pub enum HardwareError {
 /// and self-heal (re-open port / re-bind USB COM) on the next call.
 pub trait HardwareAdapter: Send + Sync {
     fn print_receipt(&self, receipt_text: &str) -> Result<(), HardwareError>;
+    /// Slip with a bank payment code, printed BEFORE payment. Not a receipt.
+    fn print_payment_slip(&self, text: &str, qr_text: &str) -> Result<(), HardwareError>;
     fn kick_drawer(&self) -> Result<(), HardwareError>;
     fn pole_display(&self, line1: &str, line2: &str) -> Result<(), HardwareError>;
     /// Hot-reload hardware configuration without restarting pos.exe.

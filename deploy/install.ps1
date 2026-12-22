@@ -1,10 +1,10 @@
-# POS Windows Scheduled Task — install. Run as Administrator from C:\POS.
+﻿# POS Windows Scheduled Task — install. Run as Administrator from C:\POS.
 # Instalace POS jako naplánované úlohy Windows. Spustit jako Administrátor z C:\POS.
 #
 # Co skript udělá / What this script does:
 #   1. přidá jméno pokladna.local do hosts (127.0.0.1) — žádné "127.0.0.1:8080"
-#   2. zkontroluje port 80 v config.toml
-#   3. povolí zápis do C:\POS (databáze, zálohy, logy)
+#   2. nastaví port 80 v config.toml (je-li volný)
+#   3. zamkne C:\POS jen pro SYSTEM a správce (hesla, databáze, zálohy)
 #   4. zaregistruje naplánovanou úlohu POS (start při bootu + automatický
 #      restart při pádu) a uklidí případnou starou sc.exe službu
 #   5. vytvoří zástupce na ploše: "Pokladna" a "Pokladna – Admin"
@@ -53,19 +53,45 @@ if (-not (Select-String -Path $hosts -Pattern ([regex]::Escape($hostname)) -Quie
     Write-Host "Hosts: $hostname už existuje"
 }
 
-# 2) Kontrola portu — pro http://pokladna.local musí být v config.toml port = 80
-$cfg = "C:\POS\config.toml"
+# 2) Port: zástupci otevírají http://pokladna.local bez čísla portu, takže musí
+#    být 80. Vývojářskou hodnotu 8080 přepíšeme sami — nikdo nic neupravuje ručně.
+$cfg  = "C:\POS\config.toml"
+$port = 8080
 if (Test-Path $cfg) {
-    $m = Select-String -Path $cfg -Pattern '^\s*port\s*=\s*(\d+)' | Select-Object -First 1
-    if ($m -and [int]$m.Matches[0].Groups[1].Value -ne 80) {
-        Write-Warning ("config.toml používá port {0} — adresa bude {1}:{0}. Pro {1} nastavte port = 80." -f $m.Matches[0].Groups[1].Value, $url)
-    } elseif (Get-NetTCPConnection -LocalPort 80 -State Listen -ErrorAction SilentlyContinue) {
-        Write-Warning "Port 80 už poslouchá jiná aplikace (IIS?) — POS se nespustí. Uvolněte port 80."
+    $text = [IO.File]::ReadAllText($cfg)
+    if ($text -match '(?m)^[ \t]*port[ \t]*=[ \t]*(\d+)') { $port = [int]$Matches[1] }
+    $busy80 = $false
+    $listener = Get-NetTCPConnection -LocalPort 80 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($listener) {
+        $owner = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
+        # Naše vlastní běžící pokladna nevadí, skript ji níže restartuje.
+        $busy80 = ($null -eq $owner) -or ($owner.ProcessName -ne "pos")
+    }
+    if ($port -eq 8080 -and -not $busy80) {
+        $rx = New-Object System.Text.RegularExpressions.Regex('(?m)^([ \t]*port[ \t]*=[ \t]*)8080')
+        $text = $rx.Replace($text, '${1}80', 1)
+        [IO.File]::WriteAllText($cfg, $text, (New-Object System.Text.UTF8Encoding($false)))
+        $port = 80
+        Write-Host "config.toml: port nastaven na 80"
+    } elseif ($busy80) {
+        Write-Warning "Port 80 používá jiný program — zástupci použijí port $port."
     }
 }
+if ($port -ne 80) { $url = "http://${hostname}:$port" }
 
-# 3) Úloha běží jako SYSTEM; pojistka pro případ ručního spuštění jiným účtem
-icacls "C:\POS" /grant "NT AUTHORITY\LocalService:(OI)(CI)M" | Out-Null
+# 3) Úloha běží jako SYSTEM, proto do C:\POS nesmí zapisovat běžný uživatel
+#    (jinak by mohl podstrčit vlastní pos.exe / watchdog.ps1) ani číst hesla
+#    v settings_overrides.json. SID místo jmen — fungují i na českých Windows:
+#    S-1-5-18 = SYSTEM, S-1-5-32-544 = Administrators, S-1-5-32-545 = Users.
+icacls "C:\POS" /setowner "*S-1-5-32-544" /T /C /Q | Out-Null
+icacls "C:\POS" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Nepodařilo se nastavit oprávnění C:\POS (icacls kód $LASTEXITCODE)."
+    exit 1
+}
+icacls "C:\POS\*" /reset /T /C /Q | Out-Null
+# Ikona zástupce na ploše se čte z pos.exe — ten smí uživatelé jen číst.
+icacls $exe /grant "*S-1-5-32-545:RX" | Out-Null
 
 # 4) Naplánovaná úloha POS přes watchdog.ps1 (skutečný autorestart po pádu
 #    i po OTA aktualizaci s kódem 42 + automatický rollback při pádu nové verze).

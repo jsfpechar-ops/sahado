@@ -1,0 +1,279 @@
+// Everyday selling: scanner, payment, rounding, storno, lost connection.
+const { test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { startApp, fakeEet, openCashier } = require("./helpers.cjs");
+
+let app, eet, c;
+before(async () => {
+  eet = await fakeEet("hang"); // the worst case: EET accepts the call, never answers
+  app = await startApp({ eetUrl: eet.url });
+  for (const [code, label, price] of [["8590000000011", "Chleb", ""], ["8590000000028", "Kava", "35,40"], ["KC90000028", "Kod s K", "10"]]) {
+    await app.post("/api/admin/barcodes", { code, label, vat_rate: 12, price_czk: price, button_position: 1 });
+  }
+  c = await openCashier(app);
+});
+after(async () => { await c?.browser.close(); await app?.stop(); await eet?.stop(); });
+
+test("scanned item without a price keeps its own name and VAT rate", async () => {
+  await c.scan("8590000000011");
+  await c.type("56");
+  await c.page.keyboard.press("Enter");
+  assert.deepEqual(await c.cart(), ["Chleb"]);
+  await c.page.click("#btn-pay");
+  const text = await c.pay("cash");
+  assert.match(text, /Chleb/);
+  assert.match(text, /ks {2}12 %/);
+  assert.doesNotMatch(text, /21 %/);
+});
+
+test("server refuses a sale when the screen showed another VAT rate", async () => {
+  const r = await app.post("/api/sale", { items: [{ position: 1, price_czk: "5", vat_rate: 12 }], payment_method: "cash" });
+  assert.equal(r.status, 409);
+});
+
+test("scanning after a finished sale starts the next customer", async () => {
+  await c.add("10");
+  await c.page.click("#btn-pay");
+  await c.shown("pay-modal");
+  await c.page.click("#pay-confirm");
+  await c.shown("done-modal");
+  await c.scan("8590000000028");
+  assert.equal(await c.visible("done-modal"), false);
+  assert.deepEqual(await c.cart(), ["Kava"]);
+});
+
+test("scanning or holding Enter never confirms a payment", async () => {
+  const count = (await app.receipts()).length;
+  await c.page.click("#btn-pay");
+  await c.shown("pay-modal");
+  await c.scan("KC90000028"); // contains K = shortcut for card
+  assert.equal(await c.visible("pay-modal"), true);
+  assert.equal(await c.page.evaluate(() => state.pendingPay.method), "cash");
+  await c.page.keyboard.press("Escape");
+  for (let i = 0; i < 12; i++) { await c.page.keyboard.down("Enter"); await c.page.waitForTimeout(30); }
+  await c.page.keyboard.up("Enter");
+  assert.equal(await c.visible("pay-modal"), true);
+  assert.equal((await app.receipts()).length, count);
+});
+
+test("cash is rounded, card is exact, and a dead EET does not slow the queue", async () => {
+  assert.equal(await c.page.textContent("#pay-total"), "35,00 Kč");
+  await c.page.click("#pm-card");
+  assert.equal(await c.page.textContent("#pay-total"), "35,40 Kč");
+  await c.page.click("#pm-cash");
+  const start = Date.now();
+  await c.page.click("#pay-confirm");
+  const text = await c.finish();
+  assert.ok(Date.now() - start < 1500, `took ${Date.now() - start} ms`);
+  assert.match(text, /Zaokrouhlení \(hotovost\):\s+-0,40/);
+  assert.match(text, /K ÚHRADĚ:\s+35,00/);
+});
+
+test("storno shows the receipt first, then opens the drawer", async () => {
+  const no = (await app.receipts())[0].receipt_no;
+  await c.page.click("#btn-storno");
+  assert.equal(await c.page.isDisabled("#storno-confirm"), true);
+  await c.page.click("#storno-cancel");
+  await c.pickStorno(no);
+  assert.equal(await c.page.textContent("#storno-confirm"), "Stornovat a vrátit 35,00 Kč v hotovosti");
+  await c.page.selectOption("#storno-reason", "Reklamace");
+  const kicks = (await app.get("/api/dev/hardware-preview")).drawer_kicks;
+  await c.confirmStorno();
+  assert.equal((await app.get("/api/dev/hardware-preview")).drawer_kicks, kicks + 1);
+  assert.match(await app.lastText(), /STORNO - OPRAVNÝ[\s\S]*Důvod: Reklamace/);
+});
+
+test("an item removed after a failed sale stays removed", async () => {
+  await c.scan("8590000000028");
+  await c.page.route("**/api/sale", (r) => r.abort());
+  await c.page.click("#btn-pay");
+  await c.page.click("#pay-confirm");
+  await c.page.click(".row-del");
+  await c.page.waitForTimeout(12_000); // the reconnect check runs every 10 s
+  assert.deepEqual(await c.cart(), []);
+  await c.page.unroute("**/api/sale");
+  await c.page.reload(); // the next morning
+  await c.page.waitForSelector("#grid button");
+  await c.page.waitForTimeout(500);
+  assert.deepEqual(await c.cart(), [], "a removed item never comes back");
+});
+
+test("an unfinished order always comes back after a crash", async () => {
+  await c.scan("8590000000028");
+  await c.page.route("**/api/sale", (r) => r.abort());
+  await c.page.click("#btn-pay");
+  await c.page.click("#pay-confirm");
+  await c.page.waitForFunction(() => !saleInFlight);
+  await c.page.unroute("**/api/sale");
+  for (let i = 0; i < 4; i++) {
+    await c.page.reload();
+    await c.page.waitForFunction(() => state.cart.length === 1);
+  }
+  await c.page.click(".row-del");
+});
+
+test("the shop can split its goods into groups", async () => {
+  assert.equal(await c.visible("groups"), false, "no groups at first");
+  assert.equal((await c.page.$$("#grid button")).length, 30);
+  const { buttons } = await app.get("/api/admin/buttons");
+  const save = (group) => app.post("/api/admin/buttons", { buttons: buttons.map((b) => ({ ...b, group: group(b.position) })) });
+  await save((n) => (n <= 8 ? "Oblečení" : n <= 12 ? "Boty" : ""));
+  await c.page.reload();
+  await c.page.waitForSelector("#grid button");
+  assert.deepEqual(await c.page.$$eval("#groups button", (t) => t.map((x) => x.textContent)), ["Oblečení", "Boty", "Ostatní"]);
+  assert.equal((await c.page.$$("#grid button")).length, 8);
+  await c.add("70", 30);
+  assert.deepEqual(await c.cart(), ["Položka 30"]);
+  assert.equal(await c.page.textContent("#groups .on"), "Oblečení", "back to the first group");
+  await c.page.click(".row-del");
+  await save(() => "");
+  await c.page.reload();
+  await c.page.waitForSelector("#grid button");
+});
+
+test("a typed price without goods blocks the payment", async () => {
+  await c.add("350");
+  await c.type("199");
+  await c.page.click("#btn-pay");
+  assert.equal(await c.visible("pay-modal"), false);
+  await c.page.keyboard.press("Enter");
+  assert.equal(await c.visible("pay-modal"), false);
+  assert.match(await c.page.textContent("#toast"), /Cena 199 Kč ještě nemá zboží/);
+  await c.page.keyboard.press("Escape");
+});
+
+test("orders can be put aside, survive a restart and are never lost", async () => {
+  await c.page.click("#btn-park"); // 350 from the test above
+  assert.deepEqual(await c.cart(), []);
+  await c.page.reload();
+  await c.page.waitForSelector("#grid button");
+  assert.equal(await c.page.textContent("#parked-count"), "1");
+  await c.scan("8590000000028");
+  await c.page.click("#btn-park"); // GoKasa way: goods on screen = put aside
+  assert.equal(await c.page.textContent("#parked-count"), "2");
+  await c.page.click("#btn-park"); // empty screen = show the list
+  await c.page.click("#parked-list .storno-row");
+  assert.deepEqual(await c.cart(), ["Položka 01"]);
+  await c.page.click("#btn-pay");
+  await c.pay("cash");
+  await c.page.click("#btn-park");
+  await c.page.click("#parked-list .storno-row");
+  assert.deepEqual(await c.cart(), ["Kava"]);
+  assert.equal(await c.visible("parked-count"), false);
+});
+
+test("an order put aside after a lost answer is never sold twice", async () => {
+  const count = (await app.receipts()).length;
+  // The sale is saved, but the answer never comes back.
+  await c.page.route("**/api/sale", async (r) => { await r.fetch(); await r.abort(); });
+  await c.page.route("**/api/sale/by-checkout/*", (r) => r.abort());
+  await c.page.click("#btn-pay");
+  await c.page.click("#pay-confirm");
+  await c.page.waitForFunction(() => !saleInFlight);
+  await c.page.click("#btn-park");
+  await c.page.unroute("**/api/sale");
+  await c.page.click("#btn-park");
+  await c.page.click("#parked-list .storno-row");
+  await c.page.click("#btn-pay");
+  await c.page.click("#pay-confirm");
+  await c.finish();
+  await c.page.unroute("**/api/sale/by-checkout/*");
+  assert.equal((await app.receipts()).length, count + 1);
+});
+
+test("QR payment: exact amount, own payment type, code on screen and paper", async () => {
+  assert.equal(await c.visible("pm-qr"), false, "hidden until an account is saved");
+  assert.equal((await app.post("/api/admin/shop", { bank_account: "19-2000145398/0800" })).status, 400, "typo in the account");
+  assert.equal((await app.post("/api/admin/shop", { bank_account: "19-2000145399/0800" })).status, 200);
+  await c.page.reload();
+  await c.page.waitForSelector("#grid button");
+  await c.scan("8590000000028");
+  await c.page.click("#btn-pay");
+  await c.page.click("#pm-qr");
+  assert.equal(await c.page.textContent("#pay-total"), "35,40 Kč");
+  await c.page.waitForFunction(() => document.getElementById("qr-code").naturalWidth > 0 && !document.getElementById("pay-confirm").disabled);
+  await c.page.click("#qr-print");
+  await c.page.waitForFunction(() => /QR kód se tiskne/.test(document.getElementById("toast").textContent));
+  const { log_tail } = await app.get("/api/dev/hardware-preview");
+  assert.match(JSON.stringify(log_tail), /Toto není účtenka[\s\S]*SPD\*1\.0\*ACC:CZ6508000000192000145399\*AM:35\.40\*CC:CZK\*X-VS:(\d+)/);
+  const symbol = Number(JSON.stringify(log_tail).match(/X-VS:(\d+)/)[1]);
+  assert.equal(await c.visible("pay-modal"), true, "printing the code sells nothing");
+  const kicks = (await app.get("/api/dev/hardware-preview")).drawer_kicks;
+  await c.page.click("#pay-confirm");
+  assert.match(await c.finish(), /Způsob úhrady:\s+QR platba/);
+  assert.equal((await app.get("/api/dev/hardware-preview")).drawer_kicks, kicks, "drawer stays closed");
+  assert.equal((await app.get("/api/admin/daily-report")).report.qr_net_hale, 3540);
+  assert.equal((await app.receipts())[0].receipt_no, symbol, "variable symbol = receipt number");
+});
+
+test("a QR refund goes by bank transfer and says where", async () => {
+  const no = (await app.receipts())[0].receipt_no;
+  await c.pickStorno(no);
+  assert.equal(await c.page.textContent("#storno-confirm"), "Stornovat a vrátit 35,40 Kč převodem z banky");
+  await c.page.fill("#storno-account", "19-2000145398/0800");
+  await c.page.click("#storno-confirm");
+  await c.page.waitForFunction(() => /nesouhlasí/.test(document.getElementById("toast").textContent));
+  assert.equal((await app.receipts())[0].receipt_no, no, "a typo refunds nothing");
+  await c.page.fill("#storno-account", "19-2000145399/0800");
+  await c.confirmStorno();
+  await c.shown("refund-modal");
+  assert.equal(await c.page.textContent("#refund-vs"), String(no + 1));
+  await c.page.click("#refund-ok");
+  assert.match(await app.lastText(), /Způsob úhrady:\s+Převodem na účet[\s\S]*Účet: 19-2000145399\/0800/);
+});
+
+test("the change is shown after the payment", async () => {
+  await c.add("350");
+  await c.page.click("#btn-pay");
+  await c.page.click(".note-500");
+  await c.page.click("#pay-confirm");
+  await c.shown("done-change");
+  assert.match(await c.page.textContent("#done-change"), /150,00 Kč/);
+  await c.page.click("#done-ok");
+});
+
+test("an unknown barcode needs a category, because of VAT", async () => {
+  await c.scan("8594001234567");
+  await c.shown("barcode-modal");
+  await c.page.fill("#bc-label", "Mydlo");
+  await c.page.fill("#bc-price", "25");
+  await c.page.click("#bc-save-add");
+  assert.equal(await c.visible("barcode-modal"), true);
+  await c.page.selectOption("#bc-button", { index: 1 });
+  await c.page.click("#bc-save-add");
+  await c.page.waitForFunction(() => state.cart.length === 1);
+  await c.page.click(".row-del");
+});
+
+test("settings protect the shop from mistakes", async () => {
+  const pw = await app.post("/api/admin/settings", { eic: "CZ00000019", evidencni_jednotka: "181", pokladni_zarizeni: "P", cert_password: "spatne" });
+  assert.equal(pw.status, 400, "wrong certificate password");
+  assert.equal((await app.post("/api/admin/modeset", { mode: "production" })).status, 400, "real mode with test data");
+  const a = await c.context.newPage();
+  await a.goto(app.url + "/admin");
+  await a.waitForSelector("#z-receipts button");
+  assert.equal(await a.isVisible("#ops-card"), false, "everyday page has no technical parts");
+  await a.click("#z-receipts button:text-is('Storno') >> nth=0");
+  await a.waitForSelector("#storno-preview:not(.hidden)");
+  assert.equal(await a.isVisible("#storno-modal"), true, "cancelling always shows the receipt first");
+  await a.goto(app.url + "/admin#nastaveni");
+  await a.waitForSelector(".set-row");
+  assert.equal(await a.isDisabled("#btn-go-live"), true, "real selling is locked with test data");
+  await a.click('.set-row[href="#zbozi"]');
+  await a.click('#goods-list button[data-pos="1"]');
+  await a.fill("#g-label", "Trička");
+  await a.selectOption("#g-group", "+");
+  await a.fill("#g-group-new", "Oblečení");
+  await a.click("#g-save");
+  await a.waitForSelector("#goods-modal", { state: "hidden" });
+  assert.equal((await app.get("/api/buttons"))[0].label, "Trička");
+  assert.equal((await app.get("/api/buttons"))[0].group, "Oblečení");
+  await a.close();
+  for (const url of ["/setup", "/admin", "/admin#nastaveni", "/admin#zbozi", "/admin#carove", "/admin#tiskarna", "/admin#zalohy", "/admin#technik"]) {
+    const p = await c.context.newPage();
+    await p.goto(app.url + url);
+    await p.waitForTimeout(500);
+    await p.close();
+  }
+  assert.deepEqual(c.errors, [], "JavaScript errors");
+});

@@ -41,6 +41,8 @@ pub fn build_non_secret_config_snapshot(cfg: &Config) -> Value {
             "dic": cfg.shop.dic,
             "provozovatel": cfg.shop.provozovatel,
             "provozovna_cislo": cfg.shop.provozovna_cislo,
+            "sidlo": cfg.shop.sidlo,
+            "zapis_rejstrik": cfg.shop.zapis_rejstrik,
         },
         "hardware": cfg.hardware,
         "vat": {
@@ -208,6 +210,7 @@ fn ymd(d: time::Date) -> String {
 }
 
 /// Totals-only daily summary (no line items, no buyer data) for remote visibility.
+/// `card` includes QR payments: everything that is not cash.
 pub fn daily_summary(conn: &Connection, date: &str) -> Value {
     let row = conn
         .query_row(
@@ -421,6 +424,7 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
         .http_client()
         .post(&url)
         .header("Content-Type", "application/octet-stream")
+        .timeout(crate::BIG_TRANSFER_TIMEOUT)
         .body(blob);
     for (k, v) in auth_headers(state) {
         req = req.header(k, v);
@@ -454,7 +458,10 @@ pub async fn fetch_latest_backup(
         )
     };
     let url = format!("{worker_url}/api/backup/latest?mode={mode}");
-    let mut req = state.http_client().get(&url);
+    let mut req = state
+        .http_client()
+        .get(&url)
+        .timeout(crate::BIG_TRANSFER_TIMEOUT);
     for (k, v) in auth_headers(state) {
         req = req.header(k, v);
     }
@@ -1034,10 +1041,16 @@ mod tests {
                     vat_rate: rates.basic,
                     qty: 1,
                     line_hale: total_hale,
+                    orig_item_id: None,
                 }],
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,
+                buyer_name: None,
+                buyer_address: None,
+                storno_reason: None,
+                refund_account: None,
+                cash_given_hale: None,
                 is_storno: storno_of.is_some(),
                 storno_of,
                 checkout_id: None,
@@ -1195,10 +1208,16 @@ mod tests {
                     vat_rate: rates.basic,
                     qty: 1,
                     line_hale: 5_000,
+                    orig_item_id: None,
                 }],
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,
+                buyer_name: None,
+                buyer_address: None,
+                storno_reason: None,
+                refund_account: None,
+                cash_given_hale: None,
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,

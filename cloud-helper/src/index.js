@@ -1,7 +1,7 @@
 // pos-helper — free-tier Cloudflare Worker sidecar for the local-first Czech POS.
 //
 // Plain ES-module JavaScript, zero dependencies. Contract matches pos-app/src/cloud.rs:
-//   auth   : every /api/* request carries X-Device-Id + X-Device-Key (timing-safe vs env.DEVICE_KEY)
+//   auth   : every /api/* request carries X-Device-Id + X-Device-Key (per-shop key derived from env.DEVICE_KEY)
 //   health : POST /api/health               -> upsert health row, touch devices.last_seen, auto-ack recovered alerts
 //   sales  : POST /api/sales/summary, GET /api/sales?from=&to=
 //   backup : POST /api/backup?name= (50 MB cap, keeps newest 60 per device),
@@ -56,6 +56,17 @@ async function timingSafeEqualStr(a, b) {
   return diff === 0;
 }
 
+// Each shop has its OWN key = HMAC-SHA256(DEVICE_KEY, device id), printed by
+// device-key.mjs. A leaked shop key therefore opens only that one shop.
+async function deviceKeyFor(env, deviceId) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(env.DEVICE_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(deviceId));
+  return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 // Authenticate a /api/* request. Returns { deviceId } or { response } (401/400).
 async function authenticate(request, env) {
   const deviceId = request.headers.get("X-Device-Id");
@@ -68,7 +79,7 @@ async function authenticate(request, env) {
   if (!SAFE_NAME_RE.test(deviceId) || deviceId.length > 64) {
     return { response: err(400, "invalid X-Device-Id") };
   }
-  if (!env.DEVICE_KEY || !(await timingSafeEqualStr(deviceKey, env.DEVICE_KEY))) {
+  if (!env.DEVICE_KEY || !(await timingSafeEqualStr(deviceKey, await deviceKeyFor(env, deviceId)))) {
     return { response: err(401, "invalid device key") };
   }
   return { deviceId };
@@ -83,9 +94,10 @@ async function authenticateDashboard(request, env) {
       status: 401,
       headers: { "WWW-Authenticate": 'Basic realm="POS Helper", charset="UTF-8"' },
     });
-  const expected = env.DASHBOARD_KEY || env.DEVICE_KEY;
+  // No DASHBOARD_KEY = no web page at all. The master key never opens it.
+  const expected = env.DASHBOARD_KEY;
   if (!expected) {
-    return unauthorized();
+    return err(404, "not found");
   }
   const deviceKey = request.headers.get("X-Device-Key");
   if (deviceKey && (await timingSafeEqualStr(deviceKey, expected))) {
@@ -106,6 +118,43 @@ async function authenticateDashboard(request, env) {
     }
   }
   return unauthorized();
+}
+
+// Alert kinds worth waking a person for. Others stay on the dashboard only.
+const NOTIFY_KINDS = new Set(["stale", "backup_stale", "cert_expiring", "eet_blocked"]);
+
+// Send one message to ALERT_WEBHOOK_URL (ntfy.sh topic, Slack or Discord webhook).
+// Never throws: a broken webhook must not break health pings.
+async function notify(env, text) {
+  if (!env.ALERT_WEBHOOK_URL) return;
+  const plain = env.ALERT_WEBHOOK_URL.includes("ntfy");
+  try {
+    await fetch(env.ALERT_WEBHOOK_URL, {
+      method: "POST",
+      headers: { "Content-Type": plain ? "text/plain; charset=utf-8" : JSON_CT },
+      body: plain ? text : JSON.stringify({ text, content: text }),
+    });
+  } catch (_) {}
+}
+
+// One open alert per (device, kind). Notifies only when the alert is NEW.
+async function raiseAlert(env, deviceId, kind, detail) {
+  const res = await env.DB.prepare(
+    `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at)
+     SELECT ?, ?, ?, ?
+     WHERE NOT EXISTS (
+       SELECT 1 FROM alerts WHERE device_id = ? AND kind = ? AND acknowledged = 0
+     )`
+  ).bind(deviceId, kind, detail, nowIso(), deviceId, kind).run();
+  if ((res?.meta?.changes ?? 0) > 0 && NOTIFY_KINDS.has(kind)) {
+    await notify(env, `Pokladna ${deviceId}: ${detail}`);
+  }
+}
+
+// Each shop has its OWN R2 bucket: device "shop-01" uses the binding
+// BACKUPS_SHOP_01 from wrangler.toml. There is no shared fallback on purpose.
+function bucketFor(env, deviceId) {
+  return env["BACKUPS_" + deviceId.toUpperCase().replace(/[^A-Z0-9]/g, "_")] ?? null;
 }
 
 // First sight of a device_id: insert into devices (idempotent).
@@ -165,6 +214,18 @@ async function handleHealth(request, env, deviceId) {
   if (typeof body.cert_days_left === "number" && body.cert_days_left >= 14) {
     await env.DB.prepare(
       "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'cert_expiring' AND acknowledged = 0"
+    ).bind(deviceId).run();
+  }
+  // Receipts the tax office rejected, or that cannot be signed, never fix
+  // themselves — a person has to act.
+  const failed = body.outbox_failed ?? 0;
+  const waitingForCert = body.outbox_waiting_for_cert ?? 0;
+  if (failed > 0 || waitingForCert > 0) {
+    await raiseAlert(env, deviceId, "eet_blocked",
+      `EET: ${failed} odmítnutých účtenek, ${waitingForCert} čeká na certifikát`);
+  } else {
+    await env.DB.prepare(
+      "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'eet_blocked' AND acknowledged = 0"
     ).bind(deviceId).run();
   }
   // Store latest subsystem health + recent warn/error ops_events for remote
@@ -274,6 +335,8 @@ function modeFilterSql(mode) {
 }
 
 async function handleBackupPost(request, url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
   const name = url.searchParams.get("name");
   if (!name || !SAFE_NAME_RE.test(name)) {
     return err(400, "query param name must be a non-empty object name ([A-Za-z0-9._-]+)");
@@ -292,7 +355,7 @@ async function handleBackupPost(request, url, env, deviceId) {
   }
   const sha256 = await sha256Hex(ciphertext);
   const key = `${deviceId}/${name}`;
-  await env.BACKUPS_BUCKET.put(key, ciphertext);
+  await bucket.put(key, ciphertext);
   await env.DB.prepare(
     "INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at) VALUES (?, ?, ?, ?, ?)"
   ).bind(deviceId, name, ciphertext.byteLength, sha256, nowIso()).run();
@@ -313,7 +376,7 @@ async function handleBackupPost(request, url, env, deviceId) {
   const keptNames = new Set(kept.map((r) => r.name));
   for (const row of stale) {
     if (!keptNames.has(row.name)) {
-      await env.BACKUPS_BUCKET.delete(`${deviceId}/${row.name}`);
+      await bucket.delete(`${deviceId}/${row.name}`);
     }
     await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
   }
@@ -321,6 +384,8 @@ async function handleBackupPost(request, url, env, deviceId) {
 }
 
 async function handleBackupLatest(url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
   const mode = url.searchParams.get("mode");
   if (mode && mode !== "playground" && mode !== "production") {
     return err(400, "query param mode must be playground or production");
@@ -333,7 +398,7 @@ async function handleBackupLatest(url, env, deviceId) {
   if (!row) {
     return err(404, mode ? `no ${mode} backups for this device` : "no backups for this device");
   }
-  const object = await env.BACKUPS_BUCKET.get(`${deviceId}/${row.name}`);
+  const object = await bucket.get(`${deviceId}/${row.name}`);
   if (!object) {
     return err(404, "backup object missing in R2");
   }
@@ -533,23 +598,13 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       const now = Date.now();
-      const nowStr = nowIso();
       const { results: rows } = await env.DB.prepare(
         `SELECT d.device_id, d.last_seen, h.cert_days_left, h.outbox_retry,
                 (SELECT MAX(uploaded_at) FROM backups b WHERE b.device_id = d.device_id) AS last_backup_at
          FROM devices d LEFT JOIN health h ON h.device_id = d.device_id`
       ).all();
 
-      const raise = async (deviceId, kind, detail) => {
-        await env.DB.prepare(
-          `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at)
-           SELECT ?, ?, ?, ?
-           WHERE NOT EXISTS (
-             SELECT 1 FROM alerts
-             WHERE device_id = ? AND kind = ? AND acknowledged = 0
-           )`
-        ).bind(deviceId, kind, detail, nowStr, deviceId, kind).run();
-      };
+      const raise = (deviceId, kind, detail) => raiseAlert(env, deviceId, kind, detail);
 
       // M-9: shops power off the PC in the evening — 30 min was far too
       // eager. Default to 18 h (overnight shutdown must not page anyone).

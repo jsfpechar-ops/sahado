@@ -29,8 +29,31 @@ pub fn eet_datetime(ts_rfc3339: &str) -> String {
     }
 }
 
+/// Unix time until which checkout must not wait for EET, because the last
+/// attempt failed on the network. The background worker keeps retrying.
+static CHECKOUT_SKIP_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+const CHECKOUT_SKIP_SECS: i64 = 60;
+
+/// May checkout wait (max `send_timeout_ms`) for the EET answer right now?
+pub fn checkout_may_wait_for_eet() -> bool {
+    OffsetDateTime::now_utc().unix_timestamp()
+        >= CHECKOUT_SKIP_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_eet_network_result(reachable: bool) {
+    let until = if reachable {
+        0
+    } else {
+        OffsetDateTime::now_utc().unix_timestamp() + CHECKOUT_SKIP_SECS
+    };
+    CHECKOUT_SKIP_UNTIL.store(until, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn backoff_seconds(attempts: i64) -> i64 {
-    let base = 30i64 * 2i64.saturating_pow(attempts.max(0) as u32);
+    // Cap the exponent: 30 * 2^7 = 3840 s already exceeds the 1 h ceiling.
+    // Without the cap the multiplication overflows from attempt 59 and aborts
+    // the whole register (release profile uses panic=abort).
+    let base = 30i64 * 2i64.pow(attempts.clamp(0, 7) as u32);
     base.min(3600)
 }
 
@@ -601,7 +624,7 @@ pub async fn send_outbox_row(
             id_jednotky,
             id_pokl,
             porad_cis: sale.receipt_no.to_string(),
-            celk_trzba_hale: sale.total_hale,
+            celk_trzba_hale: sale.received_hale(),
         };
         (cfg.eet_endpoint().to_string(), data)
     };
@@ -623,8 +646,12 @@ pub async fn send_outbox_row(
         .await
     {
         Ok(resp) => match resp.text().await {
-            Ok(t) => t,
+            Ok(t) => {
+                note_eet_network_result(true);
+                t
+            }
             Err(e) => {
+                note_eet_network_result(false);
                 let msg = e.to_string();
                 {
                     let mut db = state.db.lock().unwrap();
@@ -641,6 +668,7 @@ pub async fn send_outbox_row(
             }
         },
         Err(e) => {
+            note_eet_network_result(false);
             let msg = e.to_string();
             {
                 let mut db = state.db.lock().unwrap();
@@ -792,6 +820,27 @@ mod tests {
         self, commit_sale_idempotent_with_identity, EetIdentity, SaleInput, SaleItemInput,
     };
 
+    #[test]
+    fn checkout_stops_waiting_after_network_failure_and_resumes_after_success() {
+        note_eet_network_result(false);
+        assert!(!checkout_may_wait_for_eet());
+        note_eet_network_result(true);
+        assert!(checkout_may_wait_for_eet());
+    }
+
+    #[test]
+    fn backoff_never_overflows_for_any_attempt_count() {
+        assert_eq!(backoff_seconds(0), 30);
+        assert_eq!(backoff_seconds(1), 60);
+        assert_eq!(backoff_seconds(6), 1920);
+        for attempts in [7, 58, 59, 60, 61, 62, 63, 64, 1_000, i64::MAX] {
+            assert_eq!(backoff_seconds(attempts), 3600, "attempts={attempts}");
+            // The exact computation claim_outbox_row does must stay in range.
+            let _ = OffsetDateTime::now_utc() + time::Duration::seconds(backoff_seconds(attempts));
+        }
+        assert_eq!(backoff_seconds(-5), 30);
+    }
+
     fn test_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         db::migrate(&conn).unwrap();
@@ -814,10 +863,16 @@ mod tests {
                     vat_rate: rates.basic,
                     qty: 1,
                     line_hale: 10_000,
+                    orig_item_id: None,
                 }],
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,
+                buyer_name: None,
+                buyer_address: None,
+                storno_reason: None,
+                refund_account: None,
+                cash_given_hale: None,
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,

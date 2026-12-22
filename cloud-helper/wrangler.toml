@@ -2,6 +2,8 @@
 name = "pos-helper"
 main = "src/index.js"
 compatibility_date = "2025-12-01"
+workers_dev = true
+preview_urls = false
 
 # D1 (SQLite) — holds devices, health, sales summaries, backups metadata, releases, alerts.
 # database_id is filled in by `wrangler d1 create pos-helper-db` (see README).
@@ -10,10 +12,27 @@ binding = "DB"
 database_name = "pos-helper-db"
 database_id = "REPLACE_WITH_OUTPUT_OF_wrangler_d1_create"
 
-# R2 — zero-knowledge encrypted backups (client-side AES-256-GCM ciphertext only).
+# R2 — one bucket per shop (client-side AES-256-GCM ciphertext only). The binding
+# name is BACKUPS_ + device id in capitals: "shop-01" -> BACKUPS_SHOP_01.
 [[r2_buckets]]
-binding = "BACKUPS_BUCKET"
-bucket_name = "pos-backups"
+binding = "BACKUPS_SHOP_01"
+bucket_name = "pos-backups-shop-01"
+
+[[r2_buckets]]
+binding = "BACKUPS_SHOP_02"
+bucket_name = "pos-backups-shop-02"
+
+[[r2_buckets]]
+binding = "BACKUPS_SHOP_03"
+bucket_name = "pos-backups-shop-03"
+
+[[r2_buckets]]
+binding = "BACKUPS_SHOP_04"
+bucket_name = "pos-backups-shop-04"
+
+[[r2_buckets]]
+binding = "BACKUPS_SHOP_05"
+bucket_name = "pos-backups-shop-05"
 
 # Watchdog cron: raises stale / cert_expiring / outbox_stuck alerts.
 [triggers]

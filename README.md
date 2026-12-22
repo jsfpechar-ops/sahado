@@ -43,12 +43,17 @@ the backend or entered by the user through the /admin UI** — nobody edits
 
 All of these persist at runtime to `settings_overrides.json` (next to the db).
 
+## Browser tests
+
+Run them after every change of the cashier screen: [pos-app/e2e/README.md](pos-app/e2e/README.md).
+
 ## Update policy
 
 - `cloud.auto_update` defaults to **true** — `pos.exe` checks GitHub Releases every
   6 hours, downloads and SHA-256-verifies into `pos.exe.new` in the background, and
-  only swaps + restarts inside the overnight maintenance window (`03:00–05:00`, or
-  on first boot with 0 sales today). It never swaps mid-day during service.
+  only swaps + restarts inside the overnight maintenance window (`03:00–05:00`).
+  It never swaps during opening hours, so **the PC must stay on overnight** at
+  least once after a release; the owner gets an e-mail after 7 days of waiting.
 - Release flow: bump `pos-app/Cargo.toml` version → push a `vX.Y.Z` tag → GitHub
   Actions builds `pos.exe` + `SHA256SUMS` and publishes a GitHub Release
   (pre-releases like `vX.Y.Z-rc1` are ignored by the app so you can test on

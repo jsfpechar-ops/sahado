@@ -46,6 +46,7 @@ instead of guessing. Every brief has a "Do NOT" list; violating it is a bug.
 | 05 | [05-windows-service.md](05-windows-service.md) — `pos.exe --service` file logging + `install.ps1`/`uninstall.ps1` | 01 |
 | 06 | [06-weak-hardware-profile.md](06-weak-hardware-profile.md) — low-spec runtime profile + benchmark script | 01 |
 | 07 | [07-cto-bugfix-hardening.md](07-cto-bugfix-hardening.md) — Master CTO post-audit remediation (51 verified bugs in 4 Waves) + [07-executor-prompts.md](07-executor-prompts.md) | 01–06 |
+| 08 | [08-audit-fixes/](08-audit-fixes/README.md) — one brief left: printer status check (needs Windows + real printer) | 01–07 |
 
 ## Definition of done for the whole pack
 
