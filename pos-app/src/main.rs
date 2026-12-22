@@ -234,7 +234,6 @@ async fn async_main(lowspec: bool, config: Config) {
         cloud_status: RwLock::new(serde_json::json!({})),
     });
     reload_signer(&state);
-    updater::finalize_pending_update();
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's
     // updated_at, so /api/admin/ops response shape stays unchanged (brief 02).
     ops::set_status(&state, "boot", "ok", None, "pos.exe start");
@@ -288,8 +287,31 @@ async fn async_main(lowspec: bool, config: Config) {
     tokio::spawn(ops::run_ops_loop(state.clone()));
 
     // --- web server ---
+    // Retry bind briefly in case the previous pos.exe is still releasing the port
+    // during a fast watchdog restart (exit 42).
     let addr = format!("{}:{}", state.config.read().unwrap().server.bind, state.config.read().unwrap().server.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
+    let mut last_err = None;
+    let mut listener = None;
+    for attempt in 1..=10 {
+        match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => {
+                listener = Some(l);
+                break;
+            }
+            Err(e) => {
+                tracing::warn!("bind {addr} attempt {attempt}/10 failed: {e}");
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+    }
+    let listener = listener.unwrap_or_else(|| {
+        panic!("bind {addr}: {}", last_err.unwrap());
+    });
+    // Confirm any pending OTA update ONLY once DB + HTTP listener are healthy,
+    // so a broken binary that crashes earlier leaves update_pending.json intact
+    // for watchdog.ps1 auto-rollback.
+    updater::finalize_pending_update();
     tracing::info!("listening on http://{addr} (db: {})", db_path.display());
     axum::serve(listener, web::router(state)).await.expect("serve");
 }

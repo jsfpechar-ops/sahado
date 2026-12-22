@@ -6,6 +6,7 @@ $hostname = "pokladna.local"
 
 Stop-ScheduledTask -TaskName "POS" -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "POS" -Confirm:$false -ErrorAction SilentlyContinue
+Stop-Process -Name "pos" -Force -ErrorAction SilentlyContinue
 sc.exe stop POS 2>$null | Out-Null
 sc.exe delete POS 2>$null | Out-Null
 

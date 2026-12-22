@@ -220,43 +220,69 @@ async fn stage_release(state: &AppState, release: &ReleaseInfo) -> Result<String
         }
     }
     // marker BEFORE swapping so a crash mid-swap is detectable
-    write_marker(release, &staged)?;
+    write_marker_at(&marker_path(), release, &staged, &old_path(), false)?;
     Ok(release.tag.clone())
 }
 
-fn write_marker(release: &ReleaseInfo, staged: &Path) -> Result<(), String> {
+fn write_marker_at(
+    marker_file: &Path,
+    release: &ReleaseInfo,
+    staged: &Path,
+    old: &Path,
+    swapped: bool,
+) -> Result<(), String> {
     let marker = json!({
         "version": format!("{}.{}.{}", release.version.0, release.version.1, release.version.2),
         "tag": release.tag,
         "asset": release.asset_name,
         "staged": staged.display().to_string(),
-        "old": old_path().display().to_string(),
+        "old": old.display().to_string(),
+        "swapped": swapped,
     });
-    std::fs::write(marker_path(), serde_json::to_string_pretty(&marker).unwrap()).map_err(|e| e.to_string())
+    std::fs::write(marker_file, serde_json::to_string_pretty(&marker).unwrap())
+        .map_err(|e| e.to_string())
 }
 
 /// Swap the staged `<exe>.new` over the running exe using the SAME marker +
 /// rename logic as apply_update (current -> .old, staged -> current).
 /// Returns a human-readable result.
 fn swap_staged(release: &ReleaseInfo) -> Result<String, String> {
-    let staged = staged_path();
+    swap_staged_at(
+        &exe_path(),
+        &staged_path(),
+        &old_path(),
+        &marker_path(),
+        release,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+fn swap_staged_at(
+    cur: &Path,
+    staged: &Path,
+    old: &Path,
+    marker_file: &Path,
+    release: &ReleaseInfo,
+    running_version: &str,
+) -> Result<String, String> {
     if !staged.exists() {
         return Err("no staged update (<exe>.new) found".into());
     }
-    let cur = exe_path();
-    let old = old_path();
     if old.exists() {
-        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::remove_file(old);
     }
-    std::fs::rename(&cur, &old).map_err(|e| format!("rename current exe: {e}"))?;
-    if let Err(e) = std::fs::rename(&staged, &cur) {
+    std::fs::rename(cur, old).map_err(|e| format!("rename current exe: {e}"))?;
+    if let Err(e) = std::fs::rename(staged, cur) {
         // swap failed — put the old binary back immediately
-        let _ = std::fs::rename(&old, &cur);
+        let _ = std::fs::rename(old, cur);
         return Err(format!("rename staged exe: {e} (old binary restored)"));
     }
+    // Mark swapped=true so the Windows watchdog knows a startup crash on the
+    // next boot belongs to this OTA update and can auto-roll back to .old.
+    let _ = write_marker_at(marker_file, release, staged, old, true);
     Ok(format!(
         "updated {} -> {} ({}); restart pos.exe to complete",
-        env!("CARGO_PKG_VERSION"), release.tag, release.asset_name
+        running_version, release.tag, release.asset_name
     ))
 }
 
@@ -264,7 +290,11 @@ fn swap_staged(release: &ReleaseInfo) -> Result<String, String> {
 /// the update was staged). Needed by apply_staged so it swaps the exact
 /// verified artifact.
 fn marker_release() -> Result<ReleaseInfo, String> {
-    let text = std::fs::read_to_string(marker_path()).map_err(|e| format!("read marker: {e}"))?;
+    marker_release_at(&marker_path())
+}
+
+fn marker_release_at(marker_file: &Path) -> Result<ReleaseInfo, String> {
+    let text = std::fs::read_to_string(marker_file).map_err(|e| format!("read marker: {e}"))?;
     let m: Value = serde_json::from_str(&text).map_err(|e| format!("parse marker: {e}"))?;
     let tag = m["tag"].as_str().unwrap_or("").to_string();
     let version = parse_version(&tag).ok_or("marker tag unparseable")?;
@@ -285,7 +315,15 @@ pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
         .await?
         .ok_or("no release assets found")?;
     if release.version <= current_version() {
+        let _ = std::fs::remove_file(staged_path());
         return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
+    }
+    if has_staged() {
+        if let Ok(existing) = marker_release() {
+            if existing.tag == release.tag {
+                return Ok(release.tag);
+            }
+        }
     }
     stage_release(state, &release).await
 }
@@ -294,6 +332,10 @@ pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
 /// invoke this inside the maintenance window (or via explicit /admin action).
 pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
     let release = marker_release()?;
+    if release.version <= current_version() {
+        let _ = std::fs::remove_file(staged_path());
+        return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
+    }
     let safe_tag: String = release
         .tag
         .chars()
@@ -329,22 +371,26 @@ pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
     apply_staged(state).await
 }
 
-/// Called once at startup. If a pending update marker exists and the running
-/// binary is the new version, confirm it by clearing the marker — but ALWAYS
-/// keep `<exe>.old` on disk so 1-click rollback stays available even if a bug
-/// only shows up later during a real sale (overwritten on the next update).
+/// Called once at startup (after DB + HTTP listener are healthy). If a pending
+/// update marker exists and the running binary is the new version, confirm it
+/// by clearing the marker — but ALWAYS keep `<exe>.old` on disk so 1-click
+/// rollback stays available even if a bug only shows up later during a real
+/// sale (overwritten on the next update).
 pub fn finalize_pending_update() {
-    let marker_file = marker_path();
-    let Ok(text) = std::fs::read_to_string(&marker_file) else { return };
+    finalize_pending_update_at(&marker_path(), env!("CARGO_PKG_VERSION"));
+}
+
+fn finalize_pending_update_at(marker_file: &Path, running_version: &str) {
+    let Ok(text) = std::fs::read_to_string(marker_file) else { return };
     let Ok(m) = serde_json::from_str::<Value>(&text) else { return };
     let pending = m["version"].as_str().unwrap_or("");
-    if pending == env!("CARGO_PKG_VERSION") {
-        let _ = std::fs::remove_file(&marker_file);
+    if pending == running_version {
+        let _ = std::fs::remove_file(marker_file);
         tracing::info!("pending update to {pending} confirmed; keeping previous binary for one-click rollback");
     } else {
         tracing::warn!(
             "update marker says {pending} but running {}; keeping old binary at {:?} for rollback",
-            env!("CARGO_PKG_VERSION"),
+            running_version,
             m["old"]
         );
     }
@@ -358,17 +404,28 @@ pub fn has_rollback() -> bool {
 /// One-click rollback: swap the previous binary back over the current one.
 pub fn rollback() -> Result<String, String> {
     let cur = exe_path();
-    let old = old_path();
+    let failed = cur.with_extension(if cfg!(windows) { "exe.failed" } else { "failed" });
+    rollback_at(&cur, &old_path(), &failed, &marker_path())
+}
+
+fn rollback_at(
+    cur: &Path,
+    old: &Path,
+    failed: &Path,
+    marker_file: &Path,
+) -> Result<String, String> {
     if !old.exists() {
         return Err("no previous binary (.old) found — nothing to roll back to".into());
     }
-    let failed = cur.with_extension(if cfg!(windows) { "exe.failed" } else { "failed" });
-    std::fs::rename(&cur, &failed).map_err(|e| format!("rename current: {e}"))?;
-    if let Err(e) = std::fs::rename(&old, &cur) {
-        let _ = std::fs::rename(&failed, &cur);
+    if failed.exists() {
+        let _ = std::fs::remove_file(failed);
+    }
+    std::fs::rename(cur, failed).map_err(|e| format!("rename current: {e}"))?;
+    if let Err(e) = std::fs::rename(old, cur) {
+        let _ = std::fs::rename(failed, cur);
         return Err(format!("rename old back: {e} (current binary restored)"));
     }
-    let _ = std::fs::remove_file(marker_path());
+    let _ = std::fs::remove_file(marker_file);
     Ok(format!("rolled back; previous binary active after restart (failed copy: {})", failed.display()))
 }
 
@@ -394,5 +451,67 @@ mod tests {
         let bad = sha256_hex(b"tampered");
         let err = verify_sha256(bytes, &bad).unwrap_err();
         assert!(err.contains("sha256 mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn swap_finalize_and_rollback_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "pos_updater_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cur = dir.join("pos.exe");
+        let staged = dir.join("pos.exe.new");
+        let old = dir.join("pos.exe.old");
+        let failed = dir.join("pos.exe.failed");
+        let marker = dir.join("update_pending.json");
+
+        std::fs::write(&cur, b"v1-binary").unwrap();
+        std::fs::write(&staged, b"v2-binary").unwrap();
+        let rel = ReleaseInfo {
+            tag: "v2.0.0".into(),
+            version: (2, 0, 0),
+            asset_name: "pos.exe".into(),
+            asset_url: String::new(),
+            sha256: None,
+        };
+
+        // 1. Stage marker starts with swapped=false.
+        write_marker_at(&marker, &rel, &staged, &old, false).unwrap();
+        let m_pre: Value = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(m_pre["swapped"], Value::Bool(false));
+
+        // 2. Swap moves cur -> old, staged -> cur, and marks swapped=true.
+        let msg = swap_staged_at(&cur, &staged, &old, &marker, &rel, "1.0.0").unwrap();
+        assert!(msg.contains("1.0.0 -> v2.0.0"));
+        assert_eq!(std::fs::read(&cur).unwrap(), b"v2-binary");
+        assert_eq!(std::fs::read(&old).unwrap(), b"v1-binary");
+        assert!(!staged.exists());
+        let m_post: Value = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(m_post["swapped"], Value::Bool(true));
+
+        // 3. Finalize with wrong version keeps marker + old.
+        finalize_pending_update_at(&marker, "1.0.0");
+        assert!(marker.exists());
+        assert!(old.exists());
+
+        // 4. Finalize with matching version clears marker but keeps .old for rollback.
+        finalize_pending_update_at(&marker, "2.0.0");
+        assert!(!marker.exists());
+        assert!(old.exists());
+
+        // 5. Rollback works even when an earlier .failed file already exists.
+        std::fs::write(&failed, b"stale-failed").unwrap();
+        let rb = rollback_at(&cur, &old, &failed, &marker).unwrap();
+        assert!(rb.contains("rolled back"));
+        assert_eq!(std::fs::read(&cur).unwrap(), b"v1-binary");
+        assert_eq!(std::fs::read(&failed).unwrap(), b"v2-binary");
+        assert!(!old.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

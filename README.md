@@ -43,15 +43,21 @@ the backend or entered by the user through the /admin UI** — nobody edits
 
 All of these persist at runtime to `settings_overrides.json` (next to the db).
 
-## Update policy (CTO verdict)
+## Update policy
 
-- `cloud.auto_update` stays **false** — the shop binary never changes mid-day on its own.
-- Release flow: build `pos.exe` + `SHA256SUMS` → GitHub **release** (pre-releases are
-  ignored by the app) → test on the **playground** (test sale must return POK)
-  → only then "Stáhnout aktualizaci" on the shop's `/admin` + restart.
-- The app verifies sha256 before swapping, keeps the old binary as `.exe.old`, and
-  `/admin → Rollback` restores it in one click. Drill the rollback once on the dev
-  machine per year.
+- `cloud.auto_update` defaults to **true** — `pos.exe` checks GitHub Releases every
+  6 hours, downloads and SHA-256-verifies into `pos.exe.new` in the background, and
+  only swaps + restarts inside the overnight maintenance window (`03:00–05:00`, or
+  on first boot with 0 sales today). It never swaps mid-day during service.
+- Release flow: bump `pos-app/Cargo.toml` version → push a `vX.Y.Z` tag → GitHub
+  Actions builds `pos.exe` + `SHA256SUMS` and publishes a GitHub Release
+  (pre-releases like `vX.Y.Z-rc1` are ignored by the app so you can test on
+  playground first).
+- On Windows, `deploy/install.ps1` runs `pos.exe --service` under `deploy/watchdog.ps1`:
+  on exit code `42` (OTA update or `/admin` 1-click restart) it restarts in 2 s; if a
+  freshly swapped binary crashes within 30 s before binding HTTP, the watchdog
+  automatically rolls back `pos.exe.old` → `pos.exe`. Manual 1-click rollback also
+  stays available in `/admin`.
 
 ## Phase A vs Phase B
 

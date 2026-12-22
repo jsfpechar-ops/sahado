@@ -12,12 +12,22 @@
 $ErrorActionPreference = "Stop"
 
 $exe      = "C:\POS\pos.exe"
+$watchdog = "C:\POS\watchdog.ps1"
 $hostname = "pokladna.local"
 $url      = "http://$hostname"
 $hosts    = "$env:WINDIR\System32\drivers\etc\hosts"
 
 if (-not (Test-Path $exe)) {
     Write-Error "pos.exe nenalezen v $exe — nejprve zkopírujte instalační složku do C:\POS."
+    exit 1
+}
+
+$srcWatchdog = Join-Path $PSScriptRoot "watchdog.ps1"
+if ((Test-Path $srcWatchdog) -and ($srcWatchdog -ne $watchdog)) {
+    Copy-Item -LiteralPath $srcWatchdog -Destination $watchdog -Force
+}
+if (-not (Test-Path $watchdog)) {
+    Write-Error "watchdog.ps1 nenalezen v $watchdog — nejprve zkopírujte instalační složku do C:\POS."
     exit 1
 }
 
@@ -57,17 +67,19 @@ if (Test-Path $cfg) {
 # 3) Úloha běží jako SYSTEM; pojistka pro případ ručního spuštění jiným účtem
 icacls "C:\POS" /grant "NT AUTHORITY\LocalService:(OI)(CI)M" | Out-Null
 
-# 4) Naplánovaná úloha POS se automatickým restartem při pádu.
-#    NEPOUŽÍVÁME sc.exe create — pos.exe --service nemá SCM dispatcher
-#    a Windows SCM by ho po 30 s ukončil chybou 1053.
+# 4) Naplánovaná úloha POS přes watchdog.ps1 (skutečný autorestart po pádu
+#    i po OTA aktualizaci s kódem 42 + automatický rollback při pádu nové verze).
+#    Task Scheduler RestartCount restartuje jen selhání startu, ne exit(42).
 #    Nejprve uklidíme případnou starou sc.exe službu i starou úlohu.
 if (Get-Service -Name "POS" -ErrorAction SilentlyContinue) {
     sc.exe stop POS 2>$null | Out-Null
     sc.exe delete POS 2>$null | Out-Null
 }
+Stop-ScheduledTask -TaskName "POS" -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "POS" -Confirm:$false -ErrorAction SilentlyContinue
+Stop-Process -Name "pos" -Force -ErrorAction SilentlyContinue
 
-$action    = New-ScheduledTaskAction -Execute $exe -Argument "--service" -WorkingDirectory "C:\POS"
+$action    = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$watchdog`"" -WorkingDirectory "C:\POS"
 $trigger   = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 $settings  = New-ScheduledTaskSettingsSet `
@@ -77,7 +89,7 @@ $settings  = New-ScheduledTaskSettingsSet `
     -RestartCount 999 `
     -RestartInterval (New-TimeSpan -Minutes 1) `
     -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName "POS" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "POS místní pokladna" | Out-Null
+Register-ScheduledTask -TaskName "POS" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "POS místní pokladna (watchdog)" | Out-Null
 Start-ScheduledTask -TaskName "POS"
 Get-ScheduledTask -TaskName "POS" | Select-Object TaskName, State
 
