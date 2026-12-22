@@ -119,3 +119,15 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .bc-table { width: 100%; border-collapse: collapse; font-size: .9rem; margin-top: 8px; }
 .bc-table th, .bc-table td { border-bottom: 1px solid #eee; padding: 6px 8px; text-align: left; }
 .bc-table button { margin-top: 0; padding: 4px 8px; }
+
+/* --- Daily Z-report, SKU button editor, cashier storno picker --- */
+.z-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-top: 10px; }
+.z-kpi { background: #f8fafc; border: 1px solid #dde3ec; border-radius: 10px; padding: 10px 12px; }
+.z-kpi .z-lbl { font-size: .8rem; color: #666; }
+.z-kpi .z-val { font-size: 1.25rem; font-weight: 700; margin-top: 2px; }
+.sku-scroll { max-height: 420px; overflow-y: auto; border: 1px solid #eee; border-radius: 8px; margin-top: 8px; }
+.sku-scroll input[type="text"], .sku-scroll input[type="number"], .sku-scroll select { padding: 4px 6px; font-size: .9rem; }
+.sku-scroll input[type="checkbox"] { width: auto; }
+.storno-recent { max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.storno-row { text-align: left; padding: 8px 10px; border: 1px solid #c9ced6; border-radius: 8px; background: #fafafa; cursor: pointer; font-size: .9rem; }
+.storno-row:hover { background: #eef3ff; border-color: #4a7dff; }

@@ -262,6 +262,91 @@ pub fn list_buttons(conn: &Connection) -> DbResult<Vec<Button>> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AdminButton {
+    pub position: i64,
+    pub label: String,
+    pub vat_rate: u8,
+    pub typical_max_czk: i64,
+    pub active: bool,
+}
+
+/// All 30 buttons (active and inactive) for the /admin SKU editor.
+pub fn list_all_buttons(conn: &Connection) -> DbResult<Vec<AdminButton>> {
+    let mut stmt = conn.prepare(
+        "SELECT position, label, vat_rate, typical_max_czk, active FROM buttons ORDER BY position",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(AdminButton {
+            position: r.get(0)?,
+            label: r.get(1)?,
+            vat_rate: r.get::<_, i64>(2)? as u8,
+            typical_max_czk: r.get(3)?,
+            active: r.get::<_, i64>(4)? != 0,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Validate and atomically save edited cashier buttons.
+pub fn bulk_update_buttons(
+    conn: &mut Connection,
+    buttons: &[AdminButton],
+    rates: &VatRates,
+) -> DbResult<usize> {
+    if buttons.is_empty() {
+        return Err(DbError::Invalid("seznam tlačítek je prázdný".into()));
+    }
+    for b in buttons {
+        if !(1..=30).contains(&b.position) {
+            return Err(DbError::Invalid(format!(
+                "pozice tlačítka musí být 1 až 30 (zadáno {})",
+                b.position
+            )));
+        }
+        let label = b.label.trim();
+        if label.is_empty() || label.chars().count() > 40 {
+            return Err(DbError::Invalid(format!(
+                "tlačítko {}: název musí mít 1 až 40 znaků",
+                b.position
+            )));
+        }
+        if !rates.is_allowed(b.vat_rate) {
+            return Err(DbError::Invalid(format!(
+                "tlačítko {}: nepovolená sazba DPH {} %",
+                b.position, b.vat_rate
+            )));
+        }
+        if !(1..=1_000_000).contains(&b.typical_max_czk) {
+            return Err(DbError::Invalid(format!(
+                "tlačítko {}: maximální částka musí být 1 až 1 000 000 Kč",
+                b.position
+            )));
+        }
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for b in buttons {
+        tx.execute(
+            r#"INSERT INTO buttons (position, label, vat_rate, typical_max_czk, active)
+               VALUES (?1, ?2, ?3, ?4, ?5)
+               ON CONFLICT(position) DO UPDATE SET
+                   label = excluded.label,
+                   vat_rate = excluded.vat_rate,
+                   typical_max_czk = excluded.typical_max_czk,
+                   active = excluded.active"#,
+            params![
+                b.position,
+                b.label.trim(),
+                b.vat_rate as i64,
+                b.typical_max_czk,
+                if b.active { 1i64 } else { 0i64 }
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(buttons.len())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BarcodeProduct {
     pub code: String,
@@ -350,6 +435,180 @@ pub fn delete_barcode(conn: &Connection, code: &str) -> DbResult<bool> {
     Ok(n > 0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BarcodeCsvImportResult {
+    pub imported: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+/// Split one RFC-4180-style CSV line using `delim` (supports double-quoted fields).
+fn split_csv_line(line: &str, delim: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.is_empty() {
+            in_quotes = true;
+        } else if c == delim {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+/// Bulk-import EAN barcodes from CSV text:
+/// `code;label;vat_rate;price_czk;button_position` (supports `;` or `,`,
+/// UTF-8 BOM, optional header row, Czech decimal commas, and optional price/position).
+pub fn import_barcodes_csv(
+    conn: &mut Connection,
+    csv_text: &str,
+    rates: &VatRates,
+) -> DbResult<BarcodeCsvImportResult> {
+    let text = csv_text.strip_prefix('\u{FEFF}').unwrap_or(csv_text);
+    let first_non_empty = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let delim = if first_non_empty.contains(';') { ';' } else { ',' };
+
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols = split_csv_line(trimmed, delim);
+        let code = cols.first().map(|s| s.trim()).unwrap_or("");
+        // Skip header row automatically.
+        let lower0 = code.to_ascii_lowercase();
+        if idx == 0
+            && matches!(
+                lower0.as_str(),
+                "code" | "ean" | "kod" | "kód" | "barcode" | "carovy_kod" | "čárový kód"
+            )
+        {
+            continue;
+        }
+        let label = cols.get(1).map(|s| s.trim()).unwrap_or("");
+        let vat_str = cols
+            .get(2)
+            .map(|s| s.trim().trim_end_matches('%').trim())
+            .unwrap_or("");
+        let vat_rate: u8 = if vat_str.is_empty() {
+            rates.basic
+        } else {
+            match vat_str.parse::<u8>() {
+                Ok(v) => v,
+                Err(_) => {
+                    skipped += 1;
+                    if errors.len() < 20 {
+                        errors.push(format!("řádek {line_no}: neplatná sazba DPH '{vat_str}'"));
+                    }
+                    continue;
+                }
+            }
+        };
+        let price_raw = cols
+            .get(3)
+            .map(|s| {
+                s.trim()
+                    .trim_end_matches("Kč")
+                    .trim_end_matches("Kc")
+                    .trim()
+            })
+            .unwrap_or("");
+        let price_hale = if price_raw.is_empty() {
+            None
+        } else {
+            match crate::vat::parse_czk(price_raw) {
+                Some(h) if h > 0 => Some(h),
+                _ => {
+                    skipped += 1;
+                    if errors.len() < 20 {
+                        errors.push(format!("řádek {line_no}: neplatná cena '{price_raw}'"));
+                    }
+                    continue;
+                }
+            }
+        };
+        let pos_raw = cols.get(4).map(|s| s.trim()).unwrap_or("");
+        let button_position = if pos_raw.is_empty() {
+            1
+        } else {
+            pos_raw.parse::<i64>().unwrap_or(1).clamp(1, 30)
+        };
+
+        let item = BarcodeProduct {
+            code: code.to_string(),
+            label: label.to_string(),
+            vat_rate,
+            price_hale,
+            button_position,
+        };
+        if let Err(e) = upsert_barcode(&tx, &item, rates) {
+            skipped += 1;
+            if errors.len() < 20 {
+                errors.push(format!("řádek {line_no}: {e}"));
+            }
+            continue;
+        }
+        imported += 1;
+    }
+    tx.commit()?;
+    Ok(BarcodeCsvImportResult {
+        imported,
+        skipped,
+        errors,
+    })
+}
+
+fn csv_escape_semi(s: &str) -> String {
+    if s.contains(';') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Export all saved EAN barcodes as Czech-Excel-friendly UTF-8 BOM semicolon CSV.
+pub fn export_barcodes_csv(conn: &Connection) -> DbResult<String> {
+    let items = list_barcodes(conn)?;
+    let mut out = String::from("\u{FEFF}code;label;vat_rate;price_czk;button_position\r\n");
+    for it in items {
+        let price = it
+            .price_hale
+            .map(crate::vat::fmt_czk_comma)
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{};{};{};{};{}\r\n",
+            csv_escape_semi(&it.code),
+            csv_escape_semi(&it.label),
+            it.vat_rate,
+            price,
+            it.button_position
+        ));
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone)]
 pub struct SaleItemInput {
     pub position: i64,
@@ -413,6 +672,13 @@ pub fn to_prague(dt: OffsetDateTime) -> OffsetDateTime {
 
 pub fn prague_now() -> OffsetDateTime {
     to_prague(OffsetDateTime::now_utc())
+}
+
+/// Today's Czech calendar date as `"YYYY-MM-DD"`.
+pub fn prague_today_ymd() -> String {
+    prague_now()
+        .format(&time::macros::format_description!("[year]-[month]-[day]"))
+        .unwrap_or_default()
 }
 
 /// Format an instant in Europe/Prague local time as RFC3339 (no subseconds),
@@ -636,6 +902,166 @@ pub fn get_sale_by_id(conn: &Connection, id: i64) -> DbResult<Option<Sale>> {
     drop(rows);
     drop(stmt);
     get_sale(conn, receipt_no)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DailyReport {
+    pub date: String,
+    pub sale_count: i64,
+    pub storno_count: i64,
+    pub first_receipt_no: Option<i64>,
+    pub last_receipt_no: Option<i64>,
+    pub cash_sales_hale: i64,
+    pub cash_storno_hale: i64,
+    pub cash_net_hale: i64,
+    pub card_sales_hale: i64,
+    pub card_storno_hale: i64,
+    pub card_net_hale: i64,
+    pub total_net_hale: i64,
+    pub vat: VatSummary,
+    pub eet_sent_count: i64,
+    pub eet_pending_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ReceiptSummary {
+    pub receipt_no: i64,
+    pub ts: String,
+    pub payment_method: String,
+    pub total_hale: i64,
+    pub is_storno: bool,
+    pub storno_of: Option<i64>,
+    pub already_stornoed: bool,
+    pub pok_code: Option<String>,
+    pub item_summary: String,
+}
+
+/// Validate a `"YYYY-MM-DD"` Czech calendar date string.
+pub fn validate_ymd(ymd: &str) -> Result<(), String> {
+    let bytes = ymd.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err("datum musí být ve formátu RRRR-MM-DD".into());
+    }
+    let y: i32 = ymd[0..4].parse().map_err(|_| "neplatný rok".to_string())?;
+    let m: u8 = ymd[5..7].parse().map_err(|_| "neplatný měsíc".to_string())?;
+    let d: u8 = ymd[8..10].parse().map_err(|_| "neplatný den".to_string())?;
+    let month = time::Month::try_from(m).map_err(|_| "neplatný měsíc".to_string())?;
+    time::Date::from_calendar_date(y, month, d).map_err(|_| "neplatné datum".to_string())?;
+    Ok(())
+}
+
+/// Compute the Daily Closure / Z-Report ("Denní uzávěrka") for one Czech
+/// calendar date (`"YYYY-MM-DD"`). Relies on `substr(ts, 1, 10)` being the
+/// Prague local date (guaranteed by `format_prague_rfc3339`).
+pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
+    validate_ymd(ymd).map_err(DbError::Invalid)?;
+    let row = conn.query_row(
+        r#"SELECT
+            COALESCE(SUM(CASE WHEN is_storno = 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN is_storno = 1 THEN 1 ELSE 0 END), 0),
+            MIN(receipt_no),
+            MAX(receipt_no),
+            COALESCE(SUM(CASE WHEN payment_method = 'cash' AND is_storno = 0 THEN total_hale ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN payment_method = 'cash' AND is_storno = 1 THEN total_hale ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN payment_method = 'card' AND is_storno = 0 THEN total_hale ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN payment_method = 'card' AND is_storno = 1 THEN total_hale ELSE 0 END), 0),
+            COALESCE(SUM(zaklad21_hale), 0),
+            COALESCE(SUM(dph21_hale), 0),
+            COALESCE(SUM(zaklad12_hale), 0),
+            COALESCE(SUM(dph12_hale), 0),
+            COALESCE(SUM(osvobozeno0_hale), 0),
+            COALESCE(SUM(total_hale), 0),
+            COALESCE(SUM(CASE WHEN pok_code IS NOT NULL AND pok_code != '' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN pok_code IS NULL OR pok_code = '' THEN 1 ELSE 0 END), 0)
+           FROM sales
+           WHERE substr(ts, 1, 10) = ?1"#,
+        params![ymd],
+        |r| {
+            let cash_sales: i64 = r.get(4)?;
+            let cash_storno: i64 = r.get(5)?;
+            let card_sales: i64 = r.get(6)?;
+            let card_storno: i64 = r.get(7)?;
+            let total_net: i64 = r.get(13)?;
+            Ok(DailyReport {
+                date: ymd.to_string(),
+                sale_count: r.get(0)?,
+                storno_count: r.get(1)?,
+                first_receipt_no: r.get(2)?,
+                last_receipt_no: r.get(3)?,
+                cash_sales_hale: cash_sales,
+                cash_storno_hale: cash_storno,
+                cash_net_hale: cash_sales + cash_storno,
+                card_sales_hale: card_sales,
+                card_storno_hale: card_storno,
+                card_net_hale: card_sales + card_storno,
+                total_net_hale: total_net,
+                vat: VatSummary {
+                    zaklad_basic: r.get(8)?,
+                    dph_basic: r.get(9)?,
+                    zaklad_reduced: r.get(10)?,
+                    dph_reduced: r.get(11)?,
+                    osvobozeno: r.get(12)?,
+                    celkem: total_net,
+                },
+                eet_sent_count: r.get(14)?,
+                eet_pending_count: r.get(15)?,
+            })
+        },
+    )?;
+    Ok(row)
+}
+
+/// Recent receipts list (newest first), optionally filtered to one Prague
+/// calendar date (`"YYYY-MM-DD"`). Includes `already_stornoed` so UIs disable
+/// double-storno cleanly and `item_summary` for instant human recognition.
+pub fn list_receipts(
+    conn: &Connection,
+    date_filter: Option<&str>,
+    limit: usize,
+) -> DbResult<Vec<ReceiptSummary>> {
+    if let Some(d) = date_filter {
+        validate_ymd(d).map_err(DbError::Invalid)?;
+    }
+    let lim = limit.clamp(1, 500) as i64;
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ReceiptSummary> {
+        Ok(ReceiptSummary {
+            receipt_no: r.get(0)?,
+            ts: r.get(1)?,
+            payment_method: r.get(2)?,
+            total_hale: r.get(3)?,
+            is_storno: r.get::<_, i64>(4)? != 0,
+            storno_of: r.get(5)?,
+            already_stornoed: r.get::<_, i64>(6)? != 0,
+            pok_code: r.get(7)?,
+            item_summary: r.get(8)?,
+        })
+    };
+    if let Some(ymd) = date_filter {
+        let mut stmt = conn.prepare(
+            r#"SELECT s.receipt_no, s.ts, s.payment_method, s.total_hale, s.is_storno, s.storno_of,
+                      EXISTS(SELECT 1 FROM sales s2 WHERE s2.storno_of = s.receipt_no),
+                      s.pok_code,
+                      COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), '')
+               FROM sales s
+               WHERE substr(s.ts, 1, 10) = ?1
+               ORDER BY s.receipt_no DESC
+               LIMIT ?2"#,
+        )?;
+        let rows = stmt.query_map(params![ymd, lim], map_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    } else {
+        let mut stmt = conn.prepare(
+            r#"SELECT s.receipt_no, s.ts, s.payment_method, s.total_hale, s.is_storno, s.storno_of,
+                      EXISTS(SELECT 1 FROM sales s2 WHERE s2.storno_of = s.receipt_no),
+                      s.pok_code,
+                      COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), '')
+               FROM sales s
+               ORDER BY s.receipt_no DESC
+               LIMIT ?1"#,
+        )?;
+        let rows = stmt.query_map(params![lim], map_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
 }
 
 /// Daily online backup via VACUUM INTO; keeps last 30 dated copies.
@@ -969,5 +1395,146 @@ mod tests {
         // Unknown VAT rate is rejected.
         let bad = BarcodeProduct { vat_rate: 99, ..p };
         assert!(upsert_barcode(&conn, &bad, &rates).is_err());
+    }
+
+    #[test]
+    fn bulk_update_buttons_validates_and_persists() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        seed_buttons(&conn, &rates, "Položka", 5000).unwrap();
+
+        let edits = vec![
+            AdminButton {
+                position: 1,
+                label: "Pečivo".into(),
+                vat_rate: 12,
+                typical_max_czk: 800,
+                active: true,
+            },
+            AdminButton {
+                position: 30,
+                label: "Skrytá položka".into(),
+                vat_rate: 0,
+                typical_max_czk: 500,
+                active: false,
+            },
+        ];
+        assert_eq!(bulk_update_buttons(&mut conn, &edits, &rates).unwrap(), 2);
+        let all = list_all_buttons(&conn).unwrap();
+        assert_eq!(all.len(), 30);
+        assert_eq!(all[0].label, "Pečivo");
+        assert_eq!(all[0].vat_rate, 12);
+        assert!(!all[29].active);
+        // Active-only list excludes deactivated button 30.
+        assert_eq!(list_buttons(&conn).unwrap().len(), 29);
+
+        // Invalid VAT rate rejects the whole batch atomically.
+        let bad = vec![AdminButton {
+            position: 1,
+            label: "Špatná DPH".into(),
+            vat_rate: 15,
+            typical_max_czk: 500,
+            active: true,
+        }];
+        assert!(bulk_update_buttons(&mut conn, &bad, &rates).is_err());
+        assert_eq!(list_all_buttons(&conn).unwrap()[0].label, "Pečivo");
+    }
+
+    #[test]
+    fn barcodes_csv_import_and_export_roundtrip() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let csv = "\u{FEFF}code;label;vat_rate;price_czk;button_position\r\n\
+                   8594001234567;\"Coca-Cola; 0,5l\";12;35,50;21\r\n\
+                   4006381333931;Rohlík;;4,90;22\r\n\
+                   12;Příliš krátký kód;21;10;1\r\n\
+                   8590000000001;Špatná DPH;99;10;1\r\n";
+        let res = import_barcodes_csv(&mut conn, csv, &rates).unwrap();
+        assert_eq!(res.imported, 2);
+        assert_eq!(res.skipped, 2);
+        assert_eq!(res.errors.len(), 2);
+
+        let cola = lookup_barcode(&conn, "8594001234567").unwrap().unwrap();
+        assert_eq!(cola.label, "Coca-Cola; 0,5l");
+        assert_eq!(cola.vat_rate, 12);
+        assert_eq!(cola.price_hale, Some(3550));
+        assert_eq!(cola.button_position, 21);
+
+        let rohlik = lookup_barcode(&conn, "4006381333931").unwrap().unwrap();
+        assert_eq!(rohlik.vat_rate, 21); // omitted vat_rate defaults to basic
+        assert_eq!(rohlik.price_hale, Some(490));
+
+        let exported = export_barcodes_csv(&conn).unwrap();
+        assert!(exported.starts_with('\u{FEFF}'));
+        assert!(exported.contains("\"Coca-Cola; 0,5l\";12;35,50;21"));
+        assert!(exported.contains("4006381333931;Rohlík;21;4,90;22"));
+    }
+
+    #[test]
+    fn daily_report_and_receipt_list_account_for_cash_card_and_storno() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let today = prague_today_ymd();
+
+        let s1 = commit_sale(
+            &mut conn,
+            &SaleInput {
+                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: 10_000 }],
+                payment_method: "cash".into(),
+                buyer_ico: None,
+                buyer_dic: None,
+                is_storno: false,
+                storno_of: None,
+            },
+            &rates,
+        )
+        .unwrap();
+        let _s2 = commit_sale(
+            &mut conn,
+            &SaleInput {
+                items: vec![SaleItemInput { position: 2, label: "Káva".into(), vat_rate: 21, qty: 1, line_hale: 5_000 }],
+                payment_method: "card".into(),
+                buyer_ico: None,
+                buyer_dic: None,
+                is_storno: false,
+                storno_of: None,
+            },
+            &rates,
+        )
+        .unwrap();
+        // Storno the cash sale s1
+        let _s3 = commit_sale(
+            &mut conn,
+            &SaleInput {
+                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: -10_000 }],
+                payment_method: "cash".into(),
+                buyer_ico: None,
+                buyer_dic: None,
+                is_storno: true,
+                storno_of: Some(s1.receipt_no),
+            },
+            &rates,
+        )
+        .unwrap();
+
+        let rep = daily_report(&conn, &today).unwrap();
+        assert_eq!(rep.sale_count, 2);
+        assert_eq!(rep.storno_count, 1);
+        assert_eq!(rep.cash_sales_hale, 10_000);
+        assert_eq!(rep.cash_storno_hale, -10_000);
+        assert_eq!(rep.cash_net_hale, 0);
+        assert_eq!(rep.card_net_hale, 5_000);
+        assert_eq!(rep.total_net_hale, 5_000);
+        assert_eq!(rep.first_receipt_no, Some(1));
+        assert_eq!(rep.last_receipt_no, Some(3));
+
+        let list = list_receipts(&conn, Some(&today), 50).unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].receipt_no, 3); // newest first
+        assert!(list[0].is_storno);
+        assert_eq!(list[2].receipt_no, 1);
+        assert!(list[2].already_stornoed);
+        assert!(!list[1].already_stornoed);
+        assert_eq!(list[1].item_summary, "Káva");
     }
 }

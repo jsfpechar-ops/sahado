@@ -473,7 +473,36 @@ document.addEventListener("keydown", (e) => {
 $("btn-cash").onclick = () => openPayModal("cash");
 $("btn-card").onclick = () => openPayModal("card");
 
-$("btn-storno").onclick = () => $("storno-modal").classList.remove("hidden");
+$("btn-storno").onclick = async () => {
+  $("storno-input").value = "";
+  $("storno-modal").classList.remove("hidden");
+  const box = $("storno-recent");
+  box.textContent = "načítám poslední účtenky…";
+  try {
+    const d = await (await fetch("/api/receipts?limit=12")).json();
+    const eligible = (d.receipts || []).filter((r) => !r.is_storno && !r.already_stornoed);
+    if (!eligible.length) {
+      box.textContent = "Žádné nedávné účtenky ke stornu.";
+      return;
+    }
+    box.innerHTML = "";
+    for (const r of eligible) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "storno-row";
+      const time = (r.ts || "").slice(11, 16);
+      const pay = r.payment_method === "card" ? "Karta" : "Hotovost";
+      const items = (r.item_summary || "").slice(0, 32);
+      btn.textContent = `č. ${r.receipt_no} · ${time} · ${fmtCzk(r.total_hale)} · ${pay}` + (items ? ` (${items})` : "");
+      btn.onclick = () => {
+        $("storno-input").value = String(r.receipt_no);
+      };
+      box.appendChild(btn);
+    }
+  } catch (e) {
+    box.textContent = "Nepodařilo se načíst seznam — zadejte číslo účtenky ručně.";
+  }
+};
 $("storno-cancel").onclick = () => $("storno-modal").classList.add("hidden");
 let stornoInFlight = false;
 $("storno-confirm").onclick = async () => {

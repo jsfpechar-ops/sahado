@@ -41,7 +41,7 @@ pub fn split_vat_inclusive(celkem_hale: i64, rate: u8) -> (i64, i64) {
 /// (basic / reduced / exempt), not rate values — the DB columns keep their
 /// historical names (zaklad21_hale …) but hold whatever rate config assigns
 /// to that bucket.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct VatSummary {
     pub zaklad_basic: i64,
     pub dph_basic: i64,
