@@ -219,8 +219,9 @@ function renderCart() {
 
 $("btn-clear-cart").onclick = () => {
   if (!state.cart.length) return;
+  // Do NOT clear the pending checkout here: if the last sale was saved but its
+  // answer got lost, the reconnect check still has to find it.
   state.cart = [];
-  clearPendingCheckout();
   renderCart();
   updatePoleDisplay("Celkem", "0,00 Kč");
 };
@@ -771,7 +772,9 @@ function showCompletedSale(data, recovered) {
   $("done-modal").classList.remove("hidden");
 }
 
-async function reconcilePendingCheckout() {
+// restoreCart = true ONLY right after the page loads. The periodic check must
+// never put back items the cashier has removed in the meantime.
+async function reconcilePendingCheckout(restoreCart = false) {
   if (saleInFlight || reconcileInFlight) return;
   const pending = loadPendingCheckout();
   if (!pending) return;
@@ -781,9 +784,16 @@ async function reconcilePendingCheckout() {
     if (!resp.ok) return;
     const data = await resp.json();
     if (data.found) {
-      showCompletedSale(data, true);
-      toast(`Prodej nalezen — účtenka č. ${data.receipt_no}`);
-    } else if (!state.cart.length && Array.isArray(pending.cart) && pending.cart.length) {
+      const currentSig = cartSignature(state.cart, pending.buyer_ico, pending.buyer_dic);
+      if (!state.cart.length || currentSig === pending.sig) {
+        showCompletedSale(data, true);
+      } else {
+        // The cashier is already serving the next customer — keep that cart.
+        setLastReceiptNo(data.receipt_no);
+        clearPendingCheckout();
+      }
+      toast(`Předchozí prodej byl uložen — účtenka č. ${data.receipt_no}`);
+    } else if (restoreCart && !state.cart.length && Array.isArray(pending.cart) && pending.cart.length) {
       state.cart = pending.cart;
       if (pending.buyer_ico || pending.buyer_dic) {
         $("toggle-b2b").checked = true;
@@ -1058,5 +1068,5 @@ loadConfig().then(loadButtons).then(() => {
   renderCart();
   syncPriceInput();
   hydrateLastReceiptNo();
-  reconcilePendingCheckout();
+  reconcilePendingCheckout(true);
 });
