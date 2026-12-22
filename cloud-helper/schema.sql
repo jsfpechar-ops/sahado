@@ -54,10 +54,21 @@ CREATE TABLE IF NOT EXISTS releases (
 CREATE TABLE IF NOT EXISTS alerts (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   device_id    TEXT NOT NULL,
-  kind         TEXT NOT NULL,          -- 'stale' | 'cert_expiring' | 'outbox_stuck'
+  kind         TEXT NOT NULL,          -- 'stale' | 'cert_expiring' | 'outbox_stuck' | 'hardware' | 'device_error'
   detail       TEXT,
   created_at   TEXT NOT NULL,
   acknowledged INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS device_diagnostics (
+  device_id     TEXT PRIMARY KEY,
+  health_level  TEXT NOT NULL DEFAULT 'ok',
+  lowspec       INTEGER NOT NULL DEFAULT 0,
+  ram_mb        INTEGER,
+  has_rollback  INTEGER NOT NULL DEFAULT 0,
+  statuses_json TEXT NOT NULL DEFAULT '[]',
+  events_json   TEXT NOT NULL DEFAULT '[]',
+  updated_at    TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_sales_summary_device_date ON sales_summary (device_id, date);

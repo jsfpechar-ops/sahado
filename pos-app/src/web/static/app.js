@@ -135,43 +135,87 @@ function renderCart() {
   }
 }
 
+/* Parse either a plain amount ("125,50") or a multiplier expression ("1,5×99")
+ * for measured items (fabric meters, weight, multi-packs). */
+function parsePriceExpr(raw) {
+  const s = String(raw || "").trim().replace(/\s+/g, "");
+  if (!s) return null;
+  if (s.includes("×")) {
+    const parts = s.split("×");
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const qty = parseFloat(parts[0].replace(",", "."));
+    const unit = parseFloat(parts[1].replace(",", "."));
+    if (!Number.isFinite(qty) || !Number.isFinite(unit) || qty <= 0 || unit <= 0) return null;
+    const hale = Math.round(qty * unit * 100);
+    if (!Number.isFinite(hale) || hale <= 0) return null;
+    const qtyDisp = parts[0].replace(".", ",");
+    const unitDisp = parts[1].replace(".", ",");
+    return { hale, price_czk: fmtPriceInput(hale), suffix: `${qtyDisp} × ${unitDisp} Kč` };
+  }
+  const hale = Math.round(parseFloat(s.replace(",", ".")) * 100);
+  if (!Number.isFinite(hale) || hale <= 0) return null;
+  return { hale, price_czk: s.replace(".", ","), suffix: null };
+}
+
+function syncPriceInput() {
+  $("price-input").value = state.price;
+  if (!state.selected) return;
+  const parsed = parsePriceExpr(state.price);
+  if (parsed && parsed.suffix) {
+    $("display-line1").textContent = `${state.selected.label} · ${parsed.suffix} = ${fmtCzk(parsed.hale)}`;
+  } else {
+    $("display-line1").textContent = `${state.selected.label} (${state.selected.vat_rate} %)`;
+  }
+}
+
+function appendKeypadChar(k) {
+  if (k === "back") {
+    state.price = state.price.slice(0, -1);
+  } else if (k === ",") {
+    const curSeg = state.price.split("×").pop() || "";
+    if (!curSeg.includes(",")) state.price += curSeg ? "," : "0,";
+  } else if (k === "×") {
+    if (state.price && !state.price.includes("×")) state.price += "×";
+  } else {
+    state.price += k;
+  }
+  syncPriceInput();
+}
+
 document.querySelectorAll(".keys button").forEach((b) => {
-  b.onclick = () => {
-    const k = b.dataset.k;
-    if (k === "back") state.price = state.price.slice(0, -1);
-    else if (k === ",") { if (!state.price.includes(",")) state.price += ","; }
-    else state.price += k;
-    $("price-input").value = state.price;
-  };
+  b.onclick = () => appendKeypadChar(b.dataset.k);
 });
 
 $("btn-add").onclick = () => {
   if (!state.selected || !state.price) return;
-  // N-10: reject NaN (e.g. just ",") and non-positive prices before anything else.
-  const hale = Math.round(parseFloat(state.price.replace(",", ".")) * 100);
-  if (!Number.isFinite(hale) || hale <= 0) {
-    toast("Zadejte platnou částku", true);
+  // N-10: reject NaN (e.g. just "," or incomplete "1,5×") and non-positive prices.
+  const parsed = parsePriceExpr(state.price);
+  if (!parsed) {
+    toast("Zadejte platnou částku (např. 125 nebo 1,5 × 99)", true);
     return;
   }
   const maxHale = state.selected.typical_max_czk * 100;
   const add = () => {
-    const label = state.selected.label;
+    const displayLabel = parsed.suffix
+      ? `${state.selected.label} (${parsed.suffix})`
+      : state.selected.label;
     state.cart.push({
       position: state.selected.position,
-      label,
+      label: displayLabel,
       vat_rate: state.selected.vat_rate,
-      price_czk: state.price.replace(".", ","),
+      price_czk: parsed.price_czk,
+      label_suffix: parsed.suffix,
     });
     state.price = "";
     $("price-input").value = "";
     $("display-line1").textContent = "—";
     $("btn-add").disabled = true;
     renderCart();
-    updatePoleDisplay(label, fmtCzk(cartTotalHale()));
+    updatePoleDisplay(displayLabel, fmtCzk(cartTotalHale()));
   };
-  if (hale > maxHale) {
+  if (parsed.hale > maxHale) {
     // deterministic fat-finger guardrail
-    $("modal-text").textContent = `Opravdu zadat částku ${fmtCzk(hale)}?`;
+    $("modal-text").textContent = `Opravdu zadat částku ${fmtCzk(parsed.hale)}?`;
     $("modal-yes").onclick = () => { $("modal").classList.add("hidden"); add(); };
     $("modal-no").onclick = () => $("modal").classList.add("hidden");
     $("modal").classList.remove("hidden");
@@ -358,6 +402,7 @@ async function commitSale() {
       position: it.position,
       price_czk: it.price_czk,
       barcode: it.barcode || null,
+      label_suffix: it.label_suffix || null,
     })),
     payment_method: p.method,
     buyer_ico: $("toggle-b2b").checked ? $("buyer-ico").value.trim() || null : null,
@@ -450,17 +495,17 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (e.key >= "0" && e.key <= "9") {
-    state.price += e.key;
-    $("price-input").value = state.price;
+    appendKeypadChar(e.key);
     e.preventDefault();
   } else if (e.key === "," || e.key === ".") {
-    if (!state.price.includes(",")) state.price += ",";
-    $("price-input").value = state.price;
+    appendKeypadChar(",");
+    e.preventDefault();
+  } else if (e.key === "*" || e.key === "x" || e.key === "X") {
+    appendKeypadChar("×");
     e.preventDefault();
   } else if (e.key === "Backspace") {
     scanBuf = "";
-    state.price = state.price.slice(0, -1);
-    $("price-input").value = state.price;
+    appendKeypadChar("back");
     e.preventDefault();
   } else if (e.key === "Enter") {
     if (state.selected && state.price) {

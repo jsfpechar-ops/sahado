@@ -209,8 +209,10 @@ pub async fn push_sales_summary(state: &Arc<AppState>, date: &str) -> Result<(),
     Ok(())
 }
 
-pub async fn push_health(state: &Arc<AppState>) -> Result<(), String> {
-    let (pending, retry, waiting, failed, last_pok, cert_days, mode, version) = {
+/// Collect the secret-free health + subsystem status + recent warn/error ops
+/// events payload pushed to `cloud-helper` on every heartbeat.
+pub fn build_health_payload(state: &AppState) -> Value {
+    let (pending, retry, waiting, failed, last_pok, cert_days, recent_events, mode, version) = {
         let db = state.db.lock().unwrap();
         let q = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
         let last_pok: Option<String> = db
@@ -222,19 +224,52 @@ pub async fn push_health(state: &Arc<AppState>) -> Result<(), String> {
         let days = cert_not_after
             .and_then(|na| time::OffsetDateTime::parse(&na, &time::format_description::well_known::Rfc3339).ok())
             .map(|d| (d.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp()) / 86400);
+        let recent_events: Vec<Value> = db
+            .prepare(
+                "SELECT ts, level, code, subsystem, message FROM ops_events \
+                 WHERE level IN ('warn','error') ORDER BY id DESC LIMIT 25",
+            )
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| {
+                    Ok(json!({
+                        "ts": r.get::<_, String>(0)?,
+                        "level": r.get::<_, String>(1)?,
+                        "code": r.get::<_, String>(2)?,
+                        "subsystem": r.get::<_, String>(3)?,
+                        "message": r.get::<_, String>(4)?,
+                    }))
+                })
+                .ok()
+                .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
         (q("SELECT COUNT(*) FROM eet_outbox WHERE status='pending'"),
          q("SELECT COUNT(*) FROM eet_outbox WHERE status='retry'"),
          q("SELECT COUNT(*) FROM eet_outbox WHERE status='waiting_for_cert'"),
          q("SELECT COUNT(*) FROM eet_outbox WHERE status='failed'"),
-         last_pok, days, state.cfg().server.mode.clone(), env!("CARGO_PKG_VERSION").to_string())
+         last_pok, days, recent_events, state.cfg().server.mode.clone(), env!("CARGO_PKG_VERSION").to_string())
     };
-    let body = json!({
+    let health = crate::ops::overall_health(state);
+    let statuses = crate::ops::status_snapshot(state);
+    let ram_mb = crate::ops::total_ram_bytes().map(|b| b / (1024 * 1024));
+    json!({
         "version": version, "mode": mode,
+        "health": health,
+        "lowspec": crate::ops::lowspec(),
+        "ram_mb": ram_mb,
+        "has_rollback": crate::updater::has_rollback(),
         "outbox_pending": pending, "outbox_retry": retry, "outbox_waiting_for_cert": waiting,
         "outbox_failed": failed,
         "last_pok": last_pok, "cert_days_left": cert_days,
+        "statuses": statuses,
+        "recent_events": recent_events,
         "ts": OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
-    });
+    })
+}
+
+pub async fn push_health(state: &Arc<AppState>) -> Result<(), String> {
+    let body = build_health_payload(state);
     let url = format!("{}/api/health", state.cfg().cloud.worker_url.trim_end_matches('/'));
     let mut req = state.http_client().post(&url).json(&body);
     for (k, v) in auth_headers(state) {

@@ -40,14 +40,15 @@
     <div id="cart" class="cart"></div>
 
     <div class="keypad">
-      <input id="price-input" inputmode="decimal" placeholder="Částka Kč" readonly>
+      <input id="price-input" inputmode="decimal" placeholder="Částka Kč (nebo 1,5 × 99)" readonly>
       <div class="keys">
         <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
         <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
         <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
         <button data-k="0">0</button><button data-k=",">,</button><button data-k="back">⌫</button>
+        <button data-k="×" class="key-mul">× (množství × cena, např. 1,5 × 99)</button>
       </div>
-      <button id="btn-add" class="primary" disabled>Přidat položku</button>
+      <button id="btn-add" class="primary" disabled>Přidat do nákupu</button>
     </div>
 
     <div class="pay-row">

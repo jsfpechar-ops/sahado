@@ -254,6 +254,8 @@ struct ItemReq {
     position: i64,
     price_czk: String, // user-entered Kč, comma or dot
     barcode: Option<String>,
+    /// Optional multiplier note (e.g. "1,5 × 99 Kč") appended to the item label.
+    label_suffix: Option<String>,
 }
 
 async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) -> Response {
@@ -287,9 +289,25 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
                 }
             }
         };
+        let suffix = it
+            .label_suffix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.chars()
+                    .filter(|&c| !c.is_control() && c != ';')
+                    .take(32)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        let final_label = match suffix {
+            Some(sfx) => format!("{label} ({sfx})"),
+            None => label,
+        };
         items.push(SaleItemInput {
             position,
-            label,
+            label: final_label,
             vat_rate: vat_rate as u8,
             qty: 1,
             line_hale: hale,
