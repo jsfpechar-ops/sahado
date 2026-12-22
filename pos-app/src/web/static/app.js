@@ -62,10 +62,43 @@ async function openCashDrawer() {
   }
 }
 
+function renderPrinterToggle() {
+  const btn = $("btn-printer-toggle");
+  const lbl = $("printer-toggle-lbl");
+  if (!btn || !state.config) return;
+  const on = state.config.printer_enabled !== false;
+  btn.classList.toggle("on", on);
+  btn.classList.toggle("off", !on);
+  lbl.textContent = on ? "Tisk ZAP" : "Tisk VYP";
+  btn.title = on
+    ? "Automatický tisk účtenek: ZAPNUTO (kliknutím vypnete)"
+    : "Automatický tisk účtenek: VYPNUTO — tisk jen na [F9] (kliknutím zapnete)";
+}
+
+async function togglePrinter() {
+  if (!state.config) return;
+  const next = state.config.printer_enabled === false;
+  try {
+    const r = await fetch("/api/printer/toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ enabled: next }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast(d.error || "Přepnutí tisku selhalo", true); return; }
+    state.config.printer_enabled = !!d.printer_enabled;
+    renderPrinterToggle();
+    toast(state.config.printer_enabled ? "Automatický tisk účtenek ZAPNUT" : "Automatický tisk účtenek VYPNUT (tisk jen na F9)");
+  } catch (e) {
+    toast("Chyba spojení s pokladnou", true);
+  }
+}
+
 async function loadConfig() {
   state.config = await (await fetch("/api/config")).json();
   $("shop-name").textContent = state.config.shop.name;
   if (state.config.playground) $("banner").classList.remove("hidden");
+  renderPrinterToggle();
   if (state.config.scanner_mode === "serial") startSerialScannerLoop();
 }
 
@@ -672,6 +705,7 @@ async function printLast() {
 $("done-ok").onclick = () => $("done-modal").classList.add("hidden");
 $("done-print").onclick = () => printLast();
 $("btn-drawer").onclick = () => openCashDrawer();
+$("btn-printer-toggle").onclick = () => togglePrinter();
 
 function isAnyOverlayOpen() {
   return [...document.querySelectorAll(".modal, .checkout-overlay")].some(
