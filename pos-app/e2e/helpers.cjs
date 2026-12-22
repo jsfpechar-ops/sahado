@@ -30,9 +30,8 @@ function binary() {
   return file;
 }
 
-async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000 } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pos-e2e-"));
-  const port = await freePort();
+// The shop's config.toml, but with EET addresses that cannot reach the real EET.
+function configFor({ port, eetUrl = NOWHERE, eetTimeoutMs = 2000, autoUpdate = false }) {
   const set = (text, key, value) => {
     const re = new RegExp(`^${key}\\s*=.*$`, "m");
     assert.match(text, re, `config.toml has no "${key}"`);
@@ -43,8 +42,13 @@ async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000 } = {}) {
   cfg = set(cfg, "playground_url", JSON.stringify(eetUrl));
   cfg = set(cfg, "production_url", JSON.stringify(NOWHERE));
   cfg = set(cfg, "send_timeout_ms", eetTimeoutMs);
-  cfg = set(cfg, "auto_update", "false");
-  fs.writeFileSync(path.join(dir, "config.toml"), cfg);
+  return set(cfg, "auto_update", String(autoUpdate));
+}
+
+async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000 } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pos-e2e-"));
+  const port = await freePort();
+  fs.writeFileSync(path.join(dir, "config.toml"), configFor({ port, eetUrl, eetTimeoutMs }));
   fs.cpSync(path.join(APP, "certs"), path.join(dir, "certs"), { recursive: true });
   const exe = path.join(dir, path.basename(binary()));
   fs.copyFileSync(binary(), exe);
@@ -173,4 +177,4 @@ async function openCashier(app, { ares = true } = {}) {
   };
 }
 
-module.exports = { startApp, fakeEet, openCashier, sleep, OFFICIAL_TEST_EET };
+module.exports = { APP, binary, configFor, freePort, startApp, fakeEet, openCashier, sleep, OFFICIAL_TEST_EET };

@@ -50,10 +50,12 @@ Run them after every change of the cashier screen: [pos-app/e2e/README.md](pos-a
 ## Update policy
 
 - `cloud.auto_update` defaults to **true** — `pos.exe` checks GitHub Releases every
-  6 hours, downloads and SHA-256-verifies into `pos.exe.new` in the background, and
-  only swaps + restarts inside the overnight maintenance window (`03:00–05:00`).
-  It never swaps during opening hours, so **the PC must stay on overnight** at
-  least once after a release; the owner gets an e-mail after 7 days of waiting.
+  6 hours and downloads + SHA-256-verifies into `pos.exe.new` in the background. It
+  installs **when the PC starts in the morning, before the first sale** (also when
+  Windows "fast startup" only wakes the program up), or between `03:00–05:00` if the
+  PC stays on. Never after the first sale of the day. At most one try a day; the
+  watchdog puts the old version back if the new one does not start. The owner gets an
+  e-mail when an update waits longer than 7 days.
 - Release flow: bump `pos-app/Cargo.toml` version → push a `vX.Y.Z` tag → GitHub
   Actions builds `pos.exe` + `SHA256SUMS` and publishes a GitHub Release
   (pre-releases like `vX.Y.Z-rc1` are ignored by the app so you can test on

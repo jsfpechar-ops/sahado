@@ -21,4 +21,9 @@ foreach ($n in @("Pokladna.lnk", "Pokladna – Admin.lnk", "Pokladna.url", "Pokl
     $p = Join-Path $desktop $n
     if (Test-Path $p) { Remove-Item $p -Force; Write-Host "Odstraněno: $p" }
 }
+# odeber samočinné otevření / remove the automatic opening
+$auto = Join-Path ([Environment]::GetFolderPath("CommonStartup")) "Pokladna.lnk"
+if (Test-Path $auto) { Remove-Item $auto -Force; Write-Host "Odstraněno: $auto" }
+$openDir = Join-Path $env:ProgramFiles "Pokladna"
+if (Test-Path (Join-Path $openDir "otevrit-pokladnu.ps1")) { Remove-Item $openDir -Recurse -Force }
 Write-Host "Odinstalováno."

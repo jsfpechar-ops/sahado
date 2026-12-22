@@ -291,7 +291,12 @@ pub fn has_staged() -> bool {
     staged_path().exists()
 }
 
-/// Whole days the downloaded update has been waiting for a night with the PC on.
+/// Version tag of the downloaded update that waits for installation.
+pub fn staged_tag() -> Option<String> {
+    has_staged().then(|| marker_release().ok().map(|r| r.tag)).flatten()
+}
+
+/// Whole days the downloaded update has been waiting for installation.
 pub fn staged_waiting_days() -> Option<u64> {
     let modified = std::fs::metadata(staged_path()).ok()?.modified().ok()?;
     let age = std::time::SystemTime::now().duration_since(modified).ok()?;
@@ -453,7 +458,8 @@ pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
 }
 
 /// Swap a previously staged `<exe>.new` over the running exe. Caller must only
-/// invoke this inside the maintenance window (or via explicit /admin action).
+/// invoke this before the first sale of the day, inside the maintenance window, or
+/// via explicit /admin action.
 /// Requires a verified pre-update SQLite backup before swapping binaries.
 pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
     let release = marker_release()?;

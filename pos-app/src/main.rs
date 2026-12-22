@@ -400,6 +400,10 @@ async fn async_main(lowspec: bool, config: Config) {
     // ops_status rows + error codes, never a crash of the web server.
     ops::boot_self_check(&state);
 
+    // Before anything listens: the shopkeeper only sees a few seconds longer start.
+    ops::update_before_opening(&state).await;
+    tokio::spawn(ops::watch_for_morning_wake(state.clone()));
+
     // --- background workers ---
     tokio::spawn(eet::worker::run_outbox_worker(state.clone()));
     tokio::spawn(mailer::run_mail_scheduler(state.clone()));
