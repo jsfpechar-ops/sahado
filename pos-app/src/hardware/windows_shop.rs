@@ -22,6 +22,7 @@ use std::time::Duration;
 
 // ESC/POS control bytes.
 const ESC: u8 = 0x1B;
+const FS: u8 = 0x1C;
 const GS: u8 = 0x1D;
 
 /// Drawer kick: `ESC p m t1 t2` — `pin == 0` -> Pin 2 (standard), `pin == 1` -> Pin 5.
@@ -122,18 +123,57 @@ pub fn encode_for_codepage(text: &str, codepage: &str) -> Vec<u8> {
     }
 }
 
-/// Full ESC/POS print job: ESC @ init + codepage select + encoded text +
-/// paper feed + cut. NEVER kicks the drawer here (C-11a) — that is
-/// `kick_drawer()`'s job only (cash sales / explicit drawer button).
+/// Refit a `"Celkem:   1077,00 CZK"` line for double-width thermal printing
+/// (`GS ! 0x11`), where each glyph is 2× wide so the line fits `cols / 2` chars.
+fn format_big_total_line(line: &str, normal_cols: usize) -> String {
+    let big_w = (normal_cols / 2).max(16);
+    if let Some((lbl, rest)) = line.split_once(':') {
+        let left = format!("{lbl}:");
+        let right = rest.trim();
+        let l = left.chars().count();
+        let r = right.chars().count();
+        if l + 1 + r <= big_w {
+            return format!("{}{}{}", left, " ".repeat(big_w - l - r), right);
+        }
+        return format!("{left} {right}");
+    }
+    line.to_string()
+}
+
+/// Full ESC/POS print job: ESC @ init + FS . (cancel Chinese/GBK double-byte
+/// mode, required on Xprinter XP-80C so CP852/Win1250 Czech bytes aren't paired
+/// as Kanji/GBK glyphs) + codepage select + encoded text (with bold double-size
+/// `Celkem:` emphasis) + paper feed + cut.
+/// NEVER kicks the drawer here (C-11a) — that is `kick_drawer()`'s job only.
 pub fn build_receipt_bytes(receipt_text: &str, codepage: &str) -> Vec<u8> {
-    let mut bytes = vec![ESC, 0x40];
+    let mut bytes = vec![ESC, 0x40, FS, b'.'];
     if codepage.eq_ignore_ascii_case("win1250") {
         bytes.extend_from_slice(&[ESC, b't', 16]);
     } else if !codepage.eq_ignore_ascii_case("ascii") {
-        bytes.extend_from_slice(&[ESC, b't', 18]); // CP852
+        bytes.extend_from_slice(&[ESC, b't', 18]); // PC852 (Epson & Xprinter)
     }
-    bytes.extend_from_slice(&encode_for_codepage(receipt_text, codepage));
-    bytes.extend_from_slice(b"\n\n\n\n");
+    // Infer normal paper width from the longest dashed separator line (default 48).
+    let normal_cols = receipt_text
+        .lines()
+        .filter(|l| l.len() >= 24 && l.bytes().all(|b| b == b'-' || b == b'='))
+        .map(|l| l.len())
+        .max()
+        .unwrap_or(48);
+
+    for line in receipt_text.split('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("Celkem:") || trimmed.starts_with("CELKEM:") {
+            let big = format_big_total_line(trimmed, normal_cols);
+            bytes.extend_from_slice(&[GS, b'!', 0x11, ESC, b'E', 1]);
+            bytes.extend_from_slice(&encode_for_codepage(&big, codepage));
+            bytes.push(b'\n');
+            bytes.extend_from_slice(&[GS, b'!', 0x00, ESC, b'E', 0]);
+        } else {
+            bytes.extend_from_slice(&encode_for_codepage(line, codepage));
+            bytes.push(b'\n');
+        }
+    }
+    bytes.extend_from_slice(b"\n\n\n");
     bytes.extend_from_slice(&cut_bytes());
     bytes
 }
@@ -204,7 +244,7 @@ pub fn build_pole_bytes(line1: &str, line2: &str, protocol: &str, codepage: &str
 
 /// Plain-text Czech printer test slip used by `/api/admin/hardware/test-printer`.
 pub fn build_test_receipt(shop_name: &str, cols: usize, codepage: &str) -> String {
-    let w = cols.clamp(24, 64);
+    let w = cols.clamp(28, 48);
     let sep = "-".repeat(w);
     let ruler: String = (1..=w).map(|i| char::from_digit((i % 10) as u32, 10).unwrap()).collect();
     format!(
@@ -213,10 +253,10 @@ pub fn build_test_receipt(shop_name: &str, cols: usize, codepage: &str) -> Strin
          {sep}\n\
          Šířka: {w} znaků | Kódování: {codepage}\n\
          {ruler}\n\
-         Česká diakritika:\n\
-         Příliš žluťoučký kůň\n\
-         úpěl ďábelské ódy.\n\
-         ÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ Kč\n\
+         Příliš žluťoučký kůň úpěl ďábelské ódy.\n\
+         ÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ CZK\n\
+         {sep}\n\
+         Celkem:                       1077,00 CZK\n\
          {sep}\n\
          Pokud je text čitelný,\n\
          tiskárna je připravena!\n"
@@ -617,7 +657,8 @@ mod tests {
     #[test]
     fn receipt_bytes_init_codepage_feed_cut_and_no_drawer_kick() {
         let bytes = build_receipt_bytes("Test Kč", "cp852");
-        assert_eq!(&bytes[..5], &[0x1B, 0x40, 0x1B, b't', 18]);
+        // ESC @ + FS . (cancel Kanji/GBK mode) + ESC t 18 (PC852)
+        assert_eq!(&bytes[..7], &[0x1B, 0x40, 0x1C, b'.', 0x1B, b't', 18]);
         assert!(bytes.ends_with(&cut_bytes()), "must end with the cut command");
         for pin in [0u8, 1u8] {
             let kick = drawer_kick_bytes(pin);
@@ -628,14 +669,21 @@ mod tests {
         }
         // win1250 selects codepage 16
         let bytes_w = build_receipt_bytes("Test Kč", "win1250");
-        assert_eq!(&bytes_w[..5], &[0x1B, 0x40, 0x1B, b't', 16]);
+        assert_eq!(&bytes_w[..7], &[0x1B, 0x40, 0x1C, b'.', 0x1B, b't', 16]);
         // 'č' encodes differently per codepage
         assert!(bytes.contains(&0x9F)); // č in CP852
         assert!(bytes_w.contains(&0xE8)); // č in Win1250
         // ascii mode folds 'č' -> 'c' without emitting ESC t
         let bytes_a = build_receipt_bytes("Test Kč", "ascii");
-        assert_eq!(&bytes_a[..2], &[0x1B, 0x40]);
+        assert_eq!(&bytes_a[..4], &[0x1B, 0x40, 0x1C, b'.']);
         assert!(bytes_a.windows(7).any(|w| w == b"Test Kc"));
+        // Celkem: line gets double-size bold emphasis (GS ! 0x11 + ESC E 1) and resets after
+        let big = build_receipt_bytes(
+            "------------------------------------------------\nCelkem:                             1077,00 CZK\n",
+            "ascii",
+        );
+        assert!(big.windows(6).any(|w| w == [0x1D, b'!', 0x11, 0x1B, b'E', 1]));
+        assert!(big.windows(6).any(|w| w == [0x1D, b'!', 0x00, 0x1B, b'E', 0]));
     }
 
     #[test]

@@ -262,9 +262,10 @@
         `<option value="">— vyberte Windows tiskárnu (${list.length}) —</option>` +
         list
           .map((p) => {
-            const tag = p.likely_pos ? "★ POS · " : "";
+            const tag = p.likely_pos && !p.is_offline ? "★ POS · " : "";
+            const off = p.is_offline ? " [offline]" : "";
             const def = p.is_default ? " [výchozí]" : "";
-            return `<option value="${esc(p.name)}">${esc(tag + p.name)} (${esc(p.port_name)})${esc(def)}</option>`;
+            return `<option value="${esc(p.name)}">${esc(tag + p.name)} (${esc(p.port_name)})${esc(off + def)}</option>`;
           })
           .join("");
     } else if (transport === "serial") {
@@ -444,10 +445,15 @@
       el("hw-scan-summary").textContent = `Nalezeno: ${np} Windows tiskáren, ${ns} USB/COM portů (${scanData.platform}).`;
 
       if (autoFillEmpty) {
-        const posPr = (scanData.windows_printers || []).find((p) => p.likely_pos);
+        const posPr =
+          (scanData.windows_printers || []).find((p) => p.likely_pos && !p.is_offline) ||
+          (scanData.windows_printers || []).find((p) => p.likely_pos);
         if (posPr && (!el("hw-pr-port").value || el("hw-pr-port").value === "COM3")) {
           el("hw-pr-transport").value = "windows_spooler";
           el("hw-pr-port").value = posPr.name;
+          if (/80|tm-t|srp-3|tsp/i.test(posPr.name)) {
+            el("hw-pr-cols").value = "48";
+          }
           updateVisibility();
         }
         const polePort = (scanData.serial_ports || []).find((p) => p.suggested_role === "pole");
