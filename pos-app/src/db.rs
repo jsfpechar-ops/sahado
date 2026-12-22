@@ -812,6 +812,20 @@ pub struct Sale {
     pub items: Vec<SaleItemInput>,
 }
 
+impl Sale {
+    /// Money really received from (or returned to) the customer: cash rounded to
+    /// whole koruna, card exact. This is the amount EET requires in `celk_trzba`
+    /// ("částka skutečně přijatá poplatníkem", EET_popis_polozek, item 12).
+    pub fn received_hale(&self) -> i64 {
+        self.total_hale + crate::vat::cash_rounding_hale(self.total_hale, &self.payment_method)
+    }
+}
+
+/// SQL twin of `vat::cash_rounding_hale` for one row of `sales`.
+pub const CASH_ROUNDING_SQL: &str = "CASE WHEN payment_method = 'cash' \
+    THEN (CASE WHEN total_hale < 0 THEN -1 ELSE 1 END) * ((ABS(total_hale) + 50) / 100) * 100 - total_hale \
+    ELSE 0 END";
+
 /// EU / Europe/Prague UTC offset for a given instant:
 /// CEST (+02:00) from last Sunday of March 01:00 UTC until last Sunday of October 01:00 UTC;
 /// otherwise CET (+01:00). Deterministic across all OSes and multi-threaded runtimes.
@@ -1290,7 +1304,7 @@ pub fn validate_ymd(ymd: &str) -> Result<(), String> {
 pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
     validate_ymd(ymd).map_err(DbError::Invalid)?;
     let row = conn.query_row(
-        r#"SELECT
+        &format!(r#"SELECT
             COALESCE(SUM(CASE WHEN is_storno = 0 THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN is_storno = 1 THEN 1 ELSE 0 END), 0),
             MIN(receipt_no),
@@ -1307,11 +1321,9 @@ pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
             COALESCE(SUM(total_hale), 0),
             COALESCE(SUM(CASE WHEN pok_code IS NOT NULL AND pok_code != '' THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN pok_code IS NULL OR pok_code = '' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN payment_method = 'cash'
-                THEN (CASE WHEN total_hale < 0 THEN -1 ELSE 1 END) * ((ABS(total_hale) + 50) / 100) * 100 - total_hale
-                ELSE 0 END), 0)
+            COALESCE(SUM({CASH_ROUNDING_SQL}), 0)
            FROM sales
-           WHERE substr(ts, 1, 10) = ?1"#,
+           WHERE substr(ts, 1, 10) = ?1"#),
         params![ymd],
         |r| {
             let cash_sales: i64 = r.get(4)?;
@@ -1695,6 +1707,18 @@ mod tests {
         st.storno_of = Some(s1.receipt_no);
         let s2 = commit_sale(&mut conn, &st, &new).unwrap();
         assert_eq!(s2.vat, s1.vat.negated());
+    }
+
+    #[test]
+    fn received_amount_follows_the_official_eet_rounding_examples() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        // EET_popis_polozek, item 12: 81,60 Kč paid in cash is reported as 82 Kč.
+        let mut s = commit_sale(&mut conn, &sale_input(8_160), &rates).unwrap();
+        assert_eq!(s.received_hale(), 8_200);
+        // Paid by card it is reported exactly.
+        s.payment_method = "card".into();
+        assert_eq!(s.received_hale(), 8_160);
     }
 
     #[test]

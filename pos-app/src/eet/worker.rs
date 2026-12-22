@@ -624,7 +624,7 @@ pub async fn send_outbox_row(
             id_jednotky,
             id_pokl,
             porad_cis: sale.receipt_no.to_string(),
-            celk_trzba_hale: sale.total_hale,
+            celk_trzba_hale: sale.received_hale(),
         };
         (cfg.eet_endpoint().to_string(), data)
     };

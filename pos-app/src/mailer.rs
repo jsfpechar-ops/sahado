@@ -21,13 +21,15 @@ fn csv_hale(h: i64) -> String {
 
 /// Attachment 1: daily aggregates + totals for one month.
 /// Columns per spec: Datum;Doklady_od_do;Pocet_uctenek;Hotovost_celkem;Karta_celkem;
-/// Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet
+/// Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet;
+/// Zaokrouhleni_hotovosti;Skutecne_prijato_EET
+/// Check: Trzba_celkem_s_DPH + Zaokrouhleni_hotovosti = Skutecne_prijato_EET (total in DIS+).
 pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResult<String> {
     let month_prefix = format!("{year:04}-{month:02}");
     // One query over ALL sales (stornos included as negative amounts), so
     // stornos deduct from cash/card/VAT bases/VAT/total and storno-only days
     // still appear as their own row.
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         r#"SELECT substr(ts,1,10) AS den,
                   MIN(receipt_no), MAX(receipt_no), COUNT(*),
                   COALESCE(SUM(CASE WHEN payment_method='cash' THEN total_hale ELSE 0 END), 0),
@@ -37,13 +39,15 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
                   COALESCE(SUM(osvobozeno0_hale), 0),
                   COALESCE(SUM(CASE WHEN is_storno=1 THEN total_hale ELSE 0 END), 0),
                   COALESCE(SUM(total_hale), 0),
-                  COALESCE(SUM(CASE WHEN kh_section='A.4' THEN 1 ELSE 0 END), 0)
+                  COALESCE(SUM(CASE WHEN kh_section='A.4' THEN 1 ELSE 0 END), 0),
+                  COALESCE(SUM({rounding}), 0)
            FROM sales
            WHERE substr(ts,1,7) = ?1
            GROUP BY den ORDER BY den"#,
-    )?;
+        rounding = crate::db::CASH_ROUNDING_SQL,
+    ))?;
     let mut out = String::from(BOM);
-    out.push_str("Datum;Doklady_od_do;Pocet_uctenek;Hotovost_celkem;Karta_celkem;Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet\r\n");
+    out.push_str("Datum;Doklady_od_do;Pocet_uctenek;Hotovost_celkem;Karta_celkem;Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet;Zaokrouhleni_hotovosti;Skutecne_prijato_EET\r\n");
     let rows = stmt.query_map(params![month_prefix], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -60,26 +64,31 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
             r.get::<_, i64>(11)?,
             r.get::<_, i64>(12)?,
             r.get::<_, i64>(13)?,
+            r.get::<_, i64>(14)?,
         ))
     })?;
 
+    let mut tot_rounding = 0i64;
     let mut tot = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
     for row in rows {
-        let (den, od, do_, pocet, hot, kar, z21, d21, z12, d12, o0, storno, celk, nad) =
+        let (den, od, do_, pocet, hot, kar, z21, d21, z12, d12, o0, storno, celk, nad, zaokr) =
             row?;
-        // Exactly 13 columns (12 semicolons) — no trailing semicolon.
+        // Exactly 15 columns (14 semicolons) — no trailing semicolon.
         out.push_str(&format!(
-            "{den};{od}-{do_};{pocet};{};{};{};{};{};{};{};{};{};{}\r\n",
+            "{den};{od}-{do_};{pocet};{};{};{};{};{};{};{};{};{};{};{};{}\r\n",
             csv_hale(hot), csv_hale(kar), csv_hale(z21), csv_hale(d21), csv_hale(z12),
             csv_hale(d12), csv_hale(o0), csv_hale(storno), csv_hale(celk), nad,
+            csv_hale(zaokr), csv_hale(celk + zaokr),
         ));
+        tot_rounding += zaokr;
         tot.0 += pocet; tot.1 += hot; tot.2 += kar; tot.3 += z21; tot.4 += d21;
         tot.5 += z12; tot.6 += d12; tot.7 += o0; tot.8 += storno; tot.9 += celk; tot.10 += nad;
     }
     out.push_str(&format!(
-        "CELKEM_MESIC;;{};{};{};{};{};{};{};{};{};{};{}\r\n",
+        "CELKEM_MESIC;;{};{};{};{};{};{};{};{};{};{};{};{};{}\r\n",
         tot.0, csv_hale(tot.1), csv_hale(tot.2), csv_hale(tot.3), csv_hale(tot.4),
         csv_hale(tot.5), csv_hale(tot.6), csv_hale(tot.7), csv_hale(tot.8), csv_hale(tot.9), tot.10,
+        csv_hale(tot_rounding), csv_hale(tot.9 + tot_rounding),
     ));
     Ok(out)
 }
@@ -419,7 +428,9 @@ pub fn enqueue_missing_reports(
         let attachments_json = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into());
         let subject = format!("POS {cadence} balíček {period_label}");
         let body = format!(
-            "V příloze {cadence} DPH přehled a doklady A.4 nad 10 000 Kč za období {period_label}."
+            "V příloze {cadence} DPH přehled a doklady A.4 nad 10 000 Kč za období {period_label}.\n\n\
+             Sloupec Zaokrouhleni_hotovosti obsahuje haléřové vyrovnání hotovostních plateb. \
+             Kontrola: Trzba_celkem_s_DPH + Zaokrouhleni_hotovosti = Skutecne_prijato_EET (součet v DIS+)."
         );
         let changed = conn.execute(
             r#"INSERT OR IGNORE INTO pending_reports
@@ -965,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn prehled_dph_csv_storno_deducts_and_rows_have_13_columns() {
+    fn prehled_dph_csv_storno_deducts_and_rows_have_15_columns() {
         let mut conn = test_db();
         // Sale 1210,00 Kč (21 % VAT) and its full storno on the same day.
         add_sale(&mut conn, 121_000, "cash", false, None, None);
@@ -977,21 +988,43 @@ mod tests {
         .unwrap();
 
         let csv = build_prehled_dph_csv(&conn, 2026, 7).unwrap();
-        // Every non-empty line has exactly 13 columns (12 semicolons).
+        // Every non-empty line has exactly 15 columns (14 semicolons).
         for line in csv.lines().filter(|l| !l.is_empty()) {
-            assert_eq!(line.split(';').count(), 13, "line: {line}");
+            assert_eq!(line.split(';').count(), 15, "line: {line}");
         }
         let total_line = csv
             .lines()
             .find(|l| l.starts_with("CELKEM_MESIC"))
             .expect("CELKEM_MESIC row present");
         let cols: Vec<&str> = total_line.split(';').collect();
-        assert_eq!(cols.len(), 13, "CELKEM_MESIC: {total_line}");
+        assert_eq!(cols.len(), 15, "CELKEM_MESIC: {total_line}");
         assert_eq!(cols[2], "2", "two documents in the month");
         assert_eq!(cols[5], "0,00", "Zaklad_21 cancels out: {total_line}");
         assert_eq!(cols[6], "0,00", "DPH_21 cancels out: {total_line}");
         assert_eq!(cols[10], "-1210,00", "Storna_celkem: {total_line}");
         assert_eq!(cols[11], "0,00", "Trzba_celkem_s_DPH cancels out: {total_line}");
+    }
+
+    #[test]
+    fn monthly_overview_reconciles_vat_total_rounding_and_eet_total() {
+        let mut conn = test_db();
+        add_sale(&mut conn, 3_540, "cash", false, None, None); // 35,40 -> 35
+        add_sale(&mut conn, 8_160, "cash", false, None, None); // 81,60 -> 82
+        add_sale(&mut conn, 3_540, "card", false, None, None); // exact
+        conn.execute("UPDATE sales SET ts='2026-07-15T10:00:00+02:00'", []).unwrap();
+        let csv = build_prehled_dph_csv(&conn, 2026, 7).unwrap();
+        let header: Vec<&str> = csv.lines().next().unwrap().split(';').collect();
+        assert_eq!(&header[13..], ["Zaokrouhleni_hotovosti", "Skutecne_prijato_EET"]);
+        for start in ["2026-07-15;", "CELKEM_MESIC"] {
+            let line = csv.lines().find(|l| l.starts_with(start)).unwrap();
+            let cols: Vec<&str> = line.split(';').collect();
+            assert_eq!((cols[11], cols[13], cols[14]), ("152,40", "0,00", "152,40"), "{line}");
+        }
+        add_sale(&mut conn, 3_540, "cash", false, None, None);
+        conn.execute("UPDATE sales SET ts='2026-07-15T10:00:00+02:00'", []).unwrap();
+        let csv = build_prehled_dph_csv(&conn, 2026, 7).unwrap();
+        let total = csv.lines().find(|l| l.starts_with("CELKEM_MESIC")).unwrap();
+        assert!(total.ends_with(";-0,40;187,40"), "{total}");
     }
 
     #[test]
@@ -1010,7 +1043,7 @@ mod tests {
             .find(|l| l.starts_with("2026-07-16;"))
             .expect("storno-only day row present");
         let cols: Vec<&str> = storno_day.split(';').collect();
-        assert_eq!(cols.len(), 13, "storno day row: {storno_day}");
+        assert_eq!(cols.len(), 15, "storno day row: {storno_day}");
         assert_eq!(cols[10], "-1210,00", "Storna_celkem on 2026-07-16: {storno_day}");
         assert_eq!(cols[11], "-1210,00", "Trzba_celkem_s_DPH on 2026-07-16: {storno_day}");
         // ... and deducts from the month total (1210,00 - 1210,00 = 0,00).
