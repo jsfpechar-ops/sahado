@@ -195,6 +195,23 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v5: barcode catalog for USB HID / serial laser barcode scanners.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 5 {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS barcodes (
+                code            TEXT PRIMARY KEY,
+                label           TEXT NOT NULL,
+                vat_rate        INTEGER NOT NULL,
+                price_hale      INTEGER,
+                button_position INTEGER NOT NULL DEFAULT 1
+            );
+            PRAGMA user_version = 5;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -243,6 +260,94 @@ pub fn list_buttons(conn: &Connection) -> DbResult<Vec<Button>> {
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BarcodeProduct {
+    pub code: String,
+    pub label: String,
+    pub vat_rate: u8,
+    pub price_hale: Option<i64>,
+    pub button_position: i64,
+}
+
+pub fn lookup_barcode(conn: &Connection, code: &str) -> DbResult<Option<BarcodeProduct>> {
+    let clean = code.trim();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    match conn.query_row(
+        "SELECT code, label, vat_rate, price_hale, button_position FROM barcodes WHERE code=?1",
+        params![clean],
+        |r| {
+            Ok(BarcodeProduct {
+                code: r.get(0)?,
+                label: r.get(1)?,
+                vat_rate: r.get::<_, i64>(2)? as u8,
+                price_hale: r.get(3)?,
+                button_position: r.get(4)?,
+            })
+        },
+    ) {
+        Ok(p) => Ok(Some(p)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn list_barcodes(conn: &Connection) -> DbResult<Vec<BarcodeProduct>> {
+    let mut stmt = conn.prepare(
+        "SELECT code, label, vat_rate, price_hale, button_position FROM barcodes ORDER BY label, code",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(BarcodeProduct {
+            code: r.get(0)?,
+            label: r.get(1)?,
+            vat_rate: r.get::<_, i64>(2)? as u8,
+            price_hale: r.get(3)?,
+            button_position: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub fn upsert_barcode(conn: &Connection, item: &BarcodeProduct, rates: &VatRates) -> DbResult<()> {
+    let code = item.code.trim();
+    let label = item.label.trim();
+    if code.len() < 3 || code.len() > 64 {
+        return Err(DbError::Invalid("čárový kód musí mít 3 až 64 znaků".into()));
+    }
+    if label.is_empty() || label.chars().count() > 80 {
+        return Err(DbError::Invalid("název zboží musí mít 1 až 80 znaků".into()));
+    }
+    if !rates.is_allowed(item.vat_rate) {
+        return Err(DbError::Invalid(format!(
+            "nepovolená sazba DPH {} %",
+            item.vat_rate
+        )));
+    }
+    if let Some(p) = item.price_hale {
+        if p <= 0 {
+            return Err(DbError::Invalid("cena musí být kladná".into()));
+        }
+    }
+    let pos = item.button_position.clamp(1, 30);
+    conn.execute(
+        r#"INSERT INTO barcodes (code, label, vat_rate, price_hale, button_position)
+           VALUES (?1, ?2, ?3, ?4, ?5)
+           ON CONFLICT(code) DO UPDATE SET
+               label = excluded.label,
+               vat_rate = excluded.vat_rate,
+               price_hale = excluded.price_hale,
+               button_position = excluded.button_position"#,
+        params![code, label, item.vat_rate as i64, item.price_hale, pos],
+    )?;
+    Ok(())
+}
+
+pub fn delete_barcode(conn: &Connection, code: &str) -> DbResult<bool> {
+    let n = conn.execute("DELETE FROM barcodes WHERE code=?1", params![code.trim()])?;
+    Ok(n > 0)
 }
 
 #[derive(Debug, Clone)]
@@ -752,12 +857,12 @@ mod tests {
 
     #[test]
     fn migration_v4_adds_storno_of_and_failed_status() {
-        // Fresh DB reaches user_version 4 with the storno_of column present.
+        // Fresh DB reaches latest schema (v5) with storno_of + barcodes present.
         let conn = test_conn();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -826,7 +931,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -843,5 +948,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(storno_of, None);
+    }
+
+    #[test]
+    fn barcodes_upsert_lookup_list_delete() {
+        let conn = test_conn();
+        let rates = VatRates::default();
+        let p = BarcodeProduct {
+            code: "8594001234567".into(),
+            label: "Coca-Cola 0,5l".into(),
+            vat_rate: 12,
+            price_hale: Some(3500),
+            button_position: 21,
+        };
+        upsert_barcode(&conn, &p, &rates).unwrap();
+        assert_eq!(lookup_barcode(&conn, "8594001234567").unwrap(), Some(p.clone()));
+        assert_eq!(list_barcodes(&conn).unwrap().len(), 1);
+        assert!(delete_barcode(&conn, "8594001234567").unwrap());
+        assert_eq!(lookup_barcode(&conn, "8594001234567").unwrap(), None);
+        // Unknown VAT rate is rejected.
+        let bad = BarcodeProduct { vat_rate: 99, ..p };
+        assert!(upsert_barcode(&conn, &bad, &rates).is_err());
     }
 }

@@ -450,6 +450,7 @@ mod tests {
             config: RwLock::new(cfg),
             db: Mutex::new(conn),
             hardware: Arc::new(hw),
+            scanner: crate::hardware::scanner::ScannerHub::new(),
             signer: RwLock::new(None),
             cloud_status: RwLock::new(json!({})),
             http: reqwest::Client::new(),
@@ -546,7 +547,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(

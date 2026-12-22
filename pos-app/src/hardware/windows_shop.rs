@@ -1,44 +1,42 @@
-//! Real shop hardware adapter (Phase B wiring):
-//!  - pole display + ESC/POS printer over a serial (USB-RS232) port,
-//!  - RJ11 cash-drawer kick via ESC p pulse — ONLY from kick_drawer()
-//!    (cash sales), never from print_receipt (C-11a).
+//! Real shop hardware adapter:
+//!  - ESC/POS receipt printer over Windows Print Spooler RAW (`USB001` / USB printers),
+//!    serial (`COMx` with USB VID/PID auto-rebind), or LAN TCP `:9100`,
+//!  - RJ11 cash-drawer kick via ESC p pulse (Pin 2 or Pin 5) — ONLY from
+//!    `kick_drawer()` (cash sales / manual open), NEVER from `print_receipt()` (C-11a),
+//!    plus optional standalone USB-RS232 cash-drawer trigger box (`drawer_mode = "serial"`),
+//!  - Multi-protocol 2×20 customer pole display (`epson`, `cd5220`, `aedex`, `plain`)
+//!    with `cp852`, `win1250`, or `ascii` (diacritics-free fallback) encoding.
 //!
-//! Compiles on all platforms (serialport is cross-platform); only selected
-//! when mock_hardware = false. Self-healing: if the USB-Serial dongle is
-//! unplugged, the next call re-opens the port; checkout never blocks on it.
+//! Compiles cleanly on all platforms; self-healing on unplug/USB replug; hot-reloadable
+//! via `reload_config()` without restarting `pos.exe`.
 
+use super::discovery::resolve_serial_port;
+use super::winspool::write_raw_to_printer;
 use super::{HardwareAdapter, HardwareError};
+use crate::config::HardwareCfg;
+use serde::Serialize;
 use std::io::Write;
-use std::sync::Mutex;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
-pub struct WindowsShopHardware {
-    pub pole_port: String,     // e.g. "COM4"
-    pub pole_baud: u32,        // e.g. 9600
-    pub printer_port: String,  // e.g. "COM3" (or "USB001")
-    pub printer_baud: u32,
-    /// "cp852" | "win1250" — target printer/display codepage.
-    pub codepage: String,
-    pole: Mutex<Option<Box<dyn serialport::SerialPort>>>,
-    printer: Mutex<Option<Box<dyn serialport::SerialPort>>>,
-}
-
-// ESC/POS helpers (Czech text encoded by caller in CP852/Windows-1250).
+// ESC/POS control bytes.
 const ESC: u8 = 0x1B;
 const GS: u8 = 0x1D;
 
-/// Drawer kick: ESC p m t1 t2  (pulse on pin 2)
-fn drawer_kick_bytes() -> Vec<u8> {
-    vec![ESC, b'p', 0x00, 0x32, 0x78]
+/// Drawer kick: `ESC p m t1 t2` — `pin == 0` -> Pin 2 (standard), `pin == 1` -> Pin 5.
+pub fn drawer_kick_bytes(pin: u8) -> Vec<u8> {
+    let m = if pin == 1 { 0x01 } else { 0x00 };
+    vec![ESC, b'p', m, 0x32, 0x78]
 }
 
-/// Cut paper: GS V 66 0
+/// Cut paper: `GS V 66 0`
 fn cut_bytes() -> Vec<u8> {
     vec![GS, b'V', 66, 0]
 }
 
-/// Map one char to its single-byte CP852 (win1250 == false) or Windows-1250
-/// (win1250 == true) encoding. ASCII 0x09 / 0x0A / 0x0D / 0x20..=0x7E stay
+/// Map one char to its single-byte CP852 (`win1250 == false`) or Windows-1250
+/// (`win1250 == true`) encoding. ASCII 0x09 / 0x0A / 0x0D / 0x20..=0x7E stay
 /// verbatim; '—'/'–' print as '-'; any unmapped char becomes '?'.
 fn encode_char(c: char, win1250: bool) -> u8 {
     match c {
@@ -76,88 +74,517 @@ fn encode_char(c: char, win1250: bool) -> u8 {
     }
 }
 
+/// Strip Czech/Slovak diacritics to pure 7-bit ASCII (1 byte per char) — the
+/// guaranteed-readable fallback for legacy pole displays or printers with
+/// unknown hardware DIP-switch codepages.
+fn fold_ascii_char(c: char) -> u8 {
+    match c {
+        '\t' | '\n' | '\r' => c as u8,
+        ' '..='~' => c as u8,
+        'Á' | 'Ä' => b'A', 'á' | 'ä' => b'a',
+        'Č' => b'C', 'č' => b'c',
+        'Ď' => b'D', 'ď' => b'd',
+        'É' | 'Ě' => b'E', 'é' | 'ě' => b'e',
+        'Í' => b'I', 'í' => b'i',
+        'Ĺ' | 'Ľ' => b'L', 'ĺ' | 'ľ' => b'l',
+        'Ň' => b'N', 'ň' => b'n',
+        'Ó' | 'Ô' | 'Ö' => b'O', 'ó' | 'ô' | 'ö' => b'o',
+        'Ř' | 'Ŕ' => b'R', 'ř' | 'ŕ' => b'r',
+        'Š' => b'S', 'š' => b's',
+        'Ť' => b'T', 'ť' => b't',
+        'Ú' | 'Ů' | 'Ü' => b'U', 'ú' | 'ů' | 'ü' => b'u',
+        'Ý' => b'Y', 'ý' => b'y',
+        'Ž' => b'Z', 'ž' => b'z',
+        '—' | '–' => b'-',
+        _ => b'?',
+    }
+}
+
 /// Encode text into the printer/display single-byte codepage (C-11b).
 /// Every char maps to exactly ONE byte, so byte length == char count.
 pub fn encode_czech(text: &str, win1250: bool) -> Vec<u8> {
     text.chars().map(|c| encode_char(c, win1250)).collect()
 }
 
+/// Encode text as diacritics-free 7-bit ASCII (1 byte per char).
+pub fn encode_ascii_fold(text: &str) -> Vec<u8> {
+    text.chars().map(fold_ascii_char).collect()
+}
+
+/// Encode text according to `"cp852"` | `"win1250"` | `"ascii"`.
+pub fn encode_for_codepage(text: &str, codepage: &str) -> Vec<u8> {
+    if codepage.eq_ignore_ascii_case("ascii") {
+        encode_ascii_fold(text)
+    } else if codepage.eq_ignore_ascii_case("win1250") {
+        encode_czech(text, true)
+    } else {
+        encode_czech(text, false)
+    }
+}
+
 /// Full ESC/POS print job: ESC @ init + codepage select + encoded text +
 /// paper feed + cut. NEVER kicks the drawer here (C-11a) — that is
-/// kick_drawer()'s job only (cash sales).
+/// `kick_drawer()`'s job only (cash sales / explicit drawer button).
 pub fn build_receipt_bytes(receipt_text: &str, codepage: &str) -> Vec<u8> {
-    let is_win1250 = codepage.eq_ignore_ascii_case("win1250");
-    let mut bytes = vec![ESC, 0x40, ESC, b't', if is_win1250 { 16 } else { 18 }];
-    bytes.extend_from_slice(&encode_czech(receipt_text, is_win1250));
+    let mut bytes = vec![ESC, 0x40];
+    if codepage.eq_ignore_ascii_case("win1250") {
+        bytes.extend_from_slice(&[ESC, b't', 16]);
+    } else if !codepage.eq_ignore_ascii_case("ascii") {
+        bytes.extend_from_slice(&[ESC, b't', 18]); // CP852
+    }
+    bytes.extend_from_slice(&encode_for_codepage(receipt_text, codepage));
     bytes.extend_from_slice(b"\n\n\n\n");
     bytes.extend_from_slice(&cut_bytes());
     bytes
 }
 
+/// Format a 20-char fixed-width pole-display line (truncating or right-padding
+/// with spaces by char count so stale characters from longer prior prices are
+/// always overwritten).
+fn pad_20(s: &str) -> String {
+    let mut out: String = s.chars().take(20).collect();
+    let count = out.chars().count();
+    if count < 20 {
+        for _ in 0..(20 - count) {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// Build wire bytes for a 2×20 customer pole display in the selected protocol:
+/// - `"epson"`  — Epson DM-D / Virtuos / Birch / Posiflex / Bixolon ESC/POS
+/// - `"cd5220"` — Partner Tech / Firich / CD5220 (`ESC Q A ... CR`, `ESC Q B ... CR`)
+/// - `"aedex"`  — Aedex (`!#1...CR`, `!#2...CR`)
+/// - `"plain"`  — Simple 0x0C clear + 20 chars + CRLF + 20 chars
+pub fn build_pole_bytes(line1: &str, line2: &str, protocol: &str, codepage: &str) -> Vec<u8> {
+    let l1 = encode_for_codepage(&pad_20(line1), codepage);
+    let l2 = encode_for_codepage(&pad_20(line2), codepage);
+    let mut bytes = Vec::with_capacity(64);
+    match protocol.to_ascii_lowercase().as_str() {
+        "cd5220" => {
+            bytes.extend_from_slice(&[ESC, 0x40, 0x0C]);
+            bytes.extend_from_slice(&[ESC, b'Q', b'A']);
+            bytes.extend_from_slice(&l1);
+            bytes.push(0x0D);
+            bytes.extend_from_slice(&[ESC, b'Q', b'B']);
+            bytes.extend_from_slice(&l2);
+            bytes.push(0x0D);
+        }
+        "aedex" => {
+            bytes.extend_from_slice(b"!#1");
+            bytes.extend_from_slice(&l1);
+            bytes.push(0x0D);
+            bytes.extend_from_slice(b"!#2");
+            bytes.extend_from_slice(&l2);
+            bytes.push(0x0D);
+        }
+        "plain" => {
+            bytes.push(0x0C);
+            bytes.extend_from_slice(&l1);
+            bytes.extend_from_slice(&[0x0D, 0x0A]);
+            bytes.extend_from_slice(&l2);
+        }
+        _ => {
+            // Default: Epson ESC/POS customer display (DM-D110 / Virtuos / Posiflex / Bixolon).
+            // Standard Epson clear screen is 0x0C (form feed), NOT ESC 0x0C.
+            bytes.extend_from_slice(&[ESC, 0x40, 0x0C]);
+            if codepage.eq_ignore_ascii_case("win1250") {
+                bytes.extend_from_slice(&[ESC, b't', 16]);
+            } else if !codepage.eq_ignore_ascii_case("ascii") {
+                bytes.extend_from_slice(&[ESC, b't', 18]);
+            }
+            bytes.extend_from_slice(&l1);
+            bytes.extend_from_slice(&[0x0D, 0x0A]);
+            bytes.extend_from_slice(&l2);
+        }
+    }
+    bytes
+}
+
+/// Plain-text Czech printer test slip used by `/api/admin/hardware/test-printer`.
+pub fn build_test_receipt(shop_name: &str, cols: usize, codepage: &str) -> String {
+    let w = cols.clamp(24, 64);
+    let sep = "-".repeat(w);
+    let ruler: String = (1..=w).map(|i| char::from_digit((i % 10) as u32, 10).unwrap()).collect();
+    format!(
+        "*** TEST TISKÁRNY ***\n\
+         {shop_name}\n\
+         {sep}\n\
+         Šířka: {w} znaků | Kódování: {codepage}\n\
+         {ruler}\n\
+         Česká diakritika:\n\
+         Příliš žluťoučký kůň\n\
+         úpěl ďábelské ódy.\n\
+         ÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ Kč\n\
+         {sep}\n\
+         Pokud je text čitelný,\n\
+         tiskárna je připravena!\n"
+    )
+}
+
+/// Send raw bytes over TCP to a LAN ESC/POS printer (default port 9100).
+/// Bounded 2 s connect/write timeout so a powered-off printer never stalls checkout.
+fn write_tcp_raw(addr_str: &str, bytes: &[u8]) -> Result<(), HardwareError> {
+    let trimmed = addr_str.trim();
+    if trimmed.is_empty() {
+        return Err(HardwareError::Tcp("IP adresa síťové tiskárny není zadána".into()));
+    }
+    let with_port = if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:9100")
+    };
+    let sock = with_port
+        .to_socket_addrs()
+        .map_err(|e| HardwareError::Tcp(format!("{with_port}: {e}")))?
+        .next()
+        .ok_or_else(|| HardwareError::Tcp(format!("neplatná adresa: {with_port}")))?;
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))
+        .map_err(|e| HardwareError::Tcp(format!("nelze se připojit k {with_port}: {e}")))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream
+        .write_all(bytes)
+        .map_err(|e| HardwareError::Tcp(format!("zápis na {with_port} selhal: {e}")))?;
+    let _ = stream.flush();
+    Ok(())
+}
+
+/// Stateless one-shot write to a serial port (used by hardware test / probe endpoints).
+fn write_serial_oneshot(
+    port: &str,
+    baud: u32,
+    vid: Option<u16>,
+    pid: Option<u16>,
+    serial: Option<&str>,
+    bytes: &[u8],
+) -> Result<String, HardwareError> {
+    if port.trim().is_empty() {
+        return Err(HardwareError::Serial("sériový port není vybrán".into()));
+    }
+    let resolved = resolve_serial_port(port, vid, pid, serial);
+    let mut handle = serialport::new(&resolved, baud.max(1200))
+        .timeout(Duration::from_millis(500))
+        .open()
+        .map_err(|e| HardwareError::Serial(format!("{resolved}: {e}")))?;
+    handle
+        .write_all(bytes)
+        .map_err(|e| HardwareError::Serial(format!("{resolved}: {e}")))?;
+    let _ = handle.flush();
+    Ok(resolved)
+}
+
+/// Dispatch raw bytes to whichever receipt printer transport is configured.
+pub fn send_printer_raw(cfg: &HardwareCfg, doc_name: &str, bytes: &[u8]) -> Result<(), HardwareError> {
+    match cfg.printer_transport.as_str() {
+        "none" => Ok(()),
+        "windows_spooler" => write_raw_to_printer(&cfg.printer_port, doc_name, bytes),
+        "tcp" => write_tcp_raw(&cfg.printer_port, bytes),
+        _ => {
+            write_serial_oneshot(
+                &cfg.printer_port,
+                cfg.printer_baud,
+                cfg.printer_usb_vid,
+                cfg.printer_usb_pid,
+                cfg.printer_usb_serial.as_deref(),
+                bytes,
+            )?;
+            Ok(())
+        }
+    }
+}
+
+/// Test-print a Czech slip directly against a candidate `HardwareCfg` (works
+/// even while `mock_hardware = true` so `/setup` and `/admin` can verify real hardware).
+pub fn test_printer(cfg: &HardwareCfg, shop_name: &str) -> Result<(), HardwareError> {
+    if cfg.printer_transport == "none" {
+        return Err(HardwareError::Printer("tiskárna je nastavena jako 'Bez tiskárny'".into()));
+    }
+    let text = build_test_receipt(shop_name, cfg.printer_cols, &cfg.codepage);
+    let bytes = build_receipt_bytes(&text, &cfg.codepage);
+    send_printer_raw(cfg, "POS Test Tiskarny", &bytes)
+}
+
+/// Test-kick the cash drawer directly against a candidate `HardwareCfg`.
+pub fn test_drawer(cfg: &HardwareCfg) -> Result<(), HardwareError> {
+    let kick = drawer_kick_bytes(cfg.drawer_pin);
+    match cfg.drawer_mode.as_str() {
+        "none" => Err(HardwareError::Printer("pokladní zásuvka je vypnutá ('Bez zásuvky')".into())),
+        "serial" => {
+            write_serial_oneshot(
+                &cfg.drawer_port,
+                cfg.drawer_baud,
+                cfg.drawer_usb_vid,
+                cfg.drawer_usb_pid,
+                cfg.drawer_usb_serial.as_deref(),
+                &kick,
+            )?;
+            Ok(())
+        }
+        _ => {
+            if cfg.printer_transport == "none" {
+                return Err(HardwareError::Printer(
+                    "zásuvka je nastavena přes tiskárnu (RJ11), ale tiskárna není vybrána".into(),
+                ));
+            }
+            send_printer_raw(cfg, "POS Pokladni Zasuvka", &kick)
+        }
+    }
+}
+
+/// Send a test message to a candidate customer pole display.
+pub fn test_pole(cfg: &HardwareCfg, line1: &str, line2: &str) -> Result<String, HardwareError> {
+    if cfg.pole_transport == "none" {
+        return Err(HardwareError::Serial("zákaznický displej je vypnutý ('Bez displeje')".into()));
+    }
+    let bytes = build_pole_bytes(line1, line2, &cfg.pole_protocol, cfg.effective_pole_codepage());
+    write_serial_oneshot(
+        &cfg.pole_port,
+        cfg.pole_baud,
+        cfg.pole_usb_vid,
+        cfg.pole_usb_pid,
+        cfg.pole_usb_serial.as_deref(),
+        &bytes,
+    )
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PoleProbeResult {
+    pub port_name: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Send a short visible test banner (`"POS TEST <COMx>"`) to every candidate
+/// serial port so a non-technical user can immediately see which COM port
+/// lights up their physical price screen.
+pub fn probe_pole_ports(
+    ports: &[String],
+    protocol: &str,
+    baud: u32,
+    codepage: &str,
+) -> Vec<PoleProbeResult> {
+    ports
+        .iter()
+        .map(|port| {
+            let l1 = format!("POS TEST {port}");
+            let l2 = "Vidite tento text?";
+            let bytes = build_pole_bytes(&l1, l2, protocol, codepage);
+            match write_serial_oneshot(port, baud, None, None, None, &bytes) {
+                Ok(p) => PoleProbeResult {
+                    port_name: p,
+                    ok: true,
+                    message: format!("Odesláno na {port} ({protocol} @ {baud})"),
+                },
+                Err(e) => PoleProbeResult {
+                    port_name: port.clone(),
+                    ok: false,
+                    message: e.to_string(),
+                },
+            }
+        })
+        .collect()
+}
+
+struct CachedPort {
+    resolved_name: String,
+    handle: Box<dyn serialport::SerialPort>,
+}
+
+pub struct WindowsShopHardware {
+    cfg: RwLock<HardwareCfg>,
+    pole: Mutex<Option<CachedPort>>,
+    printer: Mutex<Option<CachedPort>>,
+    drawer: Mutex<Option<CachedPort>>,
+}
+
 impl WindowsShopHardware {
-    pub fn new(cfg: &crate::config::HardwareCfg) -> Self {
+    pub fn new(cfg: &HardwareCfg) -> Self {
         WindowsShopHardware {
-            pole_port: cfg.pole_port.clone(),
-            pole_baud: cfg.pole_baud,
-            printer_port: cfg.printer_port.clone(),
-            printer_baud: cfg.printer_baud,
-            codepage: cfg.codepage.clone(),
+            cfg: RwLock::new(cfg.clone()),
             pole: Mutex::new(None),
             printer: Mutex::new(None),
+            drawer: Mutex::new(None),
         }
     }
 
-    fn open(port: &str, baud: u32) -> Result<Box<dyn serialport::SerialPort>, HardwareError> {
-        serialport::new(port, baud)
-            .timeout(Duration::from_millis(500))
-            .open()
-            .map_err(|e| HardwareError::Serial(format!("{port}: {e}")))
-    }
-
-    /// Write bytes; on failure drop the handle so the NEXT call re-opens (self-healing).
-    fn write_selfhealing(
-        slot: &Mutex<Option<Box<dyn serialport::SerialPort>>>,
+    fn open_serial(
         port: &str,
         baud: u32,
+        vid: Option<u16>,
+        pid: Option<u16>,
+        serial: Option<&str>,
+    ) -> Result<CachedPort, HardwareError> {
+        if port.trim().is_empty() {
+            return Err(HardwareError::Serial("sériový port není nastaven".into()));
+        }
+        let resolved = resolve_serial_port(port, vid, pid, serial);
+        if resolved != port {
+            tracing::info!("USB auto-rebind: {port} -> {resolved}");
+        }
+        let handle = serialport::new(&resolved, baud.max(1200))
+            .timeout(Duration::from_millis(500))
+            .open()
+            .map_err(|e| HardwareError::Serial(format!("{resolved}: {e}")))?;
+        Ok(CachedPort {
+            resolved_name: resolved,
+            handle,
+        })
+    }
+
+    /// Write bytes to a cached serial port; on failure drop the handle and
+    /// immediately try one USB-rebind retry (handles USB cable replug cleanly).
+    fn write_serial_selfhealing(
+        slot: &Mutex<Option<CachedPort>>,
+        port: &str,
+        baud: u32,
+        vid: Option<u16>,
+        pid: Option<u16>,
+        serial: Option<&str>,
         bytes: &[u8],
     ) -> Result<(), HardwareError> {
         let mut guard = slot.lock().unwrap();
         if guard.is_none() {
-            *guard = Some(Self::open(port, baud)?);
+            *guard = Some(Self::open_serial(port, baud, vid, pid, serial)?);
         }
-        let res = guard.as_mut().unwrap().write_all(bytes);
-        if let Err(e) = res {
-            tracing::warn!("hardware write failed on {port}, reopening next time: {e}");
-            *guard = None; // self-heal on next update
-            return Err(HardwareError::Serial(format!("{port}: {e}")));
+        let cached = guard.as_mut().unwrap();
+        if let Err(e) = cached.handle.write_all(bytes) {
+            let old_name = cached.resolved_name.clone();
+            tracing::warn!("hardware write failed on {old_name}, attempting reopen/rebind: {e}");
+            *guard = None;
+            // Immediate single retry with USB rebind so a replugged cable works on the first sale.
+            let mut reopened = Self::open_serial(port, baud, vid, pid, serial)?;
+            reopened
+                .handle
+                .write_all(bytes)
+                .map_err(|e2| HardwareError::Serial(format!("{}: {e2}", reopened.resolved_name)))?;
+            let _ = reopened.handle.flush();
+            *guard = Some(reopened);
+            return Ok(());
         }
-        let _ = guard.as_mut().unwrap().flush();
+        let _ = cached.handle.flush();
         Ok(())
+    }
+
+    fn write_printer_bytes(&self, cfg: &HardwareCfg, doc_name: &str, bytes: &[u8]) -> Result<(), HardwareError> {
+        match cfg.printer_transport.as_str() {
+            "none" => Ok(()),
+            "windows_spooler" => write_raw_to_printer(&cfg.printer_port, doc_name, bytes),
+            "tcp" => write_tcp_raw(&cfg.printer_port, bytes),
+            _ => Self::write_serial_selfhealing(
+                &self.printer,
+                &cfg.printer_port,
+                cfg.printer_baud,
+                cfg.printer_usb_vid,
+                cfg.printer_usb_pid,
+                cfg.printer_usb_serial.as_deref(),
+                bytes,
+            ),
+        }
     }
 }
 
 impl HardwareAdapter for WindowsShopHardware {
     fn print_receipt(&self, receipt_text: &str) -> Result<(), HardwareError> {
-        let bytes = build_receipt_bytes(receipt_text, &self.codepage);
-        Self::write_selfhealing(&self.printer, &self.printer_port, self.printer_baud, &bytes)
+        let cfg = self.cfg.read().unwrap().clone();
+        if cfg.printer_transport == "none" {
+            return Ok(());
+        }
+        let bytes = build_receipt_bytes(receipt_text, &cfg.codepage);
+        self.write_printer_bytes(&cfg, "POS Uctenka", &bytes)
     }
 
     fn kick_drawer(&self) -> Result<(), HardwareError> {
-        Self::write_selfhealing(&self.printer, &self.printer_port, self.printer_baud, &drawer_kick_bytes())
+        let cfg = self.cfg.read().unwrap().clone();
+        let kick = drawer_kick_bytes(cfg.drawer_pin);
+        match cfg.drawer_mode.as_str() {
+            "none" => Ok(()),
+            "serial" => Self::write_serial_selfhealing(
+                &self.drawer,
+                &cfg.drawer_port,
+                cfg.drawer_baud,
+                cfg.drawer_usb_vid,
+                cfg.drawer_usb_pid,
+                cfg.drawer_usb_serial.as_deref(),
+                &kick,
+            ),
+            _ => {
+                if cfg.printer_transport == "none" {
+                    return Ok(());
+                }
+                self.write_printer_bytes(&cfg, "POS Pokladni Zasuvka", &kick)
+            }
+        }
     }
 
     fn pole_display(&self, line1: &str, line2: &str) -> Result<(), HardwareError> {
-        let is_win1250 = self.codepage.eq_ignore_ascii_case("win1250");
-        // Typical pole display protocol: ESC @ (init) + ESC 0x0C (clear) + line1 + CR + line2.
-        // 2x20 displays: truncate by CHARS (never byte-slice UTF-8) and encode
-        // to the configured codepage so Czech text never wraps or garbles.
-        let l1: String = line1.chars().take(20).collect();
-        let l2: String = line2.chars().take(20).collect();
-        let mut bytes = vec![ESC, 0x40, ESC, 0x0C];
-        bytes.extend_from_slice(&encode_czech(&l1, is_win1250));
-        bytes.extend_from_slice(&[0x0D]);
-        bytes.extend_from_slice(&encode_czech(&l2, is_win1250));
-        Self::write_selfhealing(&self.pole, &self.pole_port, self.pole_baud, &bytes)
+        let cfg = self.cfg.read().unwrap().clone();
+        if cfg.pole_transport == "none" || cfg.pole_port.trim().is_empty() {
+            return Ok(());
+        }
+        let bytes = build_pole_bytes(
+            line1,
+            line2,
+            &cfg.pole_protocol,
+            cfg.effective_pole_codepage(),
+        );
+        Self::write_serial_selfhealing(
+            &self.pole,
+            &cfg.pole_port,
+            cfg.pole_baud,
+            cfg.pole_usb_vid,
+            cfg.pole_usb_pid,
+            cfg.pole_usb_serial.as_deref(),
+            &bytes,
+        )
+    }
+
+    fn reload_config(&self, cfg: &HardwareCfg) {
+        *self.cfg.write().unwrap() = cfg.clone();
+        // Drop cached handles so new ports/bauds take effect on the next call.
+        *self.pole.lock().unwrap() = None;
+        *self.printer.lock().unwrap() = None;
+        *self.drawer.lock().unwrap() = None;
+        tracing::info!(
+            "hardware config reloaded live: printer={}({}), drawer={}({}), pole={}({}/{}), scanner={}",
+            cfg.printer_transport,
+            cfg.printer_port,
+            cfg.drawer_mode,
+            cfg.drawer_pin,
+            cfg.pole_transport,
+            cfg.pole_port,
+            cfg.pole_protocol,
+            cfg.scanner_mode
+        );
+    }
+
+    fn preview(&self) -> serde_json::Value {
+        let cfg = self.cfg.read().unwrap();
+        serde_json::json!({
+            "adapter": "windows_shop",
+            "supported": true,
+            "printer": {
+                "transport": cfg.printer_transport,
+                "port": cfg.printer_port,
+                "cols": cfg.printer_cols,
+                "codepage": cfg.codepage,
+            },
+            "drawer": {
+                "mode": cfg.drawer_mode,
+                "pin": cfg.drawer_pin,
+                "port": cfg.drawer_port,
+            },
+            "pole": {
+                "transport": cfg.pole_transport,
+                "port": cfg.pole_port,
+                "protocol": cfg.pole_protocol,
+                "codepage": cfg.effective_pole_codepage(),
+            },
+            "scanner": {
+                "mode": cfg.scanner_mode,
+                "port": cfg.scanner_port,
+            },
+        })
     }
 }
 
@@ -181,20 +608,63 @@ mod tests {
     }
 
     #[test]
+    fn encode_ascii_fold_strips_czech_diacritics_cleanly() {
+        let folded = encode_ascii_fold("Příliš žluťoučký kůň — 125 Kč");
+        assert_eq!(folded, b"Prilis zlutoucky kun - 125 Kc");
+        assert!(folded.iter().all(|&b| b < 0x80));
+    }
+
+    #[test]
     fn receipt_bytes_init_codepage_feed_cut_and_no_drawer_kick() {
         let bytes = build_receipt_bytes("Test Kč", "cp852");
         assert_eq!(&bytes[..5], &[0x1B, 0x40, 0x1B, b't', 18]);
         assert!(bytes.ends_with(&cut_bytes()), "must end with the cut command");
-        let kick = drawer_kick_bytes();
-        assert!(
-            !bytes.windows(kick.len()).any(|w| w == kick.as_slice()),
-            "print job must NEVER contain the drawer kick (C-11a)"
-        );
+        for pin in [0u8, 1u8] {
+            let kick = drawer_kick_bytes(pin);
+            assert!(
+                !bytes.windows(kick.len()).any(|w| w == kick.as_slice()),
+                "print job must NEVER contain the drawer kick (C-11a)"
+            );
+        }
         // win1250 selects codepage 16
         let bytes_w = build_receipt_bytes("Test Kč", "win1250");
         assert_eq!(&bytes_w[..5], &[0x1B, 0x40, 0x1B, b't', 16]);
         // 'č' encodes differently per codepage
         assert!(bytes.contains(&0x9F)); // č in CP852
         assert!(bytes_w.contains(&0xE8)); // č in Win1250
+        // ascii mode folds 'č' -> 'c' without emitting ESC t
+        let bytes_a = build_receipt_bytes("Test Kč", "ascii");
+        assert_eq!(&bytes_a[..2], &[0x1B, 0x40]);
+        assert!(bytes_a.windows(7).any(|w| w == b"Test Kc"));
+    }
+
+    #[test]
+    fn drawer_kick_selects_pin2_or_pin5() {
+        assert_eq!(drawer_kick_bytes(0), vec![0x1B, b'p', 0x00, 0x32, 0x78]);
+        assert_eq!(drawer_kick_bytes(1), vec![0x1B, b'p', 0x01, 0x32, 0x78]);
+    }
+
+    #[test]
+    fn pole_display_protocols_pad_to_20_chars_and_use_correct_framing() {
+        // Epson uses ESC @ + 0x0C (not ESC 0x0C) + ESC t 18 + 20B + CRLF + 20B
+        let epson = build_pole_bytes("Účtenka 1", "125,00 Kč", "epson", "cp852");
+        assert_eq!(&epson[..6], &[0x1B, 0x40, 0x0C, 0x1B, b't', 18]);
+        assert_eq!(epson.len(), 6 + 20 + 2 + 20);
+
+        // CD5220 uses ESC Q A <20B> CR ESC Q B <20B> CR
+        let cd = build_pole_bytes("Pečivo", "45,00 Kč", "cd5220", "ascii");
+        assert!(cd.windows(3).any(|w| w == [0x1B, b'Q', b'A']));
+        assert!(cd.windows(3).any(|w| w == [0x1B, b'Q', b'B']));
+        assert!(cd.windows(6).any(|w| w == b"Pecivo"));
+
+        // Aedex uses !#1 <20B> CR !#2 <20B> CR
+        let aedex = build_pole_bytes("Káva", "55 Kč", "aedex", "ascii");
+        assert!(aedex.starts_with(b"!#1"));
+        assert!(aedex.windows(3).any(|w| w == b"!#2"));
+
+        // Plain uses 0x0C + 20B + CRLF + 20B
+        let plain = build_pole_bytes("A", "B", "plain", "ascii");
+        assert_eq!(plain[0], 0x0C);
+        assert_eq!(plain.len(), 1 + 20 + 2 + 20);
     }
 }

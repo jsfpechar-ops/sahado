@@ -1,0 +1,605 @@
+/* Shared Hardware Discovery & Live Test Wizard for /admin and /setup.
+ * Plain vanilla JS, Czech UI, zero external dependencies. */
+(function () {
+  const root = document.getElementById("hw-wizard-root");
+  if (!root) return;
+
+  const esc = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+
+  root.innerHTML = `
+    <div class="hw-toolbar">
+      <button type="button" id="hw-btn-scan" class="primary">Najít připojený hardware</button>
+      <span id="hw-scan-summary" class="muted">Klikněte pro vyhledání USB tiskáren a COM portů…</span>
+    </div>
+    <div id="hw-mock-note" class="muted hidden" style="margin:6px 0">
+      Pozn.: Testy níže posílají data přímo na reálné připojené zařízení. Pro použití při prodeji nezapomeňte vypnout „Mock hardware“ a restartovat pos.exe.
+    </div>
+
+    <div class="hw-section">
+      <h3>1. Tiskárna účtenek</h3>
+      <div class="hw-grid">
+        <div>
+          <label for="hw-pr-preset">Předvolba modelu (volitelné)</label>
+          <select id="hw-pr-preset"><option value="">— vlastní nastavení —</option></select>
+        </div>
+        <div>
+          <label for="hw-pr-transport">Způsob připojení</label>
+          <select id="hw-pr-transport">
+            <option value="windows_spooler">USB / Windows tiskárna (nejčastější)</option>
+            <option value="serial">Sériový port (COM / USB-RS232)</option>
+            <option value="tcp">Síťová LAN tiskárna (IP:9100)</option>
+            <option value="none">Bez tiskárny</option>
+          </select>
+        </div>
+        <div id="hw-pr-picker-wrap">
+          <label for="hw-pr-pick">Nalezené zařízení</label>
+          <select id="hw-pr-pick"><option value="">— vyberte nebo zadejte níže —</option></select>
+        </div>
+        <div>
+          <label for="hw-pr-port">Název tiskárny / port / IP</label>
+          <input id="hw-pr-port" placeholder="např. EPSON TM-T20III, COM3 nebo 192.168.1.50:9100">
+        </div>
+        <div id="hw-pr-baud-wrap">
+          <label for="hw-pr-baud">Rychlost (baud — jen pro COM)</label>
+          <select id="hw-pr-baud">
+            <option value="9600">9600</option>
+            <option value="19200">19200</option>
+            <option value="38400">38400</option>
+            <option value="115200">115200</option>
+          </select>
+        </div>
+        <div>
+          <label for="hw-pr-cols">Šířka papíru</label>
+          <select id="hw-pr-cols">
+            <option value="42">80 mm (42 znaků)</option>
+            <option value="32">58 mm (32 znaků)</option>
+            <option value="48">80 mm široká (48 znaků)</option>
+          </select>
+        </div>
+        <div>
+          <label for="hw-pr-cp">Česká diakritika (kódování)</label>
+          <select id="hw-pr-cp">
+            <option value="cp852">CP852 (standard CZ)</option>
+            <option value="win1250">Windows-1250</option>
+            <option value="ascii">Bez diakritiky (ASCII — nouzové)</option>
+          </select>
+        </div>
+      </div>
+      <div class="hw-actions">
+        <button type="button" id="hw-btn-test-printer">Vytisknout zkušební účtenku</button>
+        <span id="hw-pr-res" class="muted"></span>
+      </div>
+    </div>
+
+    <div class="hw-section">
+      <h3>2. Pokladní zásuvka (otevírání při platbě hotově)</h3>
+      <div class="hw-grid">
+        <div>
+          <label for="hw-dr-mode">Připojení zásuvky</label>
+          <select id="hw-dr-mode">
+            <option value="printer_rj11">Připojena k tiskárně kabelem RJ11 (nejčastější)</option>
+            <option value="serial">Samostatný USB / COM spouštěč (např. Virtuos BT-100U)</option>
+            <option value="none">Bez pokladní zásuvky</option>
+          </select>
+        </div>
+        <div>
+          <label for="hw-dr-pin">Otevírací pin (RJ11)</label>
+          <select id="hw-dr-pin">
+            <option value="0">Pin 2 (standard — 95 % zásuvek)</option>
+            <option value="1">Pin 5 (alternativa)</option>
+          </select>
+        </div>
+        <div id="hw-dr-serial-wrap" class="hidden">
+          <label for="hw-dr-pick">Nalezený COM port zásuvky</label>
+          <select id="hw-dr-pick"><option value="">— vyberte —</option></select>
+        </div>
+        <div id="hw-dr-port-wrap" class="hidden">
+          <label for="hw-dr-port">COM port zásuvky</label>
+          <input id="hw-dr-port" placeholder="např. COM5">
+        </div>
+      </div>
+      <div class="hw-actions">
+        <button type="button" id="hw-btn-test-drawer">Otevřít zásuvku (test)</button>
+        <button type="button" id="hw-btn-flip-drawer" class="ghost">Neotevřela se? Zkusit druhý pin</button>
+        <span id="hw-dr-res" class="muted"></span>
+      </div>
+    </div>
+
+    <div class="hw-section">
+      <h3>3. Zákaznický displej (zobrazení ceny pro zákazníka)</h3>
+      <div class="hw-grid">
+        <div>
+          <label for="hw-po-preset">Předvolba displeje</label>
+          <select id="hw-po-preset"><option value="">— vlastní nastavení —</option></select>
+        </div>
+        <div>
+          <label for="hw-po-transport">Stav</label>
+          <select id="hw-po-transport">
+            <option value="serial">Připojen přes USB / COM port</option>
+            <option value="none">Bez zákaznického displeje</option>
+          </select>
+        </div>
+        <div>
+          <label for="hw-po-pick">Nalezený USB / COM port</label>
+          <select id="hw-po-pick"><option value="">— vyberte nebo zadejte níže —</option></select>
+        </div>
+        <div>
+          <label for="hw-po-port">COM port displeje</label>
+          <input id="hw-po-port" placeholder="např. COM4">
+        </div>
+        <div>
+          <label for="hw-po-proto">Protokol displeje</label>
+          <select id="hw-po-proto">
+            <option value="epson">Epson ESC/POS (Virtuos, Birch, Posiflex, Bixolon)</option>
+            <option value="cd5220">CD5220 (Partner Tech, Firich)</option>
+            <option value="aedex">Aedex</option>
+            <option value="plain">Jednoduchý text (2×20)</option>
+          </select>
+        </div>
+        <div>
+          <label for="hw-po-baud">Rychlost (baud)</label>
+          <select id="hw-po-baud">
+            <option value="9600">9600 (nejčastější)</option>
+            <option value="19200">19200</option>
+            <option value="38400">38400</option>
+          </select>
+        </div>
+        <div>
+          <label for="hw-po-cp">Česká diakritika na displeji</label>
+          <select id="hw-po-cp">
+            <option value="cp852">CP852</option>
+            <option value="win1250">Windows-1250</option>
+            <option value="ascii">Bez diakritiky (ASCII — vždy čitelné)</option>
+          </select>
+        </div>
+      </div>
+      <div class="hw-actions">
+        <button type="button" id="hw-btn-test-pole">Poslat test na displej</button>
+        <button type="button" id="hw-btn-probe-pole" class="ghost">Nevím port — zkusit všechny COM porty</button>
+        <button type="button" id="hw-btn-cycle-pole" class="ghost">Divné znaky? Zkusit další kódování/protokol</button>
+        <span id="hw-po-res" class="muted"></span>
+      </div>
+    </div>
+
+    <div class="hw-section">
+      <h3>4. Laserová čtečka čárových kódů</h3>
+      <div class="hw-grid">
+        <div>
+          <label for="hw-sc-mode">Režim čtečky</label>
+          <select id="hw-sc-mode">
+            <option value="keyboard_wedge">USB klávesnicová čtečka (HID — stačí zapojit do USB)</option>
+            <option value="serial">Sériová čtečka (COM / USB-VCP)</option>
+            <option value="none">Bez čtečky</option>
+          </select>
+        </div>
+        <div id="hw-sc-pick-wrap" class="hidden">
+          <label for="hw-sc-pick">Nalezený COM port čtečky</label>
+          <select id="hw-sc-pick"><option value="">— vyberte —</option></select>
+        </div>
+        <div id="hw-sc-port-wrap" class="hidden">
+          <label for="hw-sc-port">COM port čtečky</label>
+          <input id="hw-sc-port" placeholder="např. COM6">
+        </div>
+      </div>
+      <div class="hw-scan-test-box">
+        <label for="hw-sc-test"><b>Živý test čtečky:</b> klikněte do pole a pípněte libovolné zboží s čárovým kódem</label>
+        <input id="hw-sc-test" placeholder="Naskenujte čárový kód…" autocomplete="off">
+        <div id="hw-sc-res" class="muted">Čekám na naskenování kódu…</div>
+      </div>
+    </div>
+
+    <div class="hw-actions" style="margin-top:12px">
+      <button type="button" id="hw-btn-save" class="primary">Uložit nastavení hardwaru</button>
+      <span id="hw-save-res" class="muted"></span>
+    </div>
+  `;
+
+  const el = (id) => document.getElementById(id);
+  let scanData = { windows_printers: [], serial_ports: [], presets: { printers: [], poles: [] } };
+  let savedHw = {};
+  let serialPollActive = false;
+  let serialPollSeq = 0;
+
+  const POLE_CYCLE = [
+    ["epson", "cp852"],
+    ["epson", "win1250"],
+    ["epson", "ascii"],
+    ["cd5220", "cp852"],
+    ["cd5220", "ascii"],
+    ["aedex", "ascii"],
+    ["plain", "ascii"],
+  ];
+
+  function findSerialMeta(portName) {
+    if (!portName) return null;
+    return (scanData.serial_ports || []).find(
+      (p) => p.port_name.toLowerCase() === portName.trim().toLowerCase()
+    ) || null;
+  }
+
+  function updateVisibility() {
+    const pt = el("hw-pr-transport").value;
+    el("hw-pr-baud-wrap").classList.toggle("hidden", pt !== "serial");
+    el("hw-pr-picker-wrap").classList.toggle("hidden", pt === "tcp" || pt === "none");
+    populatePrinterPicker();
+
+    const dm = el("hw-dr-mode").value;
+    el("hw-dr-serial-wrap").classList.toggle("hidden", dm !== "serial");
+    el("hw-dr-port-wrap").classList.toggle("hidden", dm !== "serial");
+
+    const sm = el("hw-sc-mode").value;
+    el("hw-sc-pick-wrap").classList.toggle("hidden", sm !== "serial");
+    el("hw-sc-port-wrap").classList.toggle("hidden", sm !== "serial");
+  }
+
+  function populatePresets(presets) {
+    if (!presets) return;
+    const prSel = el("hw-pr-preset");
+    prSel.innerHTML =
+      `<option value="">— vlastní nastavení —</option>` +
+      (presets.printers || [])
+        .map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`)
+        .join("");
+    const poSel = el("hw-po-preset");
+    poSel.innerHTML =
+      `<option value="">— vlastní nastavení —</option>` +
+      (presets.poles || [])
+        .map((p) => `<option value="${esc(p.id)}">${esc(p.label)}</option>`)
+        .join("");
+  }
+
+  function populatePrinterPicker() {
+    const sel = el("hw-pr-pick");
+    const transport = el("hw-pr-transport").value;
+    if (transport === "windows_spooler") {
+      const list = scanData.windows_printers || [];
+      sel.innerHTML =
+        `<option value="">— vyberte Windows tiskárnu (${list.length}) —</option>` +
+        list
+          .map((p) => {
+            const tag = p.likely_pos ? "★ POS · " : "";
+            const def = p.is_default ? " [výchozí]" : "";
+            return `<option value="${esc(p.name)}">${esc(tag + p.name)} (${esc(p.port_name)})${esc(def)}</option>`;
+          })
+          .join("");
+    } else if (transport === "serial") {
+      const list = scanData.serial_ports || [];
+      sel.innerHTML =
+        `<option value="">— vyberte COM port (${list.length}) —</option>` +
+        list
+          .map((p) => `<option value="${esc(p.port_name)}">${esc(p.display_label)}</option>`)
+          .join("");
+    } else {
+      sel.innerHTML = `<option value="">—</option>`;
+    }
+    const cur = el("hw-pr-port").value;
+    if (cur && [...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  }
+
+  function populateSerialPickers() {
+    const list = scanData.serial_ports || [];
+    const roleRank = (p, wanted) => (p.suggested_role === wanted ? 0 : 1);
+    const fill = (selId, inputId, wantedRole) => {
+      const sel = el(selId);
+      const sorted = [...list].sort((a, b) => roleRank(a, wantedRole) - roleRank(b, wantedRole));
+      sel.innerHTML =
+        `<option value="">— vyberte COM port (${sorted.length}) —</option>` +
+        sorted
+          .map((p) => {
+            const hint = p.suggested_role === wantedRole ? "★ doporučeno · " : "";
+            return `<option value="${esc(p.port_name)}">${esc(hint + p.display_label)}</option>`;
+          })
+          .join("");
+      const cur = el(inputId).value;
+      if (cur && [...sel.options].some((o) => o.value === cur)) sel.value = cur;
+    };
+    fill("hw-po-pick", "hw-po-port", "pole");
+    fill("hw-dr-pick", "hw-dr-port", "drawer");
+    fill("hw-sc-pick", "hw-sc-port", "scanner");
+  }
+
+  function collectCandidate() {
+    const prPort = el("hw-pr-port").value.trim();
+    const drPort = el("hw-dr-port").value.trim();
+    const poPort = el("hw-po-port").value.trim();
+    const scPort = el("hw-sc-port").value.trim();
+
+    const prMeta = el("hw-pr-transport").value === "serial" ? findSerialMeta(prPort) : null;
+    const drMeta = el("hw-dr-mode").value === "serial" ? findSerialMeta(drPort) : null;
+    const poMeta = el("hw-po-transport").value === "serial" ? findSerialMeta(poPort) : null;
+    const scMeta = el("hw-sc-mode").value === "serial" ? findSerialMeta(scPort) : null;
+
+    const usbField = (meta, savedKey, field) => {
+      if (meta) return meta[field] ?? null;
+      return savedHw[savedKey] ?? null;
+    };
+
+    return {
+      printer_transport: el("hw-pr-transport").value,
+      printer_port: prPort,
+      printer_baud: parseInt(el("hw-pr-baud").value, 10) || 9600,
+      printer_cols: parseInt(el("hw-pr-cols").value, 10) || 42,
+      codepage: el("hw-pr-cp").value,
+      printer_usb_vid: usbField(prMeta, "printer_usb_vid", "usb_vid"),
+      printer_usb_pid: usbField(prMeta, "printer_usb_pid", "usb_pid"),
+      printer_usb_serial: usbField(prMeta, "printer_usb_serial", "serial_number"),
+
+      drawer_mode: el("hw-dr-mode").value,
+      drawer_pin: parseInt(el("hw-dr-pin").value, 10) || 0,
+      drawer_port: drPort,
+      drawer_baud: 9600,
+      drawer_usb_vid: usbField(drMeta, "drawer_usb_vid", "usb_vid"),
+      drawer_usb_pid: usbField(drMeta, "drawer_usb_pid", "usb_pid"),
+      drawer_usb_serial: usbField(drMeta, "drawer_usb_serial", "serial_number"),
+
+      pole_transport: el("hw-po-transport").value,
+      pole_port: poPort,
+      pole_baud: parseInt(el("hw-po-baud").value, 10) || 9600,
+      pole_protocol: el("hw-po-proto").value,
+      pole_codepage: el("hw-po-cp").value,
+      pole_usb_vid: usbField(poMeta, "pole_usb_vid", "usb_vid"),
+      pole_usb_pid: usbField(poMeta, "pole_usb_pid", "usb_pid"),
+      pole_usb_serial: usbField(poMeta, "pole_usb_serial", "serial_number"),
+
+      scanner_mode: el("hw-sc-mode").value,
+      scanner_port: scPort,
+      scanner_baud: 9600,
+      scanner_usb_vid: usbField(scMeta, "scanner_usb_vid", "usb_vid"),
+      scanner_usb_pid: usbField(scMeta, "scanner_usb_pid", "usb_pid"),
+      scanner_usb_serial: usbField(scMeta, "scanner_usb_serial", "serial_number"),
+    };
+  }
+
+  function applyHardwareToForm(hw) {
+    savedHw = hw || {};
+    el("hw-pr-transport").value = hw.printer_transport || "serial";
+    el("hw-pr-port").value = hw.printer_port || "";
+    el("hw-pr-baud").value = String(hw.printer_baud || 9600);
+    el("hw-pr-cols").value = String(hw.printer_cols || 32);
+    el("hw-pr-cp").value = hw.codepage || "cp852";
+
+    el("hw-dr-mode").value = hw.drawer_mode || "printer_rj11";
+    el("hw-dr-pin").value = String(hw.drawer_pin || 0);
+    el("hw-dr-port").value = hw.drawer_port || "";
+
+    el("hw-po-transport").value = hw.pole_transport || "serial";
+    el("hw-po-port").value = hw.pole_port || "";
+    el("hw-po-proto").value = hw.pole_protocol || "epson";
+    el("hw-po-baud").value = String(hw.pole_baud || 9600);
+    el("hw-po-cp").value = hw.pole_codepage || hw.codepage || "cp852";
+
+    el("hw-sc-mode").value = hw.scanner_mode || "keyboard_wedge";
+    el("hw-sc-port").value = hw.scanner_port || "";
+    updateVisibility();
+  }
+
+  async function postJson(url, body) {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json().catch(() => ({}));
+    return { ok: r.ok, data: d };
+  }
+
+  function setStatus(id, ok, msg) {
+    const node = el(id);
+    node.className = ok ? "ok" : "err";
+    node.textContent = msg;
+  }
+
+  // --- Preset & picker wiring ---
+  el("hw-pr-preset").onchange = () => {
+    const p = (scanData.presets?.printers || []).find((x) => x.id === el("hw-pr-preset").value);
+    if (!p) return;
+    el("hw-pr-transport").value = p.transport_hint;
+    el("hw-pr-cols").value = String(p.cols);
+    el("hw-pr-cp").value = p.codepage;
+    el("hw-dr-pin").value = String(p.drawer_pin);
+    updateVisibility();
+  };
+  el("hw-po-preset").onchange = () => {
+    const p = (scanData.presets?.poles || []).find((x) => x.id === el("hw-po-preset").value);
+    if (!p) return;
+    el("hw-po-transport").value = "serial";
+    el("hw-po-proto").value = p.protocol;
+    el("hw-po-baud").value = String(p.baud);
+    el("hw-po-cp").value = p.codepage;
+  };
+  el("hw-pr-transport").onchange = updateVisibility;
+  el("hw-dr-mode").onchange = updateVisibility;
+  el("hw-sc-mode").onchange = updateVisibility;
+
+  el("hw-pr-pick").onchange = () => { if (el("hw-pr-pick").value) el("hw-pr-port").value = el("hw-pr-pick").value; };
+  el("hw-dr-pick").onchange = () => { if (el("hw-dr-pick").value) el("hw-dr-port").value = el("hw-dr-pick").value; };
+  el("hw-po-pick").onchange = () => {
+    const port = el("hw-po-pick").value;
+    if (!port) return;
+    el("hw-po-port").value = port;
+    const meta = findSerialMeta(port);
+    if (meta?.suggested_preset_id) {
+      el("hw-po-preset").value = meta.suggested_preset_id;
+      el("hw-po-preset").onchange();
+    }
+  };
+  el("hw-sc-pick").onchange = () => { if (el("hw-sc-pick").value) el("hw-sc-port").value = el("hw-sc-pick").value; };
+
+  // --- Scan button ---
+  async function runScan(autoFillEmpty) {
+    el("hw-scan-summary").textContent = "Hledám připojená zařízení…";
+    try {
+      const r = await fetch("/api/admin/hardware/scan");
+      scanData = await r.json();
+      populatePresets(scanData.presets);
+      populatePrinterPicker();
+      populateSerialPickers();
+      const np = (scanData.windows_printers || []).length;
+      const ns = (scanData.serial_ports || []).length;
+      el("hw-scan-summary").textContent = `Nalezeno: ${np} Windows tiskáren, ${ns} USB/COM portů (${scanData.platform}).`;
+
+      if (autoFillEmpty) {
+        const posPr = (scanData.windows_printers || []).find((p) => p.likely_pos);
+        if (posPr && (!el("hw-pr-port").value || el("hw-pr-port").value === "COM3")) {
+          el("hw-pr-transport").value = "windows_spooler";
+          el("hw-pr-port").value = posPr.name;
+          updateVisibility();
+        }
+        const polePort = (scanData.serial_ports || []).find((p) => p.suggested_role === "pole");
+        if (polePort && (!el("hw-po-port").value || el("hw-po-port").value === "COM4")) {
+          el("hw-po-transport").value = "serial";
+          el("hw-po-port").value = polePort.port_name;
+          populateSerialPickers();
+        }
+        const scanPort = (scanData.serial_ports || []).find((p) => p.suggested_role === "scanner");
+        if (scanPort && !el("hw-sc-port").value) {
+          el("hw-sc-port").value = scanPort.port_name;
+          populateSerialPickers();
+        }
+      }
+    } catch (e) {
+      setStatus("hw-scan-summary", false, "Chyba při skenování hardwaru.");
+    }
+  }
+  el("hw-btn-scan").onclick = () => runScan(true);
+
+  // --- Test buttons ---
+  el("hw-btn-test-printer").onclick = async () => {
+    el("hw-pr-res").textContent = "odesílám test na tiskárnu…";
+    el("hw-pr-res").className = "muted";
+    const { ok, data } = await postJson("/api/admin/hardware/test-printer", collectCandidate());
+    setStatus("hw-pr-res", ok, ok ? `✓ ${data.msg}` : `Chyba: ${data.error}`);
+  };
+
+  async function runDrawerTest() {
+    el("hw-dr-res").textContent = "otevírám zásuvku…";
+    el("hw-dr-res").className = "muted";
+    const { ok, data } = await postJson("/api/admin/hardware/test-drawer", collectCandidate());
+    setStatus("hw-dr-res", ok, ok ? `✓ ${data.msg}` : `Chyba: ${data.error}`);
+  }
+  el("hw-btn-test-drawer").onclick = runDrawerTest;
+  el("hw-btn-flip-drawer").onclick = () => {
+    el("hw-dr-pin").value = el("hw-dr-pin").value === "0" ? "1" : "0";
+    runDrawerTest();
+  };
+
+  async function runPoleTest() {
+    el("hw-po-res").textContent = "odesílám text na displej…";
+    el("hw-po-res").className = "muted";
+    const { ok, data } = await postJson("/api/admin/hardware/test-pole", collectCandidate());
+    setStatus("hw-po-res", ok, ok ? `✓ ${data.msg}` : `Chyba: ${data.error}`);
+  }
+  el("hw-btn-test-pole").onclick = runPoleTest;
+
+  el("hw-btn-probe-pole").onclick = async () => {
+    el("hw-po-res").textContent = "zkouším všechny COM porty…";
+    el("hw-po-res").className = "muted";
+    const exclude = el("hw-pr-transport").value === "serial" ? el("hw-pr-port").value.trim() : "";
+    const { ok, data } = await postJson("/api/admin/hardware/probe-pole", {
+      protocol: el("hw-po-proto").value,
+      baud: parseInt(el("hw-po-baud").value, 10) || 9600,
+      codepage: "ascii",
+      exclude_port: exclude,
+    });
+    if (!ok) {
+      setStatus("hw-po-res", false, `Chyba: ${data.error}`);
+      return;
+    }
+    const hits = (data.results || []).filter((x) => x.ok).map((x) => x.port_name);
+    if (!hits.length) {
+      setStatus("hw-po-res", false, "Žádný dostupný COM port k otestování nebyl nalezen.");
+    } else {
+      setStatus(
+        "hw-po-res",
+        true,
+        `Odesláno na ${hits.join(", ")} — podívejte se na displej, který název portu zobrazil, a vyberte ho výše.`
+      );
+    }
+  };
+
+  el("hw-btn-cycle-pole").onclick = () => {
+    const curProto = el("hw-po-proto").value;
+    const curCp = el("hw-po-cp").value;
+    const idx = POLE_CYCLE.findIndex(([p, c]) => p === curProto && c === curCp);
+    const [nextProto, nextCp] = POLE_CYCLE[(idx + 1) % POLE_CYCLE.length];
+    el("hw-po-proto").value = nextProto;
+    el("hw-po-cp").value = nextCp;
+    runPoleTest();
+  };
+
+  // --- Live laser barcode scanner test ---
+  let testFirstTs = 0;
+  el("hw-sc-test").onkeydown = (e) => {
+    const now = performance.now();
+    if (el("hw-sc-test").value.length === 0) testFirstTs = now;
+    if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      const code = el("hw-sc-test").value.trim();
+      const ms = Math.max(1, Math.round(now - testFirstTs));
+      if (code.length >= 3) {
+        setStatus("hw-sc-res", true, `✓ Čtečka funguje! Načten kód: ${code} (USB klávesnicový režim, ${ms} ms)`);
+      } else {
+        setStatus("hw-sc-res", false, "Kód je příliš krátký — zkuste naskenovat čárový kód znovu.");
+      }
+      el("hw-sc-test").value = "";
+      testFirstTs = 0;
+    }
+  };
+
+  async function pollSerialScannerTest() {
+    if (serialPollActive) return;
+    serialPollActive = true;
+    try {
+      while (document.body.contains(root)) {
+        if (el("hw-sc-mode").value !== "serial") {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        const r = await fetch(`/api/scanner/poll?after=${serialPollSeq}&wait_ms=10000`);
+        if (r.ok) {
+          const d = await r.json();
+          if (typeof d.last_seq === "number") serialPollSeq = d.last_seq;
+          for (const ev of d.events || []) {
+            setStatus("hw-sc-res", true, `✓ Čtečka funguje! Načten kód: ${ev.code} (${ev.source})`);
+          }
+        } else {
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
+    } catch (_) {
+      serialPollActive = false;
+    }
+  }
+
+  // --- Save hardware ---
+  el("hw-btn-save").onclick = async () => {
+    el("hw-save-res").textContent = "ukládám…";
+    el("hw-save-res").className = "muted";
+    const { ok, data } = await postJson("/api/admin/hardware", collectCandidate());
+    if (ok) {
+      savedHw = data.hardware || savedHw;
+      setStatus("hw-save-res", true, `✓ ${data.note || "Uloženo."}`);
+    } else {
+      setStatus("hw-save-res", false, `Chyba: ${data.error}`);
+    }
+  };
+
+  // --- Initial load ---
+  (async function init() {
+    try {
+      const d = await (await fetch("/api/admin/hardware")).json();
+      populatePresets(d.presets);
+      applyHardwareToForm(d.hardware || {});
+      el("hw-mock-note").classList.toggle("hidden", !d.mock_hardware);
+      await runScan(false);
+      pollSerialScannerTest();
+    } catch (e) {
+      el("hw-scan-summary").textContent = "Nepodařilo se načíst nastavení hardwaru.";
+    }
+  })();
+})();
