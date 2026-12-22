@@ -15,7 +15,7 @@ Before printing, ask Windows for the printer status. If it is off, out of paper,
 
 ## Before you start
 
-- Brief 16 is finished and committed.
+- You are on the latest version of the branch.
 - `git status --short` prints nothing.
 
 ## Files
@@ -42,7 +42,7 @@ If Python is not available, do the edits by hand, exactly as listed under **Edit
 cargo test -p pos
 ```
 
-Expected: `test result: ok. 150 passed; 0 failed`. (Linux needs the package `libudev-dev`.)
+Expected: `0 failed`. (Linux needs the package `libudev-dev`.)
 
 ## Step 3 — try it
 
