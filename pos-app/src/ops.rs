@@ -1107,6 +1107,78 @@ pub fn should_apply_auto_update(
     }
 }
 
+/// May a waiting update be installed now, at the start of the shop's day?
+/// Only before the first sale, and only once a day for each version: if a slow PC
+/// needs longer than the watchdog allows, the shop must open with the old version.
+fn may_update_before_opening(today: &str, tag: &str, last_sale_day: Option<&str>, last_attempt: Option<&str>) -> bool {
+    last_sale_day != Some(today) && last_attempt != Some(format!("{today} {tag}").as_str())
+}
+
+/// The shop turns the PC off every evening, so the night window never comes.
+/// Install the waiting update when the PC starts in the morning instead.
+/// Does not return when the update was installed: the watchdog starts the new
+/// version, and puts the old one back if the new one does not work.
+pub async fn update_before_opening(state: &Arc<AppState>) {
+    // Without the watchdog nobody would start the program again.
+    if !std::env::args().any(|a| a == "--service") || !state.cfg().cloud.auto_update || state.cfg().settings_lost {
+        return;
+    }
+    if state.pending_restore.lock().unwrap().is_some() {
+        return;
+    }
+    let Some(tag) = crate::updater::staged_tag() else { return };
+    let today = crate::db::prague_today_ymd();
+    {
+        let db = state.db.lock().unwrap();
+        let last_sale_day: Option<String> = db
+            .query_row("SELECT MAX(substr(ts, 1, 10)) FROM sales", [], |r| r.get(0))
+            .unwrap_or(None);
+        let last_attempt = crate::db::get_meta(&db, "morning_update_attempt").ok().flatten();
+        if !may_update_before_opening(&today, &tag, last_sale_day.as_deref(), last_attempt.as_deref()) {
+            return;
+        }
+        // Written first: a failed or interrupted attempt must not repeat today.
+        if crate::db::set_meta(&db, "morning_update_attempt", &format!("{today} {tag}")).is_err() {
+            return;
+        }
+    }
+    tracing::info!("installing the waiting update {tag} before opening");
+    match crate::updater::apply_staged(state).await {
+        Ok(msg) if msg.starts_with("up-to-date") => {}
+        Ok(msg) => {
+            record(state, "info", "UPDATE_APPLIED", "update", &msg);
+            set_status(state, "update_staged", "ok", None, &format!("aktualizace {tag} nainstalována"));
+            {
+                let db = state.db.lock().unwrap();
+                let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+            std::process::exit(42);
+        }
+        Err(e) => {
+            tracing::error!("morning update failed: {e}");
+            record(state, "error", Code::UpdateApplyFail.as_str(), "update", &format!("aplikace aktualizace selhala: {e}"));
+        }
+    }
+}
+
+/// With Windows "fast startup" a shutdown only puts background programs to
+/// sleep, so in the morning this process wakes up instead of starting. A jump of
+/// the clock gives it away.
+pub async fn watch_for_morning_wake(state: Arc<AppState>) {
+    const TICK_SECS: u64 = 5;
+    const SLEPT_SECS: i64 = 30 * 60;
+    let mut last = OffsetDateTime::now_utc().unix_timestamp();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(TICK_SECS)).await;
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        if now - last > SLEPT_SECS {
+            tracing::info!("the PC slept for {} min", (now - last) / 60);
+            update_before_opening(&state).await;
+        }
+        last = OffsetDateTime::now_utc().unix_timestamp();
+    }
+}
+
 /// Consolidated ops loop (brief 03): periodic health refresh + local daily
 /// backup + the maintenance-window update logic. Downloads and sha256-verifies
 /// updates in the background, but swaps the binary ONLY inside the maintenance
@@ -1164,19 +1236,12 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             match crate::updater::download_staged(&state).await {
                 Ok(tag) => {
                     if crate::updater::has_staged() {
-                        let (start, end) = {
-                            let cfg = state.cfg();
-                            (
-                                cfg.ops.maintenance_window_start.clone(),
-                                cfg.ops.maintenance_window_end.clone(),
-                            )
-                        };
                         set_status(
                             &state,
                             "update_staged",
                             "ok",
                             None,
-                            &format!("aktualizace {tag} připravena, aplikuje se v {start}–{end}"),
+                            &format!("nová verze {tag} je připravená, nainstaluje se při příštím zapnutí počítače"),
                         );
                     }
                 }
@@ -1189,19 +1254,19 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             }
         }
 
-        // 2b. The PC is probably switched off every night: ask for one night on.
+        // 2b. Installs at the next PC start or at night, so after a week something is wrong.
         if auto_update {
             if let Some(days) = crate::updater::staged_waiting_days().filter(|d| *d >= 7) {
                 let msg = format!(
-                    "aktualizace čeká už {days} dní — nechte dnes počítač zapnutý přes noc"
+                    "nová verze čeká už {days} dní. Vypněte počítač a znovu ho zapněte"
                 );
                 set_status(&state, "update_staged", "warn", None, &msg);
                 let dedup_key = format!("update_waiting_{}", &today[..7]);
                 crate::mailer::send_owner_alert_once(
                     &state,
                     &dedup_key,
-                    "Pokladna: nechte dnes počítač zapnutý přes noc",
-                    &format!("Stav: {msg}.\n\nAktualizace se nainstaluje sama mezi 3. a 5. hodinou ráno."),
+                    "Pokladna: vypněte počítač a znovu ho zapněte",
+                    &format!("Stav: {msg}.\n\nNová verze se nainstaluje sama hned po zapnutí. Když to nepomůže, podívejte se do Nastavení, Pro technika."),
                 )
                 .await;
             }
@@ -1594,6 +1659,16 @@ mod tests {
         assert!(!in_maintenance_window(at(3, 30), "03:00", "03:60"));
         assert!(!in_maintenance_window(at(3, 30), "", ""));
         assert!(!in_maintenance_window(at(3, 30), "03:00", "03:00")); // empty window
+    }
+
+    #[test]
+    fn morning_update_runs_once_before_the_first_sale() {
+        let may = |sale: Option<&str>, tried: Option<&str>| may_update_before_opening("2026-12-23", "v0.4.0", sale, tried);
+        assert!(may(None, None), "new shop");
+        assert!(may(Some("2026-12-22"), Some("2026-12-22 v0.4.0")), "the next morning it tries again");
+        assert!(may(Some("2026-12-22"), Some("2026-12-23 v0.3.9")), "another version");
+        assert!(!may(Some("2026-12-23"), None), "already selling today");
+        assert!(!may(Some("2026-12-22"), Some("2026-12-23 v0.4.0")), "never twice in one day");
     }
 
     #[test]

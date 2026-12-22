@@ -9,6 +9,7 @@
 #      restart při pádu) a uklidí případnou starou sc.exe službu
 #   5. vytvoří zástupce na ploše: "Pokladna" a "Pokladna – Admin"
 #      (Edge/Chrome v režimu --app = čisté okno bez adresního řádku)
+#   6. po přihlášení do Windows se okno pokladny otevře samo
 $ErrorActionPreference = "Stop"
 
 $exe      = "C:\POS\pos.exe"
@@ -153,6 +154,42 @@ if ($browser) {
     }
     Write-Host "Edge/Chrome nenalezen — vytvořeny .url zástupce (výchozí prohlížeč)."
 }
+
+# 6) Okno pokladny se po zapnutí počítače otevře samo. Pokladna startuje na pozadí
+#    o chvíli déle než Windows, proto se na ni nejdřív počká. Skript leží v Program
+#    Files: běžný uživatel ho smí spustit, ale ne změnit (do C:\POS nevidí).
+$openDir    = Join-Path $env:ProgramFiles "Pokladna"
+$openScript = Join-Path $openDir "otevrit-pokladnu.ps1"
+$openCode = @'
+param([string]$Url, [int]$Port, [string]$Browser)
+# Wait up to 2 minutes for the register; then open it anyway (it may show help).
+$end = (Get-Date).AddSeconds(120)
+while ((Get-Date) -lt $end) {
+    try {
+        $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/api/ready" -UseBasicParsing -TimeoutSec 3
+        if ($r.StatusCode -eq 200) { break }
+    } catch {}
+    Start-Sleep -Seconds 1
+}
+if ($Browser) {
+    Start-Process -FilePath $Browser -ArgumentList "--app=$Url/", "--start-maximized"
+} else {
+    Start-Process "$Url/"
+}
+'@
+New-Item -ItemType Directory -Path $openDir -Force | Out-Null
+[IO.File]::WriteAllText($openScript, $openCode, (New-Object System.Text.UTF8Encoding($true)))
+
+$startup = [Environment]::GetFolderPath("CommonStartup")
+$ws = New-Object -ComObject WScript.Shell
+$sc = $ws.CreateShortcut((Join-Path $startup "Pokladna.lnk"))
+$sc.TargetPath = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+$sc.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$openScript`" -Url $url -Port $port -Browser `"$browser`""
+$sc.WindowStyle = 7
+$sc.IconLocation = "$exe,0"
+$sc.Description = "POS — otevřít pokladnu po zapnutí počítače"
+$sc.Save()
+Write-Host "Pokladna se po zapnutí počítače otevře sama."
 
 Write-Host ""
 Write-Host "Hotovo. Otevřete: $url  (nebo klikněte na ploše na 'Pokladna')"
