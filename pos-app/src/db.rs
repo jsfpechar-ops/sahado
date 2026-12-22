@@ -314,6 +314,21 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v9: indexes so receipt lists and daily reports stay fast after
+    // years of sales.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 9 {
+        run_migration(
+            conn,
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON sale_items(sale_id);
+            CREATE INDEX IF NOT EXISTS idx_sales_day ON sales(substr(ts, 1, 10));
+            CREATE INDEX IF NOT EXISTS idx_outbox_sale_id ON eet_outbox(sale_id);
+            PRAGMA user_version = 9;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -1625,12 +1640,12 @@ mod tests {
 
     #[test]
     fn migration_v4_adds_storno_of_and_failed_status() {
-        // Fresh DB reaches latest schema (v8) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
+        // Fresh DB reaches latest schema (v9) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
         let conn = test_conn();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -1699,7 +1714,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
