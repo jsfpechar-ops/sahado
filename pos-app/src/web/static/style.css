@@ -39,6 +39,8 @@ main { display: grid; grid-template-columns: 1fr 380px; gap: 12px; padding: 12px
 .keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .keys button { font-size: 1.3rem; padding: 12px; border: 1px solid #c9ced6; border-radius: 8px; background: #fafafa; cursor: pointer; }
 .keys button:active { background: #dfe6f5; }
+.keys button.key-mul { grid-column: 1 / 3; font-size: .95rem; padding: 10px; background: #eef3ff; border-color: #9db8e8; font-weight: 600; }
+.keys button.key-clr { font-size: 1.05rem; padding: 10px; background: #fff0f0; border-color: #e6b8b8; color: #b00020; font-weight: 700; }
 
 button.primary { background: #1a73e8; color: #fff; border: none; border-radius: 8px; padding: 12px; font-size: 1.05rem; font-weight: 700; cursor: pointer; }
 button.primary:disabled { background: #9db8e8; cursor: not-allowed; }

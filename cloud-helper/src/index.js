@@ -167,6 +167,53 @@ async function handleHealth(request, env, deviceId) {
       "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'cert_expiring' AND acknowledged = 0"
     ).bind(deviceId).run();
   }
+  // Store latest subsystem health + recent warn/error ops_events for remote
+  // visibility on GET / (no separate Grafana stack needed). Silently skipped if
+  // an existing D1 database hasn't applied the new table yet.
+  if (Array.isArray(body.statuses) || Array.isArray(body.recent_events) || typeof body.health === "string") {
+    const healthLevel = ["ok", "warn", "error"].includes(body.health) ? body.health : "ok";
+    const statuses = Array.isArray(body.statuses) ? body.statuses.slice(0, 30) : [];
+    const events = Array.isArray(body.recent_events) ? body.recent_events.slice(0, 25) : [];
+    const statusesJson = JSON.stringify(statuses).slice(0, 16000);
+    const eventsJson = JSON.stringify(events).slice(0, 32000);
+    try {
+      await env.DB.prepare(
+        `INSERT INTO device_diagnostics
+           (device_id, health_level, lowspec, ram_mb, has_rollback, statuses_json, events_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(device_id) DO UPDATE SET
+           health_level = excluded.health_level, lowspec = excluded.lowspec,
+           ram_mb = excluded.ram_mb, has_rollback = excluded.has_rollback,
+           statuses_json = excluded.statuses_json, events_json = excluded.events_json,
+           updated_at = excluded.updated_at`
+      ).bind(
+        deviceId,
+        healthLevel,
+        body.lowspec ? 1 : 0,
+        typeof body.ram_mb === "number" ? Math.round(body.ram_mb) : null,
+        body.has_rollback ? 1 : 0,
+        statusesJson,
+        eventsJson,
+        now
+      ).run();
+    } catch (_) {
+      // Backwards-compatible if device_diagnostics table wasn't migrated yet.
+    }
+    const hwRow = statuses.find((s) => s && s.key === "hardware");
+    if (hwRow && hwRow.level !== "ok") {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at)
+         SELECT ?, 'hardware', ?, ?
+         WHERE NOT EXISTS (
+           SELECT 1 FROM alerts WHERE device_id = ? AND kind = 'hardware' AND acknowledged = 0
+         )`
+      ).bind(deviceId, String(hwRow.message || "hardware warning").slice(0, 300), now, deviceId).run();
+    } else if (hwRow && hwRow.level === "ok") {
+      await env.DB.prepare(
+        "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'hardware' AND acknowledged = 0"
+      ).bind(deviceId).run();
+    }
+  }
   return json({ ok: true });
 }
 
@@ -312,8 +359,38 @@ async function handleDashboard(env) {
       "SELECT device_id, kind, detail, created_at FROM alerts WHERE acknowledged = 0 ORDER BY created_at DESC LIMIT 50"
     ).all(),
   ]);
+  let diagRows = [];
+  try {
+    const diag = await env.DB.prepare(
+      `SELECT device_id, health_level, lowspec, ram_mb, has_rollback, statuses_json, events_json, updated_at
+       FROM device_diagnostics ORDER BY updated_at DESC`
+    ).all();
+    diagRows = diag.results ?? [];
+  } catch (_) {}
+  const diagById = new Map(diagRows.map((r) => [r.device_id, r]));
+  const parseArr = (s) => { try { const v = JSON.parse(s || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
+  const lvlCls = (l) => (l === "error" ? "err" : l === "warn" ? "warn" : "ok");
 
   const row = (cells) => `<tr>${cells.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`;
+  const statusRows = [];
+  const logRows = [];
+  for (const r of diagRows) {
+    for (const s of parseArr(r.statuses_json)) {
+      statusRows.push(
+        `<tr><td>${esc(r.device_id)}</td><td>${esc(s.key)}</td>` +
+        `<td class="${lvlCls(s.level)}"><b>${esc(s.level)}</b></td>` +
+        `<td>${esc(s.code || "—")}</td><td>${esc(s.message)}</td><td>${esc(s.updated_at)}</td></tr>`
+      );
+    }
+    for (const e of parseArr(r.events_json)) {
+      logRows.push(
+        `<tr><td>${esc(r.device_id)}</td><td>${esc(e.ts)}</td>` +
+        `<td class="${lvlCls(e.level)}"><b>${esc(e.level)}</b></td>` +
+        `<td>${esc(e.code)}</td><td>${esc(e.subsystem)}</td><td>${esc(e.message)}</td></tr>`
+      );
+    }
+  }
+
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>pos-helper dashboard</title>
@@ -325,14 +402,38 @@ async function handleDashboard(env) {
  td,th{border:1px solid #334155;padding:.3rem .5rem;font-size:.8rem;text-align:left}
  th{background:#1e293b}
  .muted{color:#64748b;font-size:.75rem}
+ .ok{color:#4ade80} .warn{color:#facc15} .err{color:#f87171}
 </style></head><body>
 <h1>pos-helper dashboard</h1>
-<p class="muted">Read-only. Refreshed on each load. Times are UTC ISO-8601.</p>
+<p class="muted">Read-only remote ops view (no Grafana needed). Refreshed on each load. Times are UTC ISO-8601.</p>
 
 <h2>Devices</h2>
-<table><tr><th>device_id</th><th>last_seen</th><th>version</th><th>mode</th>
-<th>cert_days_left</th><th>outbox_pending</th><th>outbox_retry</th><th>waiting_for_cert</th></tr>
-${(devices.results ?? []).map((d) => row([d.device_id, d.last_seen, d.version, d.mode, d.cert_days_left, d.outbox_pending, d.outbox_retry, d.outbox_waiting_for_cert])).join("\n")}
+<table><tr><th>device_id</th><th>health</th><th>last_seen</th><th>version</th><th>mode</th>
+<th>ram / lowspec</th><th>rollback</th><th>cert_days_left</th><th>outbox_pending</th><th>outbox_retry</th><th>waiting_for_cert</th></tr>
+${(devices.results ?? []).map((d) => {
+  const dg = diagById.get(d.device_id);
+  const h = dg?.health_level || "—";
+  const ram = dg?.ram_mb ? `${(dg.ram_mb / 1024).toFixed(1)} GB${dg.lowspec ? " (low)" : ""}` : "—";
+  const rb = dg ? (dg.has_rollback ? "yes" : "no") : "—";
+  return `<tr><td>${esc(d.device_id)}</td><td class="${lvlCls(h)}"><b>${esc(h)}</b></td>` +
+    [d.last_seen, d.version, d.mode, ram, rb, d.cert_days_left, d.outbox_pending, d.outbox_retry, d.outbox_waiting_for_cert]
+      .map((c) => `<td>${esc(c)}</td>`).join("") + `</tr>`;
+}).join("\n")}
+</table>
+
+<h2>Subsystem health (live snapshot)</h2>
+<table><tr><th>device_id</th><th>subsystem</th><th>level</th><th>code</th><th>message</th><th>updated_at</th></tr>
+${statusRows.join("\n") || '<tr><td colspan="6" class="muted">No subsystem snapshots yet</td></tr>'}
+</table>
+
+<h2>Recent warnings &amp; errors (remote logs)</h2>
+<table><tr><th>device_id</th><th>ts</th><th>level</th><th>code</th><th>subsystem</th><th>message</th></tr>
+${logRows.join("\n") || '<tr><td colspan="6" class="muted">No recent warnings or errors</td></tr>'}
+</table>
+
+<h2>Unacknowledged alerts</h2>
+<table><tr><th>device_id</th><th>kind</th><th>detail</th><th>created_at</th></tr>
+${(alerts.results ?? []).map((a) => row([a.device_id, a.kind, a.detail, a.created_at])).join("\n")}
 </table>
 
 <h2>Recent sales summaries</h2>
@@ -343,11 +444,6 @@ ${(sales.results ?? []).map((s) => row([s.device_id, s.date, s.receipts, s.gross
 <h2>Recent backups</h2>
 <table><tr><th>device_id</th><th>name</th><th>size_bytes</th><th>uploaded_at</th></tr>
 ${(backups.results ?? []).map((b) => row([b.device_id, b.name, b.size_bytes, b.uploaded_at])).join("\n")}
-</table>
-
-<h2>Unacknowledged alerts</h2>
-<table><tr><th>device_id</th><th>kind</th><th>detail</th><th>created_at</th></tr>
-${(alerts.results ?? []).map((a) => row([a.device_id, a.kind, a.detail, a.created_at])).join("\n")}
 </table>
 </body></html>`;
 
