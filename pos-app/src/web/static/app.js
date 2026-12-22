@@ -307,6 +307,7 @@ function renderCart() {
       del.textContent = "✕";
       del.onclick = () => {
         state.cart.splice(i, 1);
+        forgetPendingCart();
         renderCart();
         updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
       };
@@ -420,6 +421,7 @@ function emptyCart() {
   // Do NOT clear the pending checkout here: if the last sale was saved but its
   // answer got lost, the reconnect check still has to find it.
   state.cart = [];
+  forgetPendingCart();
   setBuyer(null);
   renderCart();
   updatePoleDisplay("Celkem", "0,00 Kč");
@@ -1067,6 +1069,13 @@ function clearPendingCheckout() {
   try { localStorage.removeItem("pos_pending_checkout"); } catch (e) {}
 }
 
+// The cashier removed goods after a failed sale: a reload must not bring them
+// back. The key stays, so a sale that was saved after all is still found.
+function forgetPendingCart() {
+  const pending = loadPendingCheckout();
+  if (pending && pending.cart) savePendingCheckout({ ...pending, cart: null });
+}
+
 function setFailedPrintBanner(receiptNo) {
   failedPrintReceiptNo = receiptNo || null;
   const bar = $("print-fail-bar");
@@ -1114,7 +1123,11 @@ function showCompletedSale(data, recovered) {
 
 // restoreCart = true ONLY right after the page loads. The periodic check must
 // never put back items the cashier has removed in the meantime.
+// Another check may already be running at that moment, so the wish is remembered
+// until one check gets an answer.
+let restoreWanted = false;
 async function reconcilePendingCheckout(restoreCart = false) {
+  if (restoreCart) restoreWanted = true;
   if (saleInFlight || reconcileInFlight) return;
   const pending = loadPendingCheckout();
   if (!pending) return;
@@ -1133,11 +1146,12 @@ async function reconcilePendingCheckout(restoreCart = false) {
         clearPendingCheckout();
       }
       toast(`Předchozí prodej byl uložen — účtenka č. ${data.receipt_no}`);
-    } else if (restoreCart && !state.cart.length && Array.isArray(pending.cart) && pending.cart.length) {
+    } else if (restoreWanted && !state.cart.length && Array.isArray(pending.cart) && pending.cart.length) {
       state.cart = pending.cart;
       setBuyer(pending);
       renderCart();
     }
+    restoreWanted = false;
   } catch (e) {
     // Still offline — will retry on next health check.
   } finally {

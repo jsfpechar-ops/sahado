@@ -92,6 +92,24 @@ test("an item removed after a failed sale stays removed", async () => {
   await c.page.waitForTimeout(12_000); // the reconnect check runs every 10 s
   assert.deepEqual(await c.cart(), []);
   await c.page.unroute("**/api/sale");
+  await c.page.reload(); // the next morning
+  await c.page.waitForSelector("#grid button");
+  await c.page.waitForTimeout(500);
+  assert.deepEqual(await c.cart(), [], "a removed item never comes back");
+});
+
+test("an unfinished order always comes back after a crash", async () => {
+  await c.scan("8590000000028");
+  await c.page.route("**/api/sale", (r) => r.abort());
+  await c.page.click("#btn-pay");
+  await c.page.click("#pay-confirm");
+  await c.page.waitForFunction(() => !saleInFlight);
+  await c.page.unroute("**/api/sale");
+  for (let i = 0; i < 4; i++) {
+    await c.page.reload();
+    await c.page.waitForFunction(() => state.cart.length === 1);
+  }
+  await c.page.click(".row-del");
 });
 
 test("the shop can split its goods into groups", async () => {

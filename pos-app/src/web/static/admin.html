@@ -266,7 +266,7 @@
     <input id="g-group-new" class="hidden" maxlength="16" placeholder="název nové skupiny, např. Oblečení">
     <label>DPH</label>
     <div id="g-vat" class="vat-choice"></div>
-    <p id="g-vat-help" class="muted"></p>
+    <p class="muted">Sazbu DPH určujete vy. Když si nejste jistí, zeptejte se své účetní.</p>
     <label><input type="checkbox" id="g-active"> Ukazovat na pokladně</label>
     <details>
       <summary>Ochrana proti překlepu</summary>
@@ -906,11 +906,6 @@ $("btn-bc-import").onclick = async () => {
 let goods = [];
 let vatRates = [21, 12, 0];
 let editedGoods = null;
-const VAT_HELP = [
-  "Skoro všechno: oblečení, boty, tašky, drogerie, domácí potřeby.",
-  "Jen výjimky: vitamíny, sladkosti, čaje, čtecí brýle, hypoalergenní náplasti, autosedačky, květiny v květináči. Když si nejste jistí, podívejte se na fakturu od dodavatele.",
-  "Jen knihy a dětské knížky.",
-];
 
 async function loadGoods() {
   const d = await (await fetch("/api/admin/buttons")).json();
@@ -955,7 +950,6 @@ async function loadGoods() {
 
 function chooseVat(rate) {
   document.querySelectorAll("#g-vat button").forEach((b) => b.classList.toggle("on", Number(b.dataset.rate) === rate));
-  $("g-vat-help").textContent = VAT_HELP[vatRates.indexOf(rate)] || "";
 }
 
 function editGoods(b) {
