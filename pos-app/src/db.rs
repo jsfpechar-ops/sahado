@@ -1014,14 +1014,17 @@ pub const CASH_LIMIT_HALE: i64 = 27_000_000;
 /// Over this amount (incl. VAT) a simplified tax document is not allowed.
 pub const FULL_DOCUMENT_LIMIT_HALE: i64 = 1_000_000;
 
-/// KH rule (Czech Kontrolní hlášení): section A.4 requires BOTH > 10 000 Kč
-/// incl. VAT AND a non-empty buyer DIČ (dic_odb); everything else is A.5.
-pub fn kh_section(total_hale: i64, buyer_dic: &Option<String>) -> String {
+/// KH rule (Czech Kontrolní hlášení), confirmed by the accountant 22 Dec 2026:
+/// A.4 needs ALL of: this document's own amount over 10 000 Kč incl. VAT in
+/// absolute value (before cash rounding), a buyer DIČ, and a full tax document
+/// (buyer name + address). Everything else is A.5. A refund is judged by its own
+/// amount, not by the receipt it corrects.
+pub fn kh_section(total_hale: i64, buyer_dic: &Option<String>, full_document: bool) -> String {
     let has_dic = buyer_dic
         .as_deref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    if total_hale.abs() > 1_000_000 && has_dic {
+    if total_hale.abs() > FULL_DOCUMENT_LIMIT_HALE && has_dic && full_document {
         "A.4".to_string()
     } else {
         "A.5".to_string()
@@ -1204,11 +1207,9 @@ pub fn commit_sale_idempotent_with_identity(
         return Err(DbError::Invalid("interní chyba výpočtu DPH".into()));
     }
     let total = vat.celkem;
-    // A refund is reported in the same section as the receipt it corrects.
-    let kh = match &original {
-        Some(o) => o.kh_section.clone(),
-        None => kh_section(total, &input.buyer_dic),
-    };
+    let filled = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let full_document = filled(&input.buyer_name) && filled(&input.buyer_address);
+    let kh = kh_section(total, &input.buyer_dic, full_document);
 
     tx.execute(
         r#"INSERT INTO sales
@@ -1838,16 +1839,17 @@ mod tests {
     }
 
     #[test]
-    fn kh_section_requires_amount_and_dic() {
+    fn kh_section_requires_amount_dic_and_full_document() {
         let dic = Some("CZ12345678".to_string());
-        assert_eq!(kh_section(1_500_000, &dic), "A.4");
-        assert_eq!(kh_section(1_500_000, &None), "A.5");
-        assert_eq!(kh_section(500_000, &dic), "A.5");
-        // Whitespace-only DIČ does not count.
-        let blank = Some("   ".to_string());
-        assert_eq!(kh_section(1_500_000, &blank), "A.5");
-        // Exactly 10 000 Kč is not over the limit.
-        assert_eq!(kh_section(1_000_000, &dic), "A.5");
+        assert_eq!(kh_section(1_500_000, &dic, true), "A.4");
+        assert_eq!(kh_section(-1_210_000, &dic, true), "A.4", "large refund");
+        assert_eq!(kh_section(-121_000, &dic, true), "A.5", "small refund of a large sale");
+        assert_eq!(kh_section(1_500_000, &dic, false), "A.5", "not a full document");
+        assert_eq!(kh_section(1_500_000, &None, true), "A.5");
+        assert_eq!(kh_section(1_500_000, &Some("   ".into()), true), "A.5");
+        // Exactly 10 000,00 is not over the limit; 10 000,01 is (before rounding).
+        assert_eq!(kh_section(1_000_000, &dic, true), "A.5");
+        assert_eq!(kh_section(1_000_001, &dic, true), "A.4");
     }
 
     #[test]
@@ -1883,6 +1885,8 @@ mod tests {
         let rates = VatRates::default();
         let mut firm = sale_input(1_512_500);
         firm.buyer_dic = Some("CZ87654321".into());
+        firm.buyer_name = Some("ALFA STAVBY s.r.o.".into());
+        firm.buyer_address = Some("Dlouhá 1, Praha".into());
         let orig = commit_sale(&mut conn, &firm, &rates).unwrap();
         assert_eq!(orig.kh_section, "A.4");
         let id = refundable_items(&conn, 1).unwrap()[0].item_id;
@@ -1895,7 +1899,7 @@ mod tests {
         };
         let r1 = part(-121_000, &rates).unwrap();
         assert_eq!((r1.vat.zaklad_basic, r1.vat.dph_basic), (-100_000, -21_000));
-        assert_eq!(r1.kh_section, "A.4", "a small refund stays in the original's section");
+        assert_eq!(r1.kh_section, "A.5", "a refund is judged by its own amount");
         assert_eq!(r1.orig_total_hale, Some(1_512_500));
         assert!(part(-1_500_000, &rates).is_err(), "more than the rest");
         assert!(part(100, &rates).is_err(), "a refund must be negative");

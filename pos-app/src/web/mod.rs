@@ -1331,19 +1331,25 @@ fn parse_year_month(ym: &str) -> Option<(i32, u8)> {
 }
 
 /// GET /api/admin/ucetni-export/{ym} — one row per document for the accountant.
-async fn api_ucetni_export(State(s): State<Arc<AppState>>, Path(ym): Path<String>) -> Response {
+/// `?detail=1` lists every A.5 receipt separately instead of daily totals.
+async fn api_ucetni_export(
+    State(s): State<Arc<AppState>>,
+    Path(ym): Path<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let detail = q.get("detail").is_some_and(|v| v == "1");
     let Some((y, m)) = parse_year_month(&ym) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "neplatný měsíc — použijte YYYY-MM"}))).into_response();
     };
     let csv = {
         let db = s.db.lock().unwrap();
-        crate::mailer::build_ucetni_doklady_csv(&db, y, m)
+        crate::mailer::build_ucetni_doklady_csv(&db, y, m, detail)
     };
     match csv {
         Ok(csv) => (
             [
                 (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
-                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"ucetni_doklady_{y:04}-{m:02}.csv\"")),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"ucetni_doklady_{y:04}-{m:02}{}.csv\"", if detail { "_podrobne" } else { "" })),
             ],
             csv,
         )
@@ -1369,7 +1375,7 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
         let db = s.db.lock().unwrap();
         let a = crate::mailer::build_prehled_dph_csv(&db, y, m);
         let b = crate::mailer::build_doklady_a4_csv(&db, y, m);
-        let c = crate::mailer::build_ucetni_doklady_csv(&db, y, m);
+        let c = crate::mailer::build_ucetni_doklady_csv(&db, y, m, false);
         match (a, b, c) {
             (Ok(a), Ok(b), Ok(c)) => (a, b, c),
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {

@@ -141,44 +141,57 @@ pub fn build_doklady_a4_csv(conn: &Connection, year: i32, month: u8) -> DbResult
     Ok(out)
 }
 
-/// Remove Czech diacritics (accounting programs import plain text most safely);
-/// anything unknown stays as it is.
-fn plain_text(s: &str) -> String {
-    s.chars()
-        .map(|c| match crate::hardware::windows_shop::encode_ascii_fold(&c.to_string()).first() {
-            Some(b'?') if c != '?' => c,
-            Some(b) => *b as char,
-            None => c,
-        })
-        .collect()
+/// One quoted text cell: names and addresses from ARES contain commas. Leading
+/// formula characters are dropped so a spreadsheet never executes the text.
+fn csv_text(s: &str) -> String {
+    let s = s.trim().trim_start_matches(['=', '+', '-', '@']);
+    format!("\"{}\"", s.replace(['\r', '\n'], " ").replace('"', "\"\""))
 }
 
-/// One CSV cell for the comma-separated export: quoted when needed, and never
-/// starting like a spreadsheet formula.
-fn csv_cell(s: &str) -> String {
-    let s = plain_text(s.trim().trim_start_matches(['=', '+', '-', '@']));
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s
-    }
-}
-
-/// Attachment 3: EVERY document of the month, one row each, for import into the
-/// accounting program. Layout agreed with the accountant (22 Dec 2026): UTF-8 BOM,
-/// comma separator, decimal point, no diacritics, A4/A5 flag, link to the original.
-pub fn build_ucetni_doklady_csv(conn: &Connection, year: i32, month: u8) -> DbResult<String> {
+/// Attachment 3: the month's documents for import into the accounting program.
+/// Layout agreed with the accountant (22 Dec 2026): UTF-8 BOM, comma separator,
+/// decimal point, text quoted. A.4 documents one by one; A.5 as one row per day
+/// and payment method. `detail` lists every document separately instead.
+pub fn build_ucetni_doklady_csv(conn: &Connection, year: i32, month: u8, detail: bool) -> DbResult<String> {
     use crate::receipt::{doc_kind, DocKind};
+    use std::collections::BTreeMap;
     let mut stmt = conn.prepare("SELECT receipt_no FROM sales WHERE substr(ts,1,7) = ?1 ORDER BY receipt_no")?;
     let numbers = stmt
         .query_map(params![format!("{year:04}-{month:02}")], |r| r.get::<_, i64>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut out = String::from(BOM);
-    out.push_str("Cislo_dokladu,Puvodni_doklad,Typ_dokladu,Oddil_KH,Datum_vystaveni,DUZP,Zpusob_platby,ICO_odberatele,DIC_odberatele,Nazev_odberatele,Sidlo_odberatele,Zaklad_DPH_21,DPH_21,Zaklad_DPH_12,DPH_12,Zaklad_0_osvob,Trzba_celkem_s_DPH,Zaokrouhleni_hotovosti,Skutecne_prijato_EET,EET_poradove_cislo,EET_kod_POK\r\n");
     let num = |h: i64| fmt_czk_comma(h).replace(',', ".");
-    let text = |v: &Option<String>| csv_cell(v.as_deref().unwrap_or(""));
+    // base21, vat21, base12, vat12, exempt, total, rounding, received
+    let amounts = |s: &crate::db::Sale| {
+        let received = s.received_hale();
+        [
+            s.vat.zaklad_basic, s.vat.dph_basic, s.vat.zaklad_reduced, s.vat.dph_reduced,
+            s.vat.osvobozeno, s.total_hale, received - s.total_hale, received,
+        ]
+    };
+    let row = |text: [&str; 11], money: &[i64; 8], eet: [&str; 2]| -> String {
+        text.iter()
+            .map(|t| csv_text(t))
+            .chain(money.iter().map(|h| num(*h)))
+            .chain(eet.iter().map(|t| csv_text(t)))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
+    // Sorted by day; within a day the A.5 totals come before single documents.
+    let mut rows: BTreeMap<(String, u8, i64), String> = BTreeMap::new();
+    let mut daily: BTreeMap<(String, &str), (i64, [i64; 8])> = BTreeMap::new();
     for no in numbers {
         let Some(s) = crate::db::get_sale(conn, no)? else { continue };
+        let day = s.ts.get(..10).unwrap_or(&s.ts).to_string();
+        let pay = if s.payment_method == "card" { "KARTA" } else { "HOTOVOST" };
+        if !detail && s.kh_section != "A.4" {
+            let sum = daily.entry((day, pay)).or_default();
+            sum.0 += 1;
+            for (total, one) in sum.1.iter_mut().zip(amounts(&s)) {
+                *total += one;
+            }
+            continue;
+        }
         let kind = match (s.is_storno, doc_kind(&s)) {
             (false, DocKind::Simplified) => "Zjednoduseny danovy doklad",
             (false, DocKind::SaleReceipt) => "Doklad o prodeji",
@@ -187,30 +200,52 @@ pub fn build_ucetni_doklady_csv(conn: &Connection, year: i32, month: u8) -> DbRe
             (true, DocKind::SaleReceipt) => "STORNO dokladu o prodeji",
             (true, DocKind::Full) => "Opravny danovy doklad",
         };
-        let cells = [
-            s.receipt_no.to_string(),
-            s.storno_of.map(|n| n.to_string()).unwrap_or_default(),
-            kind.to_string(),
-            s.kh_section.replace('.', ""),
-            s.ts.get(..19).unwrap_or(&s.ts).replace('T', " "),
-            s.ts.get(..10).unwrap_or(&s.ts).to_string(),
-            if s.payment_method == "card" { "KARTA" } else { "HOTOVOST" }.to_string(),
-            text(&s.buyer_ico),
-            text(&s.buyer_dic),
-            text(&s.buyer_name),
-            text(&s.buyer_address),
-            num(s.vat.zaklad_basic),
-            num(s.vat.dph_basic),
-            num(s.vat.zaklad_reduced),
-            num(s.vat.dph_reduced),
-            num(s.vat.osvobozeno),
-            num(s.total_hale),
-            num(s.received_hale() - s.total_hale),
-            num(s.received_hale()),
-            s.receipt_no.to_string(),
-            s.pok_code.clone().unwrap_or_default(),
-        ];
-        out.push_str(&cells.join(","));
+        let number = s.receipt_no.to_string();
+        let text = |v: &Option<String>| v.clone().unwrap_or_default();
+        let line = row(
+            [
+                &number,
+                &s.storno_of.map(|n| n.to_string()).unwrap_or_default(),
+                kind,
+                &s.kh_section.replace('.', ""),
+                &s.ts.get(..19).unwrap_or(&s.ts).replace('T', " "),
+                &day,
+                pay,
+                &text(&s.buyer_ico),
+                &text(&s.buyer_dic),
+                &text(&s.buyer_name),
+                &text(&s.buyer_address),
+            ],
+            &amounts(&s),
+            [&number, &text(&s.pok_code)],
+        );
+        rows.insert((day, 1, s.receipt_no), line);
+    }
+    for (i, ((day, pay), (count, money))) in daily.into_iter().enumerate() {
+        let line = row(
+            [
+                &format!("A5-{day}-{pay}"),
+                "",
+                &format!("Denni souhrn A5 (pocet dokladu: {count})"),
+                "A5",
+                &day,
+                &day,
+                pay,
+                "",
+                "",
+                "",
+                "",
+            ],
+            &money,
+            ["", ""],
+        );
+        rows.insert((day, 0, i as i64), line);
+    }
+
+    let mut out = String::from(BOM);
+    out.push_str("Cislo_dokladu,Puvodni_doklad,Typ_dokladu,Oddil_KH,Datum_vystaveni,DUZP,Zpusob_platby,ICO_odberatele,DIC_odberatele,Nazev_odberatele,Sidlo_odberatele,Zaklad_DPH_21,DPH_21,Zaklad_DPH_12,DPH_12,Zaklad_0_osvob,Trzba_celkem_s_DPH,Zaokrouhleni_hotovosti,Skutecne_prijato_EET,EET_poradove_cislo,EET_kod_POK\r\n");
+    for line in rows.into_values() {
+        out.push_str(&line);
         out.push_str("\r\n");
     }
     Ok(out)
@@ -493,7 +528,7 @@ pub fn enqueue_missing_reports(
             let b = build_doklady_a4_csv(conn, py, pm)?;
             attachments.push(StoredAttachment {
                 name: format!("ucetni_doklady_{py:04}-{pm:02}.csv"),
-                content_utf8: build_ucetni_doklady_csv(conn, py, pm)?,
+                content_utf8: build_ucetni_doklady_csv(conn, py, pm, false)?,
             });
             attachments.push(StoredAttachment {
                 name: format!("prehled_DPH_{py:04}-{pm:02}.csv"),
@@ -987,8 +1022,8 @@ mod tests {
                 buyer_dic: buyer_dic.map(|d| d.to_string()),
                 is_storno: storno,
                 storno_of,
-                buyer_name: None,
-                buyer_address: None,
+                buyer_name: buyer_dic.map(|_| "Firma".to_string()),
+                buyer_address: buyer_dic.map(|_| "Praha".to_string()),
                 storno_reason: None,
                 cash_given_hale: None,
                 checkout_id: None,
@@ -1089,10 +1124,10 @@ mod tests {
         assert_eq!(cols[11], "0,00", "Trzba_celkem_s_DPH cancels out: {total_line}");
     }
 
-    /// Acceptance scenario T1-T7 from the accountant (22 Dec 2026): exact figures
+    /// Acceptance scenario T1-T8 from the accountant (22 Dec 2026, corrected A.4 rule): exact figures
     /// that must come out of the receipts, the export and the daily report.
     #[test]
-    fn accountants_acceptance_scenario_t1_to_t7() {
+    fn accountants_acceptance_scenario_t1_to_t8() {
         use crate::db::{self, SaleInput, SaleItemInput};
         let mut conn = test_db();
         let rates = VatRates::default();
@@ -1129,7 +1164,10 @@ mod tests {
         sell(&[(1_512_500, 21)], "card", true, None); // T5
         sell(&[(-1_249_040, 21)], "cash", false, Some(4)); // T6: full storno of T4
         sell(&[(-121_000, 21)], "card", true, Some(5)); // T7: partial refund of T5
+        sell(&[(-1_210_000, 21)], "card", true, Some(5)); // T8: large refund of T5
         conn.execute("UPDATE sales SET ts='2026-12-22T10:05:12+01:00'", []).unwrap();
+        // T8 goes to the next month, so the T1-T7 control totals stay untouched.
+        conn.execute("UPDATE sales SET ts='2027-01-04T09:00:00+01:00' WHERE receipt_no = 8", []).unwrap();
 
         // Columns Typ_dokladu, Oddil_KH ... exactly as in the accountant's sample file.
         let expected = [
@@ -1139,31 +1177,53 @@ mod tests {
             ("", "Doklad o prodeji", "A5", "10322.64,2167.76,0.00,0.00,0.00,12490.40,-0.40,12490.00"),
             ("", "Danovy doklad", "A4", "12500.00,2625.00,0.00,0.00,0.00,15125.00,0.00,15125.00"),
             ("4", "STORNO dokladu o prodeji", "A5", "-10322.64,-2167.76,0.00,0.00,0.00,-12490.40,0.40,-12490.00"),
-            ("5", "Opravny danovy doklad", "A4", "-1000.00,-210.00,0.00,0.00,0.00,-1210.00,0.00,-1210.00"),
+            ("5", "Opravny danovy doklad", "A5", "-1000.00,-210.00,0.00,0.00,0.00,-1210.00,0.00,-1210.00"),
         ];
-        let csv = build_ucetni_doklady_csv(&conn, 2026, 12).unwrap();
+        let csv = build_ucetni_doklady_csv(&conn, 2026, 12, true).unwrap();
         assert!(csv.starts_with(BOM));
         let lines: Vec<&str> = csv.trim_end().split("\r\n").collect();
         assert_eq!(lines.len(), 8);
         for (i, (orig, kind, kh, amounts)) in expected.iter().enumerate() {
             let line = lines[i + 1];
-            let start = format!("{},{orig},{kind},{kh},2026-12-22 10:05:12,2026-12-22,", i + 1);
+            let start = format!("\"{}\",\"{orig}\",\"{kind}\",\"{kh}\",\"2026-12-22 10:05:12\",\"2026-12-22\",", i + 1);
             assert!(line.starts_with(&start), "T{}: {line}", i + 1);
-            assert!(line.contains(&format!(",{amounts},{},", i + 1)), "T{}: {line}", i + 1);
+            assert!(line.contains(&format!(",{amounts},\"{}\",", i + 1)), "T{}: {line}", i + 1);
         }
-        assert!(lines[5].contains("87654321,CZ87654321,ALFA STAVBY s.r.o.,\"Dlouha 730/35, 110 00 Praha 1\","), "{}", lines[5]);
+        assert!(lines[5].contains("\"87654321\",\"CZ87654321\",\"ALFA STAVBY s.r.o.\",\"Dlouhá 730/35, 110 00 Praha 1\","), "{}", lines[5]);
+
+        // The file for the accountant: A.5 per day and payment method, A.4 singly.
+        let csv = build_ucetni_doklady_csv(&conn, 2026, 12, false).unwrap();
+        let lines: Vec<&str> = csv.trim_end().split("\r\n").skip(1).collect();
+        let cells = "\"2026-12-22\",\"2026-12-22\"";
+        assert_eq!(lines.len(), 3, "{csv}");
+        assert_eq!(lines[0], format!("\"A5-2026-12-22-HOTOVOST\",\"\",\"Denni souhrn A5 (pocet dokladu: 4)\",\"A5\",{cells},\"HOTOVOST\",\"\",\"\",\"\",\"\",90.58,19.02,13.75,1.65,0.00,125.00,0.00,125.00,\"\",\"\""));
+        assert_eq!(lines[1], format!("\"A5-2026-12-22-KARTA\",\"\",\"Denni souhrn A5 (pocet dokladu: 2)\",\"A5\",{cells},\"KARTA\",\"\",\"\",\"\",\"\",-876.61,-184.09,0.00,0.00,0.00,-1060.70,0.00,-1060.70,\"\",\"\""));
+        assert!(lines[2].starts_with("\"5\",\"\",\"Danovy doklad\",\"A4\",") && lines[2].contains(",12500.00,2625.00,"), "{}", lines[2]);
+        // T8: |-12 100| is over the limit, so this correction is listed in A.4.
+        let january = build_ucetni_doklady_csv(&conn, 2027, 1, false).unwrap();
+        let t8 = january.trim_end().split("\r\n").nth(1).unwrap();
+        assert!(t8.starts_with("\"8\",\"5\",\"Opravny danovy doklad\",\"A4\","), "{t8}");
+        assert!(t8.contains(",-10000.00,-2100.00,0.00,0.00,0.00,-12100.00,0.00,-12100.00,"), "{t8}");
 
         // Control totals: VAT, rounding, EET, cash drawer, cards.
         let month = build_prehled_dph_csv(&conn, 2026, 12).unwrap();
         let total = month.lines().find(|l| l.starts_with("CELKEM_MESIC")).unwrap();
-        assert_eq!(total, "CELKEM_MESIC;;7;125,00;14064,30;11713,97;2459,93;13,75;1,65;0,00;-13700,40;14189,30;2;0,00;14189,30");
+        assert_eq!(total, "CELKEM_MESIC;;7;125,00;14064,30;11713,97;2459,93;13,75;1,65;0,00;-13700,40;14189,30;1;0,00;14189,30");
         let day = db::daily_report(&conn, "2026-12-22").unwrap();
         assert_eq!(day.cash_net_hale + day.cash_rounding_hale, 12_500);
         assert_eq!(day.card_net_hale, 1_406_430);
-        let section = |kh: &str| -> i64 {
-            conn.query_row("SELECT SUM(total_hale) FROM sales WHERE kh_section=?1", [kh], |r| r.get(0)).unwrap()
+        // Corrected A.4 / A.5 control totals (base 21, VAT 21, base 12, VAT 12, total).
+        let section = |kh: &str| -> [i64; 5] {
+            conn.query_row(
+                "SELECT SUM(zaklad21_hale), SUM(dph21_hale), SUM(zaklad12_hale), SUM(dph12_hale), SUM(total_hale) \
+                 FROM sales WHERE kh_section=?1 AND receipt_no <= 7",
+                [kh],
+                |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+            )
+            .unwrap()
         };
-        assert_eq!((section("A.4"), section("A.5")), (1_391_500, 27_430));
+        assert_eq!(section("A.4"), [1_250_000, 262_500, 0, 0, 1_512_500]);
+        assert_eq!(section("A.5"), [-78_603, -16_507, 1_375, 165, -93_570]);
     }
 
     #[test]

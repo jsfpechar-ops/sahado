@@ -182,7 +182,6 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
             (format!("{basic_rate} %"), v.zaklad_basic, v.dph_basic),
             (format!("{reduced_rate} %"), v.zaklad_reduced, v.dph_reduced),
             ("0 %".to_string(), v.osvobozeno, 0),
-            ("Zaokr.".to_string(), rounding, 0),
         ] {
             if base != 0 || vat != 0 {
                 lines.push(vat_table_row(
@@ -193,6 +192,10 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
                     w,
                 ));
             }
+        }
+        // Never a 0 % VAT row: rounding is outside VAT, not an exempt supply.
+        if rounding != 0 {
+            pair(&mut lines, "Zaokrouhlení (mimo DPH)", &fmt_czk_comma(rounding));
         }
     }
 
@@ -554,7 +557,7 @@ mod tests {
         check(&txt, &[
             "Václavské náměstí 1", "odd. C, vl. 12345", "Provozovna: 01 - Testovaci 1",
             "ZJEDNODUŠENÝ DAŇOVÝ DOKLAD", "Číslo: 1", "DUZP:", "1 ks  21 %", "REKAPITULACE DPH:",
-            "Zaokrouhlení (hotovost):", "-0,40 Kč", "K ÚHRADĚ:", "35,00 Kč", "Přijato:", "50,00 Kč",
+            "Zaokrouhlení (mimo DPH)", "Zaokrouhlení (hotovost):", "-0,40 Kč", "K ÚHRADĚ:", "35,00 Kč", "Přijato:", "50,00 Kč",
             "Vráceno:", "15,00 Kč", "poř. č. tržby: 1", "Evidovaná částka: 35,00 Kč",
         ], &["ODBĚRATEL", "Neslouží", "FIK", "BKP"]);
     }
@@ -570,6 +573,13 @@ mod tests {
         let txt = render_receipt(&test_cfg(), &test_sale(1_278_940));
         check(&txt, &["DOKLAD O PRODEJI", "(Neslouží jako daňový doklad)", "12789,40 Kč", "12789,00 Kč"],
             &["REKAPITULACE", "21 %", "bez DPH", "ZJEDNODUŠENÝ"]);
+    }
+
+    #[test]
+    fn limit_is_tested_before_cash_rounding() {
+        // 10 000,01 in cash is paid as 10 000,00 but already is over the limit.
+        check(&render_receipt(&test_cfg(), &test_sale(1_000_001)), &["DOKLAD O PRODEJI", "10000,00 Kč"], &["ZJEDNODUŠENÝ"]);
+        check(&render_receipt(&test_cfg(), &test_sale(1_000_000)), &["ZJEDNODUŠENÝ"], &[]);
     }
 
     #[test]

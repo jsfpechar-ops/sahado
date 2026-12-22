@@ -82,7 +82,8 @@
     <h2>Ruční odeslání měsíčního balíčku</h2>
     <input id="resend-ym" placeholder="YYYY-MM">
     <button id="btn-resend" class="primary">Odeslat měsíc</button>
-    <button id="btn-ucetni" type="button">Stáhnout účetní CSV (všechny doklady)</button>
+    <button id="btn-ucetni" type="button">Stáhnout účetní CSV</button>
+    <button id="btn-ucetni-detail" type="button" class="ghost">Podrobně po účtenkách</button>
     <div id="resend-result"></div>
   </div>
 
@@ -474,11 +475,13 @@ $("btn-shop-save").onclick = async () => {
   const d = await r.json();
   $("shop-result").textContent = r.ok ? "Uloženo." : `Chyba: ${d.error}`;
 };
-$("btn-ucetni").onclick = () => {
+const downloadUcetni = (query) => {
   const ym = $("resend-ym").value.trim();
   if (!/^\d{4}-\d{2}$/.test(ym)) { $("resend-result").textContent = "Zadejte měsíc, např. 2027-01."; return; }
-  location.href = `/api/admin/ucetni-export/${ym}`;
+  location.href = `/api/admin/ucetni-export/${ym}${query}`;
 };
+$("btn-ucetni").onclick = () => downloadUcetni("");
+$("btn-ucetni-detail").onclick = () => downloadUcetni("?detail=1");
 $("btn-mode").onclick = async () => {
   const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ mode: $("m-mode").value, mock_hardware: $("m-mock").checked, printer_enabled: $("m-printer").checked }) });
