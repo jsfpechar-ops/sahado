@@ -30,6 +30,14 @@ impl Signer {
         Ok(Signer { key, cert_der })
     }
 
+    /// True for certificates issued by the EET *playground* CA.
+    pub fn is_playground_cert(&self) -> bool {
+        use x509_parser::prelude::{FromDer, X509Certificate};
+        X509Certificate::from_der(&self.cert_der)
+            .map(|(_, c)| c.issuer().to_string().to_ascii_lowercase().contains("playground"))
+            .unwrap_or(false)
+    }
+
     /// Build the complete signed SOAP envelope for a Trzba payload.
     /// `body_id_hex` / `suffix` are the 32-hex-char ids used in wsu:Id attributes.
     pub fn sign_envelope(&self, data: &xml::ReceiptData, body_id_hex: &str, rand_hex: &str) -> String {
@@ -92,6 +100,8 @@ mod tests {
         let p12_bytes = std::fs::read("docs/eet2/CA_EET-Playground-CZ00000019.p12")
             .expect("playground p12 present");
         let signer = Signer::from_p12(&p12_bytes, "aaaa1111").expect("p12 loads");
+
+        assert!(signer.is_playground_cert(), "test cert must be recognised as playground");
 
         // extract body id + Trzba from the sample
         let body_id = sample

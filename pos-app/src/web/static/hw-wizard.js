@@ -17,7 +17,7 @@
       <span id="hw-scan-summary" class="muted">Klikněte pro vyhledání USB tiskáren a COM portů…</span>
     </div>
     <div id="hw-mock-note" class="muted hidden" style="margin:6px 0">
-      Pozn.: Testy níže posílají data přímo na reálné připojené zařízení. Pro použití při prodeji nezapomeňte vypnout „Mock hardware“ a restartovat pos.exe.
+      Teď se tiskárna a zásuvka při prodeji jen simulují. Vyberte je níže, uložte a restartujte pokladnu.
     </div>
 
     <div class="hw-section">

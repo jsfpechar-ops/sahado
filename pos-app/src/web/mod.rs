@@ -205,9 +205,12 @@ pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> V
         || !cfg.cloud.worker_url.is_empty()
         || !cfg.cloud.device_key.is_empty()
         || !cfg.cloud.backup_passphrase.is_empty();
-    let complete = shop_identity_ok && eet_cert_ok;
+    // In production the shipped test identity or simulated hardware is NOT "done".
+    let production_ok = cfg.is_playground() || (!cfg.has_test_identity() && !cfg.server.mock_hardware);
+    let complete = shop_identity_ok && eet_cert_ok && production_ok;
     json!({
         "complete": complete,
+        "production_ok": production_ok,
         "mode": cfg.server.mode,
         "shop_identity_ok": shop_identity_ok,
         "eet_cert_ok": eet_cert_ok,
@@ -224,11 +227,32 @@ async fn api_setup_status(State(s): State<Arc<AppState>>) -> Json<Value> {
     Json(setup_completeness(&s.cfg(), signer_loaded))
 }
 
-/// GET /setup — serve the wizard unless setup is already complete (then 302 /).
+/// What still has to be fixed before real selling may start (Czech, for the UI).
+fn production_blockers(
+    cfg: &crate::config::Config,
+    signer: Option<&crate::eet::signer::Signer>,
+    mock_hardware: bool,
+) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if crate::config::validate_shop_identity(&cfg.shop.ico, &cfg.shop.dic).is_err() || cfg.has_test_identity() {
+        missing.push("vyplňte skutečné IČO, DIČ a EIČ (teď jsou tam testovací)");
+    }
+    match signer {
+        None => missing.push("nahrajte EET certifikát"),
+        Some(s) if s.is_playground_cert() => missing.push("nahrajte ostrý EET certifikát (teď je tam testovací)"),
+        Some(_) => {}
+    }
+    if mock_hardware {
+        missing.push("nastavte a uložte tiskárnu a zásuvku (teď se jen simulují)");
+    }
+    missing
+}
+
+/// GET /setup — serve the wizard until the register is live in production.
 async fn setup_page(State(s): State<Arc<AppState>>) -> Response {
     let signer_loaded = s.signer.read().unwrap().is_some();
     let status = setup_completeness(&s.cfg(), signer_loaded);
-    if status["complete"].as_bool().unwrap_or(false) {
+    if status["complete"].as_bool().unwrap_or(false) && !s.cfg().is_playground() {
         return Redirect::to("/").into_response();
     }
     Html(static_assets::SETUP_HTML).into_response()
@@ -1534,6 +1558,24 @@ async fn api_mode_post(State(s): State<Arc<AppState>>, Json(req): Json<ModePost>
             return (StatusCode::BAD_REQUEST, Json(json!({"error": "mode musí být playground nebo production"}))).into_response();
         }
     }
+    if req.mode.as_deref() == Some("production") {
+        let missing = {
+            let cfg = s.cfg();
+            let signer = s.signer.read().unwrap();
+            let mock = req
+                .mock_hardware
+                .or_else(|| cfg.saved_server_flag("mock_hardware"))
+                .unwrap_or(cfg.server.mock_hardware);
+            production_blockers(&cfg, signer.as_ref(), mock)
+        };
+        if !missing.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("Ostrý provoz zatím nelze zapnout: {}.", missing.join("; "))})),
+            )
+                .into_response();
+        }
+    }
     let mut patch = json!({"server": {}});
     if let Some(v) = req.mode { patch["server"]["mode"] = json!(v); }
     if let Some(v) = req.mock_hardware { patch["server"]["mock_hardware"] = json!(v); }
@@ -2144,7 +2186,9 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
     let hw_json = serde_json::to_value(&candidate).unwrap_or_else(|_| json!({}));
     {
         let mut cfg = s.config.write().unwrap();
-        if let Err(e) = cfg.save_overrides(&json!({ "hardware": hw_json })) {
+        // Saving real devices means real selling: switch the simulation off
+        // (takes effect after the next restart).
+        if let Err(e) = cfg.save_overrides(&json!({ "hardware": hw_json, "server": {"mock_hardware": false} })) {
             return save_err_response(e);
         }
     }
@@ -2156,7 +2200,7 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
         "hardware": candidate,
         "mock_hardware": mock,
         "note": if mock {
-            "Uloženo. Pro aktivaci reálného hardwaru při prodeji vypněte 'Mock hardware' a restartujte pos.exe."
+            "Uloženo. Skutečná tiskárna a zásuvka se začnou používat po restartu pokladny."
         } else {
             "Hardware uložen a okamžitě aktivován bez restartu."
         }
@@ -2330,6 +2374,25 @@ mod tests {
     }
 
     #[test]
+    fn production_needs_real_identity_certificate_and_hardware() {
+        let mut cfg = dev_cfg();
+        let p12 = std::fs::read("docs/eet2/CA_EET-Playground-CZ00000019.p12").unwrap();
+        let test_signer = crate::eet::signer::Signer::from_p12(&p12, "aaaa1111").unwrap();
+        // Everything shipped by default is blocked: identity + cert + simulation.
+        assert_eq!(super::production_blockers(&cfg, Some(&test_signer), true).len(), 3);
+        cfg.shop.ico = "12345678".into();
+        cfg.shop.dic = "CZ12345678".into();
+        cfg.eet.eic = "CZ12345678".into();
+        assert_eq!(super::production_blockers(&cfg, Some(&test_signer), false).len(), 1);
+        assert_eq!(super::production_blockers(&cfg, None, false).len(), 1);
+
+        // Already in production with test values -> never reported as complete.
+        let mut prod = dev_cfg();
+        prod.server.mode = "production".into();
+        assert_eq!(setup_completeness(&prod, true)["complete"], false);
+    }
+
+    #[test]
     fn setup_status_empty_config_is_incomplete() {
         let mut cfg = dev_cfg();
         cfg.shop.ico = String::new();
@@ -2391,6 +2454,10 @@ mod tests {
     fn setup_status_production_requires_accountant_email() {
         let mut cfg = dev_cfg();
         cfg.server.mode = "production".into();
+        cfg.server.mock_hardware = false;
+        cfg.shop.ico = "12345678".into();
+        cfg.shop.dic = "CZ12345678".into();
+        cfg.eet.eic = "CZ12345678".into();
         cfg.mail.enabled = true;
         cfg.mail.smtp_user = "pos@seznam.cz".into();
         cfg.mail.smtp_password = "x".into();

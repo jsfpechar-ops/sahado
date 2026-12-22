@@ -12,6 +12,10 @@ pub enum ConfigError {
     Validate(String),
 }
 
+/// Official EET playground identities. They must never be used in production.
+const TEST_ICO: &str = "00000019";
+const TEST_EICS: [&str; 3] = ["CZ00000019", "CZ683555118", "CZ8551015704"];
+
 /// Bump when config.toml's shape changes; older binaries refuse newer configs.
 pub const SUPPORTED_CONFIG_VERSION: u32 = 1;
 
@@ -577,6 +581,14 @@ impl Config {
             // reachable for certificate replacement.
         }
         Ok(())
+    }
+
+    /// Shop identity still set to the test values shipped in config.toml?
+    pub fn has_test_identity(&self) -> bool {
+        self.shop.ico.trim() == TEST_ICO
+            || TEST_EICS.iter().any(|t| {
+                self.eet.eic.trim().eq_ignore_ascii_case(t) || self.shop.dic.trim().eq_ignore_ascii_case(t)
+            })
     }
 
     pub fn is_playground(&self) -> bool {
