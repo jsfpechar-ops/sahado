@@ -86,15 +86,19 @@ async function loadButtons() {
 }
 
 function selectButton(b, btn) {
+  // GoKasa price-first flow: if the cashier already entered a price (e.g. "85"
+  // or "1,5×99") on the calculator, tapping the category button IMMEDIATELY
+  // adds the item to the cart with zero extra click.
+  if (state.price) {
+    addItemForButton(b);
+    return;
+  }
+  // Fallback if tapped before typing a price: highlight button so typing a
+  // price + Enter (or tapping the button again) still works seamlessly.
   document.querySelectorAll("#grid button").forEach((x) => x.classList.remove("selected"));
   if (btn) btn.classList.add("selected");
   state.selected = b;
-  state.price = "";
-  $("price-input").value = "";
-  $("display-line1").textContent = b.label + ` (${b.vat_rate} %)`;
-  $("btn-add").disabled = false;
-  // Deliberately NO focus on the readonly #price-input: keeping focus on the
-  // grid <button> lets the desktop numpad keydown handler (N-10) keep working.
+  $("display-line1").textContent = `${b.label} (${b.vat_rate} %) — zadejte částku`;
 }
 
 function cartTotalHale() {
@@ -159,17 +163,25 @@ function parsePriceExpr(raw) {
 
 function syncPriceInput() {
   $("price-input").value = state.price;
-  if (!state.selected) return;
   const parsed = parsePriceExpr(state.price);
+  const prefix = state.selected ? `${state.selected.label} · ` : "";
   if (parsed && parsed.suffix) {
-    $("display-line1").textContent = `${state.selected.label} · ${parsed.suffix} = ${fmtCzk(parsed.hale)}`;
+    $("display-line1").textContent = `${prefix}${parsed.suffix} = ${fmtCzk(parsed.hale)}`;
+  } else if (parsed) {
+    $("display-line1").textContent = `${prefix}${fmtCzk(parsed.hale)} → vyberte položku`;
+  } else if (state.selected) {
+    $("display-line1").textContent = `${state.selected.label} (${state.selected.vat_rate} %) — zadejte částku`;
   } else {
-    $("display-line1").textContent = `${state.selected.label} (${state.selected.vat_rate} %)`;
+    $("display-line1").textContent = "—";
   }
 }
 
 function appendKeypadChar(k) {
-  if (k === "back") {
+  if (k === "clear") {
+    state.price = "";
+    state.selected = null;
+    document.querySelectorAll("#grid button").forEach((x) => x.classList.remove("selected"));
+  } else if (k === "back") {
     state.price = state.price.slice(0, -1);
   } else if (k === ",") {
     const curSeg = state.price.split("×").pop() || "";
@@ -186,43 +198,44 @@ document.querySelectorAll(".keys button").forEach((b) => {
   b.onclick = () => appendKeypadChar(b.dataset.k);
 });
 
-$("btn-add").onclick = () => {
-  if (!state.selected || !state.price) return;
+function addItemForButton(button) {
+  if (!button || !state.price) return;
   // N-10: reject NaN (e.g. just "," or incomplete "1,5×") and non-positive prices.
   const parsed = parsePriceExpr(state.price);
   if (!parsed) {
-    toast("Zadejte platnou částku (např. 125 nebo 1,5 × 99)", true);
+    toast("Zadejte platnou částku (např. 85 nebo 1,5 × 99)", true);
     return;
   }
-  const maxHale = state.selected.typical_max_czk * 100;
-  const add = () => {
+  const maxHale = button.typical_max_czk * 100;
+  const commit = () => {
     const displayLabel = parsed.suffix
-      ? `${state.selected.label} (${parsed.suffix})`
-      : state.selected.label;
+      ? `${button.label} (${parsed.suffix})`
+      : button.label;
     state.cart.push({
-      position: state.selected.position,
+      position: button.position,
       label: displayLabel,
-      vat_rate: state.selected.vat_rate,
+      vat_rate: button.vat_rate,
       price_czk: parsed.price_czk,
       label_suffix: parsed.suffix,
     });
     state.price = "";
+    state.selected = null;
+    document.querySelectorAll("#grid button").forEach((x) => x.classList.remove("selected"));
     $("price-input").value = "";
-    $("display-line1").textContent = "—";
-    $("btn-add").disabled = true;
+    $("display-line1").textContent = displayLabel;
     renderCart();
     updatePoleDisplay(displayLabel, fmtCzk(cartTotalHale()));
   };
   if (parsed.hale > maxHale) {
     // deterministic fat-finger guardrail
     $("modal-text").textContent = `Opravdu zadat částku ${fmtCzk(parsed.hale)}?`;
-    $("modal-yes").onclick = () => { $("modal").classList.add("hidden"); add(); };
+    $("modal-yes").onclick = () => { $("modal").classList.add("hidden"); commit(); };
     $("modal-no").onclick = () => $("modal").classList.add("hidden");
     $("modal").classList.remove("hidden");
   } else {
-    add();
+    commit();
   }
-};
+}
 
 $("toggle-b2b").onchange = (e) => {
   $("b2b-fields").classList.toggle("hidden", !e.target.checked);
@@ -507,9 +520,13 @@ document.addEventListener("keydown", (e) => {
     scanBuf = "";
     appendKeypadChar("back");
     e.preventDefault();
+  } else if (e.key === "Escape") {
+    scanBuf = "";
+    appendKeypadChar("clear");
+    e.preventDefault();
   } else if (e.key === "Enter") {
     if (state.selected && state.price) {
-      $("btn-add").click();
+      addItemForButton(state.selected);
       e.preventDefault();
     }
   }
