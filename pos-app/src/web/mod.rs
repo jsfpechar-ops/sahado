@@ -45,6 +45,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/storno", post(api_storno))
         .route("/api/dev/hardware-preview", get(api_hw_preview))
         .route("/api/admin/outbox", get(api_outbox))
+        .route("/api/admin/outbox/failed", get(api_outbox_failed))
+        .route("/api/admin/outbox/{id}/resolve", post(api_outbox_resolve))
         .route("/api/admin/settings", get(api_get_settings).post(api_post_settings))
         .route("/api/admin/cert", post(api_upload_cert))
         .route("/api/admin/cert/rollback", post(api_rollback_cert))
@@ -373,9 +375,12 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         checkout_id: req.checkout_id.clone(),
     };
     let (mut sale, already_existed) = {
+        let cfg = s.cfg();
+        let rates = crate::config::VatRates::from_cfg(&cfg.vat).unwrap_or_default();
+        let eet_id = db::EetIdentity::from_cfg(&cfg.eet);
+        drop(cfg);
         let mut db = s.db.lock().unwrap();
-        let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
-        match db::commit_sale_idempotent(&mut db, &input, &rates) {
+        match db::commit_sale_idempotent_with_identity(&mut db, &input, &rates, Some(&eet_id)) {
             Ok(pair) => pair,
             Err(db::DbError::Invalid(msg)) => {
                 return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
@@ -530,10 +535,13 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         checkout_id: None,
     };
     let mut sale = {
+        let cfg = s.cfg();
+        let rates = crate::config::VatRates::from_cfg(&cfg.vat).unwrap_or_default();
+        let eet_id = db::EetIdentity::from_cfg(&cfg.eet);
+        drop(cfg);
         let mut db = s.db.lock().unwrap();
-        let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
-        match db::commit_sale(&mut db, &input, &rates) {
-            Ok(s) => s,
+        match db::commit_sale_idempotent_with_identity(&mut db, &input, &rates, Some(&eet_id)) {
+            Ok((s, _)) => s,
             Err(db::DbError::Invalid(msg)) => {
                 return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response()
             }
@@ -655,15 +663,70 @@ async fn api_outbox(State(s): State<Arc<AppState>>) -> Json<Value> {
             .map(|d| (d.unix_timestamp() - now) / 86400),
         None => None,
     };
+    let oldest_unconfirmed = eet_worker::oldest_unconfirmed_receipt(&db);
+    drop(db);
     let signer_loaded = s.signer.read().unwrap().is_some();
     let has_prev_cert = !s.cfg().eet.prev_cert_path.is_empty();
     Json(json!({
         "pending": pending, "retry": retry, "waiting_for_cert": waiting, "failed": failed,
+        "oldest_unconfirmed": oldest_unconfirmed,
         "last_pok": last_pok, "cert": cert, "cert_days_left": days_left,
         "signer_loaded": signer_loaded,
         "has_prev_cert": has_prev_cert,
         "mode": s.cfg().server.mode, "endpoint": s.cfg().eet_endpoint(),
     }))
+}
+
+/// GET /api/admin/outbox/failed — list permanently rejected EET outbox items.
+async fn api_outbox_failed(State(s): State<Arc<AppState>>) -> Response {
+    let db = s.db.lock().unwrap();
+    match eet_worker::list_failed_outbox(&db) {
+        Ok(items) => Json(json!({"items": items})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ResolveOutboxReq {
+    action: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// POST /api/admin/outbox/{id}/resolve — allow support to either re-queue
+/// (`action="retry"`) or mark as manually resolved (`action="resolve"`, requires
+/// `note`) a permanently rejected (`failed`) EET outbox row.
+async fn api_outbox_resolve(
+    State(s): State<Arc<AppState>>,
+    Path(outbox_id): Path<i64>,
+    Json(req): Json<ResolveOutboxReq>,
+) -> Response {
+    let res = {
+        let mut db = s.db.lock().unwrap();
+        match req.action.as_str() {
+            "retry" => eet_worker::retry_failed_outbox_row(&mut db, outbox_id),
+            "resolve" => eet_worker::resolve_failed_outbox_row(&mut db, outbox_id, &req.note),
+            _ => Err("neplatná akce (povoleno 'retry' nebo 'resolve')".into()),
+        }
+    };
+    match res {
+        Ok(()) => {
+            crate::ops::record(
+                &s,
+                "info",
+                "EET_OUTBOX_RESOLVED",
+                "eet",
+                &format!(
+                    "outbox #{outbox_id}: akce={} {}",
+                    req.action,
+                    req.note.trim()
+                ),
+            );
+            eet_worker::refresh_outbox_ops_status(&s);
+            Json(json!({"ok": true, "outbox_id": outbox_id, "action": req.action})).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1031,10 +1094,13 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
         checkout_id: None,
     };
     let sale = {
+        let cfg = s.cfg();
+        let rates = crate::config::VatRates::from_cfg(&cfg.vat).unwrap_or_default();
+        let eet_id = db::EetIdentity::from_cfg(&cfg.eet);
+        drop(cfg);
         let mut db = s.db.lock().unwrap();
-        let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
-        match db::commit_sale(&mut db, &input, &rates) {
-            Ok(s) => s,
+        match db::commit_sale_idempotent_with_identity(&mut db, &input, &rates, Some(&eet_id)) {
+            Ok((s, _)) => s,
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
     };

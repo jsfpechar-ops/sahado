@@ -231,6 +231,46 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v7: exclusive outbox send lease (claim_token / claim_expires_at),
+    // immutable original EET registered identity per queued sale (eic /
+    // evidencni_jednotka / pokladni_zarizeni), and support resolution tracking
+    // ('resolved' status + resolved_at / resolution_note).
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 7 {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE eet_outbox_v7 (
+                id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_uuid        TEXT NOT NULL UNIQUE,
+                sale_id             INTEGER NOT NULL REFERENCES sales(id),
+                status              TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','sent','retry','waiting_for_cert','failed','resolved')),
+                attempts            INTEGER NOT NULL DEFAULT 0,
+                next_retry_at       TEXT NOT NULL,
+                last_error          TEXT,
+                pok_code            TEXT,
+                sent_at             TEXT,
+                created_at          TEXT NOT NULL,
+                claim_token         TEXT,
+                claim_expires_at    TEXT,
+                eic                 TEXT,
+                evidencni_jednotka  TEXT,
+                pokladni_zarizeni   TEXT,
+                resolved_at         TEXT,
+                resolution_note     TEXT
+            );
+            INSERT INTO eet_outbox_v7
+                (id, message_uuid, sale_id, status, attempts, next_retry_at, last_error, pok_code, sent_at, created_at)
+            SELECT id, message_uuid, sale_id, status, attempts, next_retry_at, last_error, pok_code, sent_at, created_at
+            FROM eet_outbox;
+            DROP TABLE eet_outbox;
+            ALTER TABLE eet_outbox_v7 RENAME TO eet_outbox;
+            CREATE INDEX IF NOT EXISTS idx_outbox_status ON eet_outbox(status, next_retry_at);
+            PRAGMA user_version = 7;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -777,10 +817,30 @@ fn normalize_checkout_id(raw: Option<&str>) -> DbResult<Option<String>> {
     Ok(Some(trimmed.to_string()))
 }
 
+/// Registered EET identity captured when a sale is committed so later config
+/// edits never retroactively alter queued receipts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EetIdentity {
+    pub eic: String,
+    pub evidencni_jednotka: String,
+    pub pokladni_zarizeni: String,
+}
+
+impl EetIdentity {
+    pub fn from_cfg(eet: &crate::config::EetCfg) -> Self {
+        Self {
+            eic: eet.eic.clone(),
+            evidencni_jednotka: eet.evidencni_jednotka.clone(),
+            pokladni_zarizeni: eet.pokladni_zarizeni.clone(),
+        }
+    }
+}
+
 /// Commit a sale and its EET outbox row in ONE SQLite transaction.
 /// Receipt numbering is gap-free sequential per database (per mode).
 /// `rates` are the configured VAT rates — an item with a rate outside the
 /// configured set is rejected before anything is written.
+#[cfg(test)]
 pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -> DbResult<Sale> {
     commit_sale_idempotent(conn, input, rates).map(|(sale, _)| sale)
 }
@@ -788,10 +848,23 @@ pub fn commit_sale(conn: &mut Connection, input: &SaleInput, rates: &VatRates) -
 /// Idempotent variant of `commit_sale`: when `input.checkout_id` matches an
 /// already-committed sale, returns `(existing_sale, true)` without inserting a
 /// duplicate sale or EET outbox row.
+#[cfg(test)]
 pub fn commit_sale_idempotent(
     conn: &mut Connection,
     input: &SaleInput,
     rates: &VatRates,
+) -> DbResult<(Sale, bool)> {
+    commit_sale_idempotent_with_identity(conn, input, rates, None)
+}
+
+/// Idempotent sale commit that stamps the original registered EET identity
+/// (`eic`, `evidencni_jednotka`, `pokladni_zarizeni`) directly on the queued
+/// `eet_outbox` row inside the same SQLite transaction.
+pub fn commit_sale_idempotent_with_identity(
+    conn: &mut Connection,
+    input: &SaleInput,
+    rates: &VatRates,
+    eet_identity: Option<&EetIdentity>,
 ) -> DbResult<(Sale, bool)> {
     if input.items.is_empty() {
         return Err(DbError::Invalid("prázdný nákup".into()));
@@ -908,15 +981,54 @@ pub fn commit_sale_idempotent(
     }
 
     // EET 2.0 outbox row — same transaction, so a sale can never exist unsent-unqueued.
+    // Retain the original registered EET identity with the queued sale so
+    // subsequent settings edits never rewrite previously issued receipts.
+    let (id_eic, id_jednotka, id_pokl): (Option<String>, Option<String>, Option<String>) =
+        if let Some(id) = eet_identity {
+            (
+                (!id.eic.trim().is_empty()).then(|| id.eic.trim().to_string()),
+                (!id.evidencni_jednotka.trim().is_empty())
+                    .then(|| id.evidencni_jednotka.trim().to_string()),
+                (!id.pokladni_zarizeni.trim().is_empty())
+                    .then(|| id.pokladni_zarizeni.trim().to_string()),
+            )
+        } else {
+            tx.query_row(
+                "SELECT eic, evidencni_jednotka, pokladni_zarizeni FROM eet_config WHERE id = 1",
+                [],
+                |r| {
+                    let a: String = r.get(0)?;
+                    let b: String = r.get(1)?;
+                    let c: String = r.get(2)?;
+                    Ok((
+                        (!a.trim().is_empty()).then_some(a),
+                        (!b.trim().is_empty()).then_some(b),
+                        (!c.trim().is_empty()).then_some(c),
+                    ))
+                },
+            )
+            .unwrap_or((None, None, None))
+        };
+
     // next_retry_at is 10 s in the future (fixed UTC ISO format) so the background
     // worker cannot race the api_sale/api_storno fast-path send.
     let uuid = Uuid::new_v4().to_string();
     let created_at = now_utc_iso();
     let next_retry_at = format_utc_iso(OffsetDateTime::now_utc() + time::Duration::seconds(10));
     tx.execute(
-        r#"INSERT INTO eet_outbox (message_uuid, sale_id, status, attempts, next_retry_at, created_at)
-           VALUES (?1, ?2, 'pending', 0, ?3, ?4)"#,
-        params![uuid, sale_id, next_retry_at, created_at],
+        r#"INSERT INTO eet_outbox
+               (message_uuid, sale_id, status, attempts, next_retry_at, created_at,
+                eic, evidencni_jednotka, pokladni_zarizeni)
+           VALUES (?1, ?2, 'pending', 0, ?3, ?4, ?5, ?6, ?7)"#,
+        params![
+            uuid,
+            sale_id,
+            next_retry_at,
+            created_at,
+            id_eic,
+            id_jednotka,
+            id_pokl
+        ],
     )?;
 
     tx.commit()?;
@@ -1400,12 +1512,12 @@ mod tests {
 
     #[test]
     fn migration_v4_adds_storno_of_and_failed_status() {
-        // Fresh DB reaches latest schema (v6) with storno_of + barcodes + checkout_id present.
+        // Fresh DB reaches latest schema (v7) with storno_of + barcodes + checkout_id + outbox lease/identity.
         let conn = test_conn();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -1474,7 +1586,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
