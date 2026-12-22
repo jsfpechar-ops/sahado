@@ -1,13 +1,20 @@
 //! Background EET outbox worker: drains eet_outbox with bounded sends and
 //! exponential backoff, well within the 48-hour statutory window.
 //!
-//! ALL outbox status transitions (waiting_for_cert / retry / failed / sent)
-//! happen inside `send_outbox_row` — callers never overwrite status afterwards
-//! (C-8c: the worker must not race the api_sale fast-path send).
+//! Ownership & atomicity invariants:
+//! - At most one worker owns a send attempt at a time via a short-lived
+//!   `claim_token` + `claim_expires_at` lease acquired inside an `IMMEDIATE`
+//!   transaction (`claim_outbox_row`).
+//! - Acknowledgements (POK) update `eet_outbox` and `sales` in ONE `IMMEDIATE`
+//!   SQLite transaction (`commit_outbox_ack`), verifying `claim_token` and
+//!   propagating write errors instead of silently ignoring them.
+//! - Each queued sale retains the original registered EET identity (`eic`,
+//!   `evidencni_jednotka`, `pokladni_zarizeni`) captured at sale commit time.
 
 use crate::db::{format_utc_iso, get_sale_by_id, now_utc_iso};
 use crate::{eet::xml, AppState};
-use rusqlite::params;
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde::Serialize;
 use std::time::Duration;
 use time::OffsetDateTime;
 
@@ -27,11 +34,159 @@ fn backoff_seconds(attempts: i64) -> i64 {
     base.min(3600)
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct OldestUnconfirmed {
+    pub outbox_id: i64,
+    pub receipt_no: i64,
+    pub created_at: String,
+    pub status: String,
+    pub age_hours: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FailedOutboxItem {
+    pub outbox_id: i64,
+    pub sale_id: i64,
+    pub receipt_no: i64,
+    pub sale_ts: String,
+    pub total_hale: i64,
+    pub attempts: i64,
+    pub last_error: String,
+    pub created_at: String,
+    pub eic: Option<String>,
+    pub evidencni_jednotka: Option<String>,
+    pub pokladni_zarizeni: Option<String>,
+}
+
+/// Find the oldest unconfirmed receipt (`pending` / `retry` / `waiting_for_cert`).
+pub fn oldest_unconfirmed_receipt(conn: &Connection) -> Option<OldestUnconfirmed> {
+    let row = conn
+        .query_row(
+            r#"SELECT o.id, s.receipt_no, o.created_at, o.status
+               FROM eet_outbox o
+               JOIN sales s ON s.id = o.sale_id
+               WHERE o.status IN ('pending','retry','waiting_for_cert')
+               ORDER BY o.created_at ASC, o.id ASC
+               LIMIT 1"#,
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .ok()?;
+    let now = OffsetDateTime::now_utc();
+    let age_hours = time::OffsetDateTime::parse(
+        &row.2,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()
+    .map(|dt| (now - dt).whole_hours().max(0))
+    .unwrap_or(0);
+    Some(OldestUnconfirmed {
+        outbox_id: row.0,
+        receipt_no: row.1,
+        created_at: row.2,
+        status: row.3,
+        age_hours,
+    })
+}
+
+/// List permanently rejected (`failed`) outbox rows so support can inspect and
+/// either re-queue (`retry`) or record a manual resolution (`resolve`).
+pub fn list_failed_outbox(conn: &Connection) -> Result<Vec<FailedOutboxItem>, String> {
+    let mut stmt = conn
+        .prepare(
+            r#"SELECT o.id, o.sale_id, s.receipt_no, s.ts, s.total_hale, o.attempts,
+                      COALESCE(o.last_error, ''), o.created_at,
+                      o.eic, o.evidencni_jednotka, o.pokladni_zarizeni
+               FROM eet_outbox o
+               JOIN sales s ON s.id = o.sale_id
+               WHERE o.status = 'failed'
+               ORDER BY o.created_at ASC, o.id ASC"#,
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(FailedOutboxItem {
+                outbox_id: r.get(0)?,
+                sale_id: r.get(1)?,
+                receipt_no: r.get(2)?,
+                sale_ts: r.get(3)?,
+                total_hale: r.get(4)?,
+                attempts: r.get(5)?,
+                last_error: r.get(6)?,
+                created_at: r.get(7)?,
+                eic: r.get(8)?,
+                evidencni_jednotka: r.get(9)?,
+                pokladni_zarizeni: r.get(10)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+/// Re-queue a `failed` outbox row for another send attempt (keeps `attempts` so
+/// EET still receives `prvni_zaslani=false` and a fresh `uuid_zpravy`).
+pub fn retry_failed_outbox_row(conn: &mut Connection, outbox_id: i64) -> Result<(), String> {
+    let now = now_utc_iso();
+    let changed = conn
+        .execute(
+            r#"UPDATE eet_outbox
+                  SET status = 'pending',
+                      next_retry_at = ?1,
+                      last_error = '',
+                      claim_token = NULL,
+                      claim_expires_at = NULL
+                WHERE id = ?2 AND status = 'failed'"#,
+            params![now, outbox_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("Položka nebyla nalezena ve stavu 'failed'.".into());
+    }
+    Ok(())
+}
+
+/// Mark a permanently rejected (`failed`) outbox row as resolved by support with
+/// a mandatory audit note (e.g. manual registration reference).
+pub fn resolve_failed_outbox_row(
+    conn: &mut Connection,
+    outbox_id: i64,
+    note: &str,
+) -> Result<(), String> {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return Err("Zadejte krátkou poznámku k vyřešení odmítnuté účtenky.".into());
+    }
+    let now = now_utc_iso();
+    let changed = conn
+        .execute(
+            r#"UPDATE eet_outbox
+                  SET status = 'resolved',
+                      resolved_at = ?1,
+                      resolution_note = ?2,
+                      claim_token = NULL,
+                      claim_expires_at = NULL
+                WHERE id = ?3 AND status = 'failed'"#,
+            params![now, trimmed, outbox_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("Položka nebyla nalezena ve stavu 'failed'.".into());
+    }
+    Ok(())
+}
+
 /// Refresh ops_status counts for the EET outbox (pending / retry / waiting /
-/// failed). Single shared implementation for the outbox worker and the ops
-/// loop (N-8) — failed rows are surfaced as eet_failed.
+/// failed / oldest unconfirmed). Single shared implementation for the outbox
+/// worker and the ops loop (N-8).
 pub fn refresh_outbox_ops_status(state: &AppState) {
-    let (pending, retry, waiting, failed) = {
+    let (pending, retry, waiting, failed, oldest) = {
         let db = state.db.lock().unwrap();
         let q = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
         (
@@ -39,40 +194,299 @@ pub fn refresh_outbox_ops_status(state: &AppState) {
             q("SELECT COUNT(*) FROM eet_outbox WHERE status='retry'"),
             q("SELECT COUNT(*) FROM eet_outbox WHERE status='waiting_for_cert'"),
             q("SELECT COUNT(*) FROM eet_outbox WHERE status='failed'"),
+            oldest_unconfirmed_receipt(&db),
         )
     };
-    crate::ops::set_status(state, "eet_pending", "ok", None, &format!("{pending} čeká na odeslání"));
+    crate::ops::set_status(
+        state,
+        "eet_pending",
+        "ok",
+        None,
+        &format!("{pending} čeká na odeslání"),
+    );
     crate::ops::set_status(
         state,
         "eet_retry",
         if retry > 0 { "warn" } else { "ok" },
-        if retry > 0 { Some(crate::ops::Code::EetSendFail.as_str()) } else { None },
+        if retry > 0 {
+            Some(crate::ops::Code::EetSendFail.as_str())
+        } else {
+            None
+        },
         &format!("{retry} čeká na opakování"),
     );
     crate::ops::set_status(
         state,
         "eet_waiting",
         if waiting > 0 { "warn" } else { "ok" },
-        if waiting > 0 { Some(crate::ops::Code::EetCertMissing.as_str()) } else { None },
+        if waiting > 0 {
+            Some(crate::ops::Code::EetCertMissing.as_str())
+        } else {
+            None
+        },
         &format!("{waiting} čeká na certifikát"),
     );
     crate::ops::set_status(
         state,
         "eet_failed",
         if failed > 0 { "error" } else { "ok" },
-        if failed > 0 { Some(crate::ops::Code::EetSendFail.as_str()) } else { None },
+        if failed > 0 {
+            Some(crate::ops::Code::EetSendFail.as_str())
+        } else {
+            None
+        },
         &format!("{failed} trvale odmítnuto EET"),
     );
+    match oldest {
+        None => {
+            crate::ops::set_status(
+                state,
+                "eet_oldest_unconfirmed",
+                "ok",
+                None,
+                "všechny účtenky potvrzeny",
+            );
+        }
+        Some(o) => {
+            let level = if o.age_hours >= 42 { "error" } else { "warn" };
+            crate::ops::set_status(
+                state,
+                "eet_oldest_unconfirmed",
+                level,
+                Some(crate::ops::Code::EetSendFail.as_str()),
+                &format!(
+                    "účtenka č. {} čeká {} h (od {})",
+                    o.receipt_no, o.age_hours, o.created_at
+                ),
+            );
+        }
+    }
 }
 
-/// Update only `last_error`; status / attempts / next_retry_at were already
-/// set at claim time inside `send_outbox_row`.
-fn set_last_error(state: &AppState, outbox_id: i64, error: &str) {
-    let db = state.db.lock().unwrap();
-    let _ = db.execute(
-        "UPDATE eet_outbox SET last_error=?1 WHERE id=?2 AND status NOT IN ('sent','failed')",
-        params![error, outbox_id],
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedOutbox {
+    pub outbox_id: i64,
+    pub claim_token: String,
+    pub active_uuid: String,
+    pub sale_id: i64,
+    pub prev_attempts: i64,
+    pub prvni_zaslani: bool,
+    pub eic: Option<String>,
+    pub evidencni_jednotka: Option<String>,
+    pub pokladni_zarizeni: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    Claimed(ClaimedOutbox),
+    AlreadySent(String),
+    AlreadyClaimed,
+    Terminal(String),
+    Missing,
+}
+
+/// Atomically claim exclusive send ownership for one outbox row inside an
+/// `IMMEDIATE` transaction. If another worker holds an unexpired lease,
+/// returns `ClaimOutcome::AlreadyClaimed` without mutating attempts or UUID.
+pub fn claim_outbox_row(
+    conn: &mut Connection,
+    outbox_id: i64,
+    now_utc: OffsetDateTime,
+    lease_secs: i64,
+) -> Result<ClaimOutcome, String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let row = tx.query_row(
+        r#"SELECT message_uuid, sale_id, attempts, status, pok_code,
+                  claim_token, claim_expires_at,
+                  eic, evidencni_jednotka, pokladni_zarizeni
+           FROM eet_outbox WHERE id = ?1"#,
+        params![outbox_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        },
     );
+    let (
+        message_uuid,
+        sale_id,
+        attempts,
+        status,
+        pok_code,
+        existing_token,
+        existing_exp,
+        eic,
+        evidencni_jednotka,
+        pokladni_zarizeni,
+    ) = match row {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(ClaimOutcome::Missing),
+        Err(e) => return Err(e.to_string()),
+    };
+
+    if status == "sent" {
+        return Ok(ClaimOutcome::AlreadySent(pok_code.unwrap_or_default()));
+    }
+    if status == "failed" || status == "resolved" {
+        return Ok(ClaimOutcome::Terminal(status));
+    }
+
+    let now_iso = format_utc_iso(now_utc);
+    if existing_token.is_some() {
+        if let Some(ref exp) = existing_exp {
+            if exp.as_str() > now_iso.as_str() {
+                return Ok(ClaimOutcome::AlreadyClaimed);
+            }
+        }
+    }
+
+    // C-8b: retries require prvni_zaslani=false + a FRESH uuid_zpravy.
+    let prvni_zaslani = attempts == 0;
+    let active_uuid = if prvni_zaslani {
+        message_uuid
+    } else {
+        uuid::Uuid::new_v4().to_string()
+    };
+    let claim_token = uuid::Uuid::new_v4().to_string();
+    let claim_expires_at = format_utc_iso(now_utc + time::Duration::seconds(lease_secs.max(30)));
+    let next_retry_at =
+        format_utc_iso(now_utc + time::Duration::seconds(backoff_seconds(attempts + 1)));
+
+    let updated = tx
+        .execute(
+            r#"UPDATE eet_outbox
+                  SET attempts = attempts + 1,
+                      message_uuid = ?1,
+                      next_retry_at = ?2,
+                      status = 'retry',
+                      claim_token = ?3,
+                      claim_expires_at = ?4
+                WHERE id = ?5
+                  AND status IN ('pending','retry','waiting_for_cert')
+                  AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?6)"#,
+            params![
+                active_uuid,
+                next_retry_at,
+                claim_token,
+                claim_expires_at,
+                outbox_id,
+                now_iso
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated == 0 {
+        return Ok(ClaimOutcome::AlreadyClaimed);
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(ClaimOutcome::Claimed(ClaimedOutbox {
+        outbox_id,
+        claim_token,
+        active_uuid,
+        sale_id,
+        prev_attempts: attempts,
+        prvni_zaslani,
+        eic,
+        evidencni_jednotka,
+        pokladni_zarizeni,
+    }))
+}
+
+/// Persist the EET acknowledgement (POK) to BOTH `eet_outbox` and `sales` in a
+/// single `IMMEDIATE` transaction, verifying the caller still holds `claim_token`.
+pub fn commit_outbox_ack(
+    conn: &mut Connection,
+    outbox_id: i64,
+    sale_id: i64,
+    claim_token: &str,
+    pok: &str,
+    sent_at: &str,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let updated_outbox = tx
+        .execute(
+            r#"UPDATE eet_outbox
+                  SET status = 'sent',
+                      sent_at = ?1,
+                      last_error = '',
+                      pok_code = ?2,
+                      claim_token = NULL,
+                      claim_expires_at = NULL
+                WHERE id = ?3 AND claim_token = ?4"#,
+            params![sent_at, pok, outbox_id, claim_token],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated_outbox == 0 {
+        return Err("claim_token mismatch while committing EET acknowledgement".into());
+    }
+    let updated_sale = tx
+        .execute(
+            "UPDATE sales SET pok_code = ?1 WHERE id = ?2",
+            params![pok, sale_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated_sale == 0 {
+        return Err(format!(
+            "sale #{sale_id} missing while committing EET acknowledgement"
+        ));
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Record a transient send error and release our exclusive claim lease.
+pub fn release_outbox_retry(
+    conn: &mut Connection,
+    outbox_id: i64,
+    claim_token: &str,
+    error: &str,
+) -> Result<(), String> {
+    conn.execute(
+        r#"UPDATE eet_outbox
+              SET last_error = ?1,
+                  claim_token = NULL,
+                  claim_expires_at = NULL
+            WHERE id = ?2
+              AND claim_token = ?3
+              AND status NOT IN ('sent','failed','resolved')"#,
+        params![error, outbox_id, claim_token],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Mark a row permanently `failed` after a non-transient EET rejection and
+/// release our exclusive claim lease.
+pub fn mark_outbox_failed(
+    conn: &mut Connection,
+    outbox_id: i64,
+    claim_token: &str,
+    error: &str,
+) -> Result<(), String> {
+    conn.execute(
+        r#"UPDATE eet_outbox
+              SET status = 'failed',
+                  last_error = ?1,
+                  claim_token = NULL,
+                  claim_expires_at = NULL
+            WHERE id = ?2 AND claim_token = ?3"#,
+        params![error, outbox_id, claim_token],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Send one outbox row and own its ENTIRE status state machine.
@@ -88,8 +502,12 @@ pub async fn send_outbox_row(
             let db = state.db.lock().unwrap();
             let next = format_utc_iso(OffsetDateTime::now_utc() + time::Duration::seconds(60));
             let _ = db.execute(
-                "UPDATE eet_outbox SET status='waiting_for_cert', next_retry_at=?1, last_error='no certificate loaded' WHERE id=?2 AND status NOT IN ('sent','failed')",
-                params![next, outbox_id],
+                r#"UPDATE eet_outbox
+                      SET status='waiting_for_cert', next_retry_at=?1, last_error='no certificate loaded'
+                    WHERE id=?2
+                      AND status NOT IN ('sent','failed','resolved')
+                      AND (claim_token IS NULL OR claim_expires_at <= ?3)"#,
+                params![next, outbox_id, now_utc_iso()],
             );
         }
         crate::ops::set_status(
@@ -109,83 +527,83 @@ pub async fn send_outbox_row(
         return Err(crate::eet::EetError::NoSigner);
     };
 
-    // 2. Claim the row BEFORE network I/O (single attempts increment here).
-    let (active_uuid, sale_id, attempts, prvni_zaslani) = {
-        let db = state.db.lock().unwrap();
-        let row = db.query_row(
-            "SELECT message_uuid, sale_id, attempts, status, pok_code FROM eet_outbox WHERE id=?1",
-            params![outbox_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            },
-        );
-        let (message_uuid, sale_id, attempts, status, pok_code) = match row {
-            Ok(v) => v,
-            Err(_) => return Err(crate::eet::EetError::Http("outbox row missing".into())),
-        };
-        if status == "sent" {
-            return Ok(pok_code.unwrap_or_default());
-        }
-        if status == "failed" {
-            return Err(crate::eet::EetError::Server(0, "permanent failure".into()));
-        }
-        // C-8b: retries require prvni_zaslani=false + a FRESH uuid_zpravy.
-        let prvni_zaslani = attempts == 0;
-        let active_uuid = if prvni_zaslani {
-            message_uuid
-        } else {
-            uuid::Uuid::new_v4().to_string()
-        };
-        let claim_until = format_utc_iso(
-            OffsetDateTime::now_utc() + time::Duration::seconds(backoff_seconds(attempts + 1)),
-        );
-        match db.execute(
-            "UPDATE eet_outbox SET attempts = attempts + 1, message_uuid=?1, next_retry_at=?2, status='retry' WHERE id=?3 AND status NOT IN ('sent','failed')",
-            params![active_uuid, claim_until, outbox_id],
-        ) {
-            Ok(0) => {
+    // 2. Acquire exclusive ownership BEFORE network I/O (single attempts increment).
+    let timeout_ms = state.cfg().eet.send_timeout_ms;
+    let lease_secs = ((timeout_ms / 1000) as i64 * 2).max(90);
+    let claimed = {
+        let mut db = state.db.lock().unwrap();
+        match claim_outbox_row(&mut db, outbox_id, OffsetDateTime::now_utc(), lease_secs) {
+            Ok(ClaimOutcome::Claimed(c)) => c,
+            Ok(ClaimOutcome::AlreadySent(pok)) => return Ok(pok),
+            Ok(ClaimOutcome::AlreadyClaimed) => {
                 return Err(crate::eet::EetError::Http(
-                    "outbox row already claimed/sent".into(),
+                    "outbox row already owned by another worker".into(),
                 ))
             }
-            Ok(_) => {}
-            Err(e) => return Err(crate::eet::EetError::Http(e.to_string())),
+            Ok(ClaimOutcome::Terminal(st)) => {
+                return Err(crate::eet::EetError::Server(
+                    0,
+                    format!("terminal outbox status: {st}"),
+                ))
+            }
+            Ok(ClaimOutcome::Missing) => {
+                return Err(crate::eet::EetError::Http("outbox row missing".into()))
+            }
+            Err(e) => return Err(crate::eet::EetError::Http(e)),
         }
-        (active_uuid, sale_id, attempts, prvni_zaslani)
     };
 
     let sale = {
         let db = state.db.lock().unwrap();
-        get_sale_by_id(&db, sale_id)
-            .map_err(|e| crate::eet::EetError::Http(e.to_string()))?
-            .ok_or_else(|| crate::eet::EetError::Http("sale missing".into()))?
+        match get_sale_by_id(&db, claimed.sale_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                drop(db);
+                let mut db2 = state.db.lock().unwrap();
+                let _ = release_outbox_retry(&mut db2, outbox_id, &claimed.claim_token, "sale missing");
+                return Err(crate::eet::EetError::Http("sale missing".into()));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                drop(db);
+                let mut db2 = state.db.lock().unwrap();
+                let _ = release_outbox_retry(&mut db2, outbox_id, &claimed.claim_token, &msg);
+                return Err(crate::eet::EetError::Http(msg));
+            }
+        }
     };
 
-    // 3. Build the v4 message.
-    let (endpoint, timeout_ms, data) = {
+    // 3. Build the v4 message using the original registered EET identity stored
+    //    with the queued sale (falling back to live config only for pre-v7 rows).
+    let (endpoint, data) = {
         let cfg = state.cfg();
+        let eic_popl = claimed
+            .eic
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| cfg.eet.eic.clone());
+        let id_jednotky = claimed
+            .evidencni_jednotka
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| cfg.eet.evidencni_jednotka.clone());
+        let id_pokl = claimed
+            .pokladni_zarizeni
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| cfg.eet.pokladni_zarizeni.clone());
         let data = xml::ReceiptData {
-            uuid_zpravy: active_uuid,
-            prvni_zaslani,
+            uuid_zpravy: claimed.active_uuid.clone(),
+            prvni_zaslani: claimed.prvni_zaslani,
             dat_odesl: now_utc_iso(),
             dat_trzby: eet_datetime(&sale.ts),
-            eic_popl: cfg.eet.eic.clone(),
-            id_jednotky: cfg.eet.evidencni_jednotka.clone(),
-            id_pokl: cfg.eet.pokladni_zarizeni.clone(),
+            eic_popl,
+            id_jednotky,
+            id_pokl,
             porad_cis: sale.receipt_no.to_string(),
             celk_trzba_hale: sale.total_hale,
         };
-        (
-            cfg.eet_endpoint().to_string(),
-            cfg.eet.send_timeout_ms,
-            data,
-        )
+        (cfg.eet_endpoint().to_string(), data)
     };
 
     let body_id_hex = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
@@ -208,7 +626,10 @@ pub async fn send_outbox_row(
             Ok(t) => t,
             Err(e) => {
                 let msg = e.to_string();
-                set_last_error(state, outbox_id, &msg);
+                {
+                    let mut db = state.db.lock().unwrap();
+                    let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, &msg);
+                }
                 crate::ops::record(
                     state,
                     "error",
@@ -221,7 +642,10 @@ pub async fn send_outbox_row(
         },
         Err(e) => {
             let msg = e.to_string();
-            set_last_error(state, outbox_id, &msg);
+            {
+                let mut db = state.db.lock().unwrap();
+                let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, &msg);
+            }
             crate::ops::record(
                 state,
                 "error",
@@ -234,13 +658,28 @@ pub async fn send_outbox_row(
     };
 
     if let Some(pok) = xml::extract_pok(&text) {
-        {
-            let db = state.db.lock().unwrap();
-            let _ = db.execute(
-                "UPDATE eet_outbox SET status='sent', sent_at=?1, last_error='', pok_code=?2 WHERE id=?3",
-                params![now_utc_iso(), pok, outbox_id],
+        let ack_res = {
+            let mut db = state.db.lock().unwrap();
+            commit_outbox_ack(
+                &mut db,
+                outbox_id,
+                claimed.sale_id,
+                &claimed.claim_token,
+                &pok,
+                &now_utc_iso(),
+            )
+        };
+        if let Err(e) = ack_res {
+            crate::ops::record(
+                state,
+                "error",
+                crate::ops::Code::EetSendFail.as_str(),
+                "eet",
+                &format!("outbox #{outbox_id}: nepodařilo se uložit POK do SQLite: {e}"),
             );
-            let _ = db.execute("UPDATE sales SET pok_code=?1 WHERE id=?2", params![pok, sale_id]);
+            return Err(crate::eet::EetError::Http(format!(
+                "failed to persist EET acknowledgement: {e}"
+            )));
         }
         for w in xml::extract_warnings(&text) {
             tracing::warn!("EET warning {w} for receipt {}", sale.receipt_no);
@@ -249,13 +688,16 @@ pub async fn send_outbox_row(
     }
 
     if let Some((kod, msg)) = xml::extract_error(&text) {
-        // `attempts` is the PRE-increment count: ambiguous code 8 gets up to
+        // `prev_attempts` is the PRE-increment count: ambiguous code 8 gets up to
         // 3 total tries per EET 2.0 spec; negative codes are transient.
         // Permanent GFŘ rejections (2, 3, 4, 6, 7, …) move to 'failed' (H-11).
-        let is_transient = kod < 0 || (kod == 8 && attempts < 3);
+        let is_transient = kod < 0 || (kod == 8 && claimed.prev_attempts < 3);
         let err_text = format!("EET chyba {kod}: {msg}");
         if is_transient {
-            set_last_error(state, outbox_id, &err_text);
+            {
+                let mut db = state.db.lock().unwrap();
+                let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, &err_text);
+            }
             crate::ops::record(
                 state,
                 "error",
@@ -264,12 +706,12 @@ pub async fn send_outbox_row(
                 &format!("outbox #{outbox_id}: {err_text} (bude opakováno)"),
             );
         } else {
-            {
-                let db = state.db.lock().unwrap();
-                let _ = db.execute(
-                    "UPDATE eet_outbox SET status='failed', last_error=?1 WHERE id=?2",
-                    params![err_text, outbox_id],
-                );
+            let fail_res = {
+                let mut db = state.db.lock().unwrap();
+                mark_outbox_failed(&mut db, outbox_id, &claimed.claim_token, &err_text)
+            };
+            if let Err(e) = fail_res {
+                tracing::error!("outbox #{outbox_id}: failed to persist failed status: {e}");
             }
             crate::ops::record(
                 state,
@@ -283,7 +725,15 @@ pub async fn send_outbox_row(
         return Err(crate::eet::EetError::Server(kod, msg));
     }
 
-    set_last_error(state, outbox_id, "unparseable EET response");
+    {
+        let mut db = state.db.lock().unwrap();
+        let _ = release_outbox_retry(
+            &mut db,
+            outbox_id,
+            &claimed.claim_token,
+            "unparseable EET response",
+        );
+    }
     crate::ops::record(
         state,
         "error",
@@ -300,7 +750,9 @@ fn due_outbox_ids(state: &AppState) -> Vec<i64> {
     let mut stmt = match db.prepare(
         r#"SELECT id FROM eet_outbox
            WHERE status IN ('pending','retry','waiting_for_cert')
-             AND next_retry_at <= ?1 ORDER BY id"#,
+             AND next_retry_at <= ?1
+             AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?1)
+           ORDER BY id"#,
     ) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
@@ -334,7 +786,55 @@ pub async fn run_outbox_worker(state: std::sync::Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
-    use super::eet_datetime;
+    use super::*;
+    use crate::config::VatRates;
+    use crate::db::{
+        self, commit_sale_idempotent_with_identity, EetIdentity, SaleInput, SaleItemInput,
+    };
+
+    fn test_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        conn
+    }
+
+    fn seed_sale_with_id(conn: &mut Connection, eic: &str, unit: &str, device: &str) -> (i64, i64) {
+        let rates = VatRates::default();
+        let identity = EetIdentity {
+            eic: eic.into(),
+            evidencni_jednotka: unit.into(),
+            pokladni_zarizeni: device.into(),
+        };
+        let (sale, _) = commit_sale_idempotent_with_identity(
+            conn,
+            &SaleInput {
+                items: vec![SaleItemInput {
+                    position: 1,
+                    label: "Položka".into(),
+                    vat_rate: rates.basic,
+                    qty: 1,
+                    line_hale: 10_000,
+                }],
+                payment_method: "cash".into(),
+                buyer_ico: None,
+                buyer_dic: None,
+                is_storno: false,
+                storno_of: None,
+                checkout_id: None,
+            },
+            &rates,
+            Some(&identity),
+        )
+        .unwrap();
+        let outbox_id: i64 = conn
+            .query_row(
+                "SELECT id FROM eet_outbox WHERE sale_id = ?1",
+                params![sale.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (sale.id, outbox_id)
+    }
 
     #[test]
     fn eet_datetime_converts_to_utc() {
@@ -350,5 +850,164 @@ mod tests {
         );
         // unparseable input passes through unchanged (never panics)
         assert_eq!(eet_datetime("garbage"), "garbage");
+    }
+
+    #[test]
+    fn claim_outbox_enforces_exclusive_ownership_and_recovers_after_lease_expiry() {
+        let mut conn = test_db();
+        let (_sale_id, outbox_id) = seed_sale_with_id(&mut conn, "CZ00000019", "11", "POS1");
+        let t0 = OffsetDateTime::now_utc();
+
+        // Worker A claims the row exclusively.
+        let c1 = match claim_outbox_row(&mut conn, outbox_id, t0, 90).unwrap() {
+            ClaimOutcome::Claimed(c) => c,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        assert!(c1.prvni_zaslani);
+        assert_eq!(c1.prev_attempts, 0);
+
+        // Worker B tries to claim while lease is still active -> rejected, attempts unchanged.
+        let c2 = claim_outbox_row(&mut conn, outbox_id, t0 + time::Duration::seconds(30), 90).unwrap();
+        assert_eq!(c2, ClaimOutcome::AlreadyClaimed);
+        let attempts_mid: i64 = conn
+            .query_row(
+                "SELECT attempts FROM eet_outbox WHERE id = ?1",
+                params![outbox_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts_mid, 1);
+
+        // After lease expires (simulating a crashed Worker A), Worker B takes over
+        // cleanly with prvni_zaslani=false and a fresh uuid_zpravy.
+        let c3 = match claim_outbox_row(&mut conn, outbox_id, t0 + time::Duration::seconds(120), 90)
+            .unwrap()
+        {
+            ClaimOutcome::Claimed(c) => c,
+            other => panic!("expected Claimed after expiry, got {other:?}"),
+        };
+        assert!(!c3.prvni_zaslani);
+        assert_ne!(c3.active_uuid, c1.active_uuid);
+        assert_ne!(c3.claim_token, c1.claim_token);
+    }
+
+    #[test]
+    fn commit_outbox_ack_updates_outbox_and_sale_atomically_and_requires_matching_claim() {
+        let mut conn = test_db();
+        let (sale_id, outbox_id) = seed_sale_with_id(&mut conn, "CZ00000019", "11", "POS1");
+        let t0 = OffsetDateTime::now_utc();
+        let claimed = match claim_outbox_row(&mut conn, outbox_id, t0, 90).unwrap() {
+            ClaimOutcome::Claimed(c) => c,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+
+        // Wrong claim_token is rejected and leaves both tables untouched.
+        assert!(commit_outbox_ack(
+            &mut conn,
+            outbox_id,
+            sale_id,
+            "wrong-token",
+            "POK-TEST-1",
+            &format_utc_iso(t0),
+        )
+        .is_err());
+        let sale_pok_before: Option<String> = conn
+            .query_row("SELECT pok_code FROM sales WHERE id = ?1", params![sale_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(sale_pok_before.is_none());
+
+        // Matching claim_token commits outbox + sale atomically and clears lease.
+        commit_outbox_ack(
+            &mut conn,
+            outbox_id,
+            sale_id,
+            &claimed.claim_token,
+            "POK-TEST-1",
+            &format_utc_iso(t0),
+        )
+        .unwrap();
+        let (st, pok, tok): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, pok_code, claim_token FROM eet_outbox WHERE id = ?1",
+                params![outbox_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let sale_pok: Option<String> = conn
+            .query_row("SELECT pok_code FROM sales WHERE id = ?1", params![sale_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(st, "sent");
+        assert_eq!(pok.as_deref(), Some("POK-TEST-1"));
+        assert_eq!(sale_pok.as_deref(), Some("POK-TEST-1"));
+        assert!(tok.is_none());
+    }
+
+    #[test]
+    fn queued_sale_retains_original_registered_eet_identity() {
+        let mut conn = test_db();
+        let (_sale_id, outbox_id) = seed_sale_with_id(&mut conn, "CZ11111111", "UNIT-A", "REG-01");
+        let claimed = match claim_outbox_row(&mut conn, outbox_id, OffsetDateTime::now_utc(), 90)
+            .unwrap()
+        {
+            ClaimOutcome::Claimed(c) => c,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        assert_eq!(claimed.eic.as_deref(), Some("CZ11111111"));
+        assert_eq!(claimed.evidencni_jednotka.as_deref(), Some("UNIT-A"));
+        assert_eq!(claimed.pokladni_zarizeni.as_deref(), Some("REG-01"));
+    }
+
+    #[test]
+    fn oldest_unconfirmed_and_failed_outbox_resolution_flow() {
+        let mut conn = test_db();
+        let (_s1, o1) = seed_sale_with_id(&mut conn, "CZ00000019", "11", "POS1");
+        let (_s2, o2) = seed_sale_with_id(&mut conn, "CZ00000019", "11", "POS1");
+
+        // Oldest unconfirmed points at receipt #1.
+        let oldest = oldest_unconfirmed_receipt(&conn).unwrap();
+        assert_eq!(oldest.outbox_id, o1);
+        assert_eq!(oldest.receipt_no, 1);
+
+        // Move o1 to permanent failed, then inspect list_failed_outbox.
+        let c1 = match claim_outbox_row(&mut conn, o1, OffsetDateTime::now_utc(), 90).unwrap() {
+            ClaimOutcome::Claimed(c) => c,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        mark_outbox_failed(&mut conn, o1, &c1.claim_token, "EET chyba 4: neplatný podpis").unwrap();
+        let failed = list_failed_outbox(&conn).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].outbox_id, o1);
+        assert_eq!(failed[0].receipt_no, 1);
+
+        // Oldest unconfirmed now points at o2 (receipt #2).
+        let oldest2 = oldest_unconfirmed_receipt(&conn).unwrap();
+        assert_eq!(oldest2.outbox_id, o2);
+
+        // Support can re-queue a failed item -> back to pending (attempts preserved).
+        retry_failed_outbox_row(&mut conn, o1).unwrap();
+        assert!(list_failed_outbox(&conn).unwrap().is_empty());
+
+        // Fail o1 again and resolve it with an audit note -> empty note rejected, non-empty succeeds.
+        let c1b = match claim_outbox_row(&mut conn, o1, OffsetDateTime::now_utc(), 90).unwrap() {
+            ClaimOutcome::Claimed(c) => c,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        mark_outbox_failed(&mut conn, o1, &c1b.claim_token, "EET chyba 4").unwrap();
+        assert!(resolve_failed_outbox_row(&mut conn, o1, "   ").is_err());
+        resolve_failed_outbox_row(&mut conn, o1, "Vyřešeno s účetní — ruční evidence").unwrap();
+        assert!(list_failed_outbox(&conn).unwrap().is_empty());
+        let (st, note): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, resolution_note FROM eet_outbox WHERE id = ?1",
+                params![o1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "resolved");
+        assert_eq!(note.as_deref(), Some("Vyřešeno s účetní — ruční evidence"));
     }
 }

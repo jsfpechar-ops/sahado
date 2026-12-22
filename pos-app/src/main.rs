@@ -47,21 +47,48 @@ impl AppState {
 }
 
 /// Load (or reload) the EET signer from the configured .p12. On any failure the
-/// outbox switches to waiting_for_cert instead of crashing.
+/// register stays reachable in a clearly marked degraded state (`eet_signer` =
+/// error) and the outbox queues receipts as `waiting_for_cert`.
 pub fn reload_signer(state: &AppState) {
-    let cfg = state.config.read().unwrap();
-    let path = cfg.resolve_path(&cfg.eet.cert_path);
-    let result = std::fs::read(&path)
-        .map_err(|e| eet::EetError::Cert(e.to_string()))
-        .and_then(|bytes| eet::signer::Signer::from_p12(&bytes, &cfg.eet.cert_password));
+    let (path, password) = {
+        let cfg = state.config.read().unwrap();
+        (
+            cfg.resolve_path(&cfg.eet.cert_path),
+            cfg.eet.cert_password.clone(),
+        )
+    };
+    let result = if path.as_os_str().is_empty() || password.is_empty() {
+        Err(eet::EetError::Cert(
+            "chybí cesta k certifikátu nebo heslo (.p12)".into(),
+        ))
+    } else {
+        std::fs::read(&path)
+            .map_err(|e| eet::EetError::Cert(e.to_string()))
+            .and_then(|bytes| eet::signer::Signer::from_p12(&bytes, &password))
+    };
     match result {
         Ok(signer) => {
             tracing::info!("EET signer loaded from {}", path.display());
             *state.signer.write().unwrap() = Some(signer);
+            ops::set_status(state, "eet_signer", "ok", None, "EET certifikát načten");
         }
         Err(e) => {
             tracing::warn!("EET signer NOT loaded ({e}); outbox will wait_for_cert");
             *state.signer.write().unwrap() = None;
+            ops::set_status(
+                state,
+                "eet_signer",
+                "error",
+                Some(ops::Code::EetCertMissing.as_str()),
+                &format!("chybí platný EET certifikát ({e}) — nahrajte jej v /admin"),
+            );
+            ops::record(
+                state,
+                "error",
+                ops::Code::EetCertMissing.as_str(),
+                "eet",
+                &format!("EET certifikát nebyl načten ({e}) — nouzový režim waiting_for_cert"),
+            );
         }
     }
 }
