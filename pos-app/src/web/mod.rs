@@ -833,7 +833,7 @@ async fn api_restart(State(s): State<Arc<AppState>>) -> Json<Value> {
     });
     Json(json!({
         "ok": true,
-        "msg": "Pokladna se restartuje (v režimu služby naběhne do 60 s)…",
+        "msg": "Pokladna se restartuje (v režimu služby naběhne do 5 s)…",
     }))
 }
 

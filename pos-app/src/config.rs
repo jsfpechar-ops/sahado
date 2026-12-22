@@ -376,7 +376,7 @@ impl Default for CloudCfg {
             backup_passphrase: String::new(),
             push_sales: true,
             health_interval_secs: 300,
-            auto_update: false,
+            auto_update: true,
         }
     }
 }

@@ -778,16 +778,25 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             match crate::updater::download_staged(&state).await {
                 Ok(tag) => {
                     if crate::updater::has_staged() {
+                        let (start, end) = {
+                            let cfg = state.cfg();
+                            (
+                                cfg.ops.maintenance_window_start.clone(),
+                                cfg.ops.maintenance_window_end.clone(),
+                            )
+                        };
                         set_status(
                             &state,
                             "update_staged",
                             "ok",
                             None,
-                            &format!("aktualizace {tag} připravena, aplikuje se v 03:00–05:00"),
+                            &format!("aktualizace {tag} připravena, aplikuje se v {start}–{end}"),
                         );
                     }
                 }
                 Err(e) => {
+                    // Retry in 1h instead of waiting a full 6h if network wasn't ready yet.
+                    last_update_check = now - 5 * 3600;
                     tracing::warn!("ops loop: staged update download failed: {e}");
                     record(&state, "warn", Code::UpdateDownloadFail.as_str(), "update", &format!("stažení aktualizace selhalo: {e}"));
                 }
@@ -820,10 +829,17 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             if in_maintenance_window(now_local, &start, &end) || (first_tick && today_sales == 0) {
                 tracing::info!("ops loop: applying staged update");
                 match crate::updater::apply_staged(&state).await {
+                    Ok(msg) if msg.starts_with("up-to-date") => {
+                        tracing::info!("ops loop: staged update skipped ({msg})");
+                    }
                     Ok(msg) => {
                         record(&state, "info", "UPDATE_APPLIED", "update", &msg);
                         set_status(&state, "update_staged", "ok", None, &format!("{msg} — restartuji proces"));
-                        tracing::info!("staged update applied ({msg}); exiting so the service restarts the new binary");
+                        {
+                            let db = state.db.lock().unwrap();
+                            let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                        }
+                        tracing::info!("staged update applied ({msg}); exiting (code 42) so watchdog restarts the new binary");
                         std::process::exit(42);
                     }
                     Err(e) => {
