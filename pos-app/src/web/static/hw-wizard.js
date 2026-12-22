@@ -451,6 +451,9 @@
         if (posPr && (!el("hw-pr-port").value || el("hw-pr-port").value === "COM3")) {
           el("hw-pr-transport").value = "windows_spooler";
           el("hw-pr-port").value = posPr.name;
+          if (/80|tm-t|srp-3|tsp/i.test(posPr.name)) {
+            el("hw-pr-cols").value = "48";
+          }
           updateVisibility();
         }
         const polePort = (scanData.serial_ports || []).find((p) => p.suggested_role === "pole");

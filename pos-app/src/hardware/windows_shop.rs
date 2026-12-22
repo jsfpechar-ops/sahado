@@ -22,6 +22,7 @@ use std::time::Duration;
 
 // ESC/POS control bytes.
 const ESC: u8 = 0x1B;
+const FS: u8 = 0x1C;
 const GS: u8 = 0x1D;
 
 /// Drawer kick: `ESC p m t1 t2` — `pin == 0` -> Pin 2 (standard), `pin == 1` -> Pin 5.
@@ -122,15 +123,16 @@ pub fn encode_for_codepage(text: &str, codepage: &str) -> Vec<u8> {
     }
 }
 
-/// Full ESC/POS print job: ESC @ init + codepage select + encoded text +
-/// paper feed + cut. NEVER kicks the drawer here (C-11a) — that is
-/// `kick_drawer()`'s job only (cash sales / explicit drawer button).
+/// Full ESC/POS print job: ESC @ init + FS . (cancel Chinese/GBK double-byte
+/// mode, required on Xprinter XP-80C so CP852/Win1250 Czech bytes aren't paired
+/// as Kanji/GBK glyphs) + codepage select + encoded text + paper feed + cut.
+/// NEVER kicks the drawer here (C-11a) — that is `kick_drawer()`'s job only.
 pub fn build_receipt_bytes(receipt_text: &str, codepage: &str) -> Vec<u8> {
-    let mut bytes = vec![ESC, 0x40];
+    let mut bytes = vec![ESC, 0x40, FS, b'.'];
     if codepage.eq_ignore_ascii_case("win1250") {
         bytes.extend_from_slice(&[ESC, b't', 16]);
     } else if !codepage.eq_ignore_ascii_case("ascii") {
-        bytes.extend_from_slice(&[ESC, b't', 18]); // CP852
+        bytes.extend_from_slice(&[ESC, b't', 18]); // PC852 (Epson & Xprinter)
     }
     bytes.extend_from_slice(&encode_for_codepage(receipt_text, codepage));
     bytes.extend_from_slice(b"\n\n\n\n");
@@ -617,7 +619,8 @@ mod tests {
     #[test]
     fn receipt_bytes_init_codepage_feed_cut_and_no_drawer_kick() {
         let bytes = build_receipt_bytes("Test Kč", "cp852");
-        assert_eq!(&bytes[..5], &[0x1B, 0x40, 0x1B, b't', 18]);
+        // ESC @ + FS . (cancel Kanji/GBK mode) + ESC t 18 (PC852)
+        assert_eq!(&bytes[..7], &[0x1B, 0x40, 0x1C, b'.', 0x1B, b't', 18]);
         assert!(bytes.ends_with(&cut_bytes()), "must end with the cut command");
         for pin in [0u8, 1u8] {
             let kick = drawer_kick_bytes(pin);
@@ -628,13 +631,13 @@ mod tests {
         }
         // win1250 selects codepage 16
         let bytes_w = build_receipt_bytes("Test Kč", "win1250");
-        assert_eq!(&bytes_w[..5], &[0x1B, 0x40, 0x1B, b't', 16]);
+        assert_eq!(&bytes_w[..7], &[0x1B, 0x40, 0x1C, b'.', 0x1B, b't', 16]);
         // 'č' encodes differently per codepage
         assert!(bytes.contains(&0x9F)); // č in CP852
         assert!(bytes_w.contains(&0xE8)); // č in Win1250
         // ascii mode folds 'č' -> 'c' without emitting ESC t
         let bytes_a = build_receipt_bytes("Test Kč", "ascii");
-        assert_eq!(&bytes_a[..2], &[0x1B, 0x40]);
+        assert_eq!(&bytes_a[..4], &[0x1B, 0x40, 0x1C, b'.']);
         assert!(bytes_a.windows(7).any(|w| w == b"Test Kc"));
     }
 
