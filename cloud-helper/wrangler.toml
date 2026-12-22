@@ -2,6 +2,8 @@
 name = "pos-helper"
 main = "src/index.js"
 compatibility_date = "2025-12-01"
+workers_dev = true
+preview_urls = false
 
 # D1 (SQLite) — holds devices, health, sales summaries, backups metadata, releases, alerts.
 # database_id is filled in by `wrangler d1 create pos-helper-db` (see README).
