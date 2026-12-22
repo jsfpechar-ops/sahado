@@ -1254,6 +1254,20 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             }
         }
 
+        // 2a. A new version did not work and the old one is back: tell the owner, the
+        //     shop itself will not notice.
+        if let Some(tag) = crate::updater::failed_newer_version() {
+            let msg = format!("nová verze {tag} nefungovala, pokladna běží dál se starou verzí {}", env!("CARGO_PKG_VERSION"));
+            set_status(&state, "update_staged", "warn", None, &msg);
+            crate::mailer::send_owner_alert_once(
+                &state,
+                &format!("update_failed_{tag}"),
+                &format!("Pokladna: verze {tag} nefungovala, běží stará"),
+                &format!("{msg}.\n\nProdávat se dá normálně. Verze {tag} se už znovu nenainstaluje, vydejte opravu s vyšším číslem."),
+            )
+            .await;
+        }
+
         // 2b. Installs at the next PC start or at night, so after a week something is wrong.
         if auto_update {
             if let Some(days) = crate::updater::staged_waiting_days().filter(|d| *d >= 7) {

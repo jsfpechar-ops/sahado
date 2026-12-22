@@ -109,6 +109,22 @@ fn normalize_version_tag(tag: &str) -> String {
 
 /// True when `tag` (or its normalized `X.Y.Z` version) was previously rolled
 /// back by the watchdog or operator and must not be auto-installed again.
+/// A newer version that did not work here and was taken back.
+pub fn failed_newer_version() -> Option<String> {
+    failed_newer_version_at(&quarantine_path(), current_version())
+}
+
+fn failed_newer_version_at(path: &Path, running: (u64, u64, u64)) -> Option<String> {
+    let v = parse_json_file_text(&std::fs::read_to_string(path).ok()?).ok()?;
+    v["quarantined_tags"]
+        .as_array()?
+        .iter()
+        .filter_map(|t| t.as_str())
+        .filter(|t| parse_version(t).is_some_and(|v| v > running))
+        .max_by_key(|t| parse_version(t))
+        .map(str::to_string)
+}
+
 pub fn is_quarantined(tag: &str) -> bool {
     is_quarantined_at(&quarantine_path(), tag)
 }
@@ -598,6 +614,16 @@ mod tests {
                 "{name} must be saved as UTF-8 WITH byte-order mark"
             );
         }
+    }
+
+    #[test]
+    fn a_newer_version_that_failed_is_reported() {
+        let path = std::env::temp_dir().join(format!("pos-q-{}.json", uuid::Uuid::new_v4()));
+        assert_eq!(failed_newer_version_at(&path, (0, 3, 1)), None);
+        std::fs::write(&path, r#"{"quarantined_tags":["v0.3.0","v0.4.0","v0.3.9"]}"#).unwrap();
+        assert_eq!(failed_newer_version_at(&path, (0, 3, 1)).as_deref(), Some("v0.4.0"));
+        assert_eq!(failed_newer_version_at(&path, (0, 4, 1)), None, "a later fix ends the warning");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

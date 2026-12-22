@@ -54,8 +54,9 @@ Run them after every change of the cashier screen: [pos-app/e2e/README.md](pos-a
   installs **when the PC starts in the morning, before the first sale** (also when
   Windows "fast startup" only wakes the program up), or between `03:00–05:00` if the
   PC stays on. Never after the first sale of the day. At most one try a day; the
-  watchdog puts the old version back if the new one does not start. The owner gets an
-  e-mail when an update waits longer than 7 days.
+  watchdog puts the old version back and bans the new one if it does not start, or if it
+  crashes 3 times in its first 3 days. The owner gets an e-mail about that, and also
+  when an update waits longer than 7 days. The fix needs a higher version number.
 - Release flow: bump `pos-app/Cargo.toml` version → push a `vX.Y.Z` tag → GitHub
   Actions builds `pos.exe` + `SHA256SUMS` and publishes a GitHub Release
   (pre-releases like `vX.Y.Z-rc1` are ignored by the app so you can test on
