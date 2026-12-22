@@ -9,6 +9,9 @@ let app, eet, c, admin;
 before(async () => {
   eet = await fakeEet();
   app = await startApp({ eetUrl: eet.url });
+  // The scenario needs one item with the reduced rate.
+  const { buttons } = await app.get("/api/admin/buttons");
+  await app.post("/api/admin/buttons", { buttons: [{ ...buttons[20], vat_rate: 12 }] });
   c = await openCashier(app);
 });
 after(async () => { await c?.browser.close(); await app?.stop(); await eet?.stop(); });

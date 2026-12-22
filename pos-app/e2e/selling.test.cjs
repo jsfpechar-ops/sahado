@@ -173,17 +173,35 @@ test("QR payment: exact amount, own payment type, code on screen and paper", asy
   await c.page.click("#btn-pay");
   await c.page.click("#pm-qr");
   assert.equal(await c.page.textContent("#pay-total"), "35,40 Kč");
-  await c.page.waitForFunction(() => document.getElementById("qr-code").naturalWidth > 0);
+  await c.page.waitForFunction(() => document.getElementById("qr-code").naturalWidth > 0 && !document.getElementById("pay-confirm").disabled);
   await c.page.click("#qr-print");
   await c.page.waitForFunction(() => /QR kód se tiskne/.test(document.getElementById("toast").textContent));
   const { log_tail } = await app.get("/api/dev/hardware-preview");
-  assert.match(JSON.stringify(log_tail), /Toto není účtenka[\s\S]*SPD\*1\.0\*ACC:CZ6508000000192000145399\*AM:35\.40\*CC:CZK/);
+  assert.match(JSON.stringify(log_tail), /Toto není účtenka[\s\S]*SPD\*1\.0\*ACC:CZ6508000000192000145399\*AM:35\.40\*CC:CZK\*X-VS:(\d+)/);
+  const symbol = Number(JSON.stringify(log_tail).match(/X-VS:(\d+)/)[1]);
   assert.equal(await c.visible("pay-modal"), true, "printing the code sells nothing");
   const kicks = (await app.get("/api/dev/hardware-preview")).drawer_kicks;
   await c.page.click("#pay-confirm");
   assert.match(await c.finish(), /Způsob úhrady:\s+QR platba/);
   assert.equal((await app.get("/api/dev/hardware-preview")).drawer_kicks, kicks, "drawer stays closed");
   assert.equal((await app.get("/api/admin/daily-report")).report.qr_net_hale, 3540);
+  assert.equal((await app.receipts())[0].receipt_no, symbol, "variable symbol = receipt number");
+});
+
+test("a QR refund goes by bank transfer and says where", async () => {
+  const no = (await app.receipts())[0].receipt_no;
+  await c.pickStorno(no);
+  assert.equal(await c.page.textContent("#storno-confirm"), "Stornovat a vrátit 35,40 Kč převodem z banky");
+  await c.page.fill("#storno-account", "19-2000145398/0800");
+  await c.page.click("#storno-confirm");
+  await c.page.waitForFunction(() => /nesouhlasí/.test(document.getElementById("toast").textContent));
+  assert.equal((await app.receipts())[0].receipt_no, no, "a typo refunds nothing");
+  await c.page.fill("#storno-account", "19-2000145399/0800");
+  await c.confirmStorno();
+  await c.shown("refund-modal");
+  assert.equal(await c.page.textContent("#refund-vs"), String(no + 1));
+  await c.page.click("#refund-ok");
+  assert.match(await app.lastText(), /Způsob úhrady:\s+Převodem na účet[\s\S]*Účet: 19-2000145399\/0800/);
 });
 
 test("the change is shown after the payment", async () => {

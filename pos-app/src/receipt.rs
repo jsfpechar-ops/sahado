@@ -164,9 +164,13 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     lines.push(eq.clone());
     pair(&mut lines, "Způsob úhrady:", match sale.payment_method.as_str() {
         "card" => "Kartou",
+        "qr" if sale.is_storno => "Převodem na účet",
         "qr" => "QR platba",
         _ => "Hotově",
     });
+    if let Some(account) = &sale.refund_account {
+        wrapped(&mut lines, &format!("Účet: {account}"));
+    }
     if let Some(given) = sale.cash_given_hale.filter(|g| *g > sale.received_hale() && !sale.is_storno) {
         pair(&mut lines, "Přijato:", &kc(given));
         pair(&mut lines, "Vráceno:", &kc(given - sale.received_hale()));
@@ -230,7 +234,7 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
 }
 
 /// Text above the printed QR payment code. It must never pass for a receipt.
-pub fn render_payment_slip(cfg: &Config, amount_hale: i64) -> String {
+pub fn render_payment_slip(cfg: &Config, amount_hale: i64, symbol: Option<i64>) -> String {
     let w = cfg.hardware.printer_cols.clamp(28, 48);
     let line = "-".repeat(w);
     let mut out = String::new();
@@ -238,6 +242,9 @@ pub fn render_payment_slip(cfg: &Config, amount_hale: i64) -> String {
         out.push_str(&format!("{}\n", center(row, w)));
     }
     out.push_str(&format!("{line}\nCELKEM: {} Kč\n{line}\n", fmt_czk_comma(amount_hale)));
+    if let Some(symbol) = symbol {
+        out.push_str(&format!("{}\n", center(&format!("Variabilní symbol: {symbol}"), w)));
+    }
     out.push_str(&format!("{}\n", center("Naskenujte v bance v telefonu", w)));
     out
 }
@@ -501,6 +508,7 @@ mod tests {
             buyer_name: None,
             buyer_address: None,
             storno_reason: None,
+            refund_account: None,
             cash_given_hale: None,
             is_storno: false,
             kh_section: "A.5".into(),

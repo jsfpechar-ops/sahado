@@ -34,6 +34,22 @@ pub fn czech_iban(typed: &str) -> Result<String, String> {
     Ok(iban_for(bank, &format!("{prefix:0>6}{number:0>10}")))
 }
 
+/// Customer's account for a refund: a Czech account or an IBAN of any country.
+pub fn refund_account(typed: &str) -> Result<String, String> {
+    let s: String = typed.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
+    if s.starts_with("CZ") || !s.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return czech_iban(&s).map(|_| s);
+    }
+    // ISO 13616: country and check digits go last, letters count as 10-35.
+    let valid = (15..=34).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()) && {
+        let moved = format!("{}{}", &s[4..], &s[..4]);
+        moved.chars().filter_map(|c| c.to_digit(36)).fold(0u32, |r, d| {
+            (if d > 9 { r * 100 + d } else { r * 10 + d }) % 97
+        }) == 1
+    };
+    if valid { Ok(s) } else { Err("Číslo účtu zákazníka nesouhlasí. Opište ho znovu.".into()) }
+}
+
 /// Czech account numbers: weighted digit sum divisible by 11 (ČNB decree).
 fn weights_ok(digits: &str) -> bool {
     const WEIGHTS: [u32; 10] = [1, 2, 4, 8, 5, 10, 9, 7, 3, 6]; // from the right
@@ -46,7 +62,7 @@ fn iban_for(bank: &str, account16: &str) -> String {
     format!("CZ{:02}{bank}{account16}", 98 - rest)
 }
 
-pub fn payment_text(iban: &str, amount_hale: i64, shop: &str) -> String {
+pub fn payment_text(iban: &str, amount_hale: i64, symbol: Option<i64>, shop: &str) -> String {
     // '*' separates fields in SPAYD; plain ASCII is readable by every bank app.
     let message: String = shop
         .chars()
@@ -62,6 +78,10 @@ pub fn payment_text(iban: &str, amount_hale: i64, shop: &str) -> String {
         .collect();
     let message = message.trim();
     let mut text = format!("SPD*1.0*ACC:{iban}*AM:{}.{:02}*CC:CZK", amount_hale / 100, amount_hale % 100);
+    // Variable symbol = receipt number, so the bank statement matches the receipts.
+    if let Some(symbol) = symbol {
+        text.push_str(&format!("*X-VS:{symbol}"));
+    }
     if !message.is_empty() {
         text.push_str(&format!("*MSG:{message}"));
     }
@@ -96,9 +116,9 @@ pub fn escpos_qr(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The payment code as an SVG picture.
-pub fn payment_svg(iban: &str, amount_hale: i64, shop: &str) -> Result<String, String> {
+pub fn payment_svg(iban: &str, amount_hale: i64, symbol: Option<i64>, shop: &str) -> Result<String, String> {
     use qrcodegen::{QrCode, QrCodeEcc};
-    let code = QrCode::encode_text(&payment_text(iban, amount_hale, shop), QrCodeEcc::Medium)
+    let code = QrCode::encode_text(&payment_text(iban, amount_hale, symbol, shop), QrCodeEcc::Medium)
         .map_err(|_| "QR kód se nepodařilo vytvořit.".to_string())?;
     let n = code.size();
     let mut path = String::new();
@@ -131,17 +151,27 @@ mod tests {
     }
 
     #[test]
+    fn refund_goes_to_czech_or_foreign_accounts() {
+        for ok in ["19-2000145399/0800", "CZ65 0800 0000 1920 0014 5399", "SK31 1200 0000 1987 4263 7541", "DE89370400440532013000"] {
+            assert!(refund_account(ok).is_ok(), "{ok}");
+        }
+        for bad in ["19-2000145398/0800", "SK3112000000198742637542", "DE8", "Šárka", ""] {
+            assert!(refund_account(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn payment_text_follows_the_bank_standard() {
         assert_eq!(
-            payment_text("CZ6508000000192000145399", 53_390, "Obchod *Růže* & syn"),
-            "SPD*1.0*ACC:CZ6508000000192000145399*AM:533.90*CC:CZK*MSG:Obchod  Ruze    syn"
+            payment_text("CZ6508000000192000145399", 53_390, Some(128), "Obchod *Růže* & syn"),
+            "SPD*1.0*ACC:CZ6508000000192000145399*AM:533.90*CC:CZK*X-VS:128*MSG:Obchod  Ruze    syn"
         );
         // The longest possible text still fits 58 mm paper.
-        let longest = payment_text("CZ6508000000192000145399", crate::vat::MAX_AMOUNT_HALE, &"Ř".repeat(60));
+        let longest = payment_text("CZ6508000000192000145399", crate::vat::MAX_AMOUNT_HALE, Some(9_999_999_999), &"Ř".repeat(60));
         let picture = escpos_qr(&longest).unwrap();
         let (w, h) = (picture[7] as usize, picture[9] as usize + 256 * picture[10] as usize);
         assert_eq!(picture.len(), 11 + w * h + 4);
         assert_eq!(picture[11] >> 5, 0b111, "starts with the corner square");
-        assert!(payment_svg("CZ6508000000192000145399", 5, "").unwrap().starts_with("<svg"));
+        assert!(payment_svg("CZ6508000000192000145399", 5, None, "").unwrap().starts_with("<svg"));
     }
 }

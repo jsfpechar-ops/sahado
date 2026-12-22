@@ -196,9 +196,27 @@
     </details>
     <label for="storno-reason">Důvod</label>
     <select id="storno-reason"><option>Vrácení zboží</option><option>Reklamace</option><option>Chyba obsluhy</option></select>
+    <div id="storno-bank" class="hidden">
+      <label for="storno-account">Číslo účtu zákazníka</label>
+      <input id="storno-account" placeholder="najdete ho v bance u jeho platby">
+    </div>
     <div class="modal-actions">
       <button id="storno-confirm" class="primary" disabled>Nejdřív vyberte účtenku</button>
       <button id="storno-cancel" class="ghost" data-back>Zrušit</button>
+    </div>
+  </div>
+</div>
+
+<!-- After a refund of a QR payment: the money has to be sent from the bank -->
+<div id="refund-modal" class="modal hidden">
+  <div class="modal-box">
+    <h2>Teď pošlete peníze z banky</h2>
+    <div class="pr-line"><span>Částka:</span><b id="refund-amount"></b></div>
+    <div class="pr-line"><span>Na účet:</span><b id="refund-to"></b></div>
+    <div class="pr-line"><span>Variabilní symbol:</span><b id="refund-vs"></b></div>
+    <p class="muted">Pokladna peníze sama neposílá. Údaje jsou i na vytištěném dokladu.</p>
+    <div class="modal-actions">
+      <button id="refund-ok" class="primary" data-back>Rozumím</button>
     </div>
   </div>
 </div>

@@ -23,7 +23,8 @@ fn csv_hale(h: i64) -> String {
 /// Columns per spec: Datum;Doklady_od_do;Pocet_uctenek;Hotovost_celkem;Karta_celkem;
 /// Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet;
 /// Zaokrouhleni_hotovosti;Skutecne_prijato_EET
-/// A month with QR payments has one more column at the end: QR_celkem.
+/// QR_celkem is the last column of every month, also when it is zero: accounting
+/// programs import a fixed number of columns.
 /// Check: Trzba_celkem_s_DPH + Zaokrouhleni_hotovosti = Skutecne_prijato_EET (total in DIS+).
 pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResult<String> {
     let month_prefix = format!("{year:04}-{month:02}");
@@ -49,15 +50,7 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
         rounding = crate::db::CASH_ROUNDING_SQL,
     ))?;
     let mut out = String::from(BOM);
-    out.push_str("Datum;Doklady_od_do;Pocet_uctenek;Hotovost_celkem;Karta_celkem;Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet;Zaokrouhleni_hotovosti;Skutecne_prijato_EET");
-    // Without QR payments the file stays exactly as the accountant knows it.
-    let has_qr: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sales WHERE substr(ts,1,7) = ?1 AND is_qr = 1)",
-        params![month_prefix],
-        |r| r.get(0),
-    )?;
-    let qr_cell = |hale: i64| if has_qr { format!(";{}", csv_hale(hale)) } else { String::new() };
-    out.push_str(if has_qr { ";QR_celkem\r\n" } else { "\r\n" });
+    out.push_str("Datum;Doklady_od_do;Pocet_uctenek;Hotovost_celkem;Karta_celkem;Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet;Zaokrouhleni_hotovosti;Skutecne_prijato_EET;QR_celkem\r\n");
     let rows = stmt.query_map(params![month_prefix], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -85,12 +78,12 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
     for row in rows {
         let (den, od, do_, pocet, hot, kar, z21, d21, z12, d12, o0, storno, celk, nad, zaokr, qr) =
             row?;
-        // 15 columns (16 with QR) — no trailing semicolon.
+        // Exactly 16 columns — no trailing semicolon.
         out.push_str(&format!(
-            "{den};{od}-{do_};{pocet};{};{};{};{};{};{};{};{};{};{};{};{}{}\r\n",
+            "{den};{od}-{do_};{pocet};{};{};{};{};{};{};{};{};{};{};{};{};{}\r\n",
             csv_hale(hot), csv_hale(kar), csv_hale(z21), csv_hale(d21), csv_hale(z12),
             csv_hale(d12), csv_hale(o0), csv_hale(storno), csv_hale(celk), nad,
-            csv_hale(zaokr), csv_hale(celk + zaokr), qr_cell(qr),
+            csv_hale(zaokr), csv_hale(celk + zaokr), csv_hale(qr),
         ));
         tot_rounding += zaokr;
         tot_qr += qr;
@@ -98,10 +91,10 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
         tot.5 += z12; tot.6 += d12; tot.7 += o0; tot.8 += storno; tot.9 += celk; tot.10 += nad;
     }
     out.push_str(&format!(
-        "CELKEM_MESIC;;{};{};{};{};{};{};{};{};{};{};{};{};{}{}\r\n",
+        "CELKEM_MESIC;;{};{};{};{};{};{};{};{};{};{};{};{};{};{}\r\n",
         tot.0, csv_hale(tot.1), csv_hale(tot.2), csv_hale(tot.3), csv_hale(tot.4),
         csv_hale(tot.5), csv_hale(tot.6), csv_hale(tot.7), csv_hale(tot.8), csv_hale(tot.9), tot.10,
-        csv_hale(tot_rounding), csv_hale(tot.9 + tot_rounding), qr_cell(tot_qr),
+        csv_hale(tot_rounding), csv_hale(tot.9 + tot_rounding), csv_hale(tot_qr),
     ));
     Ok(out)
 }
@@ -1041,6 +1034,7 @@ mod tests {
                 buyer_name: buyer_dic.map(|_| "Firma".to_string()),
                 buyer_address: buyer_dic.map(|_| "Praha".to_string()),
                 storno_reason: None,
+                refund_account: None,
                 cash_given_hale: None,
                 checkout_id: None,
             },
@@ -1111,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn prehled_dph_csv_storno_deducts_and_rows_have_15_columns() {
+    fn prehled_dph_csv_storno_deducts_and_rows_have_16_columns() {
         let mut conn = test_db();
         // Sale 1210,00 Kč (21 % VAT) and its full storno on the same day.
         add_sale(&mut conn, 121_000, "cash", false, None, None);
@@ -1123,16 +1117,16 @@ mod tests {
         .unwrap();
 
         let csv = build_prehled_dph_csv(&conn, 2026, 7).unwrap();
-        // Every non-empty line has exactly 15 columns (14 semicolons).
+        // Every non-empty line has exactly 16 columns (15 semicolons).
         for line in csv.lines().filter(|l| !l.is_empty()) {
-            assert_eq!(line.split(';').count(), 15, "line: {line}");
+            assert_eq!(line.split(';').count(), 16, "line: {line}");
         }
         let total_line = csv
             .lines()
             .find(|l| l.starts_with("CELKEM_MESIC"))
             .expect("CELKEM_MESIC row present");
         let cols: Vec<&str> = total_line.split(';').collect();
-        assert_eq!(cols.len(), 15, "CELKEM_MESIC: {total_line}");
+        assert_eq!(cols.len(), 16, "CELKEM_MESIC: {total_line}");
         assert_eq!(cols[2], "2", "two documents in the month");
         assert_eq!(cols[5], "0,00", "Zaklad_21 cancels out: {total_line}");
         assert_eq!(cols[6], "0,00", "DPH_21 cancels out: {total_line}");
@@ -1166,6 +1160,7 @@ mod tests {
                 buyer_name: firm.then(|| "ALFA STAVBY s.r.o.".into()),
                 buyer_address: firm.then(|| "Dlouhá 730/35, 110 00 Praha 1".into()),
                 storno_reason: None,
+                refund_account: None,
                 cash_given_hale: None,
                 is_storno: storno_of.is_some(),
                 storno_of,
@@ -1224,7 +1219,7 @@ mod tests {
         // Control totals: VAT, rounding, EET, cash drawer, cards.
         let month = build_prehled_dph_csv(&conn, 2026, 12).unwrap();
         let total = month.lines().find(|l| l.starts_with("CELKEM_MESIC")).unwrap();
-        assert_eq!(total, "CELKEM_MESIC;;7;125,00;14064,30;11713,97;2459,93;13,75;1,65;0,00;-13700,40;14189,30;1;0,00;14189,30");
+        assert_eq!(total, "CELKEM_MESIC;;7;125,00;14064,30;11713,97;2459,93;13,75;1,65;0,00;-13700,40;14189,30;1;0,00;14189,30;0,00");
         let day = db::daily_report(&conn, "2026-12-22").unwrap();
         assert_eq!(day.cash_net_hale + day.cash_rounding_hale, 12_500);
         assert_eq!(day.card_net_hale, 1_406_430);
@@ -1243,12 +1238,14 @@ mod tests {
     }
 
     #[test]
-    fn qr_payments_are_separate_and_other_months_keep_the_old_file() {
+    fn qr_payments_are_separate_and_the_columns_never_change() {
         let mut conn = test_db();
         add_sale(&mut conn, 10_050, "card", false, None, None);
         let ym = crate::db::prague_today_ymd();
         let (y, m) = (ym[..4].parse().unwrap(), ym[5..7].parse().unwrap());
-        assert!(!build_prehled_dph_csv(&conn, y, m).unwrap().contains("QR"));
+        let without_qr = build_prehled_dph_csv(&conn, y, m).unwrap();
+        assert!(without_qr.lines().next().unwrap().ends_with(";QR_celkem"));
+        assert!(without_qr.trim().lines().skip(1).all(|l| l.ends_with(";0,00") && l.split(';').count() == 16), "{without_qr}");
 
         add_sale(&mut conn, 3_540, "qr", false, None, None); // exact, not rounded
         let csv = build_prehled_dph_csv(&conn, y, m).unwrap();
@@ -1273,7 +1270,7 @@ mod tests {
         conn.execute("UPDATE sales SET ts='2026-07-15T10:00:00+02:00'", []).unwrap();
         let csv = build_prehled_dph_csv(&conn, 2026, 7).unwrap();
         let header: Vec<&str> = csv.lines().next().unwrap().split(';').collect();
-        assert_eq!(&header[13..], ["Zaokrouhleni_hotovosti", "Skutecne_prijato_EET"]);
+        assert_eq!(&header[13..], ["Zaokrouhleni_hotovosti", "Skutecne_prijato_EET", "QR_celkem"]);
         for start in ["2026-07-15;", "CELKEM_MESIC"] {
             let line = csv.lines().find(|l| l.starts_with(start)).unwrap();
             let cols: Vec<&str> = line.split(';').collect();
@@ -1283,7 +1280,7 @@ mod tests {
         conn.execute("UPDATE sales SET ts='2026-07-15T10:00:00+02:00'", []).unwrap();
         let csv = build_prehled_dph_csv(&conn, 2026, 7).unwrap();
         let total = csv.lines().find(|l| l.starts_with("CELKEM_MESIC")).unwrap();
-        assert!(total.ends_with(";-0,40;187,40"), "{total}");
+        assert!(total.ends_with(";-0,40;187,40;0,00"), "{total}");
     }
 
     #[test]
@@ -1302,7 +1299,7 @@ mod tests {
             .find(|l| l.starts_with("2026-07-16;"))
             .expect("storno-only day row present");
         let cols: Vec<&str> = storno_day.split(';').collect();
-        assert_eq!(cols.len(), 15, "storno day row: {storno_day}");
+        assert_eq!(cols.len(), 16, "storno day row: {storno_day}");
         assert_eq!(cols[10], "-1210,00", "Storna_celkem on 2026-07-16: {storno_day}");
         assert_eq!(cols[11], "-1210,00", "Trzba_celkem_s_DPH on 2026-07-16: {storno_day}");
         // ... and deducts from the month total (1210,00 - 1210,00 = 0,00).

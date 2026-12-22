@@ -933,7 +933,8 @@ function updatePayModal() {
   $("pm-card").classList.toggle("selected", p.method === "card");
   $("pm-qr").classList.toggle("selected", p.method === "qr");
   $("qr-pad").classList.toggle("hidden", p.method !== "qr");
-  const code = p.method === "qr" ? `/api/qr-payment?amount_hale=${total}` : "";
+  const code = p.method === "qr" && p.qrNo ? `/api/qr-payment?amount_hale=${total}&vs=${p.qrNo}` : "";
+  $("qr-code").style.visibility = code ? "visible" : "hidden";
   if (code && $("qr-code").getAttribute("src") !== code) $("qr-code").src = code;
   $("pay-confirm").textContent = p.method === "qr" ? "PENÍZE PŘIŠLY, POTVRDIT" : "POTVRDIT PLATBU";
   $("received").textContent = fmtPriceInput(p.received);
@@ -941,7 +942,7 @@ function updatePayModal() {
   $("change-lbl").textContent = ch < 0 ? "JEŠTĚ CHYBÍ" : "VRÁTIT";
   $("change").textContent = fmtCzk(Math.abs(ch));
   $("change").className = "change-val" + (ch < 0 ? " err" : "");
-  const ok = p.method !== "cash" || p.received >= total;
+  const ok = p.method === "card" || (p.method === "qr" ? !!p.qrNo : p.received >= total);
   $("pay-confirm").disabled = !ok;
   renderPaperPreview();
   if (p.method === "cash" && ch > 0) {
@@ -962,19 +963,28 @@ $("pm-card").onclick = () => {
   state.pendingPay.method = "card";
   updatePayModal();
 };
-$("pm-qr").onclick = () => {
-  if (!state.pendingPay) return;
-  state.pendingPay.method = "qr";
+$("pm-qr").onclick = async () => {
+  const p = state.pendingPay;
+  if (!p) return;
+  p.method = "qr"; // at once: nothing may be confirmed as cash meanwhile
+  p.qrNo = null;
   updatePayModal();
+  try {
+    // The variable symbol is the number this receipt will get.
+    p.qrNo = (await (await fetch("/api/qr-payment/next")).json()).receipt_no;
+    if (state.pendingPay === p) updatePayModal();
+  } catch (e) {
+    toast("Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
+  }
 };
 // A paper code for the customer, so nobody has to turn the screen around.
 $("qr-print").onclick = async () => {
-  if (!state.pendingPay) return;
+  if (!state.pendingPay || !state.pendingPay.qrNo) return;
   try {
     const r = await fetch("/api/qr-payment/print", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-      body: JSON.stringify({ amount_hale: payableHale("qr") }),
+      body: JSON.stringify({ amount_hale: payableHale("qr"), vs: state.pendingPay.qrNo }),
     });
     toast(r.ok ? "QR kód se tiskne. Dejte ho zákazníkovi." : "QR kód se nevytiskl. Ukažte zákazníkovi obrazovku.", !r.ok);
   } catch (e) {
@@ -1076,6 +1086,9 @@ function showCompletedSale(data, recovered) {
   const change = (pending && pending.change_hale) || 0;
   $("done-change").classList.toggle("hidden", !(change > 0));
   $("done-change").lastElementChild.textContent = fmtCzk(change);
+  if (pending && pending.qr_no && pending.qr_no !== data.receipt_no) {
+    toast(`V bance bude variabilní symbol ${pending.qr_no}, účtenka má číslo ${data.receipt_no}. Poznamenejte si to.`, true);
+  }
   clearPendingCheckout();
   state.cart = [];
   setBuyer(null);
@@ -1151,6 +1164,7 @@ async function commitSale() {
     sig,
     cart: state.cart.slice(),
     payment_method: p.method,
+    qr_no: p.method === "qr" ? p.qrNo : null,
     change_hale: p.method === "cash" && p.tapped ? p.received - payableHale("cash") : 0,
     ...buyer,
     ts: Date.now(),
@@ -1397,6 +1411,8 @@ function renderStornoItems(items) {
     row.append(name, all, inp, "Kč");
     box.appendChild(row);
   }
+  $("storno-bank").classList.toggle("hidden", stornoReceipt.payment_method !== "qr");
+  $("storno-account").value = "";
   $("storno-part").classList.remove("hidden");
   $("storno-part").open = false;
 }
@@ -1406,6 +1422,7 @@ function resetStornoPreview() {
   stornoReceipt = null;
   $("storno-items").innerHTML = "";
   $("storno-part").classList.add("hidden");
+  $("storno-bank").classList.add("hidden");
   $("storno-recent").classList.remove("hidden");
   $("storno-preview").textContent = "";
   $("storno-preview").classList.add("hidden");
@@ -1471,6 +1488,7 @@ $("btn-storno").onclick = async () => {
     box.textContent = "Seznam se nenačetl. Napište číslo účtenky.";
   }
 };
+$("refund-ok").onclick = () => $("refund-modal").classList.add("hidden");
 $("storno-cancel").onclick = () => $("storno-modal").classList.add("hidden");
 let stornoInFlight = false;
 $("storno-confirm").onclick = async () => {
@@ -1485,12 +1503,18 @@ $("storno-confirm").onclick = async () => {
     const resp = await fetch("/api/storno", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-      body: JSON.stringify({ receipt_no: no, reason: $("storno-reason").value, items: parts, checkout_id: stornoCheckoutId }),
+      body: JSON.stringify({ receipt_no: no, reason: $("storno-reason").value, items: parts, checkout_id: stornoCheckoutId, refund_account: $("storno-account").value.trim() || null }),
     });
     const data = await resp.json();
+    if (resp.status === 400) { toast(data.error, true); return; } // a typo: fix it and try again
     $("storno-modal").classList.add("hidden");
     if (!resp.ok) { resetStornoPreview(); toast(data.error || "Storno se nepovedlo. Zkuste to znovu.", true); return; }
-    toast(`Hotovo, účtenka č. ${data.storno_of} je stornovaná. ${confirmed}`);
+    if (stornoReceipt.payment_method === "qr") {
+      $("refund-amount").textContent = fmtCzk(Math.abs(data.total_hale));
+      $("refund-to").textContent = $("storno-account").value.trim() || "zjistěte v bance u platby zákazníka";
+      $("refund-vs").textContent = String(data.receipt_no);
+      $("refund-modal").classList.remove("hidden");
+    } else toast(`Hotovo, účtenka č. ${data.storno_of} je stornovaná. ${confirmed}`);
     playSound("sold");
     setLastReceiptNo(data.receipt_no);
     if (data.print_failed) setFailedPrintBanner(data.receipt_no);

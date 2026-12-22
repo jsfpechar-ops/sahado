@@ -871,6 +871,7 @@ mod tests {
                 buyer_name: None,
                 buyer_address: None,
                 storno_reason: None,
+                refund_account: None,
                 cash_given_hale: None,
                 is_storno: false,
                 storno_of: None,

@@ -387,6 +387,19 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v14: where the money of a QR refund was sent (the accountant matches
+    // it with the bank statement).
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 14 {
+        run_migration(
+            conn,
+            r#"
+            ALTER TABLE sales ADD COLUMN refund_account TEXT;
+            PRAGMA user_version = 14;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -924,6 +937,8 @@ pub struct SaleInput {
     pub buyer_name: Option<String>,
     pub buyer_address: Option<String>,
     pub storno_reason: Option<String>,
+    /// Customer's account, refunds of QR payments only.
+    pub refund_account: Option<String>,
     pub cash_given_hale: Option<i64>,
     pub is_storno: bool,
     pub storno_of: Option<i64>, // receipt_no of the original sale (stornos only)
@@ -948,6 +963,7 @@ pub struct Sale {
     pub buyer_name: Option<String>,
     pub buyer_address: Option<String>,
     pub storno_reason: Option<String>,
+    pub refund_account: Option<String>,
     pub cash_given_hale: Option<i64>,
     pub is_storno: bool,
     pub kh_section: String,
@@ -1176,6 +1192,13 @@ pub fn commit_sale_idempotent(
     commit_sale_idempotent_with_identity(conn, input, rates, None)
 }
 
+/// Number the next document will get (gap-free series).
+pub fn next_receipt_no(conn: &Connection) -> DbResult<i64> {
+    let max_existing: i64 = conn.query_row("SELECT COALESCE(MAX(receipt_no), 0) FROM sales", [], |r| r.get(0))?;
+    let floor = get_meta(conn, "receipt_no_floor")?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    Ok(max_existing.max(floor) + 1)
+}
+
 /// Idempotent sale commit that stamps the original registered EET identity
 /// (`eic`, `evidencni_jednotka`, `pokladni_zarizeni`) directly on the queued
 /// `eet_outbox` row inside the same SQLite transaction.
@@ -1252,20 +1275,7 @@ pub fn commit_sale_idempotent_with_identity(
         original = Some(orig);
     }
 
-    let max_existing: i64 =
-        tx.query_row("SELECT COALESCE(MAX(receipt_no), 0) FROM sales", [], |r| {
-            r.get(0)
-        })?;
-    let floor: i64 = tx
-        .query_row(
-            "SELECT value FROM app_meta WHERE key = 'receipt_no_floor'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(0);
-    let receipt_no = max_existing.max(floor) + 1;
+    let receipt_no = next_receipt_no(&tx)?;
     let ts = now_rfc3339();
 
     // The refund that empties a receipt returns exactly the VAT that is left on
@@ -1305,8 +1315,8 @@ pub fn commit_sale_idempotent_with_identity(
            (receipt_no, ts, payment_method, total_hale,
             zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
             buyer_ico, buyer_dic, is_storno, kh_section, storno_of, checkout_id,
-            buyer_name, buyer_address, storno_reason, cash_given_hale, is_qr)
-           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)"#,
+            buyer_name, buyer_address, storno_reason, cash_given_hale, is_qr, refund_account)
+           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)"#,
         params![
             receipt_no,
             ts,
@@ -1328,6 +1338,7 @@ pub fn commit_sale_idempotent_with_identity(
             input.storno_reason,
             input.cash_given_hale,
             (input.payment_method == "qr") as i64,
+            input.refund_account,
         ],
     )?;
     let sale_id = tx.last_insert_rowid();
@@ -1406,6 +1417,7 @@ pub fn commit_sale_idempotent_with_identity(
             buyer_name: input.buyer_name.clone(),
             buyer_address: input.buyer_address.clone(),
             storno_reason: input.storno_reason.clone(),
+            refund_account: input.refund_account.clone(),
             cash_given_hale: input.cash_given_hale,
             is_storno: input.is_storno,
             kh_section: kh,
@@ -1442,7 +1454,8 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
                   zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
                   buyer_ico, buyer_dic, is_storno, kh_section, pok_code, storno_of,
                   buyer_name, buyer_address, storno_reason, cash_given_hale,
-                  (SELECT o.total_hale FROM sales o WHERE o.receipt_no = sales.storno_of)
+                  (SELECT o.total_hale FROM sales o WHERE o.receipt_no = sales.storno_of),
+                  refund_account
            FROM sales WHERE receipt_no = ?1"#,
     ))?;
     let mut rows = stmt.query(params![receipt_no])?;
@@ -1487,6 +1500,7 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
         buyer_name: row.get(16)?,
         buyer_address: row.get(17)?,
         storno_reason: row.get(18)?,
+        refund_account: row.get(21)?,
         cash_given_hale: row.get(19)?,
         items,
     }))
@@ -1838,6 +1852,7 @@ mod tests {
             buyer_name: None,
             buyer_address: None,
             storno_reason: None,
+            refund_account: None,
             cash_given_hale: None,
             is_storno: false,
             storno_of: None,
@@ -2068,7 +2083,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -2137,7 +2152,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -2332,6 +2347,7 @@ mod tests {
                 buyer_name: None,
                 buyer_address: None,
                 storno_reason: None,
+                refund_account: None,
                 cash_given_hale: None,
                 is_storno: false,
                 storno_of: None,
@@ -2350,6 +2366,7 @@ mod tests {
                 buyer_name: None,
                 buyer_address: None,
                 storno_reason: None,
+                refund_account: None,
                 cash_given_hale: None,
                 is_storno: false,
                 storno_of: None,
@@ -2369,6 +2386,7 @@ mod tests {
                 buyer_name: None,
                 buyer_address: None,
                 storno_reason: None,
+                refund_account: None,
                 cash_given_hale: None,
                 is_storno: true,
                 storno_of: Some(s1.receipt_no),

@@ -41,6 +41,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/config", get(api_config))
         .route("/api/buttons", get(api_buttons))
         .route("/api/qr-payment", get(api_qr_payment))
+        .route("/api/qr-payment/next", get(api_qr_next))
         .route("/api/qr-payment/print", post(api_qr_print))
         .route("/api/sale", post(api_sale))
         .route("/api/sale/by-checkout/{checkout_id}", get(api_sale_by_checkout))
@@ -337,6 +338,8 @@ async fn api_config(State(s): State<Arc<AppState>>) -> Json<Value> {
 #[derive(Deserialize)]
 struct QrQuery {
     amount_hale: i64,
+    /// Variable symbol: the number of the receipt being paid.
+    vs: Option<i64>,
 }
 
 /// GET /api/qr-payment?amount_hale=… — bank payment code for the customer's phone.
@@ -344,7 +347,7 @@ async fn api_qr_payment(State(s): State<Arc<AppState>>, Query(q): Query<QrQuery>
     let cfg = s.cfg();
     let picture = match crate::qrpay::czech_iban(&cfg.shop.bank_account) {
         Ok(iban) if q.amount_hale > 0 && q.amount_hale <= crate::vat::MAX_AMOUNT_HALE => {
-            crate::qrpay::payment_svg(&iban, q.amount_hale, &cfg.shop.name)
+            crate::qrpay::payment_svg(&iban, q.amount_hale, q.vs, &cfg.shop.name)
         }
         Ok(_) => Err("Neplatná částka.".into()),
         Err(e) => Err(e),
@@ -352,6 +355,15 @@ async fn api_qr_payment(State(s): State<Arc<AppState>>, Query(q): Query<QrQuery>
     match picture {
         Ok(svg) => ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-store")], svg).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+/// GET /api/qr-payment/next — receipt number (= variable symbol) of the next sale.
+async fn api_qr_next(State(s): State<Arc<AppState>>) -> Response {
+    let db = s.db.lock().unwrap();
+    match db::next_receipt_no(&db) {
+        Ok(no) => Json(json!({"receipt_no": no})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
 
@@ -364,7 +376,7 @@ async fn api_qr_print(State(s): State<Arc<AppState>>, Json(q): Json<QrQuery>) ->
             Ok(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": "Neplatná částka."}))).into_response(),
             Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
         };
-        (crate::receipt::render_payment_slip(&cfg, q.amount_hale), crate::qrpay::payment_text(&iban, q.amount_hale, &cfg.shop.name))
+        (crate::receipt::render_payment_slip(&cfg, q.amount_hale, q.vs), crate::qrpay::payment_text(&iban, q.amount_hale, q.vs, &cfg.shop.name))
     };
     match s.hardware.print_payment_slip(&text, &code) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
@@ -554,6 +566,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         buyer_name,
         buyer_address,
         storno_reason: None,
+        refund_account: None,
         cash_given_hale: req.cash_given_hale.filter(|g| cash && *g >= total && *g <= crate::vat::MAX_AMOUNT_HALE),
         is_storno: false,
         storno_of: None,
@@ -692,6 +705,8 @@ struct StornoRequest {
     reason: Option<String>,
     /// What to return; omitted = everything that is still left on the receipt.
     items: Option<Vec<RefundPart>>,
+    /// Customer's account for a refund of a QR payment.
+    refund_account: Option<String>,
     /// Same idempotency key as for sales: a retry never refunds twice.
     checkout_id: Option<String>,
 }
@@ -714,6 +729,13 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
             Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "Účtenka s tímto číslem není."}))).into_response(),
             Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
         }
+    };
+    let refund_account = match req.refund_account.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        Some(typed) if original.payment_method == "qr" => match crate::qrpay::refund_account(typed) {
+            Ok(account) => Some(account),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        },
+        _ => None,
     };
     let refundable = {
         let db = s.db.lock().unwrap();
@@ -752,6 +774,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         buyer_name: original.buyer_name.clone(),
         buyer_address: original.buyer_address.clone(),
         storno_reason: Some(reason),
+        refund_account,
         cash_given_hale: None,
         is_storno: true,
         storno_of: Some(original.receipt_no),
@@ -1345,6 +1368,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
         buyer_name: None,
         buyer_address: None,
         storno_reason: None,
+        refund_account: None,
         cash_given_hale: None,
         is_storno: false,
         storno_of: None,
