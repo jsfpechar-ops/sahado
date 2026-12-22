@@ -141,6 +141,8 @@ async function openCashier(app, { ares = true } = {}) {
     },
     async add(price, position = 1) {
       await this.type(price);
+      const group = await page.evaluate((n) => state.buttons.find((b) => b.position === n).group, position);
+      if (await visible("groups")) await page.click(`#groups button[data-group="${group}"]`);
       await page.click(`#grid button[data-pos="${position}"]`);
       if (await visible("modal")) await page.click("#modal-yes"); // "really this much?"
     },

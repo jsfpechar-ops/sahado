@@ -6,6 +6,10 @@ body { font-family: "Segoe UI", Arial, sans-serif; background: #eef0f3; color: #
   background: #b00020; color: #fff; text-align: center;
   font-weight: 700; padding: 6px; font-size: .88rem; letter-spacing: .4px;
 }
+/* The test / NEPRODÁVEJTE bar stays visible above every window and message. */
+#banner { position: relative; z-index: 60; height: 29px; flex: none; white-space: nowrap; overflow: hidden; }
+body.has-banner .modal, body.has-banner .checkout-overlay { top: 29px; }
+body.has-banner .toast { top: 36px; }
 .ops-banner { background: #f9a825; color: #1c1c1c; }
 .ops-banner a { color: #1c1c1c; }
 
@@ -28,7 +32,7 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 .signal-pill {
   display: inline-flex; align-items: center; gap: 7px;
   padding: 5px 12px; border-radius: 999px; font-size: .85rem; font-weight: 700;
-  text-decoration: none; color: #fff; border: 1px solid transparent;
+  text-decoration: none; color: #fff; border: 1px solid transparent; font-family: inherit; cursor: pointer;
 }
 .signal-pill .sig-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
 .signal-pill.ok { background: rgba(46,184,92,.2); border-color: rgba(74,222,128,.45); color: #bbf7d0; }
@@ -51,14 +55,14 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 .topbar-icon-btn.off .pr-slash { display: block; stroke: #fca5a5; stroke-width: 2.5; }
 
 .pos-layout {
-  flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 370px;
+  flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 370px;
 }
 @media (max-width: 900px) {
   body.pos-body { height: auto; overflow: auto; }
   .pos-layout { grid-template-columns: 1fr; }
 }
 
-.pos-left { display: flex; flex-direction: column; min-height: 0; background: #f2f3f5; border-right: 1px solid #d5d9df; }
+.pos-left { min-width: 0; display: flex; flex-direction: column; min-height: 0; background: #f2f3f5; border-right: 1px solid #d5d9df; }
 .pos-strip {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   background: #fff; border-bottom: 1px solid #d5d9df; padding: 6px 14px 6px 6px; flex: none;
@@ -68,9 +72,13 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
   background: #fff; color: #444; border: 1px solid #d5d9df; border-radius: 6px;
   padding: 8px 14px; font-size: .9rem; font-weight: 600; cursor: pointer; flex: none;
 }
-.drawer-icon-btn:hover { background: #f4f6f9; border-color: #9aa3b2; }
+.drawer-icon-btn:disabled { color: #8a929e; cursor: default; }
+.groups { display: flex; gap: 8px; padding: 10px 10px 0; flex: none; }
+.groups .drawer-icon-btn { flex: 1; min-width: 0; justify-content: center; }
+.groups .drawer-icon-btn.on { background: #4a6b82; border-color: #4a6b82; color: #fff; }
+.drawer-icon-btn:hover:not(:disabled):not(.on) { background: #f4f6f9; border-color: #9aa3b2; }
 .drawer-icon-btn:active { background: #e5eaf2; }
-.strip-hint { flex: 1; font-size: .92rem; color: #666; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.strip-hint { flex: 1; min-width: 0; font-size: .92rem; color: #666; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .strip-calc {
   font-size: 2rem; font-weight: 500; color: #333; font-variant-numeric: tabular-nums;
   letter-spacing: -.5px; white-space: nowrap;
@@ -332,6 +340,9 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .sku-scroll { max-height: 420px; overflow-y: auto; border: 1px solid #eee; border-radius: 8px; margin-top: 8px; }
 .sku-scroll input[type="text"], .sku-scroll input[type="number"], .sku-scroll select { padding: 4px 6px; font-size: .9rem; }
 .sku-scroll input[type="checkbox"] { width: auto; }
+.parked-list { max-height: 50vh; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.parked-row { display: flex; align-items: center; gap: 6px; }
+.parked-row .storno-row { flex: 1; min-width: 0; }
 .storno-recent { max-height: 150px; flex: none; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 .storno-row { text-align: left; padding: 8px 10px; border: 1px solid #c9ced6; border-radius: 8px; background: #fafafa; cursor: pointer; font-size: .9rem; }
 .storno-row:hover { background: #eef3ff; border-color: #4a7dff; }

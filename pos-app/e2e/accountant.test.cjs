@@ -136,6 +136,8 @@ test("the 10 000 Kč limit is checked before rounding", async () => {
   assert.equal(await c.page.textContent("#pay-total"), "10000,00 Kč");
   await c.page.click("#pay-cancel");
   await c.page.click("#btn-clear-cart");
+  assert.equal((await c.cart()).length, 1, "asks before deleting the whole purchase");
+  await c.page.click("#modal-yes");
   await c.add("10000");
   await c.page.click("#btn-pay");
   await c.shown("pay-modal");

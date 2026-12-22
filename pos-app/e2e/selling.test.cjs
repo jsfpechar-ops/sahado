@@ -94,6 +94,74 @@ test("an item removed after a failed sale stays removed", async () => {
   await c.page.unroute("**/api/sale");
 });
 
+test("the shop can split its goods into groups", async () => {
+  assert.equal(await c.visible("groups"), false, "no groups at first");
+  assert.equal((await c.page.$$("#grid button")).length, 30);
+  const { buttons } = await app.get("/api/admin/buttons");
+  const save = (group) => app.post("/api/admin/buttons", { buttons: buttons.map((b) => ({ ...b, group: group(b.position) })) });
+  await save((n) => (n <= 8 ? "Oblečení" : n <= 12 ? "Boty" : ""));
+  await c.page.reload();
+  await c.page.waitForSelector("#grid button");
+  assert.deepEqual(await c.page.$$eval("#groups button", (t) => t.map((x) => x.textContent)), ["Oblečení", "Boty", "Ostatní"]);
+  assert.equal((await c.page.$$("#grid button")).length, 8);
+  await c.add("70", 30);
+  assert.deepEqual(await c.cart(), ["Položka 30"]);
+  assert.equal(await c.page.textContent("#groups .on"), "Oblečení", "back to the first group");
+  await c.page.click(".row-del");
+  await save(() => "");
+  await c.page.reload();
+  await c.page.waitForSelector("#grid button");
+});
+
+test("a typed price without goods blocks the payment", async () => {
+  await c.add("350");
+  await c.type("199");
+  await c.page.click("#btn-pay");
+  assert.equal(await c.visible("pay-modal"), false);
+  await c.page.keyboard.press("Enter");
+  assert.equal(await c.visible("pay-modal"), false);
+  assert.match(await c.page.textContent("#toast"), /Cena 199 Kč ještě nemá zboží/);
+  await c.page.keyboard.press("Escape");
+});
+
+test("orders can be put aside, survive a restart and are never lost", async () => {
+  await c.page.click("#btn-park"); // 350 from the test above
+  assert.deepEqual(await c.cart(), []);
+  await c.page.reload();
+  await c.page.waitForSelector("#grid button");
+  assert.equal(await c.page.textContent("#btn-parked"), "Odložené (1)");
+  await c.scan("8590000000028");
+  await c.page.click("#btn-parked");
+  await c.page.click("#parked-list .storno-row"); // swaps with the open order
+  assert.deepEqual(await c.cart(), ["Položka 01"]);
+  assert.equal(await c.page.textContent("#btn-parked"), "Odložené (1)");
+  await c.page.click("#btn-pay");
+  await c.pay("cash");
+  await c.page.click("#btn-parked");
+  await c.page.click("#parked-list .storno-row");
+  assert.deepEqual(await c.cart(), ["Kava"]);
+  assert.equal(await c.visible("btn-parked"), false);
+});
+
+test("an order put aside after a lost answer is never sold twice", async () => {
+  const count = (await app.receipts()).length;
+  // The sale is saved, but the answer never comes back.
+  await c.page.route("**/api/sale", async (r) => { await r.fetch(); await r.abort(); });
+  await c.page.route("**/api/sale/by-checkout/*", (r) => r.abort());
+  await c.page.click("#btn-pay");
+  await c.page.click("#pay-confirm");
+  await c.page.waitForFunction(() => !saleInFlight);
+  await c.page.click("#btn-park");
+  await c.page.unroute("**/api/sale");
+  await c.page.click("#btn-parked");
+  await c.page.click("#parked-list .storno-row");
+  await c.page.click("#btn-pay");
+  await c.page.click("#pay-confirm");
+  await c.finish();
+  await c.page.unroute("**/api/sale/by-checkout/*");
+  assert.equal((await app.receipts()).length, count + 1);
+});
+
 test("settings protect the shop from mistakes", async () => {
   const pw = await app.post("/api/admin/settings", { eic: "CZ00000019", evidencni_jednotka: "181", pokladni_zarizeni: "P", cert_password: "spatne" });
   assert.equal(pw.status, 400, "wrong certificate password");
