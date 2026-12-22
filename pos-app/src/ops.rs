@@ -336,30 +336,30 @@ pub fn evaluate_traffic_light(
 ) -> (&'static str, String, String) {
     // --- RED: compliance or crash risk ---
     if db_level == "error" {
-        return ("error", "Chyba databáze".into(), "Kontrola SQLite databáze selhala — otevřete /admin".into());
+        return ("error", "Neprodávejte, zavolejte technika".into(), "Uložená data pokladny jsou poškozená. Neprodávejte a zavolejte technika.".into());
     }
     if ram_level == "error" {
-        return ("error", "Kriticky málo RAM".into(), "Počítač má kriticky málo volné paměti RAM — restartujte PC".into());
+        return ("error", "Restartujte počítač".into(), "Počítač je přetížený. Dokončete prodej, počítač vypněte a znovu zapněte.".into());
     }
     if disk_level == "error" {
-        return ("error", "Plný disk".into(), "Na disku C: dochází místo — zálohy a účtenky mohou selhat".into());
+        return ("error", "Počítač je plný".into(), "V počítači došlo místo a účtenky by se nemusely uložit. Zavolejte technika.".into());
     }
     if !signer_loaded {
-        return ("error", "EET bez certifikátu".into(), "Chybí platný EET .p12 certifikát — nahrajte jej v /admin".into());
+        return ("error", "Chybí certifikát EET".into(), "Účtenky se teď neodesílají na finanční úřad. Zavolejte technika.".into());
     }
     if failed_count > 0 {
         return (
             "error",
-            format!("EET chyba ({failed_count})"),
-            format!("{failed_count} účtenek bylo trvale odmítnuto EET — zkontrolujte /admin"),
+            format!("EET odmítlo účtenky: {failed_count}"),
+            "Prodávat můžete dál. Finanční úřad některé účtenky nepřijal. Zavolejte technika.".into(),
         );
     }
     if let Some(h) = hours_left_48h {
         if h <= 6 {
             return (
                 "error",
-                format!("EET 48h! ({h} h)"),
-                format!("Pozor: {unsent_count} účtenek čeká na EET, do zákonného limitu 48 h zbývá {h} h!"),
+                format!("Zapněte internet, zbývá {h} h"),
+                format!("Účtenky čekají na odeslání: {unsent_count}. Musí odejít do {h} h. Zkontrolujte internet, nebo zavolejte technika."),
             );
         }
     }
@@ -369,32 +369,32 @@ pub fn evaluate_traffic_light(
         let h = hours_left_48h.unwrap_or(48);
         return (
             "warn",
-            format!("EET offline · {h} h ({unsent_count})"),
-            format!("{unsent_count} účtenek ve frontě — běží zákonná lhůta 48 h (zbývá cca {h} h)"),
+            if eet_online == Some(false) { "Internet nejde, prodávejte dál".into() } else { format!("Odesílám účtenky: {unsent_count}") },
+            format!("Prodávejte dál. Účtenky čekají na odeslání: {unsent_count}. Odešlou se samy, zbývá {h} h. Zkontrolujte internet."),
         );
     }
     if eet_online == Some(false) {
         return (
             "warn",
-            "Bez internetu (EET)".into(),
-            "EET server není dostupný — pokladna dál prodává, účtenky se odešlou do 48 h po obnovení internetu".into(),
+            "Internet nejde, prodávejte dál".into(),
+            "Prodávejte dál. Účtenky se odešlou samy, až internet zase půjde.".into(),
         );
     }
     if ram_level == "warn" {
-        return ("warn", "Málo paměti RAM".into(), "Počítači dochází volná paměť RAM — zavřete zbytečné programy".into());
+        return ("warn", "Zavřete ostatní programy".into(), "Počítač je pomalý. Zavřete ostatní programy.".into());
     }
     if disk_level == "warn" {
-        return ("warn", "Málo místa na disku".into(), "Na disku C: je méně než 500 MB volného místa".into());
+        return ("warn", "V počítači dochází místo".into(), "Prodávejte dál a zavolejte technika.".into());
     }
     if hw_level != "ok" {
-        return ("warn", "Zkontrolujte hardware".into(), "Tiskárna nebo zákaznický displej není připojen — viz /admin".into());
+        return ("warn", "Zkontrolujte tiskárnu".into(), "Tiskárna nebo displej nereaguje. Zkontrolujte kabel, papír a zapnutí.".into());
     }
     if cert_level == "warn" {
-        return ("warn", "Certifikát brzy vyprší".into(), "EET certifikát vyprší za méně než 30 dní — vyměňte jej v /admin".into());
+        return ("warn", "Certifikát EET brzy skončí".into(), "Prodávejte dál. Do 30 dnů je potřeba nový certifikát, zavolejte technika.".into());
     }
 
     // --- GREEN: all good ---
-    ("ok", "EET OK".into(), "EET online · databáze, paměť i hardware v pořádku".into())
+    ("ok", "Vše v pořádku".into(), "Pokladna, internet i tiskárna fungují.".into())
 }
 
 /// Build the live traffic-light JSON object served to the cashier top bar.
@@ -1537,7 +1537,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(
@@ -1764,24 +1764,24 @@ mod tests {
 
     #[test]
     fn traffic_light_reports_green_48h_amber_and_red_compliance_states() {
-        // Everything healthy -> green "EET OK"
+        // Everything healthy -> green
         let (lvl, lbl, _) = evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "ok", "ok", "ok", "ok");
-        assert_eq!((lvl, lbl.as_str()), ("ok", "EET OK"));
+        assert_eq!((lvl, lbl.as_str()), ("ok", "Vše v pořádku"));
 
-        // Internet down with 0 queued -> amber "Bez internetu (EET)"
+        // Internet down with 0 queued -> amber
         let (lvl, lbl, _) = evaluate_traffic_light(true, 0, 0, None, Some(false), "ok", "ok", "ok", "ok", "ok");
         assert_eq!(lvl, "warn");
-        assert!(lbl.contains("Bez internetu"));
+        assert!(lbl.contains("Internet nejde"));
 
         // 3 receipts queued offline with 46h left -> amber with countdown
-        let (lvl, lbl, _) = evaluate_traffic_light(true, 3, 0, Some(46), Some(false), "ok", "ok", "ok", "ok", "ok");
+        let (lvl, _, detail) = evaluate_traffic_light(true, 3, 0, Some(46), Some(false), "ok", "ok", "ok", "ok", "ok");
         assert_eq!(lvl, "warn");
-        assert!(lbl.contains("46 h") && lbl.contains("3"));
+        assert!(detail.contains("46 h") && detail.contains("3"));
 
         // <= 6h left on 48h window -> RED urgent warning
         let (lvl, lbl, _) = evaluate_traffic_light(true, 2, 0, Some(4), Some(false), "ok", "ok", "ok", "ok", "ok");
         assert_eq!(lvl, "error");
-        assert!(lbl.contains("48h") && lbl.contains("4 h"));
+        assert!(lbl.contains("internet") && lbl.contains("4 h"));
 
         // Missing EET cert -> RED
         let (lvl, lbl, _) = evaluate_traffic_light(false, 0, 0, None, Some(true), "ok", "ok", "ok", "ok", "error");

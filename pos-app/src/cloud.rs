@@ -210,6 +210,7 @@ fn ymd(d: time::Date) -> String {
 }
 
 /// Totals-only daily summary (no line items, no buyer data) for remote visibility.
+/// `card` includes QR payments: everything that is not cash.
 pub fn daily_summary(conn: &Connection, date: &str) -> Value {
     let row = conn
         .query_row(

@@ -162,7 +162,11 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     lines.push(eq.clone());
     pair(&mut lines, if sale.is_storno { "VRÁCENO:" } else { "K ÚHRADĚ:" }, &kc(sale.received_hale()));
     lines.push(eq.clone());
-    pair(&mut lines, "Způsob úhrady:", if sale.payment_method == "card" { "Kartou" } else { "Hotově" });
+    pair(&mut lines, "Způsob úhrady:", match sale.payment_method.as_str() {
+        "card" => "Kartou",
+        "qr" => "QR platba",
+        _ => "Hotově",
+    });
     if let Some(given) = sale.cash_given_hale.filter(|g| *g > sale.received_hale() && !sale.is_storno) {
         pair(&mut lines, "Přijato:", &kc(given));
         pair(&mut lines, "Vráceno:", &kc(given - sale.received_hale()));
@@ -294,6 +298,9 @@ pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String 
         "KARTA čistá:     {:>10} Kč\n",
         fmt_czk_comma(report.card_net_hale)
     ));
+    if report.qr_net_hale != 0 {
+        out.push_str(&format!("QR PLATBY:       {:>10} Kč\n", fmt_czk_comma(report.qr_net_hale)));
+    }
     out.push_str(&eq);
     out.push('\n');
     out.push_str(&format!(
@@ -676,6 +683,7 @@ mod tests {
             card_sales_hale: 85_000,
             card_storno_hale: 0,
             card_net_hale: 85_000,
+            qr_net_hale: 0,
             total_net_hale: 225_000,
             vat: VatSummary {
                 zaklad_basic: 100_000,

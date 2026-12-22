@@ -11,6 +11,7 @@ mod hardware;
 mod logfile;
 mod mailer;
 mod ops;
+mod qrpay;
 mod receipt;
 mod recovery;
 mod updater;

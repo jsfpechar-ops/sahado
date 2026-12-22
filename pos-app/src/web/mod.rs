@@ -40,6 +40,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/setup/status", get(api_setup_status))
         .route("/api/config", get(api_config))
         .route("/api/buttons", get(api_buttons))
+        .route("/api/qr-payment", get(api_qr_payment))
         .route("/api/sale", post(api_sale))
         .route("/api/sale/by-checkout/{checkout_id}", get(api_sale_by_checkout))
         .route("/api/storno", post(api_storno))
@@ -318,8 +319,30 @@ async fn api_config(State(s): State<Arc<AppState>>) -> Json<Value> {
         "scanner_mode": cfg.hardware.scanner_mode,
         "drawer_mode": cfg.hardware.drawer_mode,
         "settings_lost": cfg.settings_lost,
+        "qr_enabled": crate::qrpay::czech_iban(&cfg.shop.bank_account).is_ok(),
         "shop": { "name": cfg.shop.name, "ico": cfg.shop.ico, "dic": cfg.shop.dic },
     }))
+}
+
+#[derive(Deserialize)]
+struct QrQuery {
+    amount_hale: i64,
+}
+
+/// GET /api/qr-payment?amount_hale=… — bank payment code for the customer's phone.
+async fn api_qr_payment(State(s): State<Arc<AppState>>, Query(q): Query<QrQuery>) -> Response {
+    let cfg = s.cfg();
+    let picture = match crate::qrpay::czech_iban(&cfg.shop.bank_account) {
+        Ok(iban) if q.amount_hale > 0 && q.amount_hale <= crate::vat::MAX_AMOUNT_HALE => {
+            crate::qrpay::payment_svg(&iban, q.amount_hale, &cfg.shop.name)
+        }
+        Ok(_) => Err("Neplatná částka.".into()),
+        Err(e) => Err(e),
+    };
+    match picture {
+        Ok(svg) => ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-store")], svg).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
 }
 
 async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
@@ -328,13 +351,14 @@ async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
     Json(json!(buttons.iter().map(|b| json!({
         "position": b.position, "label": b.label,
         "vat_rate": b.vat_rate, "typical_max_czk": b.typical_max_czk,
+        "group": b.group,
     })).collect::<Vec<_>>()))
 }
 
 #[derive(Deserialize)]
 struct SaleRequest {
     items: Vec<ItemReq>,
-    payment_method: String, // "cash" | "card"
+    payment_method: String, // "cash" | "card" | "qr"
     buyer_ico: Option<String>,
     buyer_dic: Option<String>,
     buyer_name: Option<String>,
@@ -401,7 +425,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
     if let Some(resp) = settings_lost_response(&s) {
         return resp;
     }
-    if req.payment_method != "cash" && req.payment_method != "card" {
+    if !["cash", "card", "qr"].contains(&req.payment_method.as_str()) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "bad payment_method"}))).into_response();
     }
     let mut items = Vec::new();
@@ -1780,6 +1804,7 @@ async fn api_shop_get(State(s): State<Arc<AppState>>) -> Json<Value> {
         "name": c.shop.name, "address": c.shop.address, "ico": c.shop.ico, "dic": c.shop.dic,
         "provozovatel": c.shop.provozovatel, "provozovna_cislo": c.shop.provozovna_cislo,
         "sidlo": c.shop.sidlo, "zapis_rejstrik": c.shop.zapis_rejstrik,
+        "bank_account": c.shop.bank_account,
     }))
 }
 
@@ -1793,6 +1818,7 @@ struct ShopPost {
     provozovna_cislo: Option<String>,
     sidlo: Option<String>,
     zapis_rejstrik: Option<String>,
+    bank_account: Option<String>,
 }
 
 async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>) -> Response {
@@ -1802,6 +1828,15 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
     let mut patch = json!({"shop": {}});
+    if let Some(v) = req.bank_account {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            if let Err(e) = crate::qrpay::czech_iban(&v) {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+            }
+        }
+        patch["shop"]["bank_account"] = json!(v);
+    }
     if let Some(v) = req.name { patch["shop"]["name"] = json!(v); }
     if let Some(v) = req.address { patch["shop"]["address"] = json!(v); }
     if let Some(v) = req.ico { patch["shop"]["ico"] = json!(v); }

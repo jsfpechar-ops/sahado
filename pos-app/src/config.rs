@@ -443,6 +443,9 @@ pub struct ShopCfg {
     /// Praze, odd. C, vl. 12345" or "Zapsán v živnostenském rejstříku".
     #[serde(default)]
     pub zapis_rejstrik: String,
+    /// Account for QR payments, as typed. Empty = QR payment is not offered.
+    #[serde(default)]
+    pub bank_account: String,
     pub default_typical_max_czk: i64,
 }
 
@@ -888,6 +891,7 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
         (&mut cfg.shop.provozovna_cislo, "provozovna_cislo"),
         (&mut cfg.shop.sidlo, "sidlo"),
         (&mut cfg.shop.zapis_rejstrik, "zapis_rejstrik"),
+        (&mut cfg.shop.bank_account, "bank_account"),
     ] {
         if let Some(x) = get("shop", key) {
             if let Some(s) = x.as_str() { *dst = s.into(); }

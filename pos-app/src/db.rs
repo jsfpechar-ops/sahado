@@ -4,6 +4,7 @@
 use crate::config::VatRates;
 use crate::vat::VatSummary;
 use rusqlite::{params, Connection, TransactionBehavior};
+use std::collections::BTreeMap;
 use std::path::Path;
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -373,6 +374,19 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v13: QR payments. payment_method stays 'card' (exact, no drawer) and
+    // is_qr tells them apart, so an older version can still open the database.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 13 {
+        run_migration(
+            conn,
+            r#"
+            ALTER TABLE sales ADD COLUMN is_qr INTEGER NOT NULL DEFAULT 0;
+            PRAGMA user_version = 13;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -447,21 +461,36 @@ pub fn seed_buttons(conn: &Connection, rates: &VatRates, label_prefix: &str, def
     Ok(())
 }
 
+/// Most goods groups that fit above the buttons on the cashier screen.
+const MAX_GROUPS: usize = 6;
+
+/// Group name for every button that has one. The shop makes its own groups; at
+/// first there are none. Kept in app_meta, not in the buttons table: an older
+/// version of the program can still open the same database.
+pub fn button_groups(conn: &Connection) -> DbResult<BTreeMap<i64, String>> {
+    let saved = get_meta(conn, "button_groups")?.unwrap_or_default();
+    Ok(serde_json::from_str(&saved).unwrap_or_default())
+}
+
 #[derive(Debug, Clone)]
 pub struct Button {
     pub position: i64,
     pub label: String,
     pub vat_rate: i64,
     pub typical_max_czk: i64,
+    pub group: String,
 }
 
 pub fn list_buttons(conn: &Connection) -> DbResult<Vec<Button>> {
+    let groups = button_groups(conn)?;
     let mut stmt = conn.prepare(
         "SELECT position, label, vat_rate, typical_max_czk FROM buttons WHERE active=1 ORDER BY position",
     )?;
     let rows = stmt.query_map([], |r| {
+        let position = r.get(0)?;
         Ok(Button {
-            position: r.get(0)?,
+            position,
+            group: groups.get(&position).cloned().unwrap_or_default(),
             label: r.get(1)?,
             vat_rate: r.get(2)?,
             typical_max_czk: r.get(3)?,
@@ -477,16 +506,22 @@ pub struct AdminButton {
     pub vat_rate: u8,
     pub typical_max_czk: i64,
     pub active: bool,
+    /// Missing in the request = keep the saved group.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// All 30 buttons (active and inactive) for the /admin SKU editor.
 pub fn list_all_buttons(conn: &Connection) -> DbResult<Vec<AdminButton>> {
+    let groups = button_groups(conn)?;
     let mut stmt = conn.prepare(
         "SELECT position, label, vat_rate, typical_max_czk, active FROM buttons ORDER BY position",
     )?;
     let rows = stmt.query_map([], |r| {
+        let position = r.get(0)?;
         Ok(AdminButton {
-            position: r.get(0)?,
+            position,
+            group: Some(groups.get(&position).cloned().unwrap_or_default()),
             label: r.get(1)?,
             vat_rate: r.get::<_, i64>(2)? as u8,
             typical_max_czk: r.get(3)?,
@@ -494,6 +529,26 @@ pub fn list_all_buttons(conn: &Connection) -> DbResult<Vec<AdminButton>> {
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Saved groups + the edited ones.
+fn merged_groups(conn: &Connection, edited: &[AdminButton]) -> DbResult<BTreeMap<i64, String>> {
+    let mut groups = button_groups(conn)?;
+    for b in edited {
+        let Some(group) = b.group.as_deref().map(str::trim) else { continue };
+        if group.chars().count() > 16 {
+            return Err(DbError::Invalid(format!("Skupina „{group}“ je moc dlouhá. Může mít nejvýš 16 znaků.")));
+        }
+        groups.remove(&b.position);
+        if !group.is_empty() {
+            groups.insert(b.position, group.to_string());
+        }
+    }
+    let count = groups.values().collect::<std::collections::BTreeSet<_>>().len();
+    if count > MAX_GROUPS {
+        return Err(DbError::Invalid(format!("Skupin je {count}. Nejvýš jich může být {MAX_GROUPS}.")));
+    }
+    Ok(groups)
 }
 
 /// Validate and atomically save edited cashier buttons.
@@ -532,7 +587,9 @@ pub fn bulk_update_buttons(
             )));
         }
     }
+    let groups = merged_groups(conn, buttons)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    set_meta(&tx, "button_groups", &serde_json::to_string(&groups).unwrap_or_default())?;
     for b in buttons {
         tx.execute(
             r#"INSERT INTO buttons (position, label, vat_rate, typical_max_czk, active)
@@ -831,7 +888,7 @@ pub struct SaleItemInput {
 #[derive(Debug, Clone)]
 pub struct SaleInput {
     pub items: Vec<SaleItemInput>,
-    pub payment_method: String, // "cash" | "card"
+    pub payment_method: String, // "cash" | "card" | "qr"
     pub buyer_ico: Option<String>,
     pub buyer_dic: Option<String>,
     pub buyer_name: Option<String>,
@@ -937,6 +994,8 @@ pub fn refundable_items(conn: &Connection, receipt_no: i64) -> DbResult<Vec<Refu
 }
 
 /// SQL twin of `vat::cash_rounding_hale` for one row of `sales`.
+/// "cash" | "card" | "qr" of a row in `sales`.
+pub const METHOD_SQL: &str = "CASE WHEN is_qr = 1 THEN 'qr' ELSE payment_method END";
 pub const CASH_ROUNDING_SQL: &str = "CASE WHEN payment_method = 'cash' \
     THEN (CASE WHEN total_hale < 0 THEN -1 ELSE 1 END) * ((ABS(total_hale) + 50) / 100) * 100 - total_hale \
     ELSE 0 END";
@@ -1099,7 +1158,7 @@ pub fn commit_sale_idempotent_with_identity(
     if input.items.is_empty() {
         return Err(DbError::Invalid("prázdný nákup".into()));
     }
-    if input.payment_method != "cash" && input.payment_method != "card" {
+    if !["cash", "card", "qr"].contains(&input.payment_method.as_str()) {
         return Err(DbError::Invalid("neplatný způsob platby".into()));
     }
     let checkout_id = normalize_checkout_id(input.checkout_id.as_deref())?;
@@ -1216,12 +1275,12 @@ pub fn commit_sale_idempotent_with_identity(
            (receipt_no, ts, payment_method, total_hale,
             zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
             buyer_ico, buyer_dic, is_storno, kh_section, storno_of, checkout_id,
-            buyer_name, buyer_address, storno_reason, cash_given_hale)
-           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"#,
+            buyer_name, buyer_address, storno_reason, cash_given_hale, is_qr)
+           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)"#,
         params![
             receipt_no,
             ts,
-            input.payment_method,
+            if input.payment_method == "cash" { "cash" } else { "card" },
             total,
             vat.zaklad_basic,
             vat.dph_basic,
@@ -1238,6 +1297,7 @@ pub fn commit_sale_idempotent_with_identity(
             input.buyer_address,
             input.storno_reason,
             input.cash_given_hale,
+            (input.payment_method == "qr") as i64,
         ],
     )?;
     let sale_id = tx.last_insert_rowid();
@@ -1347,14 +1407,14 @@ pub fn get_sale_by_checkout_id(conn: &Connection, checkout_id: &str) -> DbResult
 }
 
 pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
-    let mut stmt = conn.prepare(
-        r#"SELECT id, receipt_no, ts, payment_method, total_hale,
+    let mut stmt = conn.prepare(&format!(
+        r#"SELECT id, receipt_no, ts, {METHOD_SQL}, total_hale,
                   zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
                   buyer_ico, buyer_dic, is_storno, kh_section, pok_code, storno_of,
                   buyer_name, buyer_address, storno_reason, cash_given_hale,
                   (SELECT o.total_hale FROM sales o WHERE o.receipt_no = sales.storno_of)
            FROM sales WHERE receipt_no = ?1"#,
-    )?;
+    ))?;
     let mut rows = stmt.query(params![receipt_no])?;
     let Some(row) = rows.next()? else { return Ok(None) };
     let id: i64 = row.get(0)?;
@@ -1429,6 +1489,9 @@ pub struct DailyReport {
     pub card_sales_hale: i64,
     pub card_storno_hale: i64,
     pub card_net_hale: i64,
+    /// QR payments (bank transfers), refunds included. Not part of the card sums,
+    /// so those match the card terminal.
+    pub qr_net_hale: i64,
     pub total_net_hale: i64,
     pub vat: VatSummary,
     pub eet_sent_count: i64,
@@ -1475,8 +1538,8 @@ pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
             MAX(receipt_no),
             COALESCE(SUM(CASE WHEN payment_method = 'cash' AND is_storno = 0 THEN total_hale ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN payment_method = 'cash' AND is_storno = 1 THEN total_hale ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN payment_method = 'card' AND is_storno = 0 THEN total_hale ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN payment_method = 'card' AND is_storno = 1 THEN total_hale ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN payment_method = 'card' AND is_qr = 0 AND is_storno = 0 THEN total_hale ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN payment_method = 'card' AND is_qr = 0 AND is_storno = 1 THEN total_hale ELSE 0 END), 0),
             COALESCE(SUM(zaklad21_hale), 0),
             COALESCE(SUM(dph21_hale), 0),
             COALESCE(SUM(zaklad12_hale), 0),
@@ -1485,7 +1548,8 @@ pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
             COALESCE(SUM(total_hale), 0),
             COALESCE(SUM(CASE WHEN pok_code IS NOT NULL AND pok_code != '' THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN pok_code IS NULL OR pok_code = '' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM({CASH_ROUNDING_SQL}), 0)
+            COALESCE(SUM({CASH_ROUNDING_SQL}), 0),
+            COALESCE(SUM(CASE WHEN is_qr = 1 THEN total_hale ELSE 0 END), 0)
            FROM sales
            WHERE substr(ts, 1, 10) = ?1"#),
         params![ymd],
@@ -1508,6 +1572,7 @@ pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
                 card_sales_hale: card_sales,
                 card_storno_hale: card_storno,
                 card_net_hale: card_sales + card_storno,
+                qr_net_hale: r.get(17)?,
                 total_net_hale: total_net,
                 vat: VatSummary {
                     zaklad_basic: r.get(8)?,
@@ -1551,8 +1616,8 @@ pub fn list_receipts(
         })
     };
     if let Some(ymd) = date_filter {
-        let mut stmt = conn.prepare(
-            r#"SELECT s.receipt_no, s.ts, s.payment_method, s.total_hale, s.is_storno, s.storno_of,
+        let mut stmt = conn.prepare(&format!(
+            r#"SELECT s.receipt_no, s.ts, {METHOD_SQL}, s.total_hale, s.is_storno, s.storno_of,
                       (s.is_storno = 0 AND s.total_hale + COALESCE((SELECT SUM(s2.total_hale) FROM sales s2 WHERE s2.storno_of = s.receipt_no), 0) <= 0),
                       s.pok_code,
                       COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), '')
@@ -1560,19 +1625,19 @@ pub fn list_receipts(
                WHERE substr(s.ts, 1, 10) = ?1
                ORDER BY s.receipt_no DESC
                LIMIT ?2"#,
-        )?;
+        ))?;
         let rows = stmt.query_map(params![ymd, lim], map_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     } else {
-        let mut stmt = conn.prepare(
-            r#"SELECT s.receipt_no, s.ts, s.payment_method, s.total_hale, s.is_storno, s.storno_of,
+        let mut stmt = conn.prepare(&format!(
+            r#"SELECT s.receipt_no, s.ts, {METHOD_SQL}, s.total_hale, s.is_storno, s.storno_of,
                       (s.is_storno = 0 AND s.total_hale + COALESCE((SELECT SUM(s2.total_hale) FROM sales s2 WHERE s2.storno_of = s.receipt_no), 0) <= 0),
                       s.pok_code,
                       COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), '')
                FROM sales s
                ORDER BY s.receipt_no DESC
                LIMIT ?1"#,
-        )?;
+        ))?;
         let rows = stmt.query_map(params![lim], map_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -1973,7 +2038,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -2042,7 +2107,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -2095,6 +2160,7 @@ mod tests {
                 vat_rate: 12,
                 typical_max_czk: 800,
                 active: true,
+                group: None,
             },
             AdminButton {
                 position: 30,
@@ -2102,6 +2168,7 @@ mod tests {
                 vat_rate: 0,
                 typical_max_czk: 500,
                 active: false,
+                group: None,
             },
         ];
         assert_eq!(bulk_update_buttons(&mut conn, &edits, &rates).unwrap(), 2);
@@ -2120,9 +2187,27 @@ mod tests {
             vat_rate: 15,
             typical_max_czk: 500,
             active: true,
+            group: None,
         }];
         assert!(bulk_update_buttons(&mut conn, &bad, &rates).is_err());
         assert_eq!(list_all_buttons(&conn).unwrap()[0].label, "Pečivo");
+
+        // Goods groups: none at first, made by the shop, at most 6.
+        let of = |conn: &Connection, pos: usize| list_all_buttons(conn).unwrap()[pos - 1].group.clone().unwrap();
+        assert_eq!(of(&conn, 8), "");
+        let mut all = list_all_buttons(&conn).unwrap();
+        all[8].group = Some(" Oblečení ".into());
+        bulk_update_buttons(&mut conn, &all, &rates).unwrap();
+        assert_eq!((of(&conn, 8), of(&conn, 9)), (String::new(), "Oblečení".into()));
+        for b in &mut all {
+            b.group = None; // a request without groups keeps them
+        }
+        bulk_update_buttons(&mut conn, &all, &rates).unwrap();
+        assert_eq!(of(&conn, 9), "Oblečení");
+        for (i, b) in all.iter_mut().take(7).enumerate() {
+            b.group = Some(format!("Skupina {i}"));
+        }
+        assert!(bulk_update_buttons(&mut conn, &all, &rates).is_err(), "too many groups");
     }
 
     #[test]

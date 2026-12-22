@@ -23,6 +23,7 @@ fn csv_hale(h: i64) -> String {
 /// Columns per spec: Datum;Doklady_od_do;Pocet_uctenek;Hotovost_celkem;Karta_celkem;
 /// Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet;
 /// Zaokrouhleni_hotovosti;Skutecne_prijato_EET
+/// A month with QR payments has one more column at the end: QR_celkem.
 /// Check: Trzba_celkem_s_DPH + Zaokrouhleni_hotovosti = Skutecne_prijato_EET (total in DIS+).
 pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResult<String> {
     let month_prefix = format!("{year:04}-{month:02}");
@@ -33,21 +34,30 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
         r#"SELECT substr(ts,1,10) AS den,
                   MIN(receipt_no), MAX(receipt_no), COUNT(*),
                   COALESCE(SUM(CASE WHEN payment_method='cash' THEN total_hale ELSE 0 END), 0),
-                  COALESCE(SUM(CASE WHEN payment_method='card' THEN total_hale ELSE 0 END), 0),
+                  COALESCE(SUM(CASE WHEN payment_method='card' AND is_qr=0 THEN total_hale ELSE 0 END), 0),
                   COALESCE(SUM(zaklad21_hale), 0), COALESCE(SUM(dph21_hale), 0),
                   COALESCE(SUM(zaklad12_hale), 0), COALESCE(SUM(dph12_hale), 0),
                   COALESCE(SUM(osvobozeno0_hale), 0),
                   COALESCE(SUM(CASE WHEN is_storno=1 THEN total_hale ELSE 0 END), 0),
                   COALESCE(SUM(total_hale), 0),
                   COALESCE(SUM(CASE WHEN kh_section='A.4' THEN 1 ELSE 0 END), 0),
-                  COALESCE(SUM({rounding}), 0)
+                  COALESCE(SUM({rounding}), 0),
+                  COALESCE(SUM(CASE WHEN is_qr=1 THEN total_hale ELSE 0 END), 0)
            FROM sales
            WHERE substr(ts,1,7) = ?1
            GROUP BY den ORDER BY den"#,
         rounding = crate::db::CASH_ROUNDING_SQL,
     ))?;
     let mut out = String::from(BOM);
-    out.push_str("Datum;Doklady_od_do;Pocet_uctenek;Hotovost_celkem;Karta_celkem;Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet;Zaokrouhleni_hotovosti;Skutecne_prijato_EET\r\n");
+    out.push_str("Datum;Doklady_od_do;Pocet_uctenek;Hotovost_celkem;Karta_celkem;Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Storna_celkem;Trzba_celkem_s_DPH;Nad_10000_Kc_pocet;Zaokrouhleni_hotovosti;Skutecne_prijato_EET");
+    // Without QR payments the file stays exactly as the accountant knows it.
+    let has_qr: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sales WHERE substr(ts,1,7) = ?1 AND is_qr = 1)",
+        params![month_prefix],
+        |r| r.get(0),
+    )?;
+    let qr_cell = |hale: i64| if has_qr { format!(";{}", csv_hale(hale)) } else { String::new() };
+    out.push_str(if has_qr { ";QR_celkem\r\n" } else { "\r\n" });
     let rows = stmt.query_map(params![month_prefix], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -65,30 +75,33 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
             r.get::<_, i64>(12)?,
             r.get::<_, i64>(13)?,
             r.get::<_, i64>(14)?,
+            r.get::<_, i64>(15)?,
         ))
     })?;
 
     let mut tot_rounding = 0i64;
+    let mut tot_qr = 0i64;
     let mut tot = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
     for row in rows {
-        let (den, od, do_, pocet, hot, kar, z21, d21, z12, d12, o0, storno, celk, nad, zaokr) =
+        let (den, od, do_, pocet, hot, kar, z21, d21, z12, d12, o0, storno, celk, nad, zaokr, qr) =
             row?;
-        // Exactly 15 columns (14 semicolons) — no trailing semicolon.
+        // 15 columns (16 with QR) — no trailing semicolon.
         out.push_str(&format!(
-            "{den};{od}-{do_};{pocet};{};{};{};{};{};{};{};{};{};{};{};{}\r\n",
+            "{den};{od}-{do_};{pocet};{};{};{};{};{};{};{};{};{};{};{};{}{}\r\n",
             csv_hale(hot), csv_hale(kar), csv_hale(z21), csv_hale(d21), csv_hale(z12),
             csv_hale(d12), csv_hale(o0), csv_hale(storno), csv_hale(celk), nad,
-            csv_hale(zaokr), csv_hale(celk + zaokr),
+            csv_hale(zaokr), csv_hale(celk + zaokr), qr_cell(qr),
         ));
         tot_rounding += zaokr;
+        tot_qr += qr;
         tot.0 += pocet; tot.1 += hot; tot.2 += kar; tot.3 += z21; tot.4 += d21;
         tot.5 += z12; tot.6 += d12; tot.7 += o0; tot.8 += storno; tot.9 += celk; tot.10 += nad;
     }
     out.push_str(&format!(
-        "CELKEM_MESIC;;{};{};{};{};{};{};{};{};{};{};{};{};{}\r\n",
+        "CELKEM_MESIC;;{};{};{};{};{};{};{};{};{};{};{};{};{}{}\r\n",
         tot.0, csv_hale(tot.1), csv_hale(tot.2), csv_hale(tot.3), csv_hale(tot.4),
         csv_hale(tot.5), csv_hale(tot.6), csv_hale(tot.7), csv_hale(tot.8), csv_hale(tot.9), tot.10,
-        csv_hale(tot_rounding), csv_hale(tot.9 + tot_rounding),
+        csv_hale(tot_rounding), csv_hale(tot.9 + tot_rounding), qr_cell(tot_qr),
     ));
     Ok(out)
 }
@@ -99,9 +112,9 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
 /// Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Celkem_s_DPH;KH_sekce;Typ_dokladu;Puvodni_doklad
 pub fn build_doklady_a4_csv(conn: &Connection, year: i32, month: u8) -> DbResult<String> {
     let month_prefix = format!("{year:04}-{month:02}");
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         r#"SELECT receipt_no, ts, COALESCE(buyer_ico,''), COALESCE(buyer_dic,''),
-                  payment_method, zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale,
+                  {method}, zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale,
                   osvobozeno0_hale, total_hale, kh_section,
                   CASE WHEN is_storno=1 THEN 'STORNO' ELSE 'PRODEJ' END,
                   COALESCE(CAST(storno_of AS TEXT), '')
@@ -109,7 +122,8 @@ pub fn build_doklady_a4_csv(conn: &Connection, year: i32, month: u8) -> DbResult
            WHERE substr(ts,1,7)=?1
              AND (ABS(total_hale) > 1000000 OR COALESCE(buyer_ico,'') != '' OR COALESCE(buyer_dic,'') != '' OR is_storno = 1)
            ORDER BY receipt_no"#,
-    )?;
+        method = crate::db::METHOD_SQL,
+    ))?;
     let mut out = String::from(BOM);
     out.push_str("Cislo_dokladu;Datum_cas;Odberatel_ICO;Odberatel_DIC;Zpusob_platby;Zaklad_21;DPH_21;Zaklad_12;DPH_12;Osvobozeno_0;Celkem_s_DPH;KH_sekce;Typ_dokladu;Puvodni_doklad\r\n");
     let rows = stmt.query_map(params![month_prefix], |r| {
@@ -132,7 +146,7 @@ pub fn build_doklady_a4_csv(conn: &Connection, year: i32, month: u8) -> DbResult
     })?;
     for row in rows {
         let (cislo, ts, ico, dic, pay, z21, d21, z12, d12, o0, celk, kh, typ, puvodni) = row?;
-        let pay_cz = if pay == "card" { "karta" } else { "hotovost" };
+        let pay_cz = match pay.as_str() { "card" => "karta", "qr" => "QR", _ => "hotovost" };
         out.push_str(&format!(
             "{cislo};{ts};{ico};{dic};{pay_cz};{};{};{};{};{};{};{kh};{typ};{puvodni}\r\n",
             csv_hale(z21), csv_hale(d21), csv_hale(z12), csv_hale(d12), csv_hale(o0), csv_hale(celk)
@@ -183,7 +197,7 @@ pub fn build_ucetni_doklady_csv(conn: &Connection, year: i32, month: u8, detail:
     for no in numbers {
         let Some(s) = crate::db::get_sale(conn, no)? else { continue };
         let day = s.ts.get(..10).unwrap_or(&s.ts).to_string();
-        let pay = if s.payment_method == "card" { "KARTA" } else { "HOTOVOST" };
+        let pay = match s.payment_method.as_str() { "card" => "KARTA", "qr" => "QR", _ => "HOTOVOST" };
         if !detail && s.kh_section != "A.4" {
             let sum = daily.entry((day, pay)).or_default();
             sum.0 += 1;
@@ -1224,6 +1238,28 @@ mod tests {
         };
         assert_eq!(section("A.4"), [1_250_000, 262_500, 0, 0, 1_512_500]);
         assert_eq!(section("A.5"), [-78_603, -16_507, 1_375, 165, -93_570]);
+    }
+
+    #[test]
+    fn qr_payments_are_separate_and_other_months_keep_the_old_file() {
+        let mut conn = test_db();
+        add_sale(&mut conn, 10_050, "card", false, None, None);
+        let ym = crate::db::prague_today_ymd();
+        let (y, m) = (ym[..4].parse().unwrap(), ym[5..7].parse().unwrap());
+        assert!(!build_prehled_dph_csv(&conn, y, m).unwrap().contains("QR"));
+
+        add_sale(&mut conn, 3_540, "qr", false, None, None); // exact, not rounded
+        let csv = build_prehled_dph_csv(&conn, y, m).unwrap();
+        let rows: Vec<Vec<&str>> = csv.trim().lines().map(|l| l.split(';').collect()).collect();
+        assert_eq!(rows[0][15], "QR_celkem");
+        assert!(rows.iter().all(|r| r.len() == 16));
+        let sum = rows.last().unwrap();
+        assert_eq!((sum[4], sum[11], sum[14], sum[15]), ("100,50", "135,90", "135,90", "35,40"));
+        let report = crate::db::daily_report(&conn, &ym).unwrap();
+        assert_eq!((report.cash_net_hale, report.card_net_hale, report.qr_net_hale), (0, 10_050, 3_540));
+        assert!(build_ucetni_doklady_csv(&conn, y, m, false).unwrap().contains("-QR\""));
+        assert!(build_ucetni_doklady_csv(&conn, y, m, true).unwrap().contains("\"QR\""));
+        assert_eq!(crate::db::get_sale(&conn, 2).unwrap().unwrap().payment_method, "qr");
     }
 
     #[test]
