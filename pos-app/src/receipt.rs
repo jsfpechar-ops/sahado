@@ -53,6 +53,10 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
         }
     }
 
+    // Rates printed on the receipt come from the sale itself, not from today's
+    // config, so a reprint after a VAT change still shows the original rates.
+    let (basic_rate, reduced_rate) = rates_of_sale(cfg, sale);
+
     // --- Line items (2-line retail format with VAT letter A/B/E) ---
     let mut total_qty: i64 = 0;
     for it in &sale.items {
@@ -64,7 +68,7 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
         let unit_hale = it.line_hale / qty;
         let vat_letter = if it.vat_rate == 0 {
             "A"
-        } else if it.vat_rate == cfg.vat.reduced_rate {
+        } else if it.vat_rate == reduced_rate {
             "B"
         } else {
             "E"
@@ -125,7 +129,7 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
         ));
     }
     if sale.vat.zaklad_reduced != 0 || sale.vat.dph_reduced != 0 {
-        let lbl = format!("B {}%", cfg.vat.reduced_rate);
+        let lbl = format!("B {reduced_rate}%");
         out.push_str(&format!(
             "{}\n",
             vat_table_row(
@@ -138,7 +142,7 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
         ));
     }
     if sale.vat.zaklad_basic != 0 || sale.vat.dph_basic != 0 {
-        let lbl = format!("E {}%", cfg.vat.basic_rate);
+        let lbl = format!("E {basic_rate}%");
         out.push_str(&format!(
             "{}\n",
             vat_table_row(
@@ -288,6 +292,21 @@ pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String 
         report.eet_sent_count, report.eet_pending_count
     ));
     out
+}
+
+/// (basic, reduced) VAT rate actually used by the sale's items.
+fn rates_of_sale(cfg: &Config, sale: &Sale) -> (u8, u8) {
+    let mut used: Vec<u8> = sale.items.iter().map(|i| i.vat_rate).filter(|r| *r != 0).collect();
+    used.sort_unstable();
+    used.dedup();
+    let has_basic = sale.vat.zaklad_basic != 0 || sale.vat.dph_basic != 0;
+    let has_reduced = sale.vat.zaklad_reduced != 0 || sale.vat.dph_reduced != 0;
+    match (used.as_slice(), has_basic, has_reduced) {
+        ([low, high], _, _) => (*high, *low),
+        ([only], true, false) => (*only, cfg.vat.reduced_rate),
+        ([only], false, true) => (cfg.vat.basic_rate, *only),
+        _ => (cfg.vat.basic_rate, cfg.vat.reduced_rate),
+    }
 }
 
 fn center(s: &str, w: usize) -> String {
@@ -479,6 +498,18 @@ mod tests {
         assert!(cash.contains("-0,45 CZK") && cash.contains("123,00 CZK"), "receipt: {cash}");
         sale.payment_method = "card".into();
         assert!(!render_receipt(&cfg, &sale).contains("Zaokrouhlení:"));
+    }
+
+    #[test]
+    fn reprint_after_vat_change_shows_original_rates() {
+        let mut cfg = test_cfg();
+        cfg.vat.reduced_rate = 15; // today's rate
+        let mut sale = test_sale(11_200);
+        sale.items[0].vat_rate = 12; // rate at the time of sale
+        sale.vat = VatSummary { zaklad_reduced: 10_000, dph_reduced: 1_200, celkem: 11_200, ..Default::default() };
+        let txt = render_receipt(&cfg, &sale);
+        assert!(txt.contains("B 12%"), "receipt: {txt}");
+        assert!(!txt.contains("15%"), "receipt: {txt}");
     }
 
     #[test]

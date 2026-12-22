@@ -290,6 +290,9 @@ async fn async_main(lowspec: bool, config: Config) {
     let opened = db::open(&db_path).and_then(|conn| {
         db::migrate(&conn)?;
         db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk)?;
+        if db::apply_vat_rate_change(&conn, &rates)? {
+            tracing::warn!("VAT rates changed: buttons and barcodes moved to {} % / {} %", rates.basic, rates.reduced);
+        }
         Ok(conn)
     });
     let conn = match opened {

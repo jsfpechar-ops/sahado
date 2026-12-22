@@ -61,7 +61,7 @@ impl VatSummary {
         for &(total, rate) in lines {
             if !rates.is_allowed(rate) {
                 return Err(format!(
-                    "vat_rate {rate} is not one of the configured rates ({}, {}, {})",
+                    "sazba DPH {rate} % už neplatí (platné sazby: {} %, {} %, {} %) — opravte ji u tlačítka nebo čárového kódu v /admin",
                     rates.basic, rates.reduced, rates.exempt
                 ));
             }
@@ -84,6 +84,19 @@ impl VatSummary {
             }
         }
         Ok(s)
+    }
+
+    /// Exact opposite of an already booked sale. A storno must return precisely
+    /// the VAT that was booked, even if the VAT rates have changed since.
+    pub fn negated(&self) -> VatSummary {
+        VatSummary {
+            zaklad_basic: -self.zaklad_basic,
+            dph_basic: -self.dph_basic,
+            zaklad_reduced: -self.zaklad_reduced,
+            dph_reduced: -self.dph_reduced,
+            osvobozeno: -self.osvobozeno,
+            celkem: -self.celkem,
+        }
     }
 
     /// Invariant: Zaklad + DPH == Celkem, per bucket and in total.

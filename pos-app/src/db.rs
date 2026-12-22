@@ -348,6 +348,37 @@ pub fn set_meta(conn: &Connection, key: &str, value: &str) -> DbResult<()> {
     Ok(())
 }
 
+/// After a VAT law change (config.toml [vat] edited), move buttons and barcodes
+/// from the OLD basic/reduced rate to the NEW one. Booked sales are not touched.
+/// Returns true when something was changed.
+pub fn apply_vat_rate_change(conn: &Connection, rates: &VatRates) -> DbResult<bool> {
+    let read = |key: &str| -> DbResult<Option<i64>> {
+        Ok(get_meta(conn, key)?.and_then(|s| s.parse().ok()))
+    };
+    let (new_basic, new_reduced) = (rates.basic as i64, rates.reduced as i64);
+    let old = (read("vat_basic_rate")?, read("vat_reduced_rate")?);
+    let changed = match old {
+        (Some(b), Some(r)) => (b, r) != (new_basic, new_reduced),
+        _ => false,
+    };
+    let tx = conn.unchecked_transaction()?;
+    if let (true, (Some(old_basic), Some(old_reduced))) = (changed, old) {
+        for table in ["buttons", "barcodes"] {
+            // One CASE statement, so swapped values can never be mapped twice.
+            tx.execute(
+                &format!(
+                    "UPDATE {table} SET vat_rate = CASE vat_rate WHEN ?1 THEN ?2 WHEN ?3 THEN ?4 ELSE vat_rate END"
+                ),
+                params![old_basic, new_basic, old_reduced, new_reduced],
+            )?;
+        }
+    }
+    set_meta(&tx, "vat_basic_rate", &new_basic.to_string())?;
+    set_meta(&tx, "vat_reduced_rate", &new_reduced.to_string())?;
+    tx.commit()?;
+    Ok(changed)
+}
+
 /// Seed the 30-button grid with placeholder SKUs if the table is empty.
 /// Rates and the label prefix come from config ([vat] / [ui]) — placeholder
 /// layout: positions 1-20 basic rate, 21-25 reduced, 26-30 exempt (0%).
@@ -997,8 +1028,23 @@ pub fn commit_sale_idempotent_with_identity(
     let receipt_no = max_existing.max(floor) + 1;
     let ts = now_rfc3339();
 
-    let lines: Vec<(i64, u8)> = input.items.iter().map(|i| (i.line_hale, i.vat_rate)).collect();
-    let vat = VatSummary::from_lines(&lines, rates).map_err(DbError::Invalid)?;
+    // A full storno mirrors the VAT booked on the original receipt, so it stays
+    // exact (and possible) even after the VAT rates in config have changed.
+    let items_total: i64 = input.items.iter().map(|i| i.line_hale).sum();
+    let mirrored = match (input.is_storno, input.storno_of) {
+        (true, Some(orig_no)) => get_sale(&tx, orig_no)?
+            .filter(|orig| orig.total_hale == -items_total)
+            .map(|orig| orig.vat.negated()),
+        _ => None,
+    };
+    let vat = match mirrored {
+        Some(v) => v,
+        None => {
+            let lines: Vec<(i64, u8)> =
+                input.items.iter().map(|i| (i.line_hale, i.vat_rate)).collect();
+            VatSummary::from_lines(&lines, rates).map_err(DbError::Invalid)?
+        }
+    };
     if !vat.is_consistent() {
         return Err(DbError::Invalid("interní chyba výpočtu DPH".into()));
     }
@@ -1622,6 +1668,33 @@ mod tests {
         assert_eq!(kh_section(1_500_000, &blank), "A.5");
         // Exactly 10 000 Kč is not over the limit.
         assert_eq!(kh_section(1_000_000, &dic), "A.5");
+    }
+
+    #[test]
+    fn vat_rate_change_keeps_old_stornos_exact_and_moves_buttons() {
+        let mut conn = test_conn();
+        let old = VatRates::default(); // 21 / 12
+        seed_buttons(&conn, &old, "Položka", 5000).unwrap();
+        assert!(!apply_vat_rate_change(&conn, &old).unwrap()); // first start: only remembers
+        let mut sale = sale_input(4_990);
+        sale.items[0].vat_rate = 12;
+        let s1 = commit_sale(&mut conn, &sale, &old).unwrap();
+
+        let new = VatRates { basic: 21, reduced: 15, exempt: 0 };
+        assert!(apply_vat_rate_change(&conn, &new).unwrap());
+        assert!(!apply_vat_rate_change(&conn, &new).unwrap()); // second start: nothing to do
+        let on_old: i64 = conn
+            .query_row("SELECT COUNT(*) FROM buttons WHERE vat_rate = 12", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(on_old, 0);
+
+        // The old sale can still be cancelled, with exactly the booked VAT.
+        let mut st = sale.clone();
+        st.items[0].line_hale = -4_990;
+        st.is_storno = true;
+        st.storno_of = Some(s1.receipt_no);
+        let s2 = commit_sale(&mut conn, &st, &new).unwrap();
+        assert_eq!(s2.vat, s1.vat.negated());
     }
 
     #[test]
