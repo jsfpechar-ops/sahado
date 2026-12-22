@@ -1,7 +1,7 @@
 // pos-helper — free-tier Cloudflare Worker sidecar for the local-first Czech POS.
 //
 // Plain ES-module JavaScript, zero dependencies. Contract matches pos-app/src/cloud.rs:
-//   auth   : every /api/* request carries X-Device-Id + X-Device-Key (timing-safe vs env.DEVICE_KEY)
+//   auth   : every /api/* request carries X-Device-Id + X-Device-Key (per-shop key derived from env.DEVICE_KEY)
 //   health : POST /api/health               -> upsert health row, touch devices.last_seen, auto-ack recovered alerts
 //   sales  : POST /api/sales/summary, GET /api/sales?from=&to=
 //   backup : POST /api/backup?name= (50 MB cap, keeps newest 60 per device),
@@ -56,6 +56,17 @@ async function timingSafeEqualStr(a, b) {
   return diff === 0;
 }
 
+// Each shop has its OWN key = HMAC-SHA256(DEVICE_KEY, device id), printed by
+// device-key.mjs. A leaked shop key therefore opens only that one shop.
+async function deviceKeyFor(env, deviceId) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(env.DEVICE_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(deviceId));
+  return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 // Authenticate a /api/* request. Returns { deviceId } or { response } (401/400).
 async function authenticate(request, env) {
   const deviceId = request.headers.get("X-Device-Id");
@@ -68,7 +79,7 @@ async function authenticate(request, env) {
   if (!SAFE_NAME_RE.test(deviceId) || deviceId.length > 64) {
     return { response: err(400, "invalid X-Device-Id") };
   }
-  if (!env.DEVICE_KEY || !(await timingSafeEqualStr(deviceKey, env.DEVICE_KEY))) {
+  if (!env.DEVICE_KEY || !(await timingSafeEqualStr(deviceKey, await deviceKeyFor(env, deviceId)))) {
     return { response: err(401, "invalid device key") };
   }
   return { deviceId };

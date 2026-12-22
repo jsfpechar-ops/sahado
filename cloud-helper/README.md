@@ -12,8 +12,10 @@ It provides, for each registered POS device:
 
 ## API contract (used by `pos-app/src/cloud.rs`)
 
-Every `/api/*` request must carry headers `X-Device-Id` and `X-Device-Key`
-(compared against the `DEVICE_KEY` secret with a timing-safe comparison).
+Every `/api/*` request must carry headers `X-Device-Id` and `X-Device-Key`.
+Each shop has its own key, derived from the `DEVICE_KEY` master secret:
+`MASTER_KEY=<master> node device-key.mjs <device-id>`. Never paste the master key
+into a shop PC.
 `X-Device-Id` must match `^[A-Za-z0-9._-]+$` and be at most 64 characters.
 Unknown device ids are registered in D1 on first sight.
 
@@ -56,7 +58,7 @@ wrangler login
 wrangler d1 create pos-helper-db          # copy the printed database_id into wrangler.toml
 wrangler d1 execute pos-helper-db --file=schema.sql
 wrangler r2 bucket create pos-backups
-wrangler secret put DEVICE_KEY           # the shared device key pos-app sends as X-Device-Key
+wrangler secret put DEVICE_KEY           # MASTER key; shops get keys from device-key.mjs
 wrangler secret put DASHBOARD_KEY        # optional: dashboard login; falls back to DEVICE_KEY when unset
 wrangler deploy
 ```

@@ -108,12 +108,14 @@ echo "========================================================================"
 echo "  Paste these into /admin -> Cloud (or /setup) on each shop PC:"
 echo ""
 echo "    Worker URL        : ${WORKER_URL:-https://pos-helper.<your-subdomain>.workers.dev}"
-echo "    ID zařízení       : zizkov-01   (pick a unique name per shop)"
+DEVICE_ID="${DEVICE_ID:-zizkov-01}"
+echo "    ID zařízení       : $DEVICE_ID   (pick a unique name per shop)"
 if [[ -n "$DEVICE_KEY" ]]; then
-  echo "    Device key        : $DEVICE_KEY"
+  echo "    Device key        : $(MASTER_KEY="$DEVICE_KEY" node device-key.mjs "$DEVICE_ID")"
 else
-  echo "    Device key        : (unchanged — your previously saved DEVICE_KEY)"
+  echo "    Device key        : (unchanged)"
 fi
+echo "    Another shop      : MASTER_KEY=<master key> node device-key.mjs shop-02"
 echo "    Backup passphrase : <pick a strong passphrase per shop & write in safe>"
 echo ""
 echo "  Your remote logs & backup dashboard:"
@@ -122,7 +124,9 @@ echo "    Username          : admin (any username works)"
 if [[ -n "$DASHBOARD_KEY" ]]; then
   echo "    Password          : $DASHBOARD_KEY"
   echo ""
-  echo "  SAVE DEVICE_KEY AND DASHBOARD_KEY IN YOUR PASSWORD MANAGER NOW!"
+  echo "    MASTER KEY        : $DEVICE_KEY   (never paste this into a shop PC)"
+  echo ""
+  echo "  SAVE THE MASTER KEY (DEVICE_KEY) AND DASHBOARD_KEY IN YOUR PASSWORD MANAGER NOW!"
   echo "  (They will not be shown again; re-run with ./setup.sh --keep-secrets"
   echo "   for future Worker updates without rotating keys.)"
 fi

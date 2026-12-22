@@ -1,7 +1,9 @@
 // Runs the Worker against in-memory SQLite: `npm test` (Node 22+, no packages).
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.js";
 
@@ -47,7 +49,19 @@ function captureFetch(t) {
 }
 
 // Key a shop sends in X-Device-Key.
-const keyFor = async (env, _deviceId) => env.DEVICE_KEY;
+const keyFor = async (env, deviceId) =>
+  execFileSync(process.execPath, [fileURLToPath(new URL("../device-key.mjs", import.meta.url)), deviceId], {
+    env: { ...process.env, MASTER_KEY: env.DEVICE_KEY },
+    encoding: "utf8",
+  }).trim();
+
+test("a shop key opens only its own shop, and the master key opens none", async () => {
+  const env = fakeEnv();
+  const key = await keyFor(env, "shop-01");
+  assert.equal((await post(env, "shop-01", key, {})).status, 200);
+  assert.equal((await post(env, "shop-02", key, {})).status, 401);
+  assert.equal((await post(env, "shop-01", env.DEVICE_KEY, {})).status, 401);
+});
 
 test("rejected or certificate-blocked receipts send exactly one notification", async (t) => {
   const sent = captureFetch(t);
