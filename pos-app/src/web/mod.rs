@@ -468,7 +468,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         )
         .unwrap_or(0)
     };
-    if outbox_id > 0 {
+    if outbox_id > 0 && eet_worker::checkout_may_wait_for_eet() {
         if let Ok(pok) = eet_worker::send_outbox_row(&s, outbox_id).await {
             sale.pok_code = Some(pok);
         }
@@ -616,7 +616,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         .unwrap_or(0)
     };
     // C-8a: POK before rendering (a storno now returns its real pok, not null).
-    if outbox_id > 0 {
+    if outbox_id > 0 && eet_worker::checkout_may_wait_for_eet() {
         if let Ok(pok) = eet_worker::send_outbox_row(&s, outbox_id).await {
             sale.pok_code = Some(pok);
         }
