@@ -46,7 +46,7 @@ fn iban_for(bank: &str, account16: &str) -> String {
     format!("CZ{:02}{bank}{account16}", 98 - rest)
 }
 
-fn payment_text(iban: &str, amount_hale: i64, shop: &str) -> String {
+pub fn payment_text(iban: &str, amount_hale: i64, shop: &str) -> String {
     // '*' separates fields in SPAYD; plain ASCII is readable by every bank app.
     let message: String = shop
         .chars()
@@ -66,6 +66,33 @@ fn payment_text(iban: &str, amount_hale: i64, shop: &str) -> String {
         text.push_str(&format!("*MSG:{message}"));
     }
     text
+}
+
+/// Printer picture of the code (ESC/POS raster, double size). A picture works on
+/// cheap printers too, unlike the printer's own QR command. It stays small enough
+/// for a slow serial line and for 58 mm paper (384 dots).
+pub fn escpos_qr(text: &str) -> Option<Vec<u8>> {
+    const DOTS: usize = 3; // per module, doubled by the printer
+    let code = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
+    let side = code.size() as usize * DOTS;
+    if side * 2 > 384 {
+        return None;
+    }
+    let row_bytes = side.div_ceil(8);
+    // ESC a 1 = centre; GS v 0, mode 3 = double width and height.
+    let mut out = vec![0x1B, b'a', 1, 0x1D, b'v', b'0', 3];
+    out.extend([row_bytes as u8, 0, (side & 0xFF) as u8, (side >> 8) as u8]);
+    for y in 0..side {
+        let mut row = vec![0u8; row_bytes];
+        for x in 0..side {
+            if code.get_module((x / DOTS) as i32, (y / DOTS) as i32) {
+                row[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        out.extend(row);
+    }
+    out.extend([b'\n', 0x1B, b'a', 0]);
+    Some(out)
 }
 
 /// The payment code as an SVG picture.
@@ -109,6 +136,12 @@ mod tests {
             payment_text("CZ6508000000192000145399", 53_390, "Obchod *Růže* & syn"),
             "SPD*1.0*ACC:CZ6508000000192000145399*AM:533.90*CC:CZK*MSG:Obchod  Ruze    syn"
         );
+        // The longest possible text still fits 58 mm paper.
+        let longest = payment_text("CZ6508000000192000145399", crate::vat::MAX_AMOUNT_HALE, &"Ř".repeat(60));
+        let picture = escpos_qr(&longest).unwrap();
+        let (w, h) = (picture[7] as usize, picture[9] as usize + 256 * picture[10] as usize);
+        assert_eq!(picture.len(), 11 + w * h + 4);
+        assert_eq!(picture[11] >> 5, 0b111, "starts with the corner square");
         assert!(payment_svg("CZ6508000000192000145399", 5, "").unwrap().starts_with("<svg"));
     }
 }

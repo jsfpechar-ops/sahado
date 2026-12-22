@@ -229,6 +229,19 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     out
 }
 
+/// Text above the printed QR payment code. It must never pass for a receipt.
+pub fn render_payment_slip(cfg: &Config, amount_hale: i64) -> String {
+    let w = cfg.hardware.printer_cols.clamp(28, 48);
+    let line = "-".repeat(w);
+    let mut out = String::new();
+    for row in ["PLATBA QR KÓDEM", "Toto není účtenka"] {
+        out.push_str(&format!("{}\n", center(row, w)));
+    }
+    out.push_str(&format!("{line}\nCELKEM: {} Kč\n{line}\n", fmt_czk_comma(amount_hale)));
+    out.push_str(&format!("{}\n", center("Naskenujte v bance v telefonu", w)));
+    out
+}
+
 /// Plain-text thermal Daily Closure / Z-Report ("Denní uzávěrka") for a Czech
 /// calendar day. Shows exact net cash expected in the cash drawer, net card
 /// sales, stornos, VAT breakdown by configured rates, and EET queue state.

@@ -129,18 +129,19 @@ test("orders can be put aside, survive a restart and are never lost", async () =
   assert.deepEqual(await c.cart(), []);
   await c.page.reload();
   await c.page.waitForSelector("#grid button");
-  assert.equal(await c.page.textContent("#btn-parked"), "Odložené (1)");
+  assert.equal(await c.page.textContent("#parked-count"), "1");
   await c.scan("8590000000028");
-  await c.page.click("#btn-parked");
-  await c.page.click("#parked-list .storno-row"); // swaps with the open order
+  await c.page.click("#btn-park"); // GoKasa way: goods on screen = put aside
+  assert.equal(await c.page.textContent("#parked-count"), "2");
+  await c.page.click("#btn-park"); // empty screen = show the list
+  await c.page.click("#parked-list .storno-row");
   assert.deepEqual(await c.cart(), ["Položka 01"]);
-  assert.equal(await c.page.textContent("#btn-parked"), "Odložené (1)");
   await c.page.click("#btn-pay");
   await c.pay("cash");
-  await c.page.click("#btn-parked");
+  await c.page.click("#btn-park");
   await c.page.click("#parked-list .storno-row");
   assert.deepEqual(await c.cart(), ["Kava"]);
-  assert.equal(await c.visible("btn-parked"), false);
+  assert.equal(await c.visible("parked-count"), false);
 });
 
 test("an order put aside after a lost answer is never sold twice", async () => {
@@ -153,13 +154,59 @@ test("an order put aside after a lost answer is never sold twice", async () => {
   await c.page.waitForFunction(() => !saleInFlight);
   await c.page.click("#btn-park");
   await c.page.unroute("**/api/sale");
-  await c.page.click("#btn-parked");
+  await c.page.click("#btn-park");
   await c.page.click("#parked-list .storno-row");
   await c.page.click("#btn-pay");
   await c.page.click("#pay-confirm");
   await c.finish();
   await c.page.unroute("**/api/sale/by-checkout/*");
   assert.equal((await app.receipts()).length, count + 1);
+});
+
+test("QR payment: exact amount, own payment type, code on screen and paper", async () => {
+  assert.equal(await c.visible("pm-qr"), false, "hidden until an account is saved");
+  assert.equal((await app.post("/api/admin/shop", { bank_account: "19-2000145398/0800" })).status, 400, "typo in the account");
+  assert.equal((await app.post("/api/admin/shop", { bank_account: "19-2000145399/0800" })).status, 200);
+  await c.page.reload();
+  await c.page.waitForSelector("#grid button");
+  await c.scan("8590000000028");
+  await c.page.click("#btn-pay");
+  await c.page.click("#pm-qr");
+  assert.equal(await c.page.textContent("#pay-total"), "35,40 Kč");
+  await c.page.waitForFunction(() => document.getElementById("qr-code").naturalWidth > 0);
+  await c.page.click("#qr-print");
+  await c.page.waitForFunction(() => /QR kód se tiskne/.test(document.getElementById("toast").textContent));
+  const { log_tail } = await app.get("/api/dev/hardware-preview");
+  assert.match(JSON.stringify(log_tail), /Toto není účtenka[\s\S]*SPD\*1\.0\*ACC:CZ6508000000192000145399\*AM:35\.40\*CC:CZK/);
+  assert.equal(await c.visible("pay-modal"), true, "printing the code sells nothing");
+  const kicks = (await app.get("/api/dev/hardware-preview")).drawer_kicks;
+  await c.page.click("#pay-confirm");
+  assert.match(await c.finish(), /Způsob úhrady:\s+QR platba/);
+  assert.equal((await app.get("/api/dev/hardware-preview")).drawer_kicks, kicks, "drawer stays closed");
+  assert.equal((await app.get("/api/admin/daily-report")).report.qr_net_hale, 3540);
+});
+
+test("the change is shown after the payment", async () => {
+  await c.add("350");
+  await c.page.click("#btn-pay");
+  await c.page.click(".note-500");
+  await c.page.click("#pay-confirm");
+  await c.shown("done-change");
+  assert.match(await c.page.textContent("#done-change"), /150,00 Kč/);
+  await c.page.click("#done-ok");
+});
+
+test("an unknown barcode needs a category, because of VAT", async () => {
+  await c.scan("8594001234567");
+  await c.shown("barcode-modal");
+  await c.page.fill("#bc-label", "Mydlo");
+  await c.page.fill("#bc-price", "25");
+  await c.page.click("#bc-save-add");
+  assert.equal(await c.visible("barcode-modal"), true);
+  await c.page.selectOption("#bc-button", { index: 1 });
+  await c.page.click("#bc-save-add");
+  await c.page.waitForFunction(() => state.cart.length === 1);
+  await c.page.click(".row-del");
 });
 
 test("settings protect the shop from mistakes", async () => {

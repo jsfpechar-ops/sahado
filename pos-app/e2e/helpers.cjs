@@ -148,7 +148,7 @@ async function openCashier(app, { ares = true } = {}) {
     },
     async pay(method) {
       await shown("pay-modal");
-      await page.click(method === "card" ? "#pm-card" : "#pm-cash");
+      await page.click(`#pm-${method}`);
       await page.click("#pay-confirm");
       return this.finish();
     },

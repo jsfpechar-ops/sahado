@@ -41,6 +41,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/config", get(api_config))
         .route("/api/buttons", get(api_buttons))
         .route("/api/qr-payment", get(api_qr_payment))
+        .route("/api/qr-payment/print", post(api_qr_print))
         .route("/api/sale", post(api_sale))
         .route("/api/sale/by-checkout/{checkout_id}", get(api_sale_by_checkout))
         .route("/api/storno", post(api_storno))
@@ -345,6 +346,23 @@ async fn api_qr_payment(State(s): State<Arc<AppState>>, Query(q): Query<QrQuery>
     }
 }
 
+/// POST /api/qr-payment/print — the same code on paper, before the customer pays.
+async fn api_qr_print(State(s): State<Arc<AppState>>, Json(q): Json<QrQuery>) -> Response {
+    let (text, code) = {
+        let cfg = s.cfg();
+        let iban = match crate::qrpay::czech_iban(&cfg.shop.bank_account) {
+            Ok(iban) if q.amount_hale > 0 && q.amount_hale <= crate::vat::MAX_AMOUNT_HALE => iban,
+            Ok(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": "Neplatná částka."}))).into_response(),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        };
+        (crate::receipt::render_payment_slip(&cfg, q.amount_hale), crate::qrpay::payment_text(&iban, q.amount_hale, &cfg.shop.name))
+    };
+    match s.hardware.print_payment_slip(&text, &code) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
     let db = s.db.lock().unwrap();
     let buttons = db::list_buttons(&db).unwrap_or_default();
@@ -398,10 +416,10 @@ async fn api_ares(State(s): State<Arc<AppState>>, Path(ico): Path<String>) -> Re
     };
     match crate::ares::lookup(&s.http_client(), &ico).await {
         Ok(Some(c)) => Json(json!({"found": true, "company": c})).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "Firma s tímto IČO v ARES není. Zkontrolujte číslo."}))).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "Firma s tímto IČO neexistuje. Zkontrolujte číslo."}))).into_response(),
         Err(e) => {
             tracing::warn!("ARES lookup failed: {e}");
-            (StatusCode::BAD_GATEWAY, Json(json!({"error": "ARES teď neodpovídá. Vyplňte název a sídlo ručně."}))).into_response()
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": "Seznam firem teď neodpovídá. Vyplňte název a sídlo ručně."}))).into_response()
         }
     }
 }
@@ -506,7 +524,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
     if total > db::FULL_DOCUMENT_LIMIT_HALE && any_buyer && (buyer_name.is_none() || buyer_address.is_none()) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "Nad 10 000 Kč musí mít doklad pro firmu název i sídlo odběratele. Načtěte firmu z ARES, nebo zvolte jen účtenku."})),
+            Json(json!({"error": "Nad 10 000 Kč musí mít doklad pro firmu název i sídlo odběratele. Najděte firmu podle IČO, nebo zvolte jen účtenku."})),
         )
             .into_response();
     }

@@ -67,12 +67,12 @@ test("T5 over 10 000 Kč for a company needs its name and address", async () => 
   await c.add("15125");
   await c.page.click("#btn-pay");
   await c.page.click("#firm-yes");
-  await c.page.click("#btn-pay");
+  await c.page.click("#firm-continue");
   assert.equal(await c.visible("pay-modal"), false, "blocked without a buyer");
   await c.page.fill("#buyer-ico", "27082440");
   await c.page.click("#btn-ares");
   await c.page.waitForFunction(() => document.getElementById("buyer-name").value);
-  await c.page.click("#btn-pay");
+  await c.page.click("#firm-continue");
   const t = await c.pay("card");
   assert.match(t, /\n\s+DAŇOVÝ DOKLAD\n[\s\S]*Alza\.cz a\.s\.[\s\S]*x 12500,00 Kč bez DPH/);
   assert.equal(await c.page.inputValue("#buyer-name"), "", "cleared for the next customer");

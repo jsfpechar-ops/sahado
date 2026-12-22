@@ -545,6 +545,18 @@ impl HardwareAdapter for WindowsShopHardware {
         self.write_printer_bytes(&cfg, "POS Uctenka", &bytes)
     }
 
+    fn print_payment_slip(&self, text: &str, qr_text: &str) -> Result<(), HardwareError> {
+        let cfg = self.cfg.read().unwrap().clone();
+        let picture = crate::qrpay::escpos_qr(qr_text)
+            .filter(|_| cfg.printer_transport != "none")
+            .ok_or_else(|| HardwareError::Printer("payment code cannot be printed".into()))?;
+        // The receipt bytes end with feed + cut; the picture goes just before them.
+        let mut bytes = build_receipt_bytes(text, &cfg.codepage);
+        let end = bytes.len() - cut_bytes().len() - 3;
+        bytes.splice(end..end, picture);
+        self.write_printer_bytes(&cfg, "POS QR platba", &bytes)
+    }
+
     fn kick_drawer(&self) -> Result<(), HardwareError> {
         let cfg = self.cfg.read().unwrap().clone();
         let kick = drawer_kick_bytes(cfg.drawer_pin);
