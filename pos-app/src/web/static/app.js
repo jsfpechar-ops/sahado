@@ -1,11 +1,12 @@
-/* POS cashier UI — plain JS, no frameworks. */
+/* POS cashier UI — GoKasa-style price-first calculator + split-screen checkout.
+ * Plain JS, zero frameworks, safe DOM textContent everywhere. */
 const state = {
   buttons: [],
-  selected: null,      // button position awaiting price
+  selected: null,      // optional fallback if cashier tapped category before price
   price: "",
-  cart: [],            // {position, label, vat_rate, price_czk, barcode?}
+  cart: [],            // {position, label, vat_rate, price_czk, barcode?, label_suffix?}
   config: null,
-  pendingPay: null,
+  pendingPay: null,    // {method: "cash"|"card", received: hale}
 };
 
 const $ = (id) => document.getElementById(id);
@@ -28,6 +29,16 @@ function toast(msg, isErr) {
   setTimeout(() => t.classList.add("hidden"), 4000);
   t.classList.remove("hidden");
 }
+
+function updateClock() {
+  const el = $("pos-clock");
+  if (!el) return;
+  const now = new Date();
+  el.textContent =
+    String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0");
+}
+updateClock();
+setInterval(updateClock, 15000);
 
 /* Fire-and-forget live update to the customer pole display (never blocks checkout). */
 function updatePoleDisplay(line1, line2) {
@@ -58,6 +69,12 @@ async function loadConfig() {
   if (state.config.scanner_mode === "serial") startSerialScannerLoop();
 }
 
+function vatAccentClass(rate) {
+  if (rate === 0) return "vat-exempt";
+  if (rate <= 15) return "vat-reduced";
+  return "vat-basic";
+}
+
 async function loadButtons() {
   state.buttons = await (await fetch("/api/buttons")).json();
   const grid = $("grid");
@@ -66,12 +83,15 @@ async function loadButtons() {
   if (bcSel) bcSel.innerHTML = "";
   for (const b of state.buttons) {
     const btn = document.createElement("button");
-    // N-10: build DOM nodes with textContent — never innerHTML with DB labels.
-    btn.appendChild(document.createTextNode(b.label));
-    const vat = document.createElement("span");
-    vat.className = "vat";
-    vat.textContent = `${b.vat_rate} %`;
-    btn.appendChild(vat);
+    btn.className = "sku-tile " + vatAccentClass(b.vat_rate);
+    const badge = document.createElement("span");
+    badge.className = "sku-vat";
+    badge.textContent = `${b.vat_rate} %`;
+    const lbl = document.createElement("span");
+    lbl.className = "sku-lbl";
+    lbl.textContent = b.label;
+    btn.appendChild(badge);
+    btn.appendChild(lbl);
     btn.onclick = () => selectButton(b, btn);
     btn.dataset.pos = b.position;
     grid.appendChild(btn);
@@ -86,15 +106,12 @@ async function loadButtons() {
 }
 
 function selectButton(b, btn) {
-  // GoKasa price-first flow: if the cashier already entered a price (e.g. "85"
-  // or "1,5×99") on the calculator, tapping the category button IMMEDIATELY
-  // adds the item to the cart with zero extra click.
+  // GoKasa price-first flow: type "85" (or "1,5×99") then tap the SKU button
+  // -> immediately added to cart with zero extra click.
   if (state.price) {
     addItemForButton(b);
     return;
   }
-  // Fallback if tapped before typing a price: highlight button so typing a
-  // price + Enter (or tapping the button again) still works seamlessly.
   document.querySelectorAll("#grid button").forEach((x) => x.classList.remove("selected"));
   if (btn) btn.classList.add("selected");
   state.selected = b;
@@ -105,33 +122,61 @@ function cartTotalHale() {
   return state.cart.reduce((s, it) => s + Math.round(parseFloat(it.price_czk.replace(",", ".")) * 100), 0);
 }
 
+function fmtItemCount(n) {
+  if (n === 1) return "1 položka";
+  if (n >= 2 && n <= 4) return `${n} položky`;
+  return `${n} položek`;
+}
+
 function renderCart() {
   const c = $("cart");
   c.innerHTML = "";
-  for (const [i, it] of state.cart.entries()) {
-    const row = document.createElement("div");
-    row.className = "row";
-    const label = document.createElement("span");
-    label.textContent = it.label;
-    const price = document.createElement("span");
-    price.textContent = `${it.price_czk} Kč`;
-    row.appendChild(label);
-    row.appendChild(price);
-    const del = document.createElement("button");
-    del.textContent = "✕";
-    del.onclick = () => {
-      state.cart.splice(i, 1);
-      renderCart();
-      updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
-    };
-    row.appendChild(del);
-    c.appendChild(row);
+  if (!state.cart.length) {
+    const empty = document.createElement("div");
+    empty.className = "cart-empty";
+    empty.textContent = "Zadejte částku a klikněte na položku, nebo pípněte čárový kód";
+    c.appendChild(empty);
+  } else {
+    for (const [i, it] of state.cart.entries()) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const left = document.createElement("div");
+      left.className = "row-left";
+      const label = document.createElement("span");
+      label.className = "row-label";
+      label.textContent = it.label;
+      const vat = document.createElement("span");
+      vat.className = "row-vat";
+      vat.textContent = `${it.vat_rate}%`;
+      left.appendChild(label);
+      left.appendChild(vat);
+      row.appendChild(left);
+
+      const right = document.createElement("div");
+      right.className = "row-right";
+      const price = document.createElement("span");
+      price.className = "row-price";
+      price.textContent = `${it.price_czk} Kč`;
+      const del = document.createElement("button");
+      del.className = "row-del";
+      del.textContent = "✕";
+      del.onclick = () => {
+        state.cart.splice(i, 1);
+        renderCart();
+        updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
+      };
+      right.appendChild(price);
+      right.appendChild(del);
+      row.appendChild(right);
+      c.appendChild(row);
+    }
   }
   const total = cartTotalHale();
-  $("display-line2").textContent = fmtCzk(total);
-  const canPay = state.cart.length > 0;
-  $("btn-cash").disabled = !canPay;
-  $("btn-card").disabled = !canPay;
+  const formatted = fmtCzk(total);
+  $("display-line2").textContent = formatted;
+  $("pay-bar-total").textContent = formatted;
+  $("item-count").textContent = fmtItemCount(state.cart.length);
+  $("btn-pay").disabled = state.cart.length === 0;
   // B2B rule: > 10 000 Kč -> suggest IČO/DIČ
   if (total > 1000000 && !$("toggle-b2b").checked) {
     $("toggle-b2b").checked = true;
@@ -139,8 +184,15 @@ function renderCart() {
   }
 }
 
-/* Parse either a plain amount ("125,50") or a multiplier expression ("1,5×99")
- * for measured items (fabric meters, weight, multi-packs). */
+$("btn-clear-cart").onclick = () => {
+  if (!state.cart.length) return;
+  state.cart = [];
+  renderCart();
+  updatePoleDisplay("Celkem", "0,00 Kč");
+};
+
+/* Parse either a plain amount ("85" / "125,50") or a multiplier expression
+ * ("1,5×99") for measured items (fabric meters, weight, multi-packs). */
 function parsePriceExpr(raw) {
   const s = String(raw || "").trim().replace(/\s+/g, "");
   if (!s) return null;
@@ -158,21 +210,28 @@ function parsePriceExpr(raw) {
   }
   const hale = Math.round(parseFloat(s.replace(",", ".")) * 100);
   if (!Number.isFinite(hale) || hale <= 0) return null;
-  return { hale, price_czk: s.replace(".", ","), suffix: null };
+  return { hale, price_czk: fmtPriceInput(hale), suffix: null };
 }
 
 function syncPriceInput() {
-  $("price-input").value = state.price;
   const parsed = parsePriceExpr(state.price);
+  if (!state.price) {
+    $("price-display").textContent = "0,00";
+  } else if (parsed && parsed.suffix) {
+    $("price-display").textContent = `${state.price} = ${fmtPriceInput(parsed.hale)}`;
+  } else {
+    $("price-display").textContent = state.price;
+  }
+
   const prefix = state.selected ? `${state.selected.label} · ` : "";
   if (parsed && parsed.suffix) {
-    $("display-line1").textContent = `${prefix}${parsed.suffix} = ${fmtCzk(parsed.hale)}`;
+    $("display-line1").textContent = `${prefix}${parsed.suffix} = ${fmtCzk(parsed.hale)} → klikněte položku`;
   } else if (parsed) {
-    $("display-line1").textContent = `${prefix}${fmtCzk(parsed.hale)} → vyberte položku`;
+    $("display-line1").textContent = `${prefix}${fmtCzk(parsed.hale)} → klikněte položku`;
   } else if (state.selected) {
     $("display-line1").textContent = `${state.selected.label} (${state.selected.vat_rate} %) — zadejte částku`;
   } else {
-    $("display-line1").textContent = "—";
+    $("display-line1").textContent = "Zadejte částku → klikněte položku";
   }
 }
 
@@ -194,13 +253,12 @@ function appendKeypadChar(k) {
   syncPriceInput();
 }
 
-document.querySelectorAll(".keys button").forEach((b) => {
+document.querySelectorAll(".gk-keypad button").forEach((b) => {
   b.onclick = () => appendKeypadChar(b.dataset.k);
 });
 
 function addItemForButton(button) {
   if (!button || !state.price) return;
-  // N-10: reject NaN (e.g. just "," or incomplete "1,5×") and non-positive prices.
   const parsed = parsePriceExpr(state.price);
   if (!parsed) {
     toast("Zadejte platnou částku (např. 85 nebo 1,5 × 99)", true);
@@ -221,13 +279,12 @@ function addItemForButton(button) {
     state.price = "";
     state.selected = null;
     document.querySelectorAll("#grid button").forEach((x) => x.classList.remove("selected"));
-    $("price-input").value = "";
-    $("display-line1").textContent = displayLabel;
+    syncPriceInput();
+    $("display-line1").textContent = `Přidáno: ${displayLabel} (${fmtCzk(parsed.hale)})`;
     renderCart();
     updatePoleDisplay(displayLabel, fmtCzk(cartTotalHale()));
   };
   if (parsed.hale > maxHale) {
-    // deterministic fat-finger guardrail
     $("modal-text").textContent = `Opravdu zadat částku ${fmtCzk(parsed.hale)}?`;
     $("modal-yes").onclick = () => { $("modal").classList.add("hidden"); commit(); };
     $("modal-no").onclick = () => $("modal").classList.add("hidden");
@@ -261,7 +318,7 @@ async function handleBarcodeScan(code) {
           price_czk: priceStr,
           barcode: it.code,
         });
-        $("display-line1").textContent = it.label;
+        $("display-line1").textContent = `Naskenováno: ${it.label}`;
         renderCart();
         updatePoleDisplay(it.label, fmtCzk(cartTotalHale()));
         toast(`Naskenováno: ${it.label} (${priceStr} Kč)`);
@@ -275,7 +332,6 @@ async function handleBarcodeScan(code) {
       }
       return;
     }
-    // Unknown barcode: open quick-assign modal so the cashier can register & add in one step.
     pendingUnknownCode = clean;
     $("bc-code").textContent = clean;
     $("bc-label").value = "";
@@ -326,7 +382,7 @@ $("bc-save-add").onclick = async () => {
   $("barcode-modal").classList.add("hidden");
   const priceStr = fmtPriceInput(hale);
   state.cart.push({ position, label, vat_rate, price_czk: priceStr, barcode: code });
-  $("display-line1").textContent = label;
+  $("display-line1").textContent = `Naskenováno: ${label}`;
   renderCart();
   updatePoleDisplay(label, fmtCzk(cartTotalHale()));
   toast(`Uloženo a přidáno: ${label} (${priceStr} Kč)`);
@@ -345,8 +401,7 @@ async function startSerialScannerLoop() {
         const d = await r.json();
         if (typeof d.last_seq === "number") serialScanSeq = d.last_seq;
         for (const ev of d.events || []) {
-          const modalOpen = [...document.querySelectorAll(".modal")].some((m) => !m.classList.contains("hidden"));
-          if (!modalOpen) handleBarcodeScan(ev.code);
+          if (!isAnyOverlayOpen()) handleBarcodeScan(ev.code);
         }
       } else {
         await new Promise((res) => setTimeout(res, 2000));
@@ -357,58 +412,209 @@ async function startSerialScannerLoop() {
   }
 }
 
-/* --- gokasa-style payment modal: keypad total -> method -> cash denominations --- */
-const DENOMS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]; // Kč
+/* --- Full-screen GoKasa Checkout / Payment View (live paper receipt + CZK coins/banknotes) --- */
+const COINS = [
+  { v: 1, cls: "coin-steel" },
+  { v: 2, cls: "coin-steel" },
+  { v: 5, cls: "coin-steel" },
+  { v: 10, cls: "coin-copper" },
+  { v: 20, cls: "coin-brass" },
+  { v: 50, cls: "coin-bi" },
+];
+const NOTES = [
+  { v: 100, cls: "note-100" },
+  { v: 200, cls: "note-200" },
+  { v: 500, cls: "note-500" },
+  { v: 1000, cls: "note-1000" },
+  { v: 2000, cls: "note-2000" },
+  { v: 5000, cls: "note-5000" },
+];
+
+for (const c of COINS) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "czk-coin " + c.cls;
+  b.textContent = String(c.v);
+  b.title = `+${c.v} Kč`;
+  b.onclick = () => {
+    if (!state.pendingPay) return;
+    if (!state.pendingPay.tapped) {
+      state.pendingPay.received = 0;
+      state.pendingPay.tapped = true;
+    }
+    state.pendingPay.received += c.v * 100;
+    updatePayModal();
+  };
+  $("czk-coins").appendChild(b);
+}
+for (const n of NOTES) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "czk-note " + n.cls;
+  const val = document.createElement("span");
+  val.className = "note-val";
+  val.textContent = String(n.v);
+  const cur = document.createElement("span");
+  cur.className = "note-cur";
+  cur.textContent = "Kč";
+  b.appendChild(val);
+  b.appendChild(cur);
+  b.title = `+${n.v} Kč`;
+  b.onclick = () => {
+    if (!state.pendingPay) return;
+    if (!state.pendingPay.tapped) {
+      state.pendingPay.received = 0;
+      state.pendingPay.tapped = true;
+    }
+    state.pendingPay.received += n.v * 100;
+    updatePayModal();
+  };
+  $("czk-notes").appendChild(b);
+}
+
+function renderPaperPreview() {
+  const total = cartTotalHale();
+  const p = state.pendingPay;
+  const itemsBox = $("pay-receipt-items");
+  itemsBox.innerHTML = "";
+  const vatBuckets = {};
+
+  for (const [idx, it] of state.cart.entries()) {
+    const hale = Math.round(parseFloat(it.price_czk.replace(",", ".")) * 100);
+    const rate = it.vat_rate || 0;
+    vatBuckets[rate] = (vatBuckets[rate] || 0) + hale;
+
+    const row = document.createElement("div");
+    row.className = "pr-item";
+    const top = document.createElement("div");
+    top.className = "pr-item-name";
+    top.textContent = `${idx + 1}  ${it.label}`;
+    const sub = document.createElement("div");
+    sub.className = "pr-item-sub";
+    const left = document.createElement("span");
+    left.textContent = `${rate} % DPH`;
+    const right = document.createElement("span");
+    right.textContent = `${fmtPriceInput(hale)} Kč`;
+    sub.appendChild(left);
+    sub.appendChild(right);
+    row.appendChild(top);
+    row.appendChild(sub);
+    itemsBox.appendChild(row);
+  }
+
+  const foot = $("pay-receipt-footer");
+  foot.innerHTML = "";
+  const addLine = (l, r, bold) => {
+    const d = document.createElement("div");
+    d.className = "pr-line" + (bold ? " bold" : "");
+    const sl = document.createElement("span");
+    sl.textContent = l;
+    const sr = document.createElement("span");
+    sr.textContent = r;
+    d.appendChild(sl);
+    d.appendChild(sr);
+    foot.appendChild(d);
+  };
+  addLine("Počet položek:", String(state.cart.length), false);
+  addLine("Celkem:", fmtCzk(total), true);
+  if (p && p.method === "cash") {
+    addLine("Přijato:", fmtCzk(p.received), false);
+    if (p.received > total) addLine("Vrátit:", fmtCzk(p.received - total), false);
+  }
+  addLine("Platba:", p && p.method === "card" ? "Karta" : "Hotově", false);
+
+  const hdr = document.createElement("div");
+  hdr.className = "pr-vat-title";
+  hdr.textContent = "Přehled DPH";
+  foot.appendChild(hdr);
+  const tbl = document.createElement("table");
+  tbl.className = "pr-vat-tbl";
+  const th = document.createElement("tr");
+  for (const h of ["Sazba", "Netto", "DPH", "Celkem"]) {
+    const el = document.createElement("th");
+    el.textContent = h;
+    th.appendChild(el);
+  }
+  tbl.appendChild(th);
+  for (const rate of Object.keys(vatBuckets).map(Number).sort((a, b) => a - b)) {
+    const gross = vatBuckets[rate];
+    const dph = rate > 0 ? Math.round((gross * rate) / (100 + rate)) : 0;
+    const netto = gross - dph;
+    const tr = document.createElement("tr");
+    for (const v of [`${rate}%`, fmtPriceInput(netto), fmtPriceInput(dph), fmtPriceInput(gross)]) {
+      const td = document.createElement("td");
+      td.textContent = v;
+      tr.appendChild(td);
+    }
+    tbl.appendChild(tr);
+  }
+  foot.appendChild(tbl);
+}
 
 function openPayModal(method) {
   if (!state.cart.length) return;
-  state.pendingPay = { method, received: 0 };
-  $("pay-total").textContent = fmtCzk(cartTotalHale());
-  $("cash-pad").classList.toggle("hidden", method !== "cash");
-  $("pm-cash").classList.toggle("selected", method === "cash");
-  $("pm-card").classList.toggle("selected", method === "card");
-  updatePayModal();
+  const total = cartTotalHale();
+  // Default received = exact total so cashier can tap Confirm immediately for exact cash,
+  // or tap any coin/banknote (first tap starts counting from 0).
+  state.pendingPay = { method: method || "cash", received: total, tapped: false };
+  $("pay-total").textContent = fmtCzk(total);
   $("pay-modal").classList.remove("hidden");
+  updatePayModal();
 }
 
 function updatePayModal() {
   const total = cartTotalHale();
   const p = state.pendingPay;
   if (!p) return;
-  $("received").textContent = fmtCzk(p.received);
+  $("cash-pad").classList.toggle("hidden", p.method !== "cash");
+  $("pm-cash").classList.toggle("selected", p.method === "cash");
+  $("pm-card").classList.toggle("selected", p.method === "card");
+  $("received").textContent = fmtPriceInput(p.received);
   const ch = p.received - total;
   $("change").textContent = fmtCzk(Math.max(ch, 0));
-  $("change").style.color = ch >= 0 ? "inherit" : "red";
-  const ok = p.method && (p.method === "card" || p.received >= total);
+  $("change").className = "change-val" + (ch < 0 ? " err" : "");
+  const ok = p.method === "card" || p.received >= total;
   $("pay-confirm").disabled = !ok;
+  renderPaperPreview();
 }
 
-// denomination buttons
-for (const d of DENOMS) {
-  const b = document.createElement("button");
-  b.textContent = d + " Kč";
-  b.onclick = () => {
-    if (!state.pendingPay) return;
-    state.pendingPay.received += d * 100;
-    updatePayModal();
-  };
-  $("denoms").appendChild(b);
-}
-$("pm-cash").onclick = () => { state.pendingPay.method = "cash"; $("cash-pad").classList.remove("hidden"); updatePayModal(); };
-$("pm-card").onclick = () => { state.pendingPay.method = "card"; $("cash-pad").classList.add("hidden"); updatePayModal(); };
-$("pay-cancel").onclick = () => { $("pay-modal").classList.add("hidden"); state.pendingPay = null; };
+$("btn-pay").onclick = () => openPayModal("cash");
+$("pm-cash").onclick = () => {
+  if (!state.pendingPay) return;
+  state.pendingPay.method = "cash";
+  updatePayModal();
+};
+$("pm-card").onclick = () => {
+  if (!state.pendingPay) return;
+  state.pendingPay.method = "card";
+  updatePayModal();
+};
+$("btn-exact").onclick = () => {
+  if (!state.pendingPay) return;
+  state.pendingPay.received = cartTotalHale();
+  state.pendingPay.tapped = false;
+  updatePayModal();
+};
+$("btn-rcv-clear").onclick = () => {
+  if (!state.pendingPay) return;
+  state.pendingPay.received = 0;
+  state.pendingPay.tapped = true;
+  updatePayModal();
+};
+$("pay-cancel").onclick = () => {
+  $("pay-modal").classList.add("hidden");
+  state.pendingPay = null;
+};
 $("pay-confirm").onclick = () => commitSale();
 
 let saleInFlight = false;
 async function commitSale() {
   const p = state.pendingPay;
   if (!p || !state.cart.length) return;
-  // N-10: double-click / double-tap must never charge twice.
   if (saleInFlight) return;
   saleInFlight = true;
   $("pay-confirm").disabled = true;
-  $("btn-cash").disabled = true;
-  $("btn-card").disabled = true;
+  $("btn-pay").disabled = true;
   $("pay-modal").classList.add("hidden");
   const body = {
     items: state.cart.map((it) => ({
@@ -429,13 +635,15 @@ async function commitSale() {
     });
     const data = await resp.json();
     if (!resp.ok) { toast(data.error || "Chyba prodeje", true); return; }
-    // done screen with receipt preview (gokasa-style)
     lastReceiptNo = data.receipt_no;
     $("done-title").textContent = `Účtenka č. ${data.receipt_no} — ${data.pok ? "POK OK" : "EET ve frontě"}`;
     $("done-receipt").textContent = data.receipt || "";
     $("done-modal").classList.remove("hidden");
     state.cart = [];
-    $("buyer-ico").value = ""; $("buyer-dic").value = "";
+    $("buyer-ico").value = "";
+    $("buyer-dic").value = "";
+    $("toggle-b2b").checked = false;
+    $("b2b-fields").classList.add("hidden");
   } catch (e) {
     toast("Chyba spojení s pokladnou", true);
   } finally {
@@ -445,6 +653,7 @@ async function commitSale() {
     renderCart();
   }
 }
+
 let lastReceiptNo = null;
 async function printLast() {
   if (!lastReceiptNo) return;
@@ -459,8 +668,13 @@ $("done-ok").onclick = () => $("done-modal").classList.add("hidden");
 $("done-print").onclick = () => printLast();
 $("btn-drawer").onclick = () => openCashDrawer();
 
-// Rapid-burst HID barcode scanner detector (keeps desktop numpad typing working
-// while preventing USB laser scanner digits from polluting state.price).
+function isAnyOverlayOpen() {
+  return [...document.querySelectorAll(".modal, .checkout-overlay")].some(
+    (m) => !m.classList.contains("hidden")
+  );
+}
+
+// Rapid-burst HID barcode scanner detector + desktop numpad & checkout shortcuts.
 let scanBuf = "";
 let scanFirstTs = 0;
 let scanLastTs = 0;
@@ -469,12 +683,23 @@ let priceBeforeScan = "";
 document.addEventListener("keydown", (e) => {
   if (e.key === "F8") { e.preventDefault(); openCashDrawer(); return; }
   if (e.key === "F9") { e.preventDefault(); printLast(); return; }
-  // N-10: desktop numpad + USB barcode scanner support — only when no modal is
-  // open and focus is not inside a text field (so typing IČO/DIČ or storno is safe).
-  const modalOpen = [...document.querySelectorAll(".modal")].some((m) => !m.classList.contains("hidden"));
+
+  // Shortcuts inside the full-screen Payment overlay (C=Cash, K=Card, Enter=Confirm, Esc=Back)
+  if (!$("pay-modal").classList.contains("hidden")) {
+    if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
+    else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); e.preventDefault(); }
+    else if (e.key === "k" || e.key === "K") { $("pm-card").click(); e.preventDefault(); }
+    else if (e.key === "Enter" && !$("pay-confirm").disabled) { $("pay-confirm").click(); e.preventDefault(); }
+    return;
+  }
+  if (!$("done-modal").classList.contains("hidden")) {
+    if (e.key === "Enter" || e.key === "Escape") { $("done-ok").click(); e.preventDefault(); }
+    return;
+  }
+
   const ae = document.activeElement;
   const inField = ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT");
-  if (modalOpen || inField) {
+  if (isAnyOverlayOpen() || inField) {
     scanBuf = "";
     return;
   }
@@ -488,9 +713,8 @@ document.addEventListener("keydown", (e) => {
     if (scanBuf.length >= 6 && duration < 1000 && avgGap < 70) {
       const code = scanBuf;
       scanBuf = "";
-      // Revert any digits from the scan burst that provisionally hit state.price.
       state.price = priceBeforeScan;
-      $("price-input").value = state.price;
+      syncPriceInput();
       e.preventDefault();
       handleBarcodeScan(code);
       return;
@@ -528,12 +752,12 @@ document.addEventListener("keydown", (e) => {
     if (state.selected && state.price) {
       addItemForButton(state.selected);
       e.preventDefault();
+    } else if (!state.price && state.cart.length > 0) {
+      openPayModal("cash");
+      e.preventDefault();
     }
   }
 });
-
-$("btn-cash").onclick = () => openPayModal("cash");
-$("btn-card").onclick = () => openPayModal("card");
 
 $("btn-storno").onclick = async () => {
   $("storno-input").value = "";
@@ -591,4 +815,7 @@ $("storno-confirm").onclick = async () => {
   }
 };
 
-loadConfig().then(loadButtons).then(renderCart);
+loadConfig().then(loadButtons).then(() => {
+  renderCart();
+  syncPriceInput();
+});
