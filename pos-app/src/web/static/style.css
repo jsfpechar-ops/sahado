@@ -237,9 +237,9 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 .checkout-confirm:disabled { background: #b5cfc9; cursor: not-allowed; }
 
 /* --- Shared buttons, modals, toast, and /admin + /setup styles --- */
-button.primary { background: #1a73e8; color: #fff; border: none; border-radius: 8px; padding: 12px; font-size: 1.05rem; font-weight: 700; cursor: pointer; }
+button.primary, a.primary { background: #1a73e8; color: #fff; border: none; border-radius: 8px; padding: 12px; font-size: 1.05rem; font-weight: 700; cursor: pointer; text-decoration: none; display: inline-block; }
 button.primary:disabled { background: #9db8e8; cursor: not-allowed; }
-button.ghost { background: none; border: 1px solid #c9ced6; border-radius: 8px; padding: 8px 14px; cursor: pointer; text-decoration: none; color: #1c1c1c; }
+button.ghost, a.ghost { background: none; border: 1px solid #c9ced6; border-radius: 8px; padding: 8px 14px; font-size: .92rem; cursor: pointer; text-decoration: none; color: #1c1c1c; display: inline-block; vertical-align: middle; }
 
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; z-index: 40; }
 .modal-box { background: #fff; border-radius: 12px; padding: 20px; width: min(440px, 92vw); display: flex; flex-direction: column; gap: 12px; }
