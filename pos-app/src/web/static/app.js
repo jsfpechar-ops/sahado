@@ -936,6 +936,7 @@ async function commitSale() {
       vat_rate: it.vat_rate,
     })),
     payment_method: p.method,
+    cash_given_hale: p.method === "cash" && p.tapped ? p.received : null,
     ...buyer,
   };
   try {
@@ -1133,6 +1134,7 @@ $("storno-show").onclick = () => showStornoPreview(parseInt($("storno-input").va
 
 $("btn-storno").onclick = async () => {
   $("storno-input").value = "";
+  $("storno-reason").selectedIndex = 0;
   resetStornoPreview();
   $("storno-modal").classList.remove("hidden");
   const box = $("storno-recent");
@@ -1175,7 +1177,7 @@ $("storno-confirm").onclick = async () => {
     const resp = await fetch("/api/storno", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-      body: JSON.stringify({ receipt_no: no }),
+      body: JSON.stringify({ receipt_no: no, reason: $("storno-reason").value }),
     });
     const data = await resp.json();
     $("storno-modal").classList.add("hidden");

@@ -436,6 +436,13 @@ pub struct ShopCfg {
     pub provozovatel: String,
     #[serde(default)]
     pub provozovna_cislo: String,
+    /// Registered seat, when different from the shop address (`address`).
+    #[serde(default)]
+    pub sidlo: String,
+    /// Register entry printed on receipts (§ 435 OZ), e.g. "Zapsána v OR u MS v
+    /// Praze, odd. C, vl. 12345" or "Zapsán v živnostenském rejstříku".
+    #[serde(default)]
+    pub zapis_rejstrik: String,
     pub default_typical_max_czk: i64,
 }
 
@@ -879,6 +886,8 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
         (&mut cfg.shop.dic, "dic"),
         (&mut cfg.shop.provozovatel, "provozovatel"),
         (&mut cfg.shop.provozovna_cislo, "provozovna_cislo"),
+        (&mut cfg.shop.sidlo, "sidlo"),
+        (&mut cfg.shop.zapis_rejstrik, "zapis_rejstrik"),
     ] {
         if let Some(x) = get("shop", key) {
             if let Some(s) = x.as_str() { *dst = s.into(); }

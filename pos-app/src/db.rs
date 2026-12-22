@@ -343,6 +343,20 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v11: why a receipt was cancelled, and the cash handed over by the
+    // customer (printed as "Přijato / Vráceno", also on a reprint).
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 11 {
+        run_migration(
+            conn,
+            r#"
+            ALTER TABLE sales ADD COLUMN storno_reason TEXT;
+            ALTER TABLE sales ADD COLUMN cash_given_hale INTEGER;
+            PRAGMA user_version = 11;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -804,6 +818,8 @@ pub struct SaleInput {
     pub buyer_dic: Option<String>,
     pub buyer_name: Option<String>,
     pub buyer_address: Option<String>,
+    pub storno_reason: Option<String>,
+    pub cash_given_hale: Option<i64>,
     pub is_storno: bool,
     pub storno_of: Option<i64>, // receipt_no of the original sale (stornos only)
     /// Optional client-generated idempotency key; prevents duplicate sales when
@@ -823,6 +839,8 @@ pub struct Sale {
     pub buyer_dic: Option<String>,
     pub buyer_name: Option<String>,
     pub buyer_address: Option<String>,
+    pub storno_reason: Option<String>,
+    pub cash_given_hale: Option<i64>,
     pub is_storno: bool,
     pub kh_section: String,
     pub pok_code: Option<String>,
@@ -914,6 +932,12 @@ pub fn format_utc_iso(dt: OffsetDateTime) -> String {
 pub fn now_utc_iso() -> String {
     format_utc_iso(OffsetDateTime::now_utc())
 }
+
+/// Reasons offered when cancelling a receipt; the first one is the default.
+pub const STORNO_REASONS: [&str; 3] = ["Vrácení zboží", "Reklamace", "Chyba obsluhy"];
+
+/// Largest cash payment from one customer per day (zákon č. 254/2004 Sb.).
+pub const CASH_LIMIT_HALE: i64 = 27_000_000;
 
 /// Over this amount (incl. VAT) a simplified tax document is not allowed.
 pub const FULL_DOCUMENT_LIMIT_HALE: i64 = 1_000_000;
@@ -1098,8 +1122,8 @@ pub fn commit_sale_idempotent_with_identity(
            (receipt_no, ts, payment_method, total_hale,
             zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
             buyer_ico, buyer_dic, is_storno, kh_section, storno_of, checkout_id,
-            buyer_name, buyer_address)
-           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"#,
+            buyer_name, buyer_address, storno_reason, cash_given_hale)
+           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"#,
         params![
             receipt_no,
             ts,
@@ -1118,6 +1142,8 @@ pub fn commit_sale_idempotent_with_identity(
             checkout_id,
             input.buyer_name,
             input.buyer_address,
+            input.storno_reason,
+            input.cash_given_hale,
         ],
     )?;
     let sale_id = tx.last_insert_rowid();
@@ -1194,6 +1220,8 @@ pub fn commit_sale_idempotent_with_identity(
             buyer_dic: input.buyer_dic.clone(),
             buyer_name: input.buyer_name.clone(),
             buyer_address: input.buyer_address.clone(),
+            storno_reason: input.storno_reason.clone(),
+            cash_given_hale: input.cash_given_hale,
             is_storno: input.is_storno,
             kh_section: kh,
             pok_code: None,
@@ -1228,7 +1256,7 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
         r#"SELECT id, receipt_no, ts, payment_method, total_hale,
                   zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
                   buyer_ico, buyer_dic, is_storno, kh_section, pok_code, storno_of,
-                  buyer_name, buyer_address
+                  buyer_name, buyer_address, storno_reason, cash_given_hale
            FROM sales WHERE receipt_no = ?1"#,
     )?;
     let mut rows = stmt.query(params![receipt_no])?;
@@ -1270,6 +1298,8 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
         storno_of: row.get(15)?,
         buyer_name: row.get(16)?,
         buyer_address: row.get(17)?,
+        storno_reason: row.get(18)?,
+        cash_given_hale: row.get(19)?,
         items,
     }))
 }
@@ -1613,6 +1643,8 @@ mod tests {
             buyer_dic: None,
             buyer_name: None,
             buyer_address: None,
+            storno_reason: None,
+            cash_given_hale: None,
             is_storno: false,
             storno_of: None,
             checkout_id: None,
@@ -1802,12 +1834,12 @@ mod tests {
 
     #[test]
     fn migration_v4_adds_storno_of_and_failed_status() {
-        // Fresh DB reaches latest schema (v10) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
+        // Fresh DB reaches latest schema (v11) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
         let conn = test_conn();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -1876,7 +1908,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -2004,6 +2036,8 @@ mod tests {
                 buyer_dic: None,
                 buyer_name: None,
                 buyer_address: None,
+                storno_reason: None,
+                cash_given_hale: None,
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,
@@ -2020,6 +2054,8 @@ mod tests {
                 buyer_dic: None,
                 buyer_name: None,
                 buyer_address: None,
+                storno_reason: None,
+                cash_given_hale: None,
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,
@@ -2037,6 +2073,8 @@ mod tests {
                 buyer_dic: None,
                 buyer_name: None,
                 buyer_address: None,
+                storno_reason: None,
+                cash_given_hale: None,
                 is_storno: true,
                 storno_of: Some(s1.receipt_no),
                 checkout_id: None,

@@ -90,6 +90,8 @@
     <p class="muted">Tyto údaje se přikládají ke každému e-mailu účetní (subjekt.txt + text mailu). IČO musí mít 8 číslic, DIČ formát CZ + 8–10 číslic.</p>
     <label>Název firmy</label><input id="sh-name">
     <label>Adresa provozovny</label><input id="sh-addr">
+    <label>Sídlo firmy (jen když je jiné než provozovna)</label><input id="sh-sidlo">
+    <label>Zápis v rejstříku (tiskne se na účtenku)</label><input id="sh-zapis" placeholder="např. Zapsána v OR u MS v Praze, odd. C, vl. 12345">
     <label>IČO</label><input id="sh-ico">
     <label>DIČ</label><input id="sh-dic">
     <label>Provozovatel (jméno osoby u pokladny)</label><input id="sh-prov">
@@ -406,6 +408,7 @@ async function loadForms() {
   $("c-repo").textContent = cl.github_repo || "";
   const sh = await (await fetch("/api/admin/shop")).json();
   $("sh-name").value = sh.name || ""; $("sh-addr").value = sh.address || "";
+  $("sh-sidlo").value = sh.sidlo || ""; $("sh-zapis").value = sh.zapis_rejstrik || "";
   $("sh-ico").value = sh.ico || ""; $("sh-dic").value = sh.dic || "";
   $("sh-prov").value = sh.provozovatel || ""; $("sh-pc").value = sh.provozovna_cislo || "";
 }
@@ -464,6 +467,7 @@ async function refreshLive() {
 $("btn-shop-save").onclick = async () => {
   const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ name: $("sh-name").value.trim(), address: $("sh-addr").value.trim(),
+      sidlo: $("sh-sidlo").value.trim(), zapis_rejstrik: $("sh-zapis").value.trim(),
       ico: $("sh-ico").value.trim(), dic: $("sh-dic").value.trim(),
       provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) });
   const d = await r.json();

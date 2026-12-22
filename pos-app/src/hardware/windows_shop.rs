@@ -162,9 +162,16 @@ pub fn build_receipt_bytes(receipt_text: &str, codepage: &str) -> Vec<u8> {
 
     for line in receipt_text.split('\n') {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("Celkem:") || trimmed.starts_with("CELKEM:") {
+        let is_total = ["Celkem:", "CELKEM:", "K ÚHRADĚ:", "VRÁCENO:"].iter().any(|p| trimmed.starts_with(p));
+        if is_total {
             let big = format_big_total_line(trimmed, normal_cols);
-            bytes.extend_from_slice(&[GS, b'!', 0x11, ESC, b'E', 1]);
+            // Double width halves the line: long amounts get double height only.
+            let (big, size) = if big.chars().count() <= normal_cols / 2 {
+                (big, 0x11)
+            } else {
+                (trimmed.to_string(), 0x01)
+            };
+            bytes.extend_from_slice(&[GS, b'!', size, ESC, b'E', 1]);
             bytes.extend_from_slice(&encode_for_codepage(&big, codepage));
             bytes.push(b'\n');
             bytes.extend_from_slice(&[GS, b'!', 0x00, ESC, b'E', 0]);
@@ -694,6 +701,16 @@ mod tests {
         );
         assert!(big.windows(6).any(|w| w == [0x1D, b'!', 0x11, 0x1B, b'E', 1]));
         assert!(big.windows(6).any(|w| w == [0x1D, b'!', 0x00, 0x1B, b'E', 0]));
+    }
+
+    #[test]
+    fn long_total_uses_double_height_so_it_never_wraps() {
+        let line = |amount: &str| format!("{}\nK ÚHRADĚ:{amount:>23}\n", "-".repeat(32));
+        let short = build_receipt_bytes(&line("5,00 Kč"), "ascii");
+        assert!(short.windows(3).any(|w| w == [0x1D, b'!', 0x11]) || short.windows(3).any(|w| w == [0x1D, b'!', 0x01]));
+        let long = build_receipt_bytes(&line("123456,00 Kč"), "ascii");
+        assert!(long.windows(3).any(|w| w == [0x1D, b'!', 0x01]));
+        assert!(!long.windows(3).any(|w| w == [0x1D, b'!', 0x11]));
     }
 
     #[test]

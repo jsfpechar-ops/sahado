@@ -21,6 +21,8 @@
     <p class="muted">IČO musí mít 8 číslic, DIČ formát CZ + 8–10 číslic.</p>
     <label>Název firmy</label><input id="sh-name">
     <label>Adresa provozovny</label><input id="sh-addr">
+    <label>Sídlo firmy (jen když je jiné než provozovna)</label><input id="sh-sidlo">
+    <label>Zápis v rejstříku (tiskne se na účtenku)</label><input id="sh-zapis" placeholder="např. Zapsána v OR u MS v Praze, odd. C, vl. 12345">
     <label>IČO</label><input id="sh-ico" inputmode="numeric">
     <label>DIČ</label><input id="sh-dic" placeholder="CZ…">
     <label>Provozovatel (jméno osoby u pokladny)</label><input id="sh-prov">
@@ -127,6 +129,7 @@ async function loadCurrent() {
   ]);
   $("sh-name").value = shop.name || "";
   $("sh-addr").value = shop.address || "";
+  $("sh-sidlo").value = shop.sidlo || ""; $("sh-zapis").value = shop.zapis_rejstrik || "";
   $("sh-ico").value = shop.ico || "";
   $("sh-dic").value = shop.dic || "";
   $("sh-prov").value = shop.provozovatel || "";
@@ -156,6 +159,7 @@ $("btn-mode").onclick = async () => {
 $("btn-shop-save").onclick = async () => {
   const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ name: $("sh-name").value.trim(), address: $("sh-addr").value.trim(),
+      sidlo: $("sh-sidlo").value.trim(), zapis_rejstrik: $("sh-zapis").value.trim(),
       ico: $("sh-ico").value.trim(), dic: $("sh-dic").value.trim(),
       provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) });
   const d = await r.json();

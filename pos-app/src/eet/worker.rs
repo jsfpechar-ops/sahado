@@ -869,6 +869,8 @@ mod tests {
                 buyer_dic: None,
                 buyer_name: None,
                 buyer_address: None,
+                storno_reason: None,
+                cash_given_hale: None,
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,

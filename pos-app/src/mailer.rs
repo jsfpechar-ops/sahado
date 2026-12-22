@@ -909,6 +909,8 @@ mod tests {
                 storno_of,
                 buyer_name: None,
                 buyer_address: None,
+                storno_reason: None,
+                cash_given_hale: None,
                 checkout_id: None,
             },
             &rates,

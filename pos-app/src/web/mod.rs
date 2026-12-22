@@ -338,6 +338,8 @@ struct SaleRequest {
     buyer_dic: Option<String>,
     buyer_name: Option<String>,
     buyer_address: Option<String>,
+    /// Cash handed over by the customer, when the cashier entered it.
+    cash_given_hale: Option<i64>,
     checkout_id: Option<String>,
 }
 
@@ -483,6 +485,14 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             .into_response();
     }
 
+    let cash = req.payment_method == "cash";
+    if cash && total > db::CASH_LIMIT_HALE {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Nad 270 000 Kč nelze platit hotově (zákon č. 254/2004 Sb.). Zvolte platbu kartou."})),
+        )
+            .into_response();
+    }
     let input = SaleInput {
         items,
         payment_method: req.payment_method.clone(),
@@ -490,6 +500,8 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         buyer_dic,
         buyer_name,
         buyer_address,
+        storno_reason: None,
+        cash_given_hale: req.cash_given_hale.filter(|g| cash && *g >= total && *g <= crate::vat::MAX_AMOUNT_HALE),
         is_storno: false,
         storno_of: None,
         checkout_id: req.checkout_id.clone(),
@@ -624,12 +636,14 @@ async fn api_sale_by_checkout(
 #[derive(Deserialize)]
 struct StornoRequest {
     receipt_no: i64,
+    reason: Option<String>,
 }
 
 async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoRequest>) -> Response {
     if let Some(resp) = settings_lost_response(&s) {
         return resp;
     }
+    let reason = clean_buyer_text(req.reason.as_deref()).unwrap_or_else(|| db::STORNO_REASONS[0].to_string());
     let original = {
         let db = s.db.lock().unwrap();
         match db::get_sale(&db, req.receipt_no) {
@@ -655,6 +669,8 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         buyer_dic: original.buyer_dic.clone(),
         buyer_name: original.buyer_name.clone(),
         buyer_address: original.buyer_address.clone(),
+        storno_reason: Some(reason),
+        cash_given_hale: None,
         is_storno: true,
         storno_of: Some(original.receipt_no),
         checkout_id: None,
@@ -1238,6 +1254,8 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
         buyer_dic: None,
         buyer_name: None,
         buyer_address: None,
+        storno_reason: None,
+        cash_given_hale: None,
         is_storno: false,
         storno_of: None,
         checkout_id: None,
@@ -1685,6 +1703,7 @@ async fn api_shop_get(State(s): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "name": c.shop.name, "address": c.shop.address, "ico": c.shop.ico, "dic": c.shop.dic,
         "provozovatel": c.shop.provozovatel, "provozovna_cislo": c.shop.provozovna_cislo,
+        "sidlo": c.shop.sidlo, "zapis_rejstrik": c.shop.zapis_rejstrik,
     }))
 }
 
@@ -1696,6 +1715,8 @@ struct ShopPost {
     dic: Option<String>,
     provozovatel: Option<String>,
     provozovna_cislo: Option<String>,
+    sidlo: Option<String>,
+    zapis_rejstrik: Option<String>,
 }
 
 async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>) -> Response {
@@ -1711,6 +1732,8 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
     if let Some(v) = req.dic { patch["shop"]["dic"] = json!(v); }
     if let Some(v) = req.provozovatel { patch["shop"]["provozovatel"] = json!(v); }
     if let Some(v) = req.provozovna_cislo { patch["shop"]["provozovna_cislo"] = json!(v); }
+    if let Some(v) = req.sidlo { patch["shop"]["sidlo"] = json!(v); }
+    if let Some(v) = req.zapis_rejstrik { patch["shop"]["zapis_rejstrik"] = json!(v); }
     let mut cfg = s.config.write().unwrap();
     match cfg.save_overrides(&patch) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
