@@ -49,6 +49,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/cloud", get(api_cloud_status))
         .route("/api/admin/ops", get(api_ops))
         .route("/api/admin/ops/events", get(api_ops_events))
+        .route("/api/admin/self-check", post(api_self_check))
+        .route("/api/admin/restart", post(api_restart))
+        .route("/api/admin/diagnostics.txt", get(api_diagnostics_txt))
         .route("/api/admin/backup-now", post(api_backup_now))
         .route("/api/admin/backups", get(api_backups_list))
         .route("/api/admin/restore-latest", post(api_restore_latest))
@@ -767,12 +770,63 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
 
 /// GET /api/admin/ops — overall health + last-known status per subsystem.
 async fn api_ops(State(s): State<Arc<AppState>>) -> Json<Value> {
+    let ram_mb = crate::ops::total_ram_bytes().map(|b| b / (1024 * 1024));
     Json(json!({
         "health": crate::ops::overall_health(&s),
         "statuses": crate::ops::status_snapshot(&s),
         "version": env!("CARGO_PKG_VERSION"),
         "mode": s.cfg().server.mode,
+        "lowspec": crate::ops::lowspec(),
+        "ram_mb": ram_mb,
+        "has_rollback": crate::updater::has_rollback(),
     }))
+}
+
+/// POST /api/admin/self-check — re-run DB, EET cert, disk, and hardware checks on demand.
+async fn api_self_check(State(s): State<Arc<AppState>>) -> Json<Value> {
+    let s2 = s.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::ops::boot_self_check(&s2);
+        crate::eet::worker::refresh_outbox_ops_status(&s2);
+    })
+    .await;
+    api_ops(State(s)).await
+}
+
+/// POST /api/admin/restart — cleanly checkpoint SQLite WAL and exit with code 42
+/// so the Windows Scheduled Task restarts pos.exe automatically.
+async fn api_restart(State(s): State<Arc<AppState>>) -> Json<Value> {
+    crate::ops::record(&s, "info", "RESTART_REQUESTED", "ops", "ruční restart z /admin");
+    {
+        let db = s.db.lock().unwrap();
+        let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tracing::info!("exiting (code 42) for requested restart");
+        std::process::exit(42);
+    });
+    Json(json!({
+        "ok": true,
+        "msg": "Pokladna se restartuje (v režimu služby naběhne do 60 s)…",
+    }))
+}
+
+/// GET /api/admin/diagnostics.txt — secret-free diagnostic bundle for remote troubleshooting.
+async fn api_diagnostics_txt(State(s): State<Arc<AppState>>) -> Response {
+    let s2 = s.clone();
+    let text = tokio::task::spawn_blocking(move || crate::ops::build_diagnostics_report(&s2))
+        .await
+        .unwrap_or_else(|e| format!("chyba diagnostiky: {e}\n"));
+    let fname = format!("attachment; filename=\"diagnostika_{}.txt\"", db::prague_today_ymd());
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+            (header::CONTENT_DISPOSITION, fname),
+        ],
+        text,
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

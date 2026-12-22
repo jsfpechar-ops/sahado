@@ -15,6 +15,12 @@
     <h2>Provozní stav systému</h2>
     <div id="ops-health" class="ops-health">načítám…</div>
     <div id="ops-meta" class="muted"></div>
+    <div class="hw-actions">
+      <button type="button" id="btn-self-check" class="ghost">Zkontrolovat vše</button>
+      <a href="/api/admin/diagnostics.txt" class="ghost" style="padding:8px 14px;border:1px solid #c9ced6;border-radius:8px;text-decoration:none;color:#1c1c1c">Stáhnout diagnostiku</a>
+      <button type="button" id="btn-restart" class="ghost">Restartovat pokladnu</button>
+      <span id="ops-action-res" class="muted"></span>
+    </div>
     <h3>Subsystemy</h3>
     <div id="ops-statuses">načítám…</div>
     <h3>Chybové kódy za posledních 24 h</h3>
@@ -210,6 +216,9 @@ const $ = (id) => document.getElementById(id);
 /* --- brief 02: ops card (health, statuses, 24h error counts, log viewer) --- */
 const OPS_KEY_LABELS = {
   boot: "Start aplikace",
+  db: "Databáze (SQLite)",
+  disk: "Volné místo na disku",
+  hardware: "Hardware pokladny",
   eet_signer: "EET podpis",
   eet_pending: "EET fronta — čeká",
   eet_retry: "EET fronta — opakování",
@@ -264,7 +273,11 @@ async function refreshOps() {
   $("ops-health").innerHTML =
     `<span class="ops-dot ${hCls}"></span> Zdraví systému: <b class="${hCls}">${hText}</b>`;
   $("ops-meta").textContent =
-    `verze ${ops.version} · režim ${ops.mode}` + (uptime !== null ? ` · běží ${fmtUptime(uptime)}` : "");
+    `verze ${ops.version} · režim ${ops.mode}` +
+    (ops.lowspec ? " · úsporný režim (low-spec)" : "") +
+    (ops.ram_mb ? ` · RAM ${(ops.ram_mb / 1024).toFixed(1)} GB` : "") +
+    (ops.has_rollback ? " · rollback připraven" : "") +
+    (uptime !== null ? ` · běží ${fmtUptime(uptime)}` : "");
   $("ops-statuses").innerHTML = statuses.length
     ? statuses.map((s) => {
         const [lText, lCls] = s.level === "error" ? ["CHYBA", "err"] : s.level === "warn" ? ["VAROVÁNÍ", "warn"] : ["OK", "ok"];
@@ -297,6 +310,40 @@ async function refreshOps() {
   renderOpsLog();
 }
 $("ops-filter").onchange = () => renderOpsLog();
+
+$("btn-self-check").onclick = async () => {
+  $("ops-action-res").className = "muted";
+  $("ops-action-res").textContent = "kontroluji databázi, EET, disk a hardware…";
+  const r = await fetch("/api/admin/self-check", {
+    method: "POST",
+    headers: { "X-Requested-With": "pos-ui" },
+  });
+  await refreshOps();
+  $("ops-action-res").className = r.ok ? "ok" : "err";
+  $("ops-action-res").textContent = r.ok ? "✓ Kontrola dokončena." : "Chyba kontroly.";
+};
+
+$("btn-restart").onclick = async () => {
+  if (!confirm("Restartovat pos.exe? V režimu služby (install.ps1) naběhne automaticky do 60 s; při ručním spuštění ji pak spusťte znovu.")) return;
+  $("btn-restart").disabled = true;
+  $("ops-action-res").className = "warn";
+  $("ops-action-res").textContent = "Restartuji pokladnu… čekám na obnovení spojení…";
+  try {
+    await fetch("/api/admin/restart", {
+      method: "POST",
+      headers: { "X-Requested-With": "pos-ui" },
+    });
+  } catch (_) {}
+  const poll = setInterval(async () => {
+    try {
+      const r = await fetch("/api/config", { cache: "no-store" });
+      if (r.ok) {
+        clearInterval(poll);
+        location.reload();
+      }
+    } catch (_) {}
+  }, 2000);
+};
 
 // N-2: form fields are loaded ONCE on page load — a 10 s refresh must never
 // wipe what the user is typing. Only live status panels refresh periodically.

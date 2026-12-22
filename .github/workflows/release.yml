@@ -46,6 +46,28 @@ jobs:
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify Cargo.toml version matches release tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $tagBase = ($tag -replace '^[vV]', '') -replace '-.*$', ''
+          $cargoToml = Get-Content pos-app/Cargo.toml -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVer = $Matches[1]
+          } else {
+            Write-Error "Could not read version from pos-app/Cargo.toml"
+            exit 1
+          }
+          Write-Host "Tag: $tag (base $tagBase), Cargo.toml: $cargoVer"
+          if ($cargoVer -ne $tagBase) {
+            if ($tag -match '-') {
+              Write-Warning "Prerelease tag $tag does not match Cargo.toml version $cargoVer — bump Cargo.toml before a full release!"
+            } else {
+              Write-Error "Full release tag $tag MUST match pos-app/Cargo.toml version ($cargoVer) to prevent an OTA update loop."
+              exit 1
+            }
+          }
+
       - name: Build pos.exe (release)
         run: cargo build --release --target x86_64-pc-windows-msvc
 

@@ -21,6 +21,20 @@ if (-not (Test-Path $exe)) {
     exit 1
 }
 
+# 0) Smoke-test binárky a automatický low-spec režim pro PC s <= 6 GB RAM
+$verOut = & $exe --version 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "pos.exe --version selhal ($verOut) — instalace přerušena."
+    exit 1
+}
+Write-Host "Binárka OK: $verOut"
+
+$ramBytes = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+if ($ramBytes -and $ramBytes -le 6GB) {
+    [Environment]::SetEnvironmentVariable("POS_LOWSPEC", "1", "Machine")
+    Write-Host ("Nízká RAM ({0:N1} GB) — zapnut úsporný režim POS_LOWSPEC=1" -f ($ramBytes / 1GB))
+}
+
 # 1) Přátelské jméno místo 127.0.0.1 (idempotentní)
 if (-not (Select-String -Path $hosts -Pattern ([regex]::Escape($hostname)) -Quiet)) {
     Add-Content -Path $hosts -Value "127.0.0.1 $hostname"
