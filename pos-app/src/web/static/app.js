@@ -293,6 +293,10 @@ document.querySelectorAll(".gk-keypad button").forEach((b) => {
 
 function addItemForButton(button) {
   if (!button || !state.price) return;
+  if (saleInFlight) {
+    toast("Počkejte, ukládám prodej — položku zadejte znovu.", true);
+    return;
+  }
   const parsed = parsePriceExpr(state.price);
   if (!parsed) {
     toast("Zadejte platnou částku (např. 85 nebo 1,5 × 99)", true);
@@ -335,6 +339,26 @@ $("toggle-b2b").onchange = (e) => {
 
 /* --- Laser barcode scanner handling (USB HID keyboard wedge + optional serial COM) --- */
 let pendingUnknownCode = null;
+
+// Single entry point for EVERY scan (USB keyboard scanner and serial scanner).
+// A scan must never confirm a payment and must never disappear silently.
+function routeScan(code) {
+  if (saleInFlight) {
+    toast("Počkejte, ukládám prodej — zboží naskenujte znovu.", true);
+    return;
+  }
+  if (!$("pay-modal").classList.contains("hidden")) {
+    toast("Zboží NEBYLO přidáno. Zavřete platbu (Esc) a naskenujte ho znovu.", true);
+    return;
+  }
+  // The previous sale is finished: close its window and start the next customer.
+  if (!$("done-modal").classList.contains("hidden")) $("done-ok").click();
+  if (isAnyOverlayOpen()) {
+    toast("Zboží NEBYLO přidáno. Nejdřív zavřete otevřené okno.", true);
+    return;
+  }
+  handleBarcodeScan(code);
+}
 
 async function handleBarcodeScan(code) {
   const clean = String(code || "").trim();
@@ -437,7 +461,7 @@ async function startSerialScannerLoop() {
         const d = await r.json();
         if (typeof d.last_seq === "number") serialScanSeq = d.last_seq;
         for (const ev of d.events || []) {
-          if (!isAnyOverlayOpen()) handleBarcodeScan(ev.code);
+          routeScan(ev.code);
         }
       } else {
         await new Promise((res) => setTimeout(res, 2000));
@@ -882,31 +906,24 @@ let scanBuf = "";
 let scanFirstTs = 0;
 let scanLastTs = 0;
 let priceBeforeScan = "";
+let payMethodBeforeScan = null;
 
 document.addEventListener("keydown", (e) => {
+  // A held-down Enter must never walk through cart -> payment -> confirmed sale.
+  if (e.key === "Enter" && e.repeat) { e.preventDefault(); return; }
   if (e.key === "F8") { e.preventDefault(); openCashDrawer(); return; }
   if (e.key === "F9") { e.preventDefault(); printLast(); return; }
 
-  // Shortcuts inside the full-screen Payment overlay (C=Cash, K=Card, Enter=Confirm, Esc=Back)
-  if (!$("pay-modal").classList.contains("hidden")) {
-    if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
-    else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); e.preventDefault(); }
-    else if (e.key === "k" || e.key === "K") { $("pm-card").click(); e.preventDefault(); }
-    else if (e.key === "Enter" && !$("pay-confirm").disabled) { $("pay-confirm").click(); e.preventDefault(); }
-    return;
-  }
-  if (!$("done-modal").classList.contains("hidden")) {
-    if (e.key === "Enter" || e.key === "Escape") { $("done-ok").click(); e.preventDefault(); }
-    return;
-  }
-
+  const payOpen = !$("pay-modal").classList.contains("hidden");
+  const doneOpen = !$("done-modal").classList.contains("hidden");
   const ae = document.activeElement;
   const inField = ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT");
-  if (isAnyOverlayOpen() || inField) {
+  if (!payOpen && !doneOpen && (isAnyOverlayOpen() || inField)) {
     scanBuf = "";
     return;
   }
 
+  // Scanner detection runs FIRST, also while the payment / done windows are open.
   const now = performance.now();
   const scannerEnabled = !state.config || state.config.scanner_mode !== "none";
 
@@ -916,10 +933,15 @@ document.addEventListener("keydown", (e) => {
     if (scanBuf.length >= 6 && duration < 1000 && avgGap < 70) {
       const code = scanBuf;
       scanBuf = "";
+      e.preventDefault();
       state.price = priceBeforeScan;
       syncPriceInput();
-      e.preventDefault();
-      handleBarcodeScan(code);
+      // Letters inside a barcode (C / K) may have switched the payment method.
+      if (payOpen && state.pendingPay && payMethodBeforeScan) {
+        state.pendingPay.method = payMethodBeforeScan;
+        updatePayModal();
+      }
+      routeScan(code);
       return;
     }
     scanBuf = "";
@@ -928,10 +950,24 @@ document.addEventListener("keydown", (e) => {
       scanBuf = e.key;
       scanFirstTs = now;
       priceBeforeScan = state.price;
+      payMethodBeforeScan = state.pendingPay ? state.pendingPay.method : null;
     } else {
       scanBuf += e.key;
     }
     scanLastTs = now;
+  }
+
+  // Shortcuts inside the full-screen Payment overlay (C=Cash, K=Card, Enter=Confirm, Esc=Back)
+  if (payOpen) {
+    if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
+    else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); e.preventDefault(); }
+    else if (e.key === "k" || e.key === "K") { $("pm-card").click(); e.preventDefault(); }
+    else if (e.key === "Enter" && !$("pay-confirm").disabled) { $("pay-confirm").click(); e.preventDefault(); }
+    return;
+  }
+  if (doneOpen) {
+    if (e.key === "Enter" || e.key === "Escape") { $("done-ok").click(); e.preventDefault(); }
+    return;
   }
 
   if (e.key >= "0" && e.key <= "9") {
