@@ -902,9 +902,9 @@ pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
     out
 }
 
-/// Run one local daily backup without holding `state.db` across error logging.
-/// A backup failure never blocks startup or checkout — it logs DB_BACKUP_FAIL
-/// and sets `local_backup` to warn so support is alerted.
+/// Run one integrity-verified local backup without holding `state.db` across
+/// error logging. A backup failure never blocks startup or checkout — it logs
+/// DB_BACKUP_FAIL and sets `local_backup` to warn so support is alerted.
 pub fn run_local_daily_backup(state: &Arc<AppState>) -> bool {
     let (backup_dir, mode) = {
         let cfg = state.cfg();
@@ -917,16 +917,25 @@ pub fn run_local_daily_backup(state: &Arc<AppState>) -> bool {
     // dropped before ops::record / ops::set_status acquire the same mutex.
     let res = {
         let db = state.db.lock().unwrap();
-        crate::db::daily_backup(&db, &backup_dir, &tag)
+        crate::db::verified_backup_to(&db, &backup_dir, &tag)
     };
     match res {
-        Ok(()) => {
+        Ok(path) => {
+            let fname = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("pos_{tag}.db"));
+            {
+                let db = state.db.lock().unwrap();
+                let _ = crate::db::set_meta(&db, "last_local_backup_ts", &now_rfc3339());
+                let _ = crate::db::set_meta(&db, "last_local_backup_name", &fname);
+            }
             set_status(
                 state,
                 "local_backup",
                 "ok",
                 None,
-                &format!("lokální záloha OK ({today})"),
+                &format!("lokální ověřená záloha OK ({fname})"),
             );
             true
         }
@@ -951,9 +960,157 @@ pub fn run_local_daily_backup(state: &Arc<AppState>) -> bool {
     }
 }
 
+/// Evaluate the age of verified restore points (local + optional cloud).
+/// - `<= 36 h`: ok
+/// - `> 36 h`: warn
+/// - `> 72 h` (or missing verified local backup once sales exist): error
+pub fn evaluate_backup_freshness(
+    now_utc: OffsetDateTime,
+    has_sales: bool,
+    last_local_ts: Option<&str>,
+    cloud_enabled: bool,
+    last_cloud_ts: Option<&str>,
+) -> (&'static str, Option<&'static str>, String) {
+    let parse_age_hours = |ts: Option<&str>| -> Option<i64> {
+        ts.and_then(|s| OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok())
+            .map(|dt| (now_utc - dt).whole_hours().max(0))
+    };
+
+    let local_h = parse_age_hours(last_local_ts);
+    let cloud_h = if cloud_enabled {
+        parse_age_hours(last_cloud_ts)
+    } else {
+        None
+    };
+
+    if !has_sales && local_h.is_none() && (!cloud_enabled || cloud_h.is_none()) {
+        return ("ok", None, "zatím bez prodejů — čeká se na první zálohu".into());
+    }
+
+    let mut worst_level = "ok";
+    let mut worst_code: Option<&'static str> = None;
+    let mut parts: Vec<String> = Vec::new();
+
+    match local_h {
+        Some(h) if h > 72 => {
+            worst_level = "error";
+            worst_code = Some(Code::DbBackupFail.as_str());
+            parts.push(format!("lokální záloha stará {h} h (>72 h)"));
+        }
+        Some(h) if h > 36 => {
+            if worst_level == "ok" {
+                worst_level = "warn";
+                worst_code = Some(Code::DbBackupFail.as_str());
+            }
+            parts.push(format!("lokální záloha stará {h} h (>36 h)"));
+        }
+        Some(h) => parts.push(format!("lokální {h} h")),
+        None => {
+            worst_level = "error";
+            worst_code = Some(Code::DbBackupFail.as_str());
+            parts.push("chybí ověřená lokální záloha".into());
+        }
+    }
+
+    if cloud_enabled {
+        match cloud_h {
+            Some(h) if h > 72 => {
+                worst_level = "error";
+                worst_code = Some(Code::CloudBackupFail.as_str());
+                parts.push(format!("cloudová záloha stará {h} h (>72 h)"));
+            }
+            Some(h) if h > 36 => {
+                if worst_level == "ok" {
+                    worst_level = "warn";
+                    worst_code = Some(Code::CloudBackupFail.as_str());
+                }
+                parts.push(format!("cloudová záloha stará {h} h (>36 h)"));
+            }
+            Some(h) => parts.push(format!("cloud {h} h")),
+            None => {
+                if worst_level == "ok" {
+                    worst_level = "warn";
+                    worst_code = Some(Code::CloudBackupFail.as_str());
+                }
+                parts.push("chybí ověřená cloudová záloha".into());
+            }
+        }
+    }
+
+    (worst_level, worst_code, parts.join(" | "))
+}
+
+/// Refresh `ops_status("backup_age", ...)` and send a throttled owner email
+/// alert whenever verified restore points become stale (>36h warn / >72h error).
+pub async fn check_backup_freshness(state: &Arc<AppState>) {
+    let cloud_enabled = {
+        let cfg = state.cfg();
+        cfg.cloud.enabled && !cfg.cloud.worker_url.is_empty() && !cfg.cloud.device_key.is_empty()
+    };
+    let (has_sales, last_local_ts, last_cloud_ts) = {
+        let db = state.db.lock().unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))
+            .unwrap_or(0);
+        let llt = crate::db::get_meta(&db, "last_local_backup_ts").ok().flatten();
+        let lct = crate::db::get_meta(&db, "last_cloud_backup_ts").ok().flatten();
+        (count > 0, llt, lct)
+    };
+
+    let (level, code, msg) = evaluate_backup_freshness(
+        OffsetDateTime::now_utc(),
+        has_sales,
+        last_local_ts.as_deref(),
+        cloud_enabled,
+        last_cloud_ts.as_deref(),
+    );
+    set_status(state, "backup_age", level, code, &msg);
+
+    if level != "ok" {
+        let dedup_key = format!("backup_age_{}_{}", crate::db::prague_today_ymd(), level);
+        let subj = if level == "error" {
+            "CHYBA: Záloha pokladny je zastaralá nebo chybí"
+        } else {
+            "POZOR: Záloha pokladny je starší než 36 hodin"
+        };
+        let body = format!(
+            "Stav bodů obnovení pokladny: {msg}\n\nZkontrolujte připojení k internetu, volné místo na disku a záložní kartu v /admin."
+        );
+        crate::mailer::send_owner_alert_once(state, &dedup_key, subj, &body).await;
+    }
+}
+
+/// Minimum idle time (no sales) required before an automatic overnight update
+/// may swap binaries inside the scheduled maintenance window.
+const AUTO_UPDATE_IDLE_SECS: i64 = 600;
+
+/// Pure gate deciding whether an automatic OTA update may apply right now.
+/// Never applies outside the configured maintenance window (even on first boot
+/// with zero sales today), never applies while a checkout occurred within the
+/// last 10 minutes, and never applies while a restore preview session is active.
+pub fn should_apply_auto_update(
+    now_local: OffsetDateTime,
+    window_start: &str,
+    window_end: &str,
+    last_sale_age_secs: Option<i64>,
+    restore_session_active: bool,
+) -> bool {
+    if !in_maintenance_window(now_local, window_start, window_end) {
+        return false;
+    }
+    if restore_session_active {
+        return false;
+    }
+    match last_sale_age_secs {
+        Some(age) if age < AUTO_UPDATE_IDLE_SECS => false,
+        _ => true,
+    }
+}
+
 /// Consolidated ops loop (brief 03): periodic health refresh + local daily
 /// backup + the maintenance-window update logic. Downloads and sha256-verifies
-/// updates in the background, but swaps the binary ONLY inside the maintenance window.
+/// updates in the background, but swaps the binary ONLY inside the maintenance
+/// window when the register is idle and a verified pre-update backup succeeds.
 pub async fn run_ops_loop(state: Arc<AppState>) {
     let interval_secs = {
         let cfg = state.cfg();
@@ -961,9 +1118,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     };
     tracing::info!("ops loop started (check interval {interval_secs}s)");
     let mut last_update_check = 0i64;
-    let mut last_local_backup_date = String::new();
     let mut last_local_backup_attempt = 0i64;
-    let mut first_tick = true;
     // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
     probe_eet_connectivity(&state).await;
     loop {
@@ -974,20 +1129,32 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
         check_memory_health(&state);
         probe_eet_connectivity(&state).await;
 
-        // 1b. Routine local daily backup during uptime (outside startup so a
-        //     slow or failed backup can never delay or hang boot).
-        let now = OffsetDateTime::now_utc().unix_timestamp();
+        // 1b. Routine verified local backup during uptime (daily, or refreshed
+        //     after 12h when new sales arrived; never blocks startup or checkout).
+        let now_utc = OffsetDateTime::now_utc();
+        let now = now_utc.unix_timestamp();
         let today = crate::db::prague_today_ymd();
-        if last_local_backup_date != today && now - last_local_backup_attempt >= 900 {
+        let (last_local_ts, latest_sale_ts) = {
+            let db = state.db.lock().unwrap();
+            let llt = crate::db::get_meta(&db, "last_local_backup_ts").ok().flatten();
+            let lst: Option<String> = db
+                .query_row("SELECT MAX(ts) FROM sales", [], |r| r.get(0))
+                .ok()
+                .flatten();
+            (llt, lst)
+        };
+        if crate::cloud::should_upload_cloud_backup(
+            now_utc,
+            &today,
+            last_local_ts.as_deref(),
+            latest_sale_ts.as_deref(),
+            last_local_backup_attempt,
+        ) {
             last_local_backup_attempt = now;
             let s2 = state.clone();
-            if tokio::task::spawn_blocking(move || run_local_daily_backup(&s2))
-                .await
-                .unwrap_or(false)
-            {
-                last_local_backup_date = today;
-            }
+            let _ = tokio::task::spawn_blocking(move || run_local_daily_backup(&s2)).await;
         }
+        check_backup_freshness(&state).await;
         let auto_update = state.cfg().cloud.auto_update;
 
         // 2. update check every 6h: download + sha256-verify into <exe>.new
@@ -1022,30 +1189,27 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             }
         }
 
-        // 3. apply the staged, verified update inside the maintenance window,
-        //    or on the first tick when no sales exist yet today.
+        // 3. apply the staged, verified update ONLY inside the scheduled
+        //    maintenance window when the register is idle (never during opening hours).
         if auto_update && crate::updater::has_staged() {
             let (start, end) = {
                 let cfg = state.cfg();
                 (cfg.ops.maintenance_window_start.clone(), cfg.ops.maintenance_window_end.clone())
             };
             let now_local = crate::db::prague_now();
-            let today_ymd = format!(
-                "{:04}-{:02}-{:02}",
-                now_local.year(),
-                now_local.month() as u8,
-                now_local.day()
-            );
-            let today_sales: i64 = {
+            let last_sale_age_secs: Option<i64> = {
                 let db = state.db.lock().unwrap();
-                db.query_row(
-                    "SELECT COUNT(*) FROM sales WHERE substr(ts,1,10)=?1",
-                    params![today_ymd],
-                    |r| r.get(0),
-                )
-                .unwrap_or(1)
+                let ts: Option<String> = db
+                    .query_row("SELECT MAX(ts) FROM sales", [], |r| r.get(0))
+                    .ok()
+                    .flatten();
+                ts.and_then(|s| {
+                    OffsetDateTime::parse(&s, &time::format_description::well_known::Rfc3339).ok()
+                })
+                .map(|dt| (OffsetDateTime::now_utc() - dt).whole_seconds().max(0))
             };
-            if in_maintenance_window(now_local, &start, &end) || (first_tick && today_sales == 0) {
+            let restore_active = state.pending_restore.lock().unwrap().is_some();
+            if should_apply_auto_update(now_local, &start, &end, last_sale_age_secs, restore_active) {
                 tracing::info!("ops loop: applying staged update");
                 match crate::updater::apply_staged(&state).await {
                     Ok(msg) if msg.starts_with("up-to-date") => {
@@ -1069,7 +1233,6 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                 }
             }
         }
-        first_tick = false;
     }
 }
 
@@ -1356,7 +1519,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(
@@ -1413,6 +1576,19 @@ mod tests {
         assert!(!in_maintenance_window(at(3, 30), "03:00", "03:60"));
         assert!(!in_maintenance_window(at(3, 30), "", ""));
         assert!(!in_maintenance_window(at(3, 30), "03:00", "03:00")); // empty window
+    }
+
+    #[test]
+    fn auto_update_requires_maintenance_window_and_idle_register() {
+        // Opening hours (09:00) with zero sales must NEVER trigger an auto-update.
+        assert!(!should_apply_auto_update(at(9, 0), "03:00", "05:00", None, false));
+        // Inside maintenance window (03:30) but a sale happened 2 minutes ago -> busy, wait.
+        assert!(!should_apply_auto_update(at(3, 30), "03:00", "05:00", Some(120), false));
+        // Inside maintenance window but a restore preview session is active -> wait.
+        assert!(!should_apply_auto_update(at(3, 30), "03:00", "05:00", Some(3600), true));
+        // Inside maintenance window and idle (>= 10 min since last sale or no sales) -> allowed.
+        assert!(should_apply_auto_update(at(3, 30), "03:00", "05:00", Some(600), false));
+        assert!(should_apply_auto_update(at(3, 30), "03:00", "05:00", None, false));
     }
 
     #[test]
@@ -1627,5 +1803,81 @@ mod tests {
 
         let evs = events(&state, 10, Some(Code::DbBackupFail.as_str()));
         assert_eq!(evs.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn backup_freshness_evaluates_missing_36h_warn_and_72h_error_thresholds() {
+        use time::format_description::well_known::Rfc3339;
+        let now = OffsetDateTime::parse("2026-07-15T12:00:00Z", &Rfc3339).unwrap();
+
+        // Fresh install with no sales -> ok while waiting for first backup.
+        let (lvl, code, _) = evaluate_backup_freshness(now, false, None, true, None);
+        assert_eq!((lvl, code), ("ok", None));
+
+        // Sales exist but verified local backup is missing -> error.
+        let (lvl, code, msg) = evaluate_backup_freshness(now, true, None, false, None);
+        assert_eq!((lvl, code), ("error", Some("DB_BACKUP_FAIL")));
+        assert!(msg.contains("chybí"));
+
+        // Local 10h + cloud 12h -> ok.
+        let (lvl, code, _) = evaluate_backup_freshness(
+            now,
+            true,
+            Some("2026-07-15T02:00:00Z"),
+            true,
+            Some("2026-07-15T00:00:00Z"),
+        );
+        assert_eq!((lvl, code), ("ok", None));
+
+        // Local 40h (> 36h) -> warn.
+        let (lvl, code, msg) = evaluate_backup_freshness(
+            now,
+            true,
+            Some("2026-07-13T20:00:00Z"),
+            false,
+            None,
+        );
+        assert_eq!((lvl, code), ("warn", Some("DB_BACKUP_FAIL")));
+        assert!(msg.contains(">36 h"));
+
+        // Cloud 80h (> 72h) even with fresh local -> error.
+        let (lvl, code, msg) = evaluate_backup_freshness(
+            now,
+            true,
+            Some("2026-07-15T10:00:00Z"),
+            true,
+            Some("2026-07-12T04:00:00Z"),
+        );
+        assert_eq!((lvl, code), ("error", Some("CLOUD_BACKUP_FAIL")));
+        assert!(msg.contains(">72 h"));
+    }
+
+    #[test]
+    fn verified_local_backup_records_meta_timestamp_and_quick_checks_file() {
+        let state = test_state();
+        let dir = std::env::temp_dir().join(format!(
+            "pos_verified_local_bkp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.base_dir = dir.clone();
+            cfg.paths.data_dir = ".".into();
+            cfg.paths.backup_dir = "backups".into();
+        }
+        assert!(run_local_daily_backup(&state));
+        let (ts, name) = {
+            let db = state.db.lock().unwrap();
+            (
+                crate::db::get_meta(&db, "last_local_backup_ts").unwrap(),
+                crate::db::get_meta(&db, "last_local_backup_name").unwrap(),
+            )
+        };
+        assert!(ts.is_some());
+        let fname = name.expect("last_local_backup_name stored");
+        assert!(dir.join("backups").join(&fname).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

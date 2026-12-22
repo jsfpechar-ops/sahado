@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MARKER: &str = "update_pending.json";
+const QUARANTINE: &str = "update_quarantine.json";
 
 /// GitHub repo whose Releases feed the self-updater. Hardcoded on purpose:
 /// the repo must never be changeable at runtime (via /admin or
@@ -90,6 +91,108 @@ fn old_path() -> PathBuf {
 
 fn marker_path() -> PathBuf {
     exe_dir().join(MARKER)
+}
+
+fn quarantine_path() -> PathBuf {
+    exe_dir().join(QUARANTINE)
+}
+
+fn normalize_version_tag(tag: &str) -> String {
+    tag.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase()
+}
+
+/// True when `tag` (or its normalized `X.Y.Z` version) was previously rolled
+/// back by the watchdog or operator and must not be auto-installed again.
+pub fn is_quarantined(tag: &str) -> bool {
+    is_quarantined_at(&quarantine_path(), tag)
+}
+
+fn is_quarantined_at(path: &Path, tag: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let wanted = normalize_version_tag(tag);
+    if wanted.is_empty() {
+        return false;
+    }
+    v["quarantined_tags"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .any(|t| normalize_version_tag(t) == wanted)
+        })
+        .unwrap_or(false)
+}
+
+/// Record a failed/rolled-back tag in `update_quarantine.json` so neither
+/// `download_staged` nor `apply_staged` re-installs it in a loop.
+pub fn quarantine_tag(tag: &str, reason: &str) -> Result<(), String> {
+    quarantine_tag_at(&quarantine_path(), tag, reason)
+}
+
+fn quarantine_tag_at(path: &Path, tag: &str, reason: &str) -> Result<(), String> {
+    let norm = normalize_version_tag(tag);
+    if norm.is_empty() {
+        return Ok(());
+    }
+    let mut tags: Vec<String> = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| {
+            v["quarantined_tags"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    if !tags.iter().any(|t| normalize_version_tag(t) == norm) {
+        tags.push(tag.trim().to_string());
+    }
+    let payload = json!({
+        "quarantined_tags": tags,
+        "last_reason": reason,
+        "updated_at": crate::db::now_rfc3339(),
+    });
+    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("write quarantine: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename quarantine: {e}"))
+}
+
+/// Create and integrity-verify (`PRAGMA quick_check == "ok"`) a pre-update
+/// SQLite backup before allowing any binary swap.
+pub fn create_verified_pre_update_backup(
+    conn: &rusqlite::Connection,
+    backup_dir: &Path,
+    safe_tag: &str,
+) -> Result<PathBuf, String> {
+    let label = format!("pre_update_{safe_tag}");
+    let path = backup_dir.join(format!("pos_{label}.db"));
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    crate::db::daily_backup(conn, backup_dir, &label)
+        .map_err(|e| format!("záloha DB před aktualizací selhala: {e}"))?;
+    let verify_conn = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| format!("ověření zálohy DB před aktualizací selhalo: {e}"))?;
+    let qc: String = verify_conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| format!("PRAGMA quick_check na záloze před aktualizací selhal: {e}"))?;
+    if qc != "ok" {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!(
+            "záloha DB před aktualizací neprošla kontrolou integrity (quick_check={qc})"
+        ));
+    }
+    Ok(path)
 }
 
 /// Latest GitHub release: tag, best asset (prefers a pos*.exe), sha256 from
@@ -309,7 +412,7 @@ fn marker_release_at(marker_file: &Path) -> Result<ReleaseInfo, String> {
 
 /// Download + sha256-verify into `<exe>.new` WITHOUT swapping (brief 03).
 /// Returns Ok(tag) if a newer release was staged; Ok("up-to-date ...") when
-/// the running binary is already the latest.
+/// the running binary is already the latest. Refuses any quarantined version.
 pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
     let release = check_latest(state)
         .await?
@@ -317,6 +420,13 @@ pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
     if release.version <= current_version() {
         let _ = std::fs::remove_file(staged_path());
         return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
+    }
+    if is_quarantined(&release.tag) {
+        let _ = std::fs::remove_file(staged_path());
+        return Err(format!(
+            "verze {} je v karanténě (dříve selhala a byla vrácena rollbackem) — přeskočeno",
+            release.tag
+        ));
     }
     if has_staged() {
         if let Ok(existing) = marker_release() {
@@ -330,11 +440,19 @@ pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
 
 /// Swap a previously staged `<exe>.new` over the running exe. Caller must only
 /// invoke this inside the maintenance window (or via explicit /admin action).
+/// Requires a verified pre-update SQLite backup before swapping binaries.
 pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
     let release = marker_release()?;
     if release.version <= current_version() {
         let _ = std::fs::remove_file(staged_path());
         return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
+    }
+    if is_quarantined(&release.tag) {
+        let _ = std::fs::remove_file(staged_path());
+        return Err(format!(
+            "verze {} je v karanténě — automatická instalace byla odmítnuta",
+            release.tag
+        ));
     }
     let safe_tag: String = release
         .tag
@@ -347,13 +465,14 @@ pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
             }
         })
         .collect();
-    let db = state.db.lock().unwrap();
-    let _ = crate::db::daily_backup(
-        &db,
-        &state.cfg().backup_dir(),
-        &format!("pre_update_{safe_tag}"),
-    );
-    drop(db);
+    let backup_dir = state.cfg().backup_dir();
+    let state_c = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = state_c.db.lock().unwrap();
+        create_verified_pre_update_backup(&db, &backup_dir, &safe_tag)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     swap_staged(&release)
 }
 
@@ -401,11 +520,17 @@ pub fn has_rollback() -> bool {
     old_path().exists()
 }
 
-/// One-click rollback: swap the previous binary back over the current one.
+/// One-click rollback: swap the previous binary back over the current one and
+/// quarantine the rolled-back version so auto-update does not re-install it.
 pub fn rollback() -> Result<String, String> {
     let cur = exe_path();
     let failed = cur.with_extension(if cfg!(windows) { "exe.failed" } else { "failed" });
-    rollback_at(&cur, &old_path(), &failed, &marker_path())
+    let msg = rollback_at(&cur, &old_path(), &failed, &marker_path())?;
+    let _ = quarantine_tag(
+        &format!("v{}", env!("CARGO_PKG_VERSION")),
+        "manual operator rollback",
+    );
+    Ok(msg)
 }
 
 fn rollback_at(
@@ -512,6 +637,46 @@ mod tests {
         assert_eq!(std::fs::read(&failed).unwrap(), b"v2-binary");
         assert!(!old.exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantine_blocks_rolled_back_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "pos_quarantine_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let qpath = dir.join("update_quarantine.json");
+        assert!(!is_quarantined_at(&qpath, "v0.3.1"));
+
+        quarantine_tag_at(&qpath, "v0.3.1", "watchdog rollback").unwrap();
+        assert!(is_quarantined_at(&qpath, "v0.3.1"));
+        assert!(is_quarantined_at(&qpath, "0.3.1"));
+        assert!(!is_quarantined_at(&qpath, "v0.3.2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_pre_update_backup_creates_valid_sqlite_copy() {
+        let dir = std::env::temp_dir().join(format!(
+            "pos_preupdate_bkp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        let bkp = create_verified_pre_update_backup(&conn, &dir, "v0.3.2").unwrap();
+        assert!(bkp.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -296,6 +296,10 @@ async function handleBackupPost(request, url, env, deviceId) {
   await env.DB.prepare(
     "INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at) VALUES (?, ?, ?, ?, ?)"
   ).bind(deviceId, name, ciphertext.byteLength, sha256, nowIso()).run();
+  // Auto-acknowledge any stale backup alert once a fresh encrypted backup lands.
+  await env.DB.prepare(
+    "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'backup_stale' AND acknowledged = 0"
+  ).bind(deviceId).run();
   // Prune per mode bucket (playground vs production) so playground tests never
   // evict production snapshots from the 60-backup retention window.
   const isPlayground = name.includes("_playground_");
@@ -531,7 +535,8 @@ export default {
       const now = Date.now();
       const nowStr = nowIso();
       const { results: rows } = await env.DB.prepare(
-        `SELECT d.device_id, d.last_seen, h.cert_days_left, h.outbox_retry
+        `SELECT d.device_id, d.last_seen, h.cert_days_left, h.outbox_retry,
+                (SELECT MAX(uploaded_at) FROM backups b WHERE b.device_id = d.device_id) AS last_backup_at
          FROM devices d LEFT JOIN health h ON h.device_id = d.device_id`
       ).all();
 
@@ -550,11 +555,21 @@ export default {
       // eager. Default to 18 h (overnight shutdown must not page anyone).
       const staleHours = Math.max(1, Number(env.STALE_HOURS || 18));
       const staleMs = staleHours * 60 * 60 * 1000;
+      const staleBackupHours = Math.max(1, Number(env.STALE_BACKUP_HOURS || 36));
+      const staleBackupMs = staleBackupHours * 60 * 60 * 1000;
 
       for (const r of rows ?? []) {
         const lastSeenMs = r.last_seen ? Date.parse(r.last_seen) : NaN;
         if (Number.isNaN(lastSeenMs) || now - lastSeenMs > staleMs) {
           await raise(r.device_id, "stale", `last_seen ${r.last_seen ?? "never"} (> ${staleHours}h ago)`);
+        }
+        const lastBackupMs = r.last_backup_at ? Date.parse(r.last_backup_at) : NaN;
+        if (Number.isNaN(lastBackupMs) || now - lastBackupMs > staleBackupMs) {
+          await raise(
+            r.device_id,
+            "backup_stale",
+            `last_backup ${r.last_backup_at ?? "never"} (> ${staleBackupHours}h ago)`
+          );
         }
         if (r.cert_days_left != null && r.cert_days_left < 14) {
           await raise(r.device_id, "cert_expiring", `EET certificate expires in ${r.cert_days_left} days (<14)`);

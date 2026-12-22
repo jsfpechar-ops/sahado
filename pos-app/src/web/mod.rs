@@ -158,6 +158,7 @@ async fn api_ready(State(s): State<Arc<AppState>>) -> Response {
     match db_ok {
         Ok(true) => Json(json!({
             "ok": true,
+            "db": "ok",
             "version": env!("CARGO_PKG_VERSION"),
             "mode": s.cfg().server.mode,
         }))

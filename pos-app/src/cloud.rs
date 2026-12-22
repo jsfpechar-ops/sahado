@@ -289,6 +289,77 @@ fn encrypt_db_snapshot(
     Ok((blob, name))
 }
 
+/// Soft warning threshold before hitting the 50 MB Cloudflare Worker upload cap.
+pub const BACKUP_WARN_BYTES: usize = 40 * 1024 * 1024;
+/// Hard ceiling matching `MAX_BACKUP_BYTES` in `cloud-helper/src/index.js`.
+pub const BACKUP_MAX_BYTES: usize = 50 * 1024 * 1024;
+
+/// Classify encrypted backup size against the 40 MB warning and 50 MB hard cap.
+pub fn classify_backup_size(bytes: usize) -> (&'static str, Option<&'static str>, String) {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if bytes > BACKUP_MAX_BYTES {
+        (
+            "error",
+            Some(crate::ops::Code::CloudBackupFail.as_str()),
+            format!(
+                "záloha má {mb:.1} MB a překračuje limit 50 MB — cloudové nahrání zastaveno; archivujte nebo zmenšete databázi"
+            ),
+        )
+    } else if bytes >= BACKUP_WARN_BYTES {
+        (
+            "warn",
+            Some(crate::ops::Code::CloudBackupFail.as_str()),
+            format!("záloha má {mb:.1} MB (blízko limitu 50 MB — naplánujte údržbu/archivaci DB)"),
+        )
+    } else {
+        (
+            "ok",
+            None,
+            format!("velikost zálohy {mb:.2} MB (limit 50 MB)"),
+        )
+    }
+}
+
+/// Decide whether a cloud backup should run during uptime:
+/// - enforces a 15-minute retry cooldown after the last attempt
+/// - runs immediately if no verified cloud backup has been recorded yet
+/// - runs once per local calendar day
+/// - runs again after 12 hours if newer sales exist since the last cloud backup
+pub fn should_upload_cloud_backup(
+    now_utc: OffsetDateTime,
+    today_ymd: &str,
+    last_cloud_ts: Option<&str>,
+    latest_sale_ts: Option<&str>,
+    last_attempt_unix: i64,
+) -> bool {
+    let now_unix = now_utc.unix_timestamp();
+    if now_unix - last_attempt_unix < 900 {
+        return false;
+    }
+    let Some(last_ts_str) = last_cloud_ts else {
+        return true;
+    };
+    let Ok(last_dt) = OffsetDateTime::parse(last_ts_str, &time::format_description::well_known::Rfc3339) else {
+        return true;
+    };
+    // Compare calendar date in Prague local time.
+    let last_local_date = ymd(last_dt.to_offset(db::prague_offset(last_dt)).date());
+    if last_local_date != today_ymd {
+        return true;
+    }
+    // Same day: refresh during uptime if >= 12 hours passed and there are newer sales.
+    if (now_utc - last_dt).whole_seconds() >= 12 * 3600 {
+        if let Some(sale_ts) = latest_sale_ts {
+            if let Ok(sale_dt) =
+                OffsetDateTime::parse(sale_ts, &time::format_description::well_known::Rfc3339)
+            {
+                return sale_dt > last_dt;
+            }
+        }
+    }
+    false
+}
+
 pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
     let (db_path, backup_dir, pass, device_id, worker_url, mode, config_snapshot) = {
         let cfg = state.cfg();
@@ -319,6 +390,27 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
     .await
     .map_err(|e| e.to_string())??;
     let blob_len = blob.len();
+    let (size_level, size_code, size_msg) = classify_backup_size(blob_len);
+    crate::ops::set_status(state, "backup_size", size_level, size_code, &size_msg);
+    if size_level != "ok" {
+        crate::ops::record(
+            state,
+            size_level,
+            crate::ops::Code::CloudBackupFail.as_str(),
+            "cloud",
+            &size_msg,
+        );
+        let dedup_key = format!("backup_size_{}_{}", db::prague_today_ymd(), size_level);
+        let subj = if size_level == "error" {
+            "CHYBA: Záloha pokladny překročila limit 50 MB"
+        } else {
+            "POZOR: Záloha pokladny se blíží limitu 50 MB"
+        };
+        crate::mailer::send_owner_alert_once(state, &dedup_key, subj, &size_msg).await;
+    }
+    if blob_len > BACKUP_MAX_BYTES {
+        return Err(size_msg);
+    }
     let url = format!(
         "{}/api/backup?name={}&mode={}",
         worker_url.trim_end_matches('/'),
@@ -338,6 +430,15 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(format!("worker {status}: {body}"));
+    }
+    // Persist verified cloud backup timestamp for restore-point age monitoring.
+    {
+        let db = state.db.lock().unwrap();
+        let now_ts = OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let _ = db::set_meta(&db, "last_cloud_backup_ts", &now_ts);
+        let _ = db::set_meta(&db, "last_cloud_backup_name", &name);
     }
     Ok(json!({"uploaded": name, "bytes": blob_len, "mode": mode_for_url}))
 }
@@ -801,7 +902,6 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
     // NOTE: do not exit when disabled — the user can enable cloud at runtime
     // via /admin; re-check cloud_enabled() on every tick.
     let mut last_health = 0i64;
-    let mut last_backup_date = String::new();
     let mut last_backup_attempt = 0i64;
     let mut last_sales_date = String::new();
     let mut last_sales_attempt = 0i64;
@@ -818,7 +918,6 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
             tracing::info!("cloud sidecar enabled -> {}", state.cfg().cloud.worker_url);
             was_enabled = true;
             last_health = 0;
-            last_backup_date.clear();
             last_backup_attempt = 0;
             last_sales_date.clear();
             last_sales_attempt = 0;
@@ -884,11 +983,25 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
             }
         }
 
-        if last_backup_date != today && now - last_backup_attempt >= 900 {
+        let (last_cloud_ts, latest_sale_ts) = {
+            let db = state.db.lock().unwrap();
+            let lct = db::get_meta(&db, "last_cloud_backup_ts").ok().flatten();
+            let lst: Option<String> = db
+                .query_row("SELECT MAX(ts) FROM sales", [], |r| r.get(0))
+                .ok()
+                .flatten();
+            (lct, lst)
+        };
+        if should_upload_cloud_backup(
+            OffsetDateTime::now_utc(),
+            &today,
+            last_cloud_ts.as_deref(),
+            latest_sale_ts.as_deref(),
+            last_backup_attempt,
+        ) {
             last_backup_attempt = now;
             match upload_backup(&state).await {
                 Ok(v) => {
-                    last_backup_date = today.clone();
                     tracing::info!("encrypted backup uploaded");
                     record_status(&state, "last_backup", json!({"ok": true, "name": v["uploaded"]}));
                     crate::ops::set_status(&state, "last_backup", "ok", None, &format!("šifrovaná záloha nahrána: {}", v["uploaded"]));
@@ -1096,5 +1209,71 @@ mod tests {
         assert_eq!(next_sale.receipt_no, 4);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_size_classifier_warns_at_40mb_and_blocks_over_50mb() {
+        let (lvl_ok, code_ok, _) = classify_backup_size(5 * 1024 * 1024);
+        assert_eq!((lvl_ok, code_ok), ("ok", None));
+
+        let (lvl_warn, code_warn, msg_warn) = classify_backup_size(BACKUP_WARN_BYTES);
+        assert_eq!(lvl_warn, "warn");
+        assert_eq!(code_warn, Some("CLOUD_BACKUP_FAIL"));
+        assert!(msg_warn.contains("50 MB"));
+
+        let (lvl_err, code_err, msg_err) = classify_backup_size(BACKUP_MAX_BYTES + 1);
+        assert_eq!(lvl_err, "error");
+        assert_eq!(code_err, Some("CLOUD_BACKUP_FAIL"));
+        assert!(msg_err.contains("překračuje limit 50 MB"));
+    }
+
+    #[test]
+    fn cloud_backup_schedule_runs_daily_or_after_12h_with_new_sales() {
+        use time::format_description::well_known::Rfc3339;
+        let now = OffsetDateTime::parse("2026-07-15T20:00:00Z", &Rfc3339).unwrap();
+        let old_attempt = now.unix_timestamp() - 1000;
+
+        // Missing backup -> due immediately.
+        assert!(should_upload_cloud_backup(now, "2026-07-15", None, None, old_attempt));
+        // Retry cooldown (< 900s) blocks immediate retry.
+        assert!(!should_upload_cloud_backup(
+            now,
+            "2026-07-15",
+            None,
+            None,
+            now.unix_timestamp() - 300
+        ));
+        // Previous day's backup -> due today.
+        assert!(should_upload_cloud_backup(
+            now,
+            "2026-07-15",
+            Some("2026-07-14T18:00:00Z"),
+            None,
+            old_attempt
+        ));
+        // Same day, 6 hours ago -> not due yet.
+        assert!(!should_upload_cloud_backup(
+            now,
+            "2026-07-15",
+            Some("2026-07-15T14:00:00Z"),
+            Some("2026-07-15T19:00:00+02:00"),
+            old_attempt
+        ));
+        // Same day, 13 hours ago, no newer sales -> not due.
+        assert!(!should_upload_cloud_backup(
+            now,
+            "2026-07-15",
+            Some("2026-07-15T07:00:00Z"),
+            Some("2026-07-15T08:00:00+02:00"), // 06:00Z < 07:00Z
+            old_attempt
+        ));
+        // Same day, 13 hours ago, WITH a newer sale -> due during uptime!
+        assert!(should_upload_cloud_backup(
+            now,
+            "2026-07-15",
+            Some("2026-07-15T07:00:00Z"),
+            Some("2026-07-15T19:00:00+02:00"), // 17:00Z > 07:00Z
+            old_attempt
+        ));
     }
 }

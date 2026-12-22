@@ -271,6 +271,28 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v8: durable persisted queue for unsent accountant reports so
+    // powered-off days or multi-day SMTP outages never drop reports.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 8 {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS pending_reports (
+                report_key       TEXT PRIMARY KEY,
+                subject          TEXT NOT NULL,
+                body             TEXT NOT NULL,
+                attachments_json TEXT NOT NULL,
+                created_at       TEXT NOT NULL,
+                attempts         INTEGER NOT NULL DEFAULT 0,
+                last_error       TEXT,
+                next_retry_at    TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pending_reports_retry ON pending_reports(next_retry_at);
+            PRAGMA user_version = 8;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -1301,8 +1323,58 @@ pub fn daily_backup(conn: &Connection, backup_dir: &Path, today: &str) -> DbResu
     }
     let escaped = target.to_string_lossy().replace('\'', "''");
     conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))?;
+    prune_old_backups(backup_dir)?;
+    Ok(())
+}
 
-    // prune: keep last 30 files matching pos_*.db
+/// Online backup via `VACUUM INTO` into a temporary file, integrity-verified
+/// with `PRAGMA quick_check == "ok"`, then atomically promoted to
+/// `pos_{tag}.db` (overwriting any earlier snapshot for the same tag so
+/// intraday uptime refreshes stay up to date).
+pub fn verified_backup_to(
+    conn: &Connection,
+    backup_dir: &Path,
+    tag: &str,
+) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
+    let target = backup_dir.join(format!("pos_{tag}.db"));
+    let tmp = backup_dir.join(format!("pos_{tag}.db.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    let escaped = tmp.to_string_lossy().replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
+        .map_err(|e| format!("VACUUM INTO selhal: {e}"))?;
+
+    let verify_res = (|| -> Result<(), String> {
+        let verify_conn = Connection::open_with_flags(
+            &tmp,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| format!("otevření zálohy k ověření selhalo: {e}"))?;
+        let qc: String = verify_conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| format!("PRAGMA quick_check na záloze selhal: {e}"))?;
+        if qc != "ok" {
+            return Err(format!("kontrola integrity zálohy selhala (quick_check={qc})"));
+        }
+        Ok(())
+    })();
+    if let Err(e) = verify_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if target.exists() {
+        let _ = std::fs::remove_file(&target);
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("přesun ověřené zálohy selhal: {e}")
+    })?;
+    let _ = prune_old_backups(backup_dir);
+    Ok(target)
+}
+
+fn prune_old_backups(backup_dir: &Path) -> DbResult<()> {
     let mut entries: Vec<_> = std::fs::read_dir(backup_dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
@@ -1512,12 +1584,12 @@ mod tests {
 
     #[test]
     fn migration_v4_adds_storno_of_and_failed_status() {
-        // Fresh DB reaches latest schema (v7) with storno_of + barcodes + checkout_id + outbox lease/identity.
+        // Fresh DB reaches latest schema (v8) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
         let conn = test_conn();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -1586,7 +1658,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(

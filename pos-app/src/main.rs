@@ -330,10 +330,33 @@ async fn async_main(lowspec: bool, config: Config) {
     let listener = listener.unwrap_or_else(|| {
         panic!("bind {addr}: {}", last_err.unwrap());
     });
-    // Confirm any pending OTA update ONLY once DB + HTTP listener are healthy,
-    // so a broken binary that crashes earlier leaves update_pending.json intact
-    // for watchdog.ps1 auto-rollback.
-    updater::finalize_pending_update();
+    // Under --service (watchdog.ps1), the EXTERNAL watchdog confirms any pending
+    // OTA update only AFTER verifying HTTP /api/ready (SQLite + matching version)
+    // and / (cashier UI). For manual standalone runs without the watchdog, verify
+    // those same endpoints via a post-serve self-probe before clearing the marker.
+    let under_watchdog = std::env::args().any(|a| a == "--service");
+    if !under_watchdog {
+        let port = state.config.read().unwrap().server.port;
+        let http_probe = state.http_client();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let ready_ok = http_probe
+                .get(format!("http://127.0.0.1:{port}/api/ready"))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            let cashier_ok = http_probe
+                .get(format!("http://127.0.0.1:{port}/"))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if ready_ok && cashier_ok {
+                updater::finalize_pending_update();
+            }
+        });
+    }
     tracing::info!("listening on http://{addr} (db: {})", db_path.display());
     axum::serve(listener, web::router(state)).await.expect("serve");
 }
