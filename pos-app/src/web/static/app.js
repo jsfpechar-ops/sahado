@@ -576,6 +576,11 @@ function updatePayModal() {
   const ok = p.method === "card" || p.received >= total;
   $("pay-confirm").disabled = !ok;
   renderPaperPreview();
+  if (p.method === "cash" && ch > 0) {
+    updatePoleDisplay(`Celkem: ${fmtCzk(total)}`, `Vrátit: ${fmtCzk(ch)}`);
+  } else {
+    updatePoleDisplay("Celkem:", fmtCzk(total));
+  }
 }
 
 $("btn-pay").onclick = () => openPayModal("cash");

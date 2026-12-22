@@ -33,6 +33,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/app.js", get(app_js))
         .route("/hw-wizard.js", get(hw_wizard_js))
         .route("/style.css", get(style_css))
+        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .route("/admin", get(admin))
         .route("/setup", get(setup_page))
         .route("/api/setup/status", get(api_setup_status))
