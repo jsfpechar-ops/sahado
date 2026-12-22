@@ -309,6 +309,7 @@ function addItemForButton(button) {
       vat_rate: button.vat_rate,
       price_czk: parsed.price_czk,
       label_suffix: parsed.suffix,
+      barcode: button.barcode || null,
     });
     state.price = "";
     state.selected = null;
@@ -360,7 +361,8 @@ async function handleBarcodeScan(code) {
         const b = state.buttons.find((x) => x.position === it.button_position) || state.buttons[0];
         if (b) {
           const btnEl = document.querySelector(`#grid button[data-pos="${b.position}"]`);
-          selectButton({ ...b, label: it.label, vat_rate: it.vat_rate }, btnEl);
+          // Keep the barcode: the server takes the label and VAT rate from it.
+          selectButton({ ...b, label: it.label, vat_rate: it.vat_rate, barcode: it.code }, btnEl);
         }
         toast(`Naskenováno: ${it.label} — zadejte cenu`);
       }
@@ -806,6 +808,7 @@ async function commitSale() {
       price_czk: it.price_czk,
       barcode: it.barcode || null,
       label_suffix: it.label_suffix || null,
+      vat_rate: it.vat_rate,
     })),
     payment_method: p.method,
     buyer_ico,

@@ -296,6 +296,9 @@ struct ItemReq {
     barcode: Option<String>,
     /// Optional multiplier note (e.g. "1,5 × 99 Kč") appended to the item label.
     label_suffix: Option<String>,
+    /// VAT rate the cashier SAW on screen. When sent, it must match the rate the
+    /// server is about to book, otherwise the sale is refused.
+    vat_rate: Option<i64>,
 }
 
 async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) -> Response {
@@ -329,6 +332,13 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
                 }
             }
         };
+        if let Some(shown) = it.vat_rate {
+            if shown != vat_rate {
+                return (StatusCode::CONFLICT, Json(json!({"error": format!(
+                    "Sazba DPH u položky „{label}“ nesouhlasí (obrazovka {shown} %, pokladna {vat_rate} %). Obnovte stránku klávesou F5 a zadejte nákup znovu."
+                )}))).into_response();
+            }
+        }
         let suffix = it
             .label_suffix
             .as_deref()
