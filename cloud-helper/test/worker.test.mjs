@@ -94,3 +94,31 @@ test("without a webhook nothing is sent and nothing breaks", async (t) => {
   assert.equal((await post(env, "shop-01", key, { outbox_failed: 1 })).status, 200);
   assert.equal(sent.length, 0);
 });
+
+const fakeBucket = () => {
+  const m = new Map();
+  return { m, put: async (k, v) => void m.set(k, v), delete: async (k) => void m.delete(k),
+    get: async (k) => (m.has(k) ? { body: m.get(k) } : null) };
+};
+const backup = (env, id, key, method, path, body) =>
+  worker.fetch(new Request("https://w.example" + path, { method, body, headers: { "X-Device-Id": id, "X-Device-Key": key } }), env, {});
+
+test("each shop stores and reads backups only in its own bucket", async () => {
+  const env = fakeEnv({ BACKUPS_SHOP_01: fakeBucket(), BACKUPS_SHOP_02: fakeBucket() });
+  const [k1, k2, k9] = [await keyFor(env, "shop-01"), await keyFor(env, "shop-02"), await keyFor(env, "shop-09")];
+  const name = "shop-01_production_2026-12-22_120000.posbackup";
+  assert.equal((await backup(env, "shop-01", k1, "POST", `/api/backup?name=${name}`, "secret")).status, 200);
+  assert.deepEqual([env.BACKUPS_SHOP_01.m.size, env.BACKUPS_SHOP_02.m.size], [1, 0]);
+  const back = await backup(env, "shop-01", k1, "GET", "/api/backup/latest?mode=production");
+  assert.equal(await back.text(), "secret");
+  assert.equal((await backup(env, "shop-02", k2, "GET", "/api/backup/latest?mode=production")).status, 404);
+  assert.equal((await backup(env, "shop-09", k9, "POST", `/api/backup?name=${name}`, "x")).status, 409);
+});
+
+test("the web dashboard does not exist without DASHBOARD_KEY", async () => {
+  const env = fakeEnv();
+  const open = (e, key) => worker.fetch(new Request("https://w.example/", { headers: { "X-Device-Key": key } }), e, {});
+  assert.equal((await open(env, "master-secret")).status, 404);
+  assert.equal((await open({ ...env, DASHBOARD_KEY: "d" }, "master-secret")).status, 401);
+  assert.equal((await open({ ...env, DASHBOARD_KEY: "d" }, "d")).status, 200);
+});

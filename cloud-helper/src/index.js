@@ -94,9 +94,10 @@ async function authenticateDashboard(request, env) {
       status: 401,
       headers: { "WWW-Authenticate": 'Basic realm="POS Helper", charset="UTF-8"' },
     });
-  const expected = env.DASHBOARD_KEY || env.DEVICE_KEY;
+  // No DASHBOARD_KEY = no web page at all. The master key never opens it.
+  const expected = env.DASHBOARD_KEY;
   if (!expected) {
-    return unauthorized();
+    return err(404, "not found");
   }
   const deviceKey = request.headers.get("X-Device-Key");
   if (deviceKey && (await timingSafeEqualStr(deviceKey, expected))) {
@@ -148,6 +149,12 @@ async function raiseAlert(env, deviceId, kind, detail) {
   if ((res?.meta?.changes ?? 0) > 0 && NOTIFY_KINDS.has(kind)) {
     await notify(env, `Pokladna ${deviceId}: ${detail}`);
   }
+}
+
+// Each shop has its OWN R2 bucket: device "shop-01" uses the binding
+// BACKUPS_SHOP_01 from wrangler.toml. There is no shared fallback on purpose.
+function bucketFor(env, deviceId) {
+  return env["BACKUPS_" + deviceId.toUpperCase().replace(/[^A-Z0-9]/g, "_")] ?? null;
 }
 
 // First sight of a device_id: insert into devices (idempotent).
@@ -328,6 +335,8 @@ function modeFilterSql(mode) {
 }
 
 async function handleBackupPost(request, url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
   const name = url.searchParams.get("name");
   if (!name || !SAFE_NAME_RE.test(name)) {
     return err(400, "query param name must be a non-empty object name ([A-Za-z0-9._-]+)");
@@ -346,7 +355,7 @@ async function handleBackupPost(request, url, env, deviceId) {
   }
   const sha256 = await sha256Hex(ciphertext);
   const key = `${deviceId}/${name}`;
-  await env.BACKUPS_BUCKET.put(key, ciphertext);
+  await bucket.put(key, ciphertext);
   await env.DB.prepare(
     "INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at) VALUES (?, ?, ?, ?, ?)"
   ).bind(deviceId, name, ciphertext.byteLength, sha256, nowIso()).run();
@@ -367,7 +376,7 @@ async function handleBackupPost(request, url, env, deviceId) {
   const keptNames = new Set(kept.map((r) => r.name));
   for (const row of stale) {
     if (!keptNames.has(row.name)) {
-      await env.BACKUPS_BUCKET.delete(`${deviceId}/${row.name}`);
+      await bucket.delete(`${deviceId}/${row.name}`);
     }
     await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
   }
@@ -375,6 +384,8 @@ async function handleBackupPost(request, url, env, deviceId) {
 }
 
 async function handleBackupLatest(url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
   const mode = url.searchParams.get("mode");
   if (mode && mode !== "playground" && mode !== "production") {
     return err(400, "query param mode must be playground or production");
@@ -387,7 +398,7 @@ async function handleBackupLatest(url, env, deviceId) {
   if (!row) {
     return err(404, mode ? `no ${mode} backups for this device` : "no backups for this device");
   }
-  const object = await env.BACKUPS_BUCKET.get(`${deviceId}/${row.name}`);
+  const object = await bucket.get(`${deviceId}/${row.name}`);
   if (!object) {
     return err(404, "backup object missing in R2");
   }

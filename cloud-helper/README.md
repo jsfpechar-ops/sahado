@@ -57,18 +57,23 @@ npm install                      # only devDependency: wrangler
 wrangler login
 wrangler d1 create pos-helper-db          # copy the printed database_id into wrangler.toml
 wrangler d1 execute pos-helper-db --file=schema.sql
-wrangler r2 bucket create pos-backups
+wrangler r2 bucket create pos-backups-shop-01   # one per shop, see wrangler.toml
 wrangler secret put DEVICE_KEY           # MASTER key; shops get keys from device-key.mjs
-wrangler secret put DASHBOARD_KEY        # optional: dashboard login; falls back to DEVICE_KEY when unset
+wrangler secret put DASHBOARD_KEY        # optional: turns the web dashboard on
 wrangler deploy
 ```
 
 Local development: `npm run dev` (or `wrangler dev`).
 
+### Shops and buckets
+
+`wrangler.toml` prepares five shops: `shop-01` … `shop-05`, each with its own
+bucket. For a sixth, add a `[[r2_buckets]]` block with binding `BACKUPS_SHOP_06`
+and run `./setup.sh --keep-secrets`. A device id without a bucket is refused.
+
 ### Dashboard access (`GET /`)
 
-The dashboard fails **closed**: without `DASHBOARD_KEY` (or `DEVICE_KEY`) set it
-returns `401` for everyone. Sign in with HTTP Basic Auth — any username, password
+Without `DASHBOARD_KEY` the dashboard does not exist (`404`). Sign in with HTTP Basic Auth — any username, password
 = `DASHBOARD_KEY` — or send the `X-Device-Key` header.
 
 ### Alerts on your phone (`ALERT_WEBHOOK_URL`)
