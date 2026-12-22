@@ -66,10 +66,11 @@
 
   <div class="card">
     <h2>Certifikát EET (.p12) — bezpečná výměna</h2>
-    <p>Nový certifikát se ověří (heslo, privátní klíč, platnost, EIČ) před nahrazením; starý zůstane jako <code>.p12.bak</code>.</p>
+    <p>Nový certifikát se ověří (heslo, privátní klíč, podpis EET, platnost, EIČ) před aktivací. Předchozí funkční certifikát i jeho heslo zůstanou uchovány pro okamžitý návrat.</p>
     <input type="file" id="cert-file" accept=".p12">
     <label>Heslo k .p12</label><input id="cert-pw" type="password">
     <button id="btn-upload-cert" class="primary">Nahrát a ověřit certifikát</button>
+    <button id="btn-rollback-cert" class="ghost hidden">Vrátit předchozí certifikát</button>
     <div id="cert-result"></div>
   </div>
 
@@ -156,6 +157,7 @@
     <label>E-mail odesílatele (@seznam.cz)</label><input id="mail-user">
     <label>Heslo pro aplikace</label><input id="mail-pass" type="password" placeholder="ponechte prázdné = beze změny">
     <label>E-mail účetní</label><input id="mail-accountant">
+    <label>E-mail majitele / správce (upozornění na expiraci certifikátu — nezávisle na účetní)</label><input id="mail-owner" placeholder="volitelné (jinak e-mail odesílatele)">
     <label>Testovací příjemce (v playground režimu)</label><input id="mail-testrcpt">
     <button id="btn-mail-save" class="primary">Uložit e-mail</button>
     <button id="btn-mail-test">Otestovat odeslání</button>
@@ -383,6 +385,7 @@ async function loadForms() {
   $("mail-enabled").checked = !!ml.enabled;
   $("mail-user").value = ml.smtp_user || "";
   $("mail-accountant").value = ml.accountant_email || "";
+  $("mail-owner").value = ml.owner_email || "";
   $("mail-testrcpt").value = ml.test_recipient_email || "";
   const cl = await (await fetch("/api/admin/cloudset")).json();
   $("c-enabled").checked = !!cl.enabled;
@@ -401,11 +404,13 @@ async function refreshLive() {
   try { await refreshOps(); } catch (e) { /* ops card nesmí shodit zbytek adminu */ }
   const o = await (await fetch("/api/admin/outbox")).json();
   $("outbox").innerHTML =
-    `Režim: <b>${o.mode}</b> → ${o.endpoint}<br>` +
+    `Režim: <b>${o.mode}</b> → ${o.endpoint}` +
+    (o.signer_loaded ? "" : ` · <b style="color:#b91c1c">NOUZOVÝ REŽIM: chybí platný EET certifikát</b>`) + `<br>` +
     `pending: ${o.pending} · retry: ${o.retry} · waiting_for_cert: ${o.waiting_for_cert} · failed: ${o.failed ?? 0}<br>` +
     `poslední POK: ${o.last_pok || "—"}<br>` +
     `EIČ: ${o.cert?.eic ?? "?"} · jednotka: ${o.cert?.evidencni_jednotka ?? "?"} · zařízení: ${o.cert?.pokladni_zarizeni ?? "?"}<br>` +
     `certifikát do: ${o.cert?.cert_not_after ?? "?"} (zbývá ${o.cert_days_left ?? "?"} dní)`;
+  $("btn-rollback-cert").classList.toggle("hidden", !o.has_prev_cert);
   const hw = await (await fetch("/api/dev/hardware-preview")).json();
   if (hw.adapter === "mock") {
     $("hw-preview").textContent =
@@ -443,6 +448,7 @@ $("btn-mail-save").onclick = async () => {
   const r = await fetch("/api/admin/mailset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ enabled: $("mail-enabled").checked, smtp_user: $("mail-user").value.trim(),
       smtp_password: $("mail-pass").value, accountant_email: $("mail-accountant").value.trim(),
+      owner_email: $("mail-owner").value.trim(),
       test_recipient_email: $("mail-testrcpt").value.trim() }) });
   const d = await r.json();
   $("mail-result").textContent = r.ok ? "E-mail uložen." : `Chyba: ${d.error}`;
@@ -567,6 +573,13 @@ $("btn-save-settings").onclick = async () => {
   const r = await fetch("/api/admin/settings", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ eic: $("s-eic").value, evidencni_jednotka: $("s-jednotka").value, pokladni_zarizeni: $("s-zarizeni").value, cert_password: $("s-heslo").value }) });
   alert(r.ok ? "Uloženo" : "Chyba");
+};
+$("btn-rollback-cert").onclick = async () => {
+  if (!confirm("Vrátit předchozí funkční EET certifikát i jeho heslo?")) return;
+  const r = await fetch("/api/admin/cert/rollback", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
+  const d = await r.json();
+  $("cert-result").textContent = r.ok ? `Obnoven předchozí certifikát (${d.cert_path}).` : `Chyba: ${d.error}`;
+  refreshLive();
 };
 $("btn-upload-cert").onclick = async () => {
   const f = $("cert-file").files[0];

@@ -145,18 +145,21 @@ fn build_transport(
     Ok(t)
 }
 
-pub async fn send_report(
+async fn send_email_to(
     cfg: &Config,
+    recipient: &str,
     subject: &str,
     body_text: &str,
     attachments: Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
     use lettre::message::{Attachment, MultiPart, SinglePart};
     use lettre::{AsyncTransport, Message};
-    let recipient = cfg.mail_recipient().ok_or("no recipient configured")?;
     let from = cfg.mail.smtp_user.clone();
     if from.is_empty() {
         return Err("smtp_user (From:) is empty".into());
+    }
+    if cfg.mail.smtp_password.is_empty() {
+        return Err("smtp_password is empty".into());
     }
     // Subjekt blok: identita provozovny v těle mailu + jako subjekt.txt příloha
     // (CSV zůstává strojově čisté pro účetní software).
@@ -190,6 +193,30 @@ pub async fn send_report(
     let transport = build_transport(cfg)?;
     transport.send(msg).await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub async fn send_report(
+    cfg: &Config,
+    subject: &str,
+    body_text: &str,
+    attachments: Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let recipient = cfg.mail_recipient().ok_or("no recipient configured")?;
+    send_email_to(cfg, recipient, subject, body_text, attachments).await
+}
+
+/// Send an operational alert to the shop owner / support contact independently
+/// of `accountant_email`.
+pub async fn send_owner_alert(
+    cfg: &Config,
+    subject: &str,
+    body_text: &str,
+) -> Result<String, String> {
+    let recipient = cfg
+        .owner_alert_recipient()
+        .ok_or("no owner_email or smtp_user configured for operational alerts")?;
+    send_email_to(cfg, recipient, subject, body_text, vec![]).await?;
+    Ok(recipient.to_string())
 }
 
 fn ymd(d: Date) -> String {
@@ -406,12 +433,10 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
     }
 }
 
-/// Cert expiry alarm: e-mail at 30 / 14 / 3 days before notAfter.
+/// Cert expiry alarm: always updates ops_status (independent of accountant mail),
+/// and e-mails the shop owner (`owner_alert_recipient`) at 30 / 14 / 3 days before notAfter.
 pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
     let cfg = state.cfg().clone();
-    if !cfg.mail.enabled {
-        return;
-    }
     let (not_after, eic) = {
         let db = state.db.lock().unwrap();
         let r = db.query_row(
@@ -430,17 +455,34 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
     };
     let now = OffsetDateTime::now_utc();
     let days_left = (na - now).whole_days();
+    if days_left > 30 {
+        crate::ops::set_status(
+            state,
+            "eet_cert_expiry",
+            "ok",
+            None,
+            &format!("certifikát {eic} platný ještě {days_left} dní"),
+        );
+        return;
+    }
     // Threshold buckets (not exact-day matching): the alert fires on the first
     // check at/inside each bucket, so a powered-off PC never skips a warning.
     let bucket = if days_left <= 3 {
         3
     } else if days_left <= 14 {
         14
-    } else if days_left <= 30 {
-        30
     } else {
-        return;
+        30
     };
+    let level = if days_left <= 3 { "error" } else { "warn" };
+    crate::ops::set_status(
+        state,
+        "eet_cert_expiry",
+        level,
+        Some(crate::ops::Code::EetCertExpiry.as_str()),
+        &format!("certifikát {eic} expiruje za {days_left} dní"),
+    );
+
     let alert_key = format!("cert_alert_{eic}_{not_after}_{bucket}d");
     let already = {
         let db = state.db.lock().unwrap();
@@ -455,25 +497,26 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
         return;
     }
     let subject = format!("POZOR: EET certifikát {eic} expiruje za {days_left} dní");
+    let body = format!(
+        "EET certifikát pro EIČ {eic} vyprší dne {not_after} (zbývá {days_left} dní).\n\nNahrajte nový .p12 certifikát v administraci pokladny (/admin) ještě před vypršením platnosti."
+    );
     crate::ops::record(
         state,
-        "warn",
+        level,
         crate::ops::Code::EetCertExpiry.as_str(),
         "eet",
         &format!("EET certifikát {eic} expiruje za {days_left} dní"),
     );
-    crate::ops::set_status(
-        state,
-        "eet_cert_expiry",
-        "warn",
-        Some(crate::ops::Code::EetCertExpiry.as_str()),
-        &format!("certifikát {eic} expiruje za {days_left} dní"),
-    );
-    match send_report(&cfg, &subject, &subject, vec![]).await {
-        Ok(()) => {
+
+    // Alert owner independently of accountant_email (only needs SMTP credentials
+    // + owner_email / smtp_user).
+    if cfg.mail.smtp_user.is_empty() || cfg.mail.smtp_password.is_empty() {
+        return;
+    }
+    match send_owner_alert(&cfg, &subject, &body).await {
+        Ok(recip) => {
             let db = state.db.lock().unwrap();
             let nows = now.format(&Rfc3339).unwrap();
-            let recip = cfg.mail_recipient().unwrap_or("").to_string();
             let _ = db.execute(
                 "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
                 params![alert_key, nows, recip],
@@ -485,7 +528,7 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
                 "error",
                 crate::ops::Code::MailSendFail.as_str(),
                 "mail",
-                &format!("cert expiry alert ({days_left} dní) failed: {e}"),
+                &format!("cert expiry owner alert ({days_left} dní) failed: {e}"),
             );
         }
     }

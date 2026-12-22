@@ -438,6 +438,15 @@ pub struct EetCfg {
     pub cert_path: String,
     pub cert_password: String,
     pub send_timeout_ms: u64,
+    /// Previous working certificate path, password, and EIČ retained atomically
+    /// on renewal so rollback restores file + settings together. Never exposed
+    /// in HTTP responses or diagnostics.
+    #[serde(default)]
+    pub prev_cert_path: String,
+    #[serde(default)]
+    pub prev_cert_password: String,
+    #[serde(default)]
+    pub prev_eic: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -449,6 +458,10 @@ pub struct MailCfg {
     pub smtp_password: String,
     pub accountant_email: String,
     pub test_recipient_email: String,
+    /// Owner / support contact for operational alerts (e.g. EET certificate
+    /// expiry), independent of accountant_email.
+    #[serde(default)]
+    pub owner_email: String,
     /// How often the accountant package (DPH přehled + A.4 doklady) is sent:
     /// "monthly" or "quarterly" — matches the VAT zdaňové období the shop
     /// is on (quarterly is only valid for payers eligible for it under ZDPH).
@@ -551,17 +564,10 @@ impl Config {
             if self.eet.production_url.is_empty() {
                 return Err(v("eet.production_url is empty in production mode".into()));
             }
-            if self.eet.cert_path.is_empty() || self.eet.cert_password.is_empty() {
-                return Err(v(
-                    "eet.cert_path / eet.cert_password must be set in production mode (or via POS_EET_CERT_PATH / POS_EET_CERT_PASSWORD)".into(),
-                ));
-            }
-            if !self.resolve_path(&self.eet.cert_path).exists() {
-                return Err(v(format!(
-                    "EET certificate not found at {:?} — upload via /admin or fix eet.cert_path",
-                    self.resolve_path(&self.eet.cert_path)
-                )));
-            }
+            // Do NOT abort startup when the production .p12 file or password is
+            // missing: boot into a clearly marked degraded state (signer = None,
+            // outbox rows -> waiting_for_cert) so /admin and /setup stay
+            // reachable for certificate replacement.
         }
         Ok(())
     }
@@ -600,6 +606,25 @@ impl Config {
         } else {
             Some(&self.mail.accountant_email)
         }
+    }
+
+    /// Operational alert recipient (e.g. certificate expiry) — independent of
+    /// `accountant_email`. Uses `owner_email` when set; otherwise falls back to
+    /// `test_recipient_email` in playground or the shop's own `smtp_user` mailbox
+    /// in production so alerts reach the owner even if accountant mail is unset.
+    pub fn owner_alert_recipient(&self) -> Option<&str> {
+        if !self.mail.owner_email.trim().is_empty() {
+            return Some(self.mail.owner_email.trim());
+        }
+        if self.is_playground() {
+            if !self.mail.test_recipient_email.trim().is_empty() {
+                return Some(self.mail.test_recipient_email.trim());
+            }
+        }
+        if self.mail.smtp_user.contains('@') {
+            return Some(self.mail.smtp_user.trim());
+        }
+        None
     }
 
     /// Load config.toml AND apply runtime overrides saved via /admin
@@ -719,6 +744,7 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
         (&mut cfg.mail.smtp_user, "smtp_user"),
         (&mut cfg.mail.accountant_email, "accountant_email"),
         (&mut cfg.mail.test_recipient_email, "test_recipient_email"),
+        (&mut cfg.mail.owner_email, "owner_email"),
     ] {
         if let Some(x) = get("mail", key) {
             if let Some(s) = x.as_str() { *dst = s.into(); }
@@ -776,6 +802,8 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
         (&mut cfg.eet.evidencni_jednotka, "evidencni_jednotka"),
         (&mut cfg.eet.pokladni_zarizeni, "pokladni_zarizeni"),
         (&mut cfg.eet.cert_path, "cert_path"),
+        (&mut cfg.eet.prev_cert_path, "prev_cert_path"),
+        (&mut cfg.eet.prev_eic, "prev_eic"),
     ] {
         if let Some(x) = get("eet", key) {
             if let Some(s) = x.as_str() { *dst = s.into(); }
@@ -784,6 +812,11 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     if let Some(x) = get("eet", "cert_password") {
         if let Some(s) = x.as_str() {
             if !s.is_empty() { cfg.eet.cert_password = s.into(); }
+        }
+    }
+    if let Some(x) = get("eet", "prev_cert_password") {
+        if let Some(s) = x.as_str() {
+            if !s.is_empty() { cfg.eet.prev_cert_password = s.into(); }
         }
     }
     // Hardware configuration (printer, cash drawer, customer pole display, laser scanner).
@@ -1154,5 +1187,30 @@ mod tests {
         assert_eq!(fresh2.hardware.pole_usb_vid, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn production_mode_allows_boot_without_cert_file_for_degraded_recovery() {
+        let mut cfg = dev_cfg();
+        cfg.server.mode = "production".into();
+        cfg.eet.cert_path = "nonexistent/missing.p12".into();
+        cfg.eet.cert_password.clear();
+        assert!(
+            cfg.validate().is_ok(),
+            "missing production cert must allow boot into degraded state so /admin stays reachable"
+        );
+    }
+
+    #[test]
+    fn owner_alert_recipient_is_independent_of_accountant_email() {
+        let mut cfg = dev_cfg();
+        cfg.server.mode = "production".into();
+        cfg.mail.accountant_email = "ucetni@example.cz".into();
+        cfg.mail.smtp_user = "obchod@seznam.cz".into();
+        cfg.mail.owner_email.clear();
+        // Falls back to shop's own smtp_user mailbox, never accountant_email.
+        assert_eq!(cfg.owner_alert_recipient(), Some("obchod@seznam.cz"));
+        cfg.mail.owner_email = "majitel@example.cz".into();
+        assert_eq!(cfg.owner_alert_recipient(), Some("majitel@example.cz"));
     }
 }

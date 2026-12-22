@@ -47,6 +47,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/outbox", get(api_outbox))
         .route("/api/admin/settings", get(api_get_settings).post(api_post_settings))
         .route("/api/admin/cert", post(api_upload_cert))
+        .route("/api/admin/cert/rollback", post(api_rollback_cert))
         .route("/api/admin/test-sale", post(api_test_sale))
         .route("/api/admin/resend-month/{ym}", post(api_resend_month))
         .route("/api/admin/cloud", get(api_cloud_status))
@@ -185,9 +186,9 @@ async fn api_ready(State(s): State<Arc<AppState>>) -> Response {
 pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> Value {
     let shop_identity_ok =
         crate::config::validate_shop_identity(&cfg.shop.ico, &cfg.shop.dic).is_ok();
-    let cert_file_present = !cfg.eet.cert_path.is_empty()
-        && cfg.resolve_path(&cfg.eet.cert_path).exists();
-    let eet_cert_ok = signer_loaded || (cert_file_present && !cfg.eet.cert_password.is_empty());
+    // Only report EET certificate setup complete when the signer actually
+    // decrypted and loaded — never on mere file+password presence.
+    let eet_cert_ok = signer_loaded;
     let recipient_ok = cfg.mail_recipient().map(|r| !r.is_empty()).unwrap_or(false);
     let mail_ok = cfg.mail.enabled
         && !cfg.mail.smtp_user.is_empty()
@@ -207,6 +208,7 @@ pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> V
         "mode": cfg.server.mode,
         "shop_identity_ok": shop_identity_ok,
         "eet_cert_ok": eet_cert_ok,
+        "signer_loaded": signer_loaded,
         "mail_ok": mail_ok,
         "cloud_ok": cloud_ok,
         "cloud_ever_configured": cloud_ever_configured,
@@ -653,9 +655,13 @@ async fn api_outbox(State(s): State<Arc<AppState>>) -> Json<Value> {
             .map(|d| (d.unix_timestamp() - now) / 86400),
         None => None,
     };
+    let signer_loaded = s.signer.read().unwrap().is_some();
+    let has_prev_cert = !s.cfg().eet.prev_cert_path.is_empty();
     Json(json!({
         "pending": pending, "retry": retry, "waiting_for_cert": waiting, "failed": failed,
         "last_pok": last_pok, "cert": cert, "cert_days_left": days_left,
+        "signer_loaded": signer_loaded,
+        "has_prev_cert": has_prev_cert,
         "mode": s.cfg().server.mode, "endpoint": s.cfg().eet_endpoint(),
     }))
 }
@@ -780,33 +786,80 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
             return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response()
         }
     };
-    // Store under cert_dir with an EIČ-derived name; resolve against base_dir.
-    let rel_cert = format!(
-        "{}/eet_{}.p12",
-        s.cfg().paths.cert_dir.trim_end_matches(['/', '\\']),
-        eic
-    );
-    let cert_path = s.cfg().resolve_path(&rel_cert);
-    // keep previous working cert as .bak rollback, then swap
+    // Stage & verify the actual EET Signer BEFORE writing to disk or touching
+    // the active certificate and password.
+    let verified_signer = match crate::eet::signer::Signer::from_p12(&bytes, &pw) {
+        Ok(signer) => signer,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("Certifikát se nepodařilo načíst pro podpis EET: {e}")})),
+            )
+                .into_response()
+        }
+    };
+
+    // Write into a unique versioned filename (never overwrite the active .p12 in
+    // place, so the previous working file stays intact alongside its password).
+    let (rel_cert, cert_path, prev_working) = {
+        let cfg = s.cfg();
+        let rel = format!(
+            "{}/eet_{}_{}.p12",
+            cfg.paths.cert_dir.trim_end_matches(['/', '\\']),
+            eic,
+            now
+        );
+        let abs = cfg.resolve_path(&rel);
+        let had_working_signer = s.signer.read().unwrap().is_some();
+        let prev = if had_working_signer
+            && !cfg.eet.cert_path.is_empty()
+            && !cfg.eet.cert_password.is_empty()
+            && cfg.resolve_path(&cfg.eet.cert_path).exists()
+        {
+            Some((
+                cfg.eet.cert_path.clone(),
+                cfg.eet.cert_password.clone(),
+                cfg.eet.eic.clone(),
+            ))
+        } else {
+            None
+        };
+        (rel, abs, prev)
+    };
     if let Some(parent) = cert_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if cert_path.exists() {
-        let _ = std::fs::copy(&cert_path, cert_path.with_extension("p12.bak"));
-    }
-    if let Err(e) = std::fs::write(&cert_path, &bytes) {
+    let tmp_path = cert_path.with_extension("p12.tmp");
+    if let Err(e) = std::fs::write(&tmp_path, &bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
     }
-    // Persist eic + cert_path + password to the overrides file (survives
-    // restart — C-9) AFTER the file exists so validation sees it.
+    if let Err(e) = std::fs::rename(&tmp_path, &cert_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
+    }
+
+    // Atomically persist new (eic, cert_path, cert_password) together with the
+    // previous working triple for rollback. On failure, delete the newly staged
+    // file so the previous working cert + password remain untouched.
+    let mut eet_patch = json!({
+        "eic": eic,
+        "cert_path": rel_cert,
+        "cert_password": pw,
+    });
+    if let Some((prev_path, prev_pw, prev_eic)) = prev_working {
+        eet_patch["prev_cert_path"] = json!(prev_path);
+        eet_patch["prev_cert_password"] = json!(prev_pw);
+        eet_patch["prev_eic"] = json!(prev_eic);
+    }
     {
         let mut cfg = s.config.write().unwrap();
-        if let Err(e) =
-            cfg.save_overrides(&json!({"eet": {"eic": eic, "cert_path": rel_cert, "cert_password": pw}}))
-        {
+        if let Err(e) = cfg.save_overrides(&json!({"eet": eet_patch})) {
+            let _ = std::fs::remove_file(&cert_path);
             return save_err_response(e);
         }
     }
+
     let na = time::OffsetDateTime::from_unix_timestamp(info.not_after_unix)
         .map(|d| d.format(&time::format_description::well_known::Rfc3339).unwrap())
         .unwrap_or_default();
@@ -827,7 +880,7 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
             rusqlite::params![eic, rel_cert, na, nows, ej, pz],
         );
     }
-    crate::reload_signer(&s);
+    *s.signer.write().unwrap() = Some(verified_signer);
     // Reset queued waiting_for_cert rows so they send immediately.
     {
         let db = s.db.lock().unwrap();
@@ -836,8 +889,119 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
             rusqlite::params![db::now_utc_iso()],
         );
     }
-    crate::ops::set_status(&s, "eet_signer", "ok", None, "certifikát nahrán a načten");
+    crate::ops::set_status(&s, "eet_signer", "ok", None, "certifikát nahrán a ověřen");
+    let days_left = (info.not_after_unix - now) / 86400;
+    if days_left > 30 {
+        crate::ops::set_status(
+            &s,
+            "eet_cert_expiry",
+            "ok",
+            None,
+            &format!("certifikát {eic} platný ještě {days_left} dní"),
+        );
+    }
     Json(json!({"ok": true, "not_after": na, "cn": info.subject_cn})).into_response()
+}
+
+/// POST /api/admin/cert/rollback — restore the previously working EET
+/// certificate file together with its matching password and EIČ.
+async fn api_rollback_cert(State(s): State<Arc<AppState>>) -> Response {
+    let (prev_path_rel, prev_path_abs, prev_pw, prev_eic, cur_path, cur_pw, cur_eic) = {
+        let cfg = s.cfg();
+        if cfg.eet.prev_cert_path.is_empty() || cfg.eet.prev_cert_password.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Není uložen žádný předchozí funkční certifikát k vrácení."})),
+            )
+                .into_response();
+        }
+        (
+            cfg.eet.prev_cert_path.clone(),
+            cfg.resolve_path(&cfg.eet.prev_cert_path),
+            cfg.eet.prev_cert_password.clone(),
+            if cfg.eet.prev_eic.is_empty() {
+                cfg.eet.eic.clone()
+            } else {
+                cfg.eet.prev_eic.clone()
+            },
+            cfg.eet.cert_path.clone(),
+            cfg.eet.cert_password.clone(),
+            cfg.eet.eic.clone(),
+        )
+    };
+    let bytes = match std::fs::read(&prev_path_abs) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("Předchozí soubor certifikátu chybí ({prev_path_rel}): {e}")})),
+            )
+                .into_response()
+        }
+    };
+    let restored_signer = match crate::eet::signer::Signer::from_p12(&bytes, &prev_pw) {
+        Ok(signer) => signer,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("Předchozí certifikát nelze načíst: {e}")})),
+            )
+                .into_response()
+        }
+    };
+    let info = crate::eet::p12val::inspect(&bytes, &prev_pw).ok();
+    let patch = json!({
+        "eet": {
+            "eic": prev_eic,
+            "cert_path": prev_path_rel,
+            "cert_password": prev_pw,
+            "prev_eic": cur_eic,
+            "prev_cert_path": cur_path,
+            "prev_cert_password": cur_pw,
+        }
+    });
+    {
+        let mut cfg = s.config.write().unwrap();
+        if let Err(e) = cfg.save_overrides(&patch) {
+            return save_err_response(e);
+        }
+    }
+    let na = info.and_then(|i| {
+        time::OffsetDateTime::from_unix_timestamp(i.not_after_unix)
+            .ok()
+            .and_then(|d| d.format(&time::format_description::well_known::Rfc3339).ok())
+    });
+    {
+        let (ej, pz) = {
+            let cfg = s.cfg();
+            (
+                cfg.eet.evidencni_jednotka.clone(),
+                cfg.eet.pokladni_zarizeni.clone(),
+            )
+        };
+        let db = s.db.lock().unwrap();
+        let nows = db::now_rfc3339();
+        let _ = db.execute(
+            r#"INSERT INTO eet_config (id, eic, evidencni_jednotka, pokladni_zarizeni, cert_path, cert_not_after, cert_updated_at)
+               VALUES (1, ?1, ?5, ?6, ?2, ?3, ?4)
+               ON CONFLICT(id) DO UPDATE SET eic=?1, cert_path=?2, cert_not_after=?3, cert_updated_at=?4"#,
+            rusqlite::params![prev_eic, prev_path_rel, na, nows, ej, pz],
+        );
+        let _ = db.execute(
+            "UPDATE eet_outbox SET status='pending', next_retry_at=?1 WHERE status='waiting_for_cert'",
+            rusqlite::params![db::now_utc_iso()],
+        );
+    }
+    *s.signer.write().unwrap() = Some(restored_signer);
+    crate::ops::set_status(&s, "eet_signer", "ok", None, "obnoven předchozí EET certifikát");
+    crate::ops::record(
+        &s,
+        "info",
+        "EET_CERT_ROLLBACK",
+        "eet",
+        &format!("Obnoven předchozí EET certifikát ({prev_path_rel})"),
+    );
+    Json(json!({"ok": true, "cert_path": prev_path_rel, "eic": prev_eic})).into_response()
 }
 
 async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
@@ -1164,6 +1328,7 @@ async fn api_mail_get(State(s): State<Arc<AppState>>) -> Json<Value> {
         "has_password": !c.mail.smtp_password.is_empty(),
         "accountant_email": c.mail.accountant_email,
         "test_recipient_email": c.mail.test_recipient_email,
+        "owner_email": c.mail.owner_email,
         "report_period": c.mail.report_period,
         "playground": c.is_playground(),
     }))
@@ -1176,6 +1341,7 @@ struct MailPost {
     smtp_password: Option<String>,
     accountant_email: Option<String>,
     test_recipient_email: Option<String>,
+    owner_email: Option<String>,
     report_period: Option<String>,
 }
 
@@ -1186,6 +1352,7 @@ async fn api_mail_post(State(s): State<Arc<AppState>>, Json(req): Json<MailPost>
     if let Some(v) = req.smtp_password { if !v.is_empty() { patch["mail"]["smtp_password"] = json!(v); } }
     if let Some(v) = req.accountant_email { patch["mail"]["accountant_email"] = json!(v); }
     if let Some(v) = req.test_recipient_email { patch["mail"]["test_recipient_email"] = json!(v); }
+    if let Some(v) = req.owner_email { patch["mail"]["owner_email"] = json!(v); }
     if let Some(v) = req.report_period {
         if v == "monthly" || v == "quarterly" { patch["mail"]["report_period"] = json!(v); }
     }
@@ -2103,17 +2270,22 @@ mod tests {
     }
 
     #[test]
-    fn setup_status_cert_file_plus_password_counts_without_signer() {
+    fn setup_status_requires_loaded_signer_not_just_file_and_password() {
         let mut cfg = dev_cfg();
-        // point at a file that exists in the package dir (tests run with cwd = pos-app)
+        // Even if a file exists and a password is set, setup MUST NOT report
+        // eet_cert_ok=true when the signer failed to load.
         cfg.eet.cert_path = "Cargo.toml".into();
         cfg.eet.cert_password = "tajne-heslo".into();
         let v = setup_completeness(&cfg, false);
-        assert_eq!(v["eet_cert_ok"], true);
-        // password alone without the file must NOT count
-        cfg.eet.cert_path = "neexistuje/cert.p12".into();
-        let v = setup_completeness(&cfg, false);
         assert_eq!(v["eet_cert_ok"], false);
+        assert_eq!(v["signer_loaded"], false);
+        assert_eq!(v["complete"], false);
+
+        // Once the signer actually loads, setup reports eet_cert_ok=true.
+        let v2 = setup_completeness(&cfg, true);
+        assert_eq!(v2["eet_cert_ok"], true);
+        assert_eq!(v2["signer_loaded"], true);
+        assert_eq!(v2["complete"], true);
     }
 
     #[test]
