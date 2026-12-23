@@ -825,7 +825,7 @@ fn missing_device_label(state: &AppState) -> Option<String> {
 
 /// Build a secret-free plain-text diagnostic report for 1-click download from
 /// `/admin` (`GET /api/admin/diagnostics.txt`). Never outputs any password,
-/// device key, or backup passphrase.
+/// or device key.
 pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
     let cfg = state.cfg().clone();
     let scan = crate::hardware::discovery::scan_hardware();
@@ -855,11 +855,10 @@ pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
         !cfg.mail.smtp_password.is_empty()
     ));
     out.push_str(&format!(
-        "Cloud        : enabled={} | device_id={} | key_nastaven={} | backup_heslo_nastaveno={}\n",
+        "Cloud        : enabled={} | device_id={} | key_nastaven={}\n",
         cfg.cloud.enabled,
         cfg.cloud.device_id,
-        !cfg.cloud.device_key.is_empty(),
-        !cfg.cloud.backup_passphrase.is_empty()
+        !cfg.cloud.device_key.is_empty()
     ));
     out.push_str(&format!(
         "EET          : eic={} | jednotka={} | zarizeni={} | signer_nacten={} | heslo_nastaveno={}\n",
@@ -984,9 +983,14 @@ pub fn run_local_daily_backup(state: &Arc<AppState>) -> bool {
     let tag = format!("{mode}_{today}");
     // Scope the DB mutex guard strictly around the backup call so it is ALWAYS
     // dropped before ops::record / ops::set_status acquire the same mutex.
-    let res = {
-        let db = state.db.lock().unwrap();
-        crate::db::verified_backup_to(&db, &backup_dir, &tag)
+    // A connection of its own: copying and zipping must not hold up the till.
+    let db_path = state.cfg().db_path();
+    let res = match db_path.exists().then(|| crate::db::open(&db_path)) {
+        Some(Ok(own)) => crate::db::verified_backup_to(&own, &backup_dir, &tag),
+        _ => {
+            let db = state.db.lock().unwrap();
+            crate::db::verified_backup_to(&db, &backup_dir, &tag)
+        }
     };
     match res {
         Ok(path) => {
@@ -1271,8 +1275,8 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
         check_memory_health(&state);
         probe_eet_connectivity(&state).await;
 
-        // 1b. Routine verified local backup during uptime (daily, or refreshed
-        //     after 12h when new sales arrived; never blocks startup or checkout).
+        // 1b. Routine verified local backup during uptime (daily, then hourly
+        //     while new sales arrive; never blocks startup or checkout).
         let now_utc = OffsetDateTime::now_utc();
         let now = now_utc.unix_timestamp();
         let today = crate::db::prague_today_ymd();
@@ -1905,7 +1909,6 @@ mod tests {
             cfg.eet.cert_password = "SUPER_SECRET_CERT_PW".into();
             cfg.mail.smtp_password = "SUPER_SECRET_SMTP_PW".into();
             cfg.cloud.device_key = "SUPER_SECRET_DEV_KEY".into();
-            cfg.cloud.backup_passphrase = "SUPER_SECRET_BACKUP_PW".into();
         }
         let report = build_diagnostics_report(&state);
         assert!(report.contains("=== POS DIAGNOSTIKA"));

@@ -1,12 +1,11 @@
-//! Cloud sidecar client: encrypted offsite backup (R2), health pings and
-//! totals-only sales summaries (D1) against the Cloudflare Worker.
+//! Cloud sidecar client: offsite backup (R2), health pings and totals-only
+//! sales summaries (D1) against the Cloudflare Worker.
 //!
-//! Hard rule: the database leaves the machine ONLY as AES-256-GCM ciphertext
-//! (see crypto.rs). Sales summaries contain daily totals, never line items.
+//! Backups are zipped, not encrypted: the shop has no password to remember or
+//! lose. Only the shop's device key can read them back.
 //! All cloud work happens in this background task — checkout never awaits it.
 
 use crate::config::Config;
-use crate::crypto;
 use crate::db;
 use crate::AppState;
 use rand::RngCore;
@@ -30,7 +29,7 @@ pub fn backup_mode_tag(cfg: &Config) -> &'static str {
 }
 
 /// Non-secret shop configuration + COM/USB hardware bindings embedded inside
-/// each encrypted SQLite backup so a spare PC can recover shop identity and
+/// each SQLite backup so a spare PC can recover shop identity and
 /// peripheral bindings without storing plaintext credentials in SQLite.
 pub fn build_non_secret_config_snapshot(cfg: &Config) -> Value {
     json!({
@@ -97,7 +96,7 @@ pub struct RestoreApplyOutcome {
 pub enum RestoreError {
     /// Snapshot is older than or missing sales present in the live database.
     DataLossBlocked(String),
-    /// Invalid/expired session, wrong passphrase, cross-mode snapshot, or I/O error.
+    /// Invalid/expired session, cross-mode snapshot, or I/O error.
     Other(String),
 }
 
@@ -244,11 +243,11 @@ pub fn daily_summary(conn: &Connection, date: &str) -> Value {
     row
 }
 
-fn encrypt_db_snapshot(
+fn pack_db_snapshot(
     db_path: &Path,
     backup_dir: &Path,
-    pass: &str,
     device_id: &str,
+    install_id: &str,
     mode: &str,
     config_snapshot: &Value,
 ) -> Result<(Vec<u8>, String), String> {
@@ -265,7 +264,7 @@ fn encrypt_db_snapshot(
 
     // Stamp mode + non-secret shop/hardware snapshot into the isolated copy
     // (never touches the live DB) and fold back to DELETE journal mode so the
-    // encrypted file is a single self-contained SQLite image.
+    // zipped file is a single self-contained SQLite image.
     let created_at = db::now_rfc3339();
     {
         let snap = Connection::open(&tmp).map_err(|e| e.to_string())?;
@@ -283,14 +282,12 @@ fn encrypt_db_snapshot(
     let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
     let plain = plain.map_err(|e| e.to_string())?;
     let packed = crate::archive::zip_bytes("pos.db", &plain)?;
-    let blob = crypto::encrypt(&packed, pass);
-    let timestamp = db::prague_now()
-        .format(&time::macros::format_description!(
-            "[year]-[month]-[day]_[hour][minute][second]"
-        ))
-        .unwrap_or_default();
-    let name = format!("{device_id}_{mode}_{timestamp}.posbackup");
-    Ok((blob, name))
+    // One object per day: later uploads of the day replace it, so the cloud
+    // keeps days, not the last few hours. The install id keeps a replacement PC
+    // from writing over the old PC's copies.
+    let day = db::prague_today_ymd();
+    let name = format!("{device_id}_{mode}_{day}_{install_id}.zip");
+    Ok((packed, name))
 }
 
 /// Soft warning threshold before hitting the 50 MB Cloudflare Worker upload cap.
@@ -298,7 +295,7 @@ pub const BACKUP_WARN_BYTES: usize = 40 * 1024 * 1024;
 /// Hard ceiling matching `MAX_BACKUP_BYTES` in `cloud-helper/src/index.js`.
 pub const BACKUP_MAX_BYTES: usize = 50 * 1024 * 1024;
 
-/// Classify encrypted backup size against the 40 MB warning and 50 MB hard cap.
+/// Classify backup size against the 40 MB warning and 50 MB hard cap.
 pub fn classify_backup_size(bytes: usize) -> (&'static str, Option<&'static str>, String) {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if bytes > BACKUP_MAX_BYTES {
@@ -323,6 +320,9 @@ pub fn classify_backup_size(bytes: usize) -> (&'static str, Option<&'static str>
         )
     }
 }
+
+/// While selling, a new backup this often.
+const BACKUP_EVERY_SECS: i64 = 3600;
 
 /// Decide whether a cloud backup should run during uptime:
 /// - enforces a 15-minute retry cooldown after the last attempt
@@ -351,8 +351,8 @@ pub fn should_upload_cloud_backup(
     if last_local_date != today_ymd {
         return true;
     }
-    // Same day: refresh during uptime if >= 12 hours passed and there are newer sales.
-    if (now_utc - last_dt).whole_seconds() >= 12 * 3600 {
+    // Same day: refresh during uptime if >= an hour passed and there are newer sales.
+    if (now_utc - last_dt).whole_seconds() >= BACKUP_EVERY_SECS {
         if let Some(sale_ts) = latest_sale_ts {
             if let Ok(sale_dt) =
                 OffsetDateTime::parse(sale_ts, &time::format_description::well_known::Rfc3339)
@@ -365,28 +365,40 @@ pub fn should_upload_cloud_backup(
 }
 
 pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
-    let (db_path, backup_dir, pass, device_id, worker_url, mode, config_snapshot) = {
+    let (db_path, backup_dir, device_id, worker_url, mode, config_snapshot) = {
         let cfg = state.cfg();
         (
             cfg.db_path(),
             cfg.backup_dir(),
-            cfg.cloud.backup_passphrase.clone(),
             cfg.cloud.device_id.clone(),
             cfg.cloud.worker_url.clone(),
             backup_mode_tag(&cfg).to_string(),
             build_non_secret_config_snapshot(&cfg),
         )
     };
-    if pass.is_empty() {
-        return Err("cloud.backup_passphrase is empty".into());
-    }
+    // Never send an empty register: on a replacement PC it would become the
+    // "latest backup" and hide the real one.
+    let install_id = {
+        let db = state.db.lock().unwrap();
+        if inspect_db(&db)?.sale_count == 0 {
+            return Ok(json!({"uploaded": null}));
+        }
+        match db::get_meta(&db, "install_id").ok().flatten() {
+            Some(id) => id,
+            None => {
+                let id = random_token_hex()[..8].to_string();
+                db::set_meta(&db, "install_id", &id).map_err(|e| e.to_string())?;
+                id
+            }
+        }
+    };
     let mode_for_url = mode.clone();
     let (blob, name) = tokio::task::spawn_blocking(move || {
-        encrypt_db_snapshot(
+        pack_db_snapshot(
             &db_path,
             &backup_dir,
-            &pass,
             &device_id,
+            &install_id,
             &mode,
             &config_snapshot,
         )
@@ -451,18 +463,14 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
 /// Yearly archives live beside the backups and are never pruned. Sends the ones
 /// the cloud lacks and brings back the ones this PC lacks (a replaced computer).
 pub async fn sync_archives(state: &Arc<AppState>) -> Result<(usize, usize), String> {
-    let (worker_url, mode, pass, dir) = {
+    let (worker_url, mode, dir) = {
         let cfg = state.cfg();
         (
             cfg.cloud.worker_url.trim_end_matches('/').to_string(),
             backup_mode_tag(&cfg).to_string(),
-            cfg.cloud.backup_passphrase.clone(),
             cfg.backup_dir().join("archive"),
         )
     };
-    if pass.is_empty() {
-        return Err("cloud.backup_passphrase is empty".into());
-    }
     let send = |mut req: reqwest::RequestBuilder| {
         for (k, v) in auth_headers(state) {
             req = req.header(k, v);
@@ -491,13 +499,12 @@ pub async fn sync_archives(state: &Arc<AppState>) -> Result<(usize, usize), Stri
     let local = crate::archive::archive_files(&dir, &mode);
     let (mut sent, mut fetched) = (0, 0);
     for name in local.iter().filter(|n| !remote.contains(n)) {
-        let blob = crypto::encrypt(&std::fs::read(dir.join(name)).map_err(|e| e.to_string())?, &pass);
+        let blob = std::fs::read(dir.join(name)).map_err(|e| e.to_string())?;
         send(client.post(format!("{worker_url}/api/archive?name={name}")).body(blob)).await?;
         sent += 1;
     }
     for name in remote.iter().filter(|n| !local.contains(n)) {
-        let blob = send(client.get(format!("{worker_url}/api/archive?name={name}"))).await?;
-        let data = crypto::decrypt(&blob, &pass).map_err(|e| e.to_string())?;
+        let data = send(client.get(format!("{worker_url}/api/archive?name={name}"))).await?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         std::fs::write(dir.join(name), data).map_err(|e| e.to_string())?;
         fetched += 1;
@@ -547,26 +554,23 @@ fn cleanup_staging_files(staging: &Path) {
     let _ = std::fs::remove_file(staging.with_extension("db-shm"));
 }
 
-/// Step 1 of explicit maintenance restore: download & decrypt the latest
+/// Step 1 of explicit maintenance restore: download the latest
 /// mode-scoped snapshot into a staging file, inspect its contents vs. the live
 /// database, and return a short-lived `restore_token` for step 2.
 pub async fn preview_latest_restore(
     state: &Arc<AppState>,
-    passphrase: &str,
 ) -> Result<Value, String> {
     let (blob, header_name) = fetch_latest_backup(state).await?;
     let (backup_dir, expected_mode) = {
         let cfg = state.cfg();
         (cfg.backup_dir(), backup_mode_tag(&cfg).to_string())
     };
-    let backup_name = header_name.unwrap_or_else(|| format!("latest_{expected_mode}.posbackup"));
+    let backup_name = header_name.unwrap_or_else(|| format!("latest_{expected_mode}.zip"));
     check_backup_name_mode(&backup_name, &expected_mode)?;
 
-    let pass = passphrase.to_string();
     let state_c = state.clone();
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let plain = crypto::decrypt(&blob, &pass).map_err(|e| e.to_string())?;
-        stage_restore(&state_c, plain, backup_name, expected_mode, backup_dir)
+        stage_restore(&state_c, blob, backup_name, expected_mode, backup_dir)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -601,7 +605,7 @@ pub fn local_backups(backup_dir: &Path, mode: &str) -> Vec<Value> {
 }
 
 /// Same first step as the internet restore, from a backup file on this PC.
-/// Works without internet and without the backup passphrase.
+/// Works without internet.
 pub async fn preview_local_restore(state: &Arc<AppState>, name: &str) -> Result<Value, String> {
     let (backup_dir, mode) = {
         let cfg = state.cfg();
@@ -635,7 +639,7 @@ fn stage_restore(
         plain = crate::archive::unzip_bytes(&plain)?;
     }
     if plain.len() < 16 || &plain[..15] != b"SQLite format 3" {
-        return Err("Dešifrovaný soubor není SQLite databáze (špatné heslo?).".into());
+        return Err("Soubor zálohy není databáze pokladny.".into());
     }
     std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
     let token = random_token_hex();
@@ -1112,7 +1116,7 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
             }
         }
 
-        if !cfg.cloud.backup_passphrase.is_empty() && last_archive_sync != today {
+        if last_archive_sync != today {
             last_archive_sync = today.clone();
             match sync_archives(&state).await {
                 Ok((sent, fetched)) => crate::ops::set_status(&state, "cloud_archive", "ok", None, &format!("archivy na internetu v pořádku (odesláno {sent}, staženo {fetched})")),
@@ -1143,9 +1147,9 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
             last_backup_attempt = now;
             match upload_backup(&state).await {
                 Ok(v) => {
-                    tracing::info!("encrypted backup uploaded");
+                    tracing::info!("backup uploaded");
                     record_status(&state, "last_backup", json!({"ok": true, "name": v["uploaded"]}));
-                    crate::ops::set_status(&state, "last_backup", "ok", None, &format!("šifrovaná záloha nahrána: {}", v["uploaded"]));
+                    crate::ops::set_status(&state, "last_backup", "ok", None, &format!("záloha nahrána: {}", v["uploaded"]));
                 }
                 Err(e) => {
                     tracing::warn!("backup upload failed: {e}");
@@ -1230,7 +1234,6 @@ mod tests {
         cfg.hardware.pole_usb_location = Some("PCIROOT(0)#USB(3)".into());
         cfg.eet.cert_password = "SUPER_SECRET_CERT_PW".into();
         cfg.cloud.device_key = "SUPER_SECRET_DEV_KEY".into();
-        cfg.cloud.backup_passphrase = "SUPER_SECRET_BKP_PW".into();
         cfg.mail.smtp_password = "SUPER_SECRET_SMTP_PW".into();
 
         let cfg_snap = build_non_secret_config_snapshot(&cfg);
@@ -1239,22 +1242,20 @@ mod tests {
         assert!(cfg_snap_str.contains("PCIROOT(0)#USB(3)"));
         assert!(!cfg_snap_str.contains("SUPER_SECRET_CERT_PW"));
         assert!(!cfg_snap_str.contains("SUPER_SECRET_DEV_KEY"));
-        assert!(!cfg_snap_str.contains("SUPER_SECRET_BKP_PW"));
         assert!(!cfg_snap_str.contains("SUPER_SECRET_SMTP_PW"));
 
-        let (blob, name) = encrypt_db_snapshot(
+        let (packed, name) = pack_db_snapshot(
             &db_path,
             &dir.join("bkp"),
-            "pass1234",
             "pokladna-01",
+            "abc123",
             "production",
             &cfg_snap,
         )
         .unwrap();
         assert!(name.starts_with("pokladna-01_production_"));
-        assert!(name.ends_with(".posbackup"));
+        assert!(name.ends_with("_abc123.zip"));
 
-        let packed = crypto::decrypt(&blob, "pass1234").unwrap();
         let plain = crate::archive::unzip_bytes(&packed).unwrap();
         let staged = dir.join("staged.db");
         std::fs::write(&staged, &plain).unwrap();
@@ -1382,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_backup_schedule_runs_daily_or_after_12h_with_new_sales() {
+    fn cloud_backup_schedule_runs_daily_and_hourly_while_selling() {
         use time::format_description::well_known::Rfc3339;
         let now = OffsetDateTime::parse("2026-07-15T20:00:00Z", &Rfc3339).unwrap();
         let old_attempt = now.unix_timestamp() - 1000;
@@ -1405,12 +1406,12 @@ mod tests {
             None,
             old_attempt
         ));
-        // Same day, 6 hours ago -> not due yet.
+        // Same day, under an hour ago -> not due yet.
         assert!(!should_upload_cloud_backup(
             now,
             "2026-07-15",
-            Some("2026-07-15T14:00:00Z"),
-            Some("2026-07-15T19:00:00+02:00"),
+            Some("2026-07-15T19:30:00Z"),
+            Some("2026-07-15T21:45:00+02:00"),
             old_attempt
         ));
         // Same day, 13 hours ago, no newer sales -> not due.

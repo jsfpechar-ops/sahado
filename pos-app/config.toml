@@ -83,7 +83,6 @@ enabled = false                  # set true once the Cloudflare Worker is deploy
 worker_url = ""                  # https://<worker-name>.<account>.workers.dev
 device_id = "pos-01"
 device_key = ""                  # shared secret, also set as Worker secret DEVICE_KEY
-backup_passphrase = ""           # AES-256-GCM passphrase; R2 stores ciphertext only
 push_sales = true               # daily totals-only summary to D1
 health_interval_secs = 300
 auto_update = true               # OTA self-update from GitHub Releases

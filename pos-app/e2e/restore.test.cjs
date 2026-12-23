@@ -1,4 +1,4 @@
-// Going back to a backup on this PC: no internet, no passphrase.
+// Going back to a backup on this PC: no internet, no password.
 const test = require("node:test");
 const assert = require("node:assert");
 const { startApp, openCashier } = require("./helpers.cjs");
@@ -27,7 +27,8 @@ test("restore a local backup, then undo it", async (t) => {
   assert.strictEqual((await app.receipts()).length, 2);
 
   await page.goto(app.url + "/admin#zalohy");
-  await page.click("#local-restore summary");
+  await page.click("#backup-tech > summary");
+  await page.click("#local-restore > summary");
   await page.click(".local-pick >> nth=0");
   await page.waitForSelector("#local-box:not(.hidden)");
   assert.match(await page.textContent("#local-text"), /Zmizí účtenek: 1/);

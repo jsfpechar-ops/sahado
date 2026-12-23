@@ -846,5 +846,7 @@ window.POS_VI = {
 "Záloha": "Bản sao lưu",
 "Záloha je uložená v počítači.": "Đã lưu bản sao lưu trên máy.",
 "Zálohu se nepodařilo uložit.": "Không lưu được bản sao lưu.",
-"verze: {0} · heslo k zálohám:": "phiên bản: {0} · mật khẩu sao lưu:"
+"verze: {0} · heslo k zálohám:": "phiên bản: {0} · mật khẩu sao lưu:",
+"Pokladna se zálohuje sama: každou hodinu, když prodáváte, a po vytištění uzávěrky.": "Máy tự sao lưu: mỗi giờ khi đang bán hàng, và sau khi in báo cáo chốt ca.",
+"verze: {0}": "phiên bản: {0}"
 };

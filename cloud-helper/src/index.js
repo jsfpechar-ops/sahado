@@ -4,20 +4,20 @@
 //   auth   : every /api/* request carries X-Device-Id + X-Device-Key (per-shop key derived from env.DEVICE_KEY)
 //   health : POST /api/health               -> upsert health row, touch devices.last_seen, auto-ack recovered alerts
 //   sales  : POST /api/sales/summary, GET /api/sales?from=&to=
-//   backup : POST /api/backup?name= (50 MB cap, keeps newest 60 per device),
+//   backup : POST /api/backup?name= (50 MB cap, keeps the newest 30 days per device),
 //            GET /api/backup/latest (D1 lookup), GET /api/backups
 //   dash   : GET /                         -> read-only inline-HTML dashboard behind HTTP Basic Auth
 //   cron   : scheduled() watchdog           -> alerts for stale (STALE_HOURS, default 18h) / cert_expiring / outbox_stuck
 //
-// Zero-knowledge: backup bodies are AES-256-GCM ciphertext produced client-side;
-// this Worker only ever stores/forwards ciphertext and records its sha256.
+// Backup bodies are zipped SQLite databases, not encrypted by the register (the
+// shop has no password to forget). Only the shop's device key can read them.
 
 const JSON_CT = "application/json; charset=utf-8";
 const OCTET_CT = "application/octet-stream";
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SAFE_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_BACKUP_BYTES = 50 * 1024 * 1024;
-const BACKUPS_KEPT = 60;
+const BACKUPS_KEPT = 30;
 
 // ---------- helpers ----------
 
@@ -346,20 +346,22 @@ async function handleBackupPost(request, url, env, deviceId) {
   if (cl !== null && Number(cl) > MAX_BACKUP_BYTES) {
     return err(413, "backup exceeds 50 MB limit");
   }
-  const ciphertext = await request.arrayBuffer();
-  if (ciphertext.byteLength === 0) {
+  const body = await request.arrayBuffer();
+  if (body.byteLength === 0) {
     return err(400, "empty backup");
   }
-  if (ciphertext.byteLength > MAX_BACKUP_BYTES) {
+  if (body.byteLength > MAX_BACKUP_BYTES) {
     return err(413, "backup exceeds 50 MB limit");
   }
-  const sha256 = await sha256Hex(ciphertext);
+  const sha256 = await sha256Hex(body);
   const key = `${deviceId}/${name}`;
-  await bucket.put(key, ciphertext);
+  await bucket.put(key, body);
+  // A later upload of the same day replaces the earlier one.
+  await env.DB.prepare("DELETE FROM backups WHERE device_id = ? AND name = ?").bind(deviceId, name).run();
   await env.DB.prepare(
     "INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at) VALUES (?, ?, ?, ?, ?)"
-  ).bind(deviceId, name, ciphertext.byteLength, sha256, nowIso()).run();
-  // Auto-acknowledge any stale backup alert once a fresh encrypted backup lands.
+  ).bind(deviceId, name, body.byteLength, sha256, nowIso()).run();
+  // Auto-acknowledge any stale backup alert once a fresh backup lands.
   await env.DB.prepare(
     "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'backup_stale' AND acknowledged = 0"
   ).bind(deviceId).run();
@@ -380,7 +382,7 @@ async function handleBackupPost(request, url, env, deviceId) {
     }
     await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
   }
-  return json({ ok: true, name, size: ciphertext.byteLength });
+  return json({ ok: true, name, size: body.byteLength });
 }
 
 async function handleBackupLatest(url, env, deviceId) {

@@ -124,7 +124,6 @@ for N in 01 02 03 04 05; do
     echo "      shop-$N  /  (unchanged)"
   fi
 done
-echo "    Backup passphrase : <pick a strong passphrase per shop & write in safe>"
 echo ""
 echo "  Your remote logs & backup dashboard:"
 echo "    URL               : ${WORKER_URL:-https://pos-helper.<your-subdomain>.workers.dev}"

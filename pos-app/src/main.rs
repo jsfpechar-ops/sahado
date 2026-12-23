@@ -5,7 +5,6 @@ mod archive;
 mod ares;
 mod cloud;
 mod config;
-mod crypto;
 mod db;
 mod eet;
 mod hardware;

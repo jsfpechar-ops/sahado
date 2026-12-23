@@ -208,6 +208,18 @@
     <h2>Zálohy</h2>
     <div id="cloud-status">načítám…</div>
     <button id="btn-backup" class="ghost">Zálohovat teď</button>
+    <p>Pokladna se zálohuje sama: každou hodinu, když prodáváte, a po vytištění uzávěrky.</p>
+    <details id="backup-tech">
+      <summary>Pro technika: připojení záloh</summary>
+    <label><input type="checkbox" id="c-enabled"> Zapnout zálohy na internet</label>
+    <label>Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
+    <label>Název této pokladny</label><input id="c-devid">
+    <label>Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
+    <label><input type="checkbox" id="c-sales"> Ukládat i denní součty tržeb</label>
+    <label><input type="checkbox" id="c-autoupdate"> Automatické aktualizace</label>
+    <label>Odkud se stahují aktualizace</label><code id="c-repo"></code>
+    <button id="btn-cloud-save" class="primary">Uložit nastavení záloh</button>
+    <div id="cloudset-result"></div>
     <button id="btn-backups" class="ghost">Ukázat zálohy</button>
     <div id="backups-list"></div>
     <details id="local-restore">
@@ -225,7 +237,6 @@
     </details>
     <details>
       <summary>Nový počítač: obnovit data z internetu</summary>
-    <label>Heslo k záloze</label><input id="restore-pass" type="password">
     <button id="btn-restore-preview" class="ghost">Najít poslední zálohu</button>
     <div id="restore-preview-box" class="hidden" style="margin-top:8px;padding:10px;border:1px solid #d0d7de;border-radius:8px;background:#f8fafc">
       <div id="restore-preview-text"></div>
@@ -242,18 +253,6 @@
     </div>
     <div id="restore-result"></div>
     </details>
-    <details>
-      <summary>Pro technika: připojení záloh</summary>
-    <label><input type="checkbox" id="c-enabled"> Zapnout zálohy na internet</label>
-    <label>Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
-    <label>Název této pokladny</label><input id="c-devid">
-    <label>Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
-    <label>Heslo k šifrovaným zálohám</label><input id="c-pass" type="password" placeholder="ponechte prázdné = beze změny">
-    <label><input type="checkbox" id="c-sales"> Ukládat i denní součty tržeb</label>
-    <label><input type="checkbox" id="c-autoupdate"> Automatické aktualizace</label>
-    <label>Odkud se stahují aktualizace</label><code id="c-repo"></code>
-    <button id="btn-cloud-save" class="primary">Uložit nastavení záloh</button>
-    <div id="cloudset-result"></div>
     </details>
   </div>
 
@@ -551,7 +550,7 @@ async function refreshLive() {
   const st = cs.status || {};
   $("cloud-status").innerHTML =
     `zálohy na internet: <b>${cs.enabled ? "zapnuté" : "vypnuté"}</b><br>` +
-    `verze: ${cs.version} · heslo k zálohám: ${cs.has_backup_passphrase ? "uložené" : "<b>chybí</b>"}<br>` +
+    `verze: ${cs.version}<br>` +
     `poslední spojení: ${st.last_health ? (st.last_health.ok ? "OK" : "chyba: " + st.last_health.error) : "—"}<br>` +
     `poslední záloha: ${st.last_backup ? (st.last_backup.ok ? String(st.last_backup.name) : "chyba: " + st.last_backup.error) : "—"}<br>` +
     `poslední kontrola aktualizace: ${st.last_update_check ? (st.last_update_check.ok ? String(st.last_update_check.msg) : "chyba: " + st.last_update_check.error) : "—"}`;
@@ -634,7 +633,7 @@ $("btn-cloud-save").onclick = async () => {
   const r = await fetch("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ enabled: $("c-enabled").checked, worker_url: $("c-url").value.trim(),
       device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
-      backup_passphrase: $("c-pass").value, push_sales: $("c-sales").checked,
+      push_sales: $("c-sales").checked,
       auto_update: $("c-autoupdate").checked }) });
   const d = await r.json();
   $("cloudset-result").textContent = r.ok ? "Uloženo." : `Chyba: ${d.error}`;
@@ -743,7 +742,7 @@ $("btn-restore-preview").onclick = async () => {
   const r = await fetch("/api/admin/restore-preview", {
     method: "POST",
     headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
-    body: JSON.stringify({ passphrase: $("restore-pass").value }),
+    body: "{}",
   });
   const d = await r.json();
   if (!r.ok) {
