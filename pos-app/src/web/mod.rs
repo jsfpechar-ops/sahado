@@ -3,6 +3,8 @@
 
 pub mod static_assets {
     pub const INDEX_HTML: &str = include_str!("static/index.html");
+    pub const I18N_JS: &str = include_str!("static/i18n.js");
+    pub const I18N_VI_JS: &str = include_str!("static/i18n-vi.js");
     pub const APP_JS: &str = include_str!("static/app.js");
     pub const HW_WIZARD_JS: &str = include_str!("static/hw-wizard.js");
     pub const STYLE_CSS: &str = include_str!("static/style.css");
@@ -33,6 +35,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/i18n.js", get(i18n_js))
+        .route("/i18n-vi.js", get(i18n_vi_js))
         .route("/hw-wizard.js", get(hw_wizard_js))
         .route("/style.css", get(style_css))
         .route("/favicon.ico", get(logo_mark))
@@ -372,6 +376,12 @@ async fn logo_mark() -> Response {
 }
 async fn logo_splash() -> Response {
     ([(header::CONTENT_TYPE, "image/webp")], static_assets::LOGO_SPLASH).into_response()
+}
+async fn i18n_js() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], static_assets::I18N_JS).into_response()
+}
+async fn i18n_vi_js() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], static_assets::I18N_VI_JS).into_response()
 }
 async fn admin() -> Html<&'static str> {
     Html(static_assets::ADMIN_HTML)
@@ -959,7 +969,7 @@ async fn api_outbox(State(s): State<Arc<AppState>>) -> Json<Value> {
         .query_row("SELECT COUNT(*) FROM eet_outbox WHERE status='failed'", [], |r| r.get::<_, i64>(0))
         .unwrap_or(0);
     let last_pok: Option<String> = db
-        .query_row("SELECT pok_code FROM eet_outbox WHERE status='sent' ORDER BY sent_at DESC LIMIT 1", [], |r| r.get(0))
+        .query_row("SELECT pok_code FROM eet_outbox WHERE +status='sent' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
         .unwrap_or(None);
     let cert = db.query_row(
         "SELECT eic, evidencni_jednotka, pokladni_zarizeni, cert_not_after FROM eet_config WHERE id=1",

@@ -1549,16 +1549,49 @@ $("storno-confirm").onclick = async () => {
   }
 };
 
-const splashStarted = Date.now();
-function hideSplash() {
-  const splash = $("splash");
-  if (!splash) return;
-  sessionStorage.setItem("splashSeen", "1");
-  // Long enough to be seen, never a flash.
-  setTimeout(() => splash.remove(), Math.max(0, 700 - (Date.now() - splashStarted)));
-}
+// Loading screen: what Havel is up to. It goes away after the last line, once the
+// register has loaded. A click or a key skips the rest.
+const HAVEL = {
+  cs: ["Havel zvedá těžké činky v gymu", "Havel dělá matchu", "Havel skládá nábytek",
+    "Havel jí McDonald's", "Havel jí KFC", "Havel má chuť na kebab", "Havel kupuje byt"],
+  vi: ["Havel đang nâng tạ nặng ở phòng gym", "Havel đang pha matcha", "Havel đang lắp ráp đồ nội thất",
+    "Havel đang ăn McDonald's", "Havel đang ăn KFC", "Havel đang thèm kebab", "Havel đang mua căn hộ"],
+};
+const SPLASH_STEP_MS = 900;
 
-loadConfig().then(loadButtons).finally(hideSplash).then(() => {
+function runSplash() {
+  const splash = $("splash");
+  if (!splash) return () => {};
+  const lines = HAVEL[window.posLang()];
+  let loaded = false, finished = false, i = 0;
+  $("splash-text").textContent = lines[0] + "…";
+  $("splash-skip").textContent = window.posLang() === "vi" ? "Bấm để bỏ qua" : "Klikněte pro přeskočení";
+  const close = () => {
+    if (!loaded || !finished) return;
+    sessionStorage.setItem("splashSeen", "1");
+    window.removeEventListener("keydown", skip, true);
+    splash.remove();
+  };
+  const timer = setInterval(() => {
+    if (++i < lines.length) { $("splash-text").textContent = lines[i] + "…"; return; }
+    clearInterval(timer);
+    finished = true;
+    close();
+  }, SPLASH_STEP_MS);
+  const skip = (e) => {
+    e.preventDefault();
+    e.stopPropagation(); // the key must not reach the cashier behind
+    clearInterval(timer);
+    finished = true;
+    close();
+  };
+  splash.addEventListener("click", skip);
+  window.addEventListener("keydown", skip, true);
+  return () => { loaded = true; close(); };
+}
+const splashLoaded = runSplash();
+
+loadConfig().then(loadButtons).finally(splashLoaded).then(() => {
   renderCart();
   syncPriceInput();
   renderParkedButton();

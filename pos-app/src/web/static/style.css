@@ -511,7 +511,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 #splash {
   position: fixed; inset: 0; z-index: 55; background: #fff;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
-  animation: splash-give-up 0s linear 10s forwards;
+  animation: splash-give-up 0s linear 20s forwards; cursor: pointer; text-align: center;
 }
 #splash img { width: min(280px, 60vw); max-height: 60vh; object-fit: contain; }
 #splash p { color: #555; }
@@ -522,3 +522,13 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 @keyframes splash-spin { to { transform: rotate(360deg); } }
 @keyframes splash-give-up { to { visibility: hidden; } }
 body.has-banner #splash { top: 29px; }
+#splash p { font-size: 1.25rem; font-weight: 600; min-height: 1.6em; padding: 0 16px; }
+#splash small { color: #999; }
+.lang-switch { display: inline-flex; gap: 4px; vertical-align: middle; }
+.lang-switch button {
+  width: 36px; height: 28px; padding: 3px; border-radius: 5px; cursor: pointer;
+  background: none; border: 2px solid transparent; opacity: .5;
+}
+.lang-switch button.on { border-color: #37bbf5; opacity: 1; }
+.lang-switch svg { display: block; width: 100%; height: 100%; }
+.pos-topbar .lang-switch button { min-height: 40px; }
