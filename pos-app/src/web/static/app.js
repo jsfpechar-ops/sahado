@@ -209,6 +209,13 @@ function showGroup(group) {
     const lbl = document.createElement("span");
     lbl.className = "sku-lbl";
     lbl.textContent = b.label;
+    if (b.image) {
+      const img = document.createElement("img");
+      img.src = b.image;
+      img.alt = "";
+      btn.classList.add("has-img");
+      btn.appendChild(img);
+    }
     btn.appendChild(badge);
     btn.appendChild(lbl);
     btn.onclick = () => {

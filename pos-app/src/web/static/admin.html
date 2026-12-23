@@ -24,6 +24,7 @@
     <h2 id="live-title">Pokladna je ve zkušebním režimu</h2>
     <p id="live-text"></p>
     <button type="button" id="btn-go-live" class="primary">Začít doopravdy prodávat</button>
+    <button type="button" id="btn-go-demo" class="ghost hidden">Zapnout zkušební režim</button>
     <div id="live-result"></div>
   </div>
   <div class="card" id="ops-card" data-view="technik">
@@ -124,14 +125,12 @@
   </div>
 
   <div class="card" data-view="technik">
-    <h2>Provozní režim</h2>
-    <label>Režim</label>
-    <select id="m-mode"><option value="playground">Zkušební (účtenky nejsou platné)</option><option value="production">Ostrý provoz</option></select>
-    <label><input type="checkbox" id="m-mock"> Simulovat tiskárnu a zásuvku (jen pro zkoušení)</label>
-    <label><input type="checkbox" id="m-printer"> Automaticky tisknout účtenku po prodeji (jinak jen tlačítkem Vytisknout)</label>
-    <button id="btn-mode" class="primary">Uložit režim</button>
-    <div id="mode-result"></div>
-    <p class="muted">Změna začne platit, až pokladnu restartujete.</p>
+    <h2>Sazby DPH</h2>
+    <p class="muted">Měňte jen při změně zákona. Zboží se přenese na novou sazbu samo, staré účtenky zůstanou.</p>
+    <label for="vat-basic">Základní sazba (%)</label><input id="vat-basic" inputmode="numeric">
+    <label for="vat-reduced">Snížená sazba (%)</label><input id="vat-reduced" inputmode="numeric">
+    <button id="btn-vat-save" class="primary">Uložit sazby a restartovat</button>
+    <div id="vat-result"></div>
   </div>
 
   <div class="card" data-view="tiskarna">
@@ -267,6 +266,13 @@
     <label>DPH</label>
     <div id="g-vat" class="vat-choice"></div>
     <p class="muted">Sazbu DPH určujete vy. Když si nejste jistí, zeptejte se své účetní.</p>
+    <label for="g-image">Obrázek (nemusí být)</label>
+    <div class="image-row">
+      <img id="g-image-preview" alt="" class="hidden">
+      <button type="button" id="g-image-pick" class="ghost">Vybrat obrázek</button>
+      <input type="file" id="g-image" accept="image/*" class="hidden">
+      <button type="button" id="g-image-remove" class="ghost hidden">Odebrat</button>
+    </div>
     <label><input type="checkbox" id="g-active"> Ukazovat na pokladně</label>
     <details>
       <summary>Ochrana proti překlepu</summary>
@@ -454,8 +460,8 @@ async function loadForms() {
   }
   const s = await (await fetch("/api/admin/settings")).json();
   if (s) { $("s-eic").value = s.eic; $("s-jednotka").value = s.evidencni_jednotka; $("s-zarizeni").value = s.pokladni_zarizeni; }
-  const ms = await (await fetch("/api/admin/modeset")).json();
-  $("m-mode").value = ms.mode; $("m-mock").checked = !!ms.mock_hardware; $("m-printer").checked = ms.printer_enabled !== false;
+  const vat = await (await fetch("/api/admin/vat")).json();
+  $("vat-basic").value = vat.basic_rate; $("vat-reduced").value = vat.reduced_rate;
   const ml = await (await fetch("/api/admin/mailset")).json();
   $("mail-enabled").checked = !!ml.enabled;
   $("mail-user").value = ml.smtp_user || "";
@@ -583,12 +589,6 @@ const downloadUcetni = (query) => {
 };
 $("btn-ucetni").onclick = () => downloadUcetni("");
 $("btn-ucetni-detail").onclick = () => downloadUcetni("?detail=1");
-$("btn-mode").onclick = async () => {
-  const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
-    body: JSON.stringify({ mode: $("m-mode").value, mock_hardware: $("m-mock").checked, printer_enabled: $("m-printer").checked }) });
-  const d = await r.json();
-  $("mode-result").textContent = r.ok ? `Uloženo. ${d.note || ""}` : `Chyba: ${d.error}`;
-};
 async function saveMail() {
   const own = $("mail-user").value.trim();
   const r = await fetch("/api/admin/mailset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
@@ -941,6 +941,13 @@ async function loadGoods() {
         span.textContent = text;
         tile.appendChild(span);
       }
+      if (b.image) {
+        const img = document.createElement("img");
+        img.src = b.image;
+        img.alt = "";
+        tile.classList.add("has-img");
+        tile.prepend(img);
+      }
       tile.onclick = () => editGoods(b);
       grid.appendChild(tile);
     }
@@ -972,6 +979,8 @@ function editGoods(b) {
   chooseVat(b.vat_rate);
   $("g-active").checked = b.active;
   $("g-max").value = b.typical_max_czk;
+  $("g-image").value = "";
+  showPicture(b.image || "");
   $("g-result").textContent = "";
   $("goods-modal").classList.remove("hidden");
   $("g-label").focus();
@@ -982,6 +991,36 @@ $("g-group").onchange = () => {
   $("g-group-new").classList.toggle("hidden", !isNew);
   if (isNew) $("g-group-new").focus();
 };
+// The picture shown in the window is the one that gets saved.
+let picture = "";
+function showPicture(data) {
+  picture = data;
+  $("g-image-preview").src = data;
+  $("g-image-preview").classList.toggle("hidden", !data);
+  $("g-image-remove").classList.toggle("hidden", !data);
+}
+// Any photo is shrunk here, so nobody has to prepare files.
+$("g-image").onchange = async () => {
+  const file = $("g-image").files[0];
+  if (!file) return;
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 240 / Math.max(bmp.width, bmp.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bmp.width * scale));
+    canvas.height = Math.max(1, Math.round(bmp.height * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    showPicture(canvas.toDataURL("image/jpeg", 0.75));
+    $("g-result").textContent = "";
+  } catch (e) {
+    $("g-result").textContent = "Tento soubor není obrázek, který umíme otevřít. Zkuste JPG nebo PNG.";
+  }
+};
+$("g-image-pick").onclick = () => $("g-image").click();
+$("g-image-remove").onclick = () => { $("g-image").value = ""; showPicture(""); };
 $("g-cancel").onclick = () => $("goods-modal").classList.add("hidden");
 addEventListener("keydown", (e) => { if (e.key === "Escape") $("goods-modal").classList.add("hidden"); });
 
@@ -1010,6 +1049,7 @@ $("g-save").onclick = async () => {
     vat_rate: Number(document.querySelector("#g-vat .on").dataset.rate),
     typical_max_czk: parseInt($("g-max").value.replace(/\s/g, ""), 10) || editedGoods.typical_max_czk,
     active: $("g-active").checked,
+    image: picture,
   }]);
   $("g-result").textContent = error;
   if (error) return;
@@ -1234,11 +1274,16 @@ async function showSettingsList() {
     return a;
   }));
   const missing = st.production_blockers || [];
-  $("live-card").classList.toggle("hidden", st.mode === "production");
-  $("live-text").textContent = missing.length
-    ? `Účtenky teď nejsou platné. Než začnete doopravdy prodávat: ${missing.join("; ")}.`
-    : "Všechno je připravené. Vaše zboží se přenese, zkušební účtenky ne.";
+  const live = st.mode === "production";
+  $("live-title").textContent = live ? "Ostrý provoz" : "Pokladna je ve zkušebním režimu";
+  $("live-text").textContent = live
+    ? "Účtenky jsou platné. Na zkoušení si můžete zapnout zkušební režim."
+    : missing.length
+      ? `Účtenky teď nejsou platné. Než začnete doopravdy prodávat: ${missing.join("; ")}.`
+      : "Všechno je připravené. Vaše zboží se přenese, zkušební účtenky ne.";
+  $("btn-go-live").classList.toggle("hidden", live);
   $("btn-go-live").disabled = missing.length > 0;
+  $("btn-go-demo").classList.toggle("hidden", !live);
 }
 
 $("btn-go-live").onclick = async () => {
@@ -1251,6 +1296,27 @@ $("btn-go-live").onclick = async () => {
   $("live-result").className = "ok";
   $("live-result").textContent = "Pokladna se znovu spouští. Počkejte asi minutu…";
   restartAndReload();
+};
+$("btn-go-demo").onclick = async () => {
+  if (!confirm("Zapnout zkušební režim? Účtenky pak nebudou platné, dokud nepřepnete zpět.")) return;
+  const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
+    body: JSON.stringify({ mode: "playground" }) });
+  const d = await r.json();
+  if (!r.ok) { $("live-result").className = "err"; $("live-result").textContent = d.error; return; }
+  $("btn-go-demo").disabled = true;
+  $("live-result").className = "ok";
+  $("live-result").textContent = "Pokladna se znovu spouští. Počkejte asi minutu…";
+  restartAndReload();
+};
+$("btn-vat-save").onclick = async () => {
+  const basic = Number($("vat-basic").value), reduced = Number($("vat-reduced").value);
+  if (!confirm(`Nastavit DPH ${basic} % a ${reduced} %? Pokladna se restartuje.`)) return;
+  const r = await fetch("/api/admin/vat", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
+    body: JSON.stringify({ basic_rate: basic, reduced_rate: reduced }) });
+  const d = await r.json().catch(() => ({}));
+  $("vat-result").className = r.ok ? "ok" : "err";
+  $("vat-result").textContent = r.ok ? "Uloženo. Pokladna se restartuje…" : (d.error || "Zadejte celá čísla.");
+  if (r.ok) restartAndReload();
 };
 addEventListener("hashchange", showView);
 showView();

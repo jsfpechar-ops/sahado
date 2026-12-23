@@ -74,6 +74,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/cloudset", get(api_cloud_get).post(api_cloud_post))
         .route("/api/admin/modeset", get(api_mode_get).post(api_mode_post))
         .route("/api/admin/shop", get(api_shop_get).post(api_shop_post))
+        .route("/api/admin/vat", get(api_vat_get).post(api_vat_post))
         .route("/api/admin/hardware", get(api_hw_get).post(api_hw_post))
         .route("/api/admin/hardware/scan", get(api_hw_scan))
         .route("/api/admin/hardware/test-printer", post(api_hw_test_printer))
@@ -286,6 +287,52 @@ fn production_blockers(
     missing
 }
 
+/// Real selling starts by itself at the next start once company, certificate
+/// and hardware are all real. A mode somebody chose in /admin is never changed.
+fn go_live_when_ready(s: &AppState) {
+    let mut cfg = s.config.write().unwrap();
+    if !cfg.is_playground() || cfg.settings_lost || cfg.saved_mode().is_some() {
+        return;
+    }
+    let ready = {
+        let signer = s.signer.read().unwrap();
+        let mock = cfg.saved_server_flag("mock_hardware").unwrap_or(cfg.server.mock_hardware);
+        production_blockers(&cfg, signer.as_ref(), mock).is_empty()
+    };
+    if ready {
+        if let Err(e) = cfg.save_overrides(&json!({"server": {"mode": "production"}})) {
+            tracing::warn!("automatic switch to real mode not saved: {e}");
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct VatPost {
+    basic_rate: u8,
+    reduced_rate: u8,
+}
+
+async fn api_vat_get(State(s): State<Arc<AppState>>) -> Json<Value> {
+    let c = s.cfg();
+    Json(json!({"basic_rate": c.vat.basic_rate, "reduced_rate": c.vat.reduced_rate}))
+}
+
+async fn api_vat_post(State(s): State<Arc<AppState>>, Json(req): Json<VatPost>) -> Response {
+    let rates = crate::config::VatCfg { basic_rate: req.basic_rate, reduced_rate: req.reduced_rate };
+    let valid = crate::config::VatRates::from_cfg(&rates).is_ok()
+        && (1..=99).contains(&req.basic_rate)
+        && (1..=99).contains(&req.reduced_rate);
+    if !valid {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Sazby musí být dvě různá čísla od 1 do 99."}))).into_response();
+    }
+    let patch = json!({"vat": {"basic_rate": req.basic_rate, "reduced_rate": req.reduced_rate}});
+    let mut cfg = s.config.write().unwrap();
+    match cfg.save_overrides(&patch) {
+        Ok(()) => Json(json!({"ok": true, "restart_required": true})).into_response(),
+        Err(e) => save_err_response(e),
+    }
+}
+
 /// GET /setup — serve the wizard until the register is live in production.
 async fn setup_page(State(s): State<Arc<AppState>>) -> Response {
     let signer_loaded = s.signer.read().unwrap().is_some();
@@ -391,6 +438,7 @@ async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
         "position": b.position, "label": b.label,
         "vat_rate": b.vat_rate, "typical_max_czk": b.typical_max_czk,
         "group": b.group,
+        "image": b.image,
     })).collect::<Vec<_>>()))
 }
 
@@ -1219,6 +1267,7 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
         );
     }
     *s.signer.write().unwrap() = Some(verified_signer);
+    go_live_when_ready(&s);
     // Reset queued waiting_for_cert rows so they send immediately.
     {
         let db = s.db.lock().unwrap();
@@ -1896,9 +1945,12 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
     if let Some(v) = req.provozovna_cislo { patch["shop"]["provozovna_cislo"] = json!(v); }
     if let Some(v) = req.sidlo { patch["shop"]["sidlo"] = json!(v); }
     if let Some(v) = req.zapis_rejstrik { patch["shop"]["zapis_rejstrik"] = json!(v); }
-    let mut cfg = s.config.write().unwrap();
-    match cfg.save_overrides(&patch) {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+    let saved = s.config.write().unwrap().save_overrides(&patch);
+    match saved {
+        Ok(()) => {
+            go_live_when_ready(&s);
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => save_err_response(e),
     }
 }
@@ -2474,6 +2526,7 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
             return save_err_response(e);
         }
     }
+    go_live_when_ready(&s);
     let mock = s.cfg().server.mock_hardware;
     s.hardware.reload_config(&candidate);
     s.scanner.reconfigure(&candidate, !mock);

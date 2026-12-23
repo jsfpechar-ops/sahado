@@ -1,6 +1,6 @@
 [package]
 name = "pos"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "Single-binary Rust + SQLite POS appliance (Czech retail, EET 2.0)"
 
@@ -16,8 +16,8 @@ toml = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "builder"] }
 serialport = "4"
-# Pure-Rust PKCS#12 / X.509 / RSA-SHA256 signing (no OpenSSL on Windows)
-p12 = "0.6"
+# Pure-Rust PKCS#12 (legacy and PBES2/AES) / X.509 / RSA-SHA256 signing (no OpenSSL on Windows)
+p12-keystore = "0.4"
 pkcs8 = { version = "0.10", features = ["encryption"] }
 rsa = "0.9"
 sha2 = { version = "0.10", features = ["oid"] }

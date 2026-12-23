@@ -1,12 +1,9 @@
 //! In-memory validation of uploaded EET .p12 certificates (safe cert swap).
 
 use super::EetError;
+use p12_keystore::{error::Error as P12Error, Pkcs12Archive};
 use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
 use x509_parser::prelude::*;
-
-/// DER encoding of the PBES2 encryption-scheme OID 1.2.840.113549.1.5.13
-/// (modern OpenSSL 3 / Windows 11 default for .p12 export).
-pub const PBES2_OID_DER: &[u8] = &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D];
 
 pub struct CertInfo {
     /// CN of the subject — for EET certs this is the EIČ (e.g. CZ00000019).
@@ -16,33 +13,16 @@ pub struct CertInfo {
     pub has_private_key: bool,
 }
 
-fn has_pbes2(p12_bytes: &[u8]) -> bool {
-    p12_bytes
-        .windows(PBES2_OID_DER.len())
-        .any(|w| w == PBES2_OID_DER)
-}
-
-fn pbes2_guidance_err() -> EetError {
-    EetError::Cert("Certifikát .p12 používá moderní šifrování PBES2/AES, které není podporováno. Použijte originální soubor z portálu CA EET nebo jej znovu exportujte v režimu legacy (TripleDES/SHA-1, např. openssl pkcs12 -legacy).".into())
-}
-
-/// Map a p12 parse/decrypt failure to an actionable error. p12 = "0.6" cannot
-/// parse modern PBES2 (AES-256-CBC + HMAC-SHA-256) files, so detect the OID
-/// in the raw bytes and tell the shopkeeper exactly what to do (H-1).
-fn map_p12_err(p12_bytes: &[u8], e: impl std::fmt::Display) -> EetError {
-    if has_pbes2(p12_bytes) {
-        pbes2_guidance_err()
-    } else {
-        EetError::P12(e.to_string())
-    }
-}
-
-fn mac_mismatch_err(p12_bytes: &[u8]) -> EetError {
-    if has_pbes2(p12_bytes) {
-        pbes2_guidance_err()
-    } else {
-        EetError::Cert("heslo neodpovídá (MAC check selhala)".into())
-    }
+/// Map a PKCS#12 parse/decrypt failure to a Czech message the shopkeeper can act on.
+fn map_p12_err(e: P12Error) -> EetError {
+    EetError::Cert(match e {
+        P12Error::MacError(_) => "heslo neodpovídá (kontrola MAC selhala)".into(),
+        // An unknown cipher often surfaces as a plain decoding error, so one
+        // message has to cover both causes.
+        other => format!(
+            "soubor .p12 nelze přečíst: je poškozený, nebo používá nepodporované šifrování. Použijte originální soubor z portálu CA EET ({other})."
+        ),
+    })
 }
 
 /// Parse a .p12, verify its MAC, and return `(leaf_cert_der, private_key_der)`
@@ -52,16 +32,12 @@ pub fn extract_leaf_and_key(
     p12_bytes: &[u8],
     password: &str,
 ) -> Result<(Vec<u8>, Vec<u8>), EetError> {
-    let pfx = p12::PFX::parse(p12_bytes).map_err(|e| map_p12_err(p12_bytes, e))?;
-    if !pfx.verify_mac(password) {
-        return Err(mac_mismatch_err(p12_bytes));
-    }
-    let certs = pfx
-        .cert_bags(password)
-        .map_err(|e| map_p12_err(p12_bytes, e))?;
-    let keys = pfx
-        .key_bags(password)
-        .map_err(|e| map_p12_err(p12_bytes, e))?;
+    // Verifies the MAC and decrypts both legacy (RC2/TripleDES) and modern
+    // (PBES2/AES, the OpenSSL 3 and Windows 11 default) files. Never panics on
+    // bad input, which matters because release builds use panic = "abort".
+    let archive = Pkcs12Archive::from_pkcs12(p12_bytes, password).map_err(map_p12_err)?;
+    let certs: Vec<Vec<u8>> = archive.certs.iter().map(|c| c.cert.as_der().to_vec()).collect();
+    let keys: Vec<Vec<u8>> = archive.keys.iter().map(|k| k.key.as_der().to_vec()).collect();
     if certs.is_empty() {
         return Err(EetError::Cert("v p12 není žádný certifikát".into()));
     }
@@ -198,36 +174,55 @@ mod tests {
         assert_eq!(leaf.public_key().raw, pub_der.as_bytes());
     }
 
+    /// testdata/*.p12 are throwaway self-signed certs (CN=CZ00000019, password
+    /// aaaa1111) made with OpenSSL 3:
+    ///   modern: `openssl pkcs12 -export` (PBES2/AES-256, SHA-256 MAC)
+    ///   legacy: `openssl pkcs12 -export -legacy` (RC2/TripleDES, SHA-1 MAC)
+    ///   unsupported: `... -certpbe CAMELLIA-256-CBC -keypbe CAMELLIA-256-CBC`
+    const MODERN: &str = "testdata/modern-pbes2.p12";
+    const LEGACY: &str = "testdata/legacy.p12";
+    const UNSUPPORTED: &str = "testdata/unsupported-camellia.p12";
+
     #[test]
-    fn pbes2_p12_yields_actionable_czech_guidance() {
-        // Synthetic garbage that still contains the PBES2 OID DER — parsing
-        // fails and the OID detection must produce the explicit Czech message.
-        let mut bytes = vec![0x30, 0x82, 0x01, 0x00, 0x02, 0x01, 0x03];
-        bytes.extend_from_slice(PBES2_OID_DER);
-        bytes.extend_from_slice(&[0x05, 0x00, 0x00, 0x00]);
-        match extract_leaf_and_key(&bytes, "x") {
-            Err(EetError::Cert(msg)) => {
-                assert!(msg.contains("PBES2"), "expected PBES2 guidance, got: {msg}");
-                assert!(msg.contains("legacy"), "expected legacy export hint, got: {msg}");
-                assert!(msg.contains("openssl pkcs12 -legacy"), "got: {msg}");
+    fn modern_and_legacy_files_load() {
+        for path in [MODERN, LEGACY] {
+            let p12 = std::fs::read(path).unwrap();
+            let info = validate_for_swap(&p12, "aaaa1111", "CZ00000019", 1_800_000_000)
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(info.has_private_key);
+            crate::eet::signer::Signer::from_p12(&p12, "aaaa1111")
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+    }
+
+    fn cert_err(bytes: &[u8], password: &str) -> String {
+        match extract_leaf_and_key(bytes, password) {
+            Err(EetError::Cert(msg)) => msg,
+            other => panic!("expected EetError::Cert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failures_yield_czech_errors() {
+        let modern = std::fs::read(MODERN).unwrap();
+        assert!(cert_err(&modern, "spatneheslo").contains("heslo neodpovídá"));
+        let unsupported = std::fs::read(UNSUPPORTED).unwrap();
+        assert!(cert_err(&unsupported, "aaaa1111").contains("nepodporované šifrování"));
+        assert!(cert_err(b"not a p12", "x").contains("poškozený"));
+        assert!(cert_err(&[], "x").contains("poškozený"));
+    }
+
+    #[test]
+    fn damaged_files_never_panic() {
+        for path in [MODERN, LEGACY] {
+            let good = std::fs::read(path).unwrap();
+            // Every third offset keeps the debug-build key derivation affordable.
+            for i in (0..good.len()).step_by(3) {
+                let _ = extract_leaf_and_key(&good[..i], "aaaa1111");
+                let mut bad = good.clone();
+                bad[i] ^= 0xff;
+                let _ = extract_leaf_and_key(&bad, "aaaa1111");
             }
-            other => panic!("expected EetError::Cert with PBES2 guidance, got {other:?}"),
-        }
-        // …and without the OID the same garbage is a plain P12 error.
-        let plain = vec![0x30, 0x82, 0x01, 0x00, 0x02, 0x01, 0x03];
-        match extract_leaf_and_key(&plain, "x") {
-            Err(EetError::P12(_)) => {}
-            other => panic!("expected EetError::P12, got {other:?}"),
-        }
-        // Modern PBES2 .p12 files pass PFX::parse and fail SHA-1 verify_mac;
-        // mac_mismatch_err must surface the PBES2 guidance instead of wrong-password.
-        match mac_mismatch_err(&bytes) {
-            EetError::Cert(msg) => assert!(msg.contains("PBES2"), "got: {msg}"),
-            other => panic!("expected EetError::Cert with PBES2 guidance, got {other:?}"),
-        }
-        match mac_mismatch_err(&plain) {
-            EetError::Cert(msg) => assert!(msg.contains("MAC check"), "got: {msg}"),
-            other => panic!("expected wrong-password EetError::Cert, got {other:?}"),
         }
     }
 }

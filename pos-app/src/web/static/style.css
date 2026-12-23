@@ -29,6 +29,9 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 .topbar-btn:hover { background: rgba(255,255,255,.22); }
 
 /* Live EET / internet / RAM / system traffic-light badge in the top bar */
+/* A missing device: a strip in the page flow, so it never covers buttons. */
+.hw-alert { flex: none; background: #d97706; color: #fff; padding: 7px 14px; text-align: center; font-weight: 700; }
+.hw-alert a { color: #fff; margin-left: 10px; }
 .signal-pill {
   display: inline-flex; align-items: center; gap: 7px;
   padding: 5px 12px; border-radius: 999px; font-size: .85rem; font-weight: 700;
@@ -57,10 +60,6 @@ a.topbar-icon-btn { text-decoration: none; }
 
 .pos-layout {
   flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 370px;
-}
-@media (max-width: 900px) {
-  body.pos-body { height: auto; overflow: auto; }
-  .pos-layout { grid-template-columns: 1fr; }
 }
 
 .pos-left { min-width: 0; display: flex; flex-direction: column; min-height: 0; background: #f2f3f5; border-right: 1px solid #d5d9df; }
@@ -375,3 +374,131 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .vat-choice .on { background: #4a6b82; border-color: #4a6b82; color: #fff; }
 #goods-modal input[type="checkbox"] { width: auto; }
 #hw-wizard-root:not(.show-tech) .hw-tech { display: none; }
+
+/* --- Fits any shop screen, mouse or finger (incl. Windows zoom 125-150 %) --- */
+.topbar-left { min-width: 0; margin-right: 10px; }
+.pos-topbar h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.signal-pill, .topbar-icon-btn, .topbar-clock { white-space: nowrap; }
+.topbar-right { flex: none; }
+.topbar-btn, .topbar-icon-btn, .signal-pill { min-height: 40px; }
+.topbar-btn { display: inline-flex; align-items: center; }
+.hw-alert a { display: inline-block; padding: 6px 10px; }
+#pay-confirm { position: sticky; bottom: 0; z-index: 2; flex: none; }
+@media (pointer: coarse) {
+  .admin button, .admin select, .admin input:not([type=checkbox]):not([type=radio]) { min-height: 40px; }
+  .cart-clear-btn, .row-del { min-width: 40px; min-height: 40px; justify-content: center; }
+}
+/* Narrower screens keep goods and Pay side by side; only the column shrinks. */
+@media (max-width: 1100px) {
+  .pos-layout { grid-template-columns: minmax(0, 1fr) 320px; }
+  .topbar-right { gap: 6px; }
+  .signal-pill { font-size: .8rem; }
+}
+@media (max-width: 900px) {
+  .grid { grid-template-columns: repeat(4, 1fr); }
+  .topbar-clock { display: none; }
+}
+/* Short screens: smaller keys so the Pay bar never falls off the bottom. */
+@media (max-height: 700px) {
+  .pos-topbar { padding: 4px 10px; }
+  .hw-alert { padding: 2px 10px; }
+  .cart-header { padding: 4px 10px; }
+  .cart { min-height: 48px; }
+  .gk-keypad button { padding: 8px 6px; }
+  .gk-pay-bar { padding: 10px 18px; }
+  .grid { padding: 6px; gap: 6px; }
+  .sku-tile { min-height: 62px; padding-top: 4px; }
+  .checkout-topbar { padding: 6px 20px; }
+  .checkout-body { padding-top: 10px; padding-bottom: 0; }
+  .checkout-right { gap: 8px; }
+}
+@media (max-height: 560px) {
+  .gk-keypad button { padding: 5px 6px; }
+  .cart-empty { padding: 8px; }
+}
+/* Phone-sized: one column, the page scrolls, Pay stays at the bottom. */
+@media (max-width: 700px) {
+  body.pos-body { height: auto; overflow: auto; }
+  .pos-layout { grid-template-columns: 1fr; }
+  .pos-topbar, .topbar-right { flex-wrap: wrap; gap: 6px; }
+  .topbar-right { flex: 1 1 100%; }
+  .grid { grid-template-columns: repeat(3, 1fr); }
+  .gk-pay-bar { position: sticky; bottom: 0; }
+  .admin { max-width: 100%; overflow-wrap: anywhere; }
+  .admin .row, .admin .field-row, .admin nav { flex-wrap: wrap; }
+}
+/* Pay screen on narrow screens: the buttons matter more than the receipt preview. */
+@media (max-width: 860px) { .checkout-left { display: none; } }
+@media (max-width: 700px) {
+  body.pos-body { padding-bottom: 60px; }
+  .gk-pay-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; }
+}
+@media (max-width: 1100px) {
+  .cart-header { padding-left: 8px; padding-right: 6px; }
+  .cart-header-right { gap: 4px; }
+  .cart-header-total { font-size: 1.05rem; }
+}
+@media (max-width: 700px) {
+  .set-row { flex-wrap: wrap; gap: 4px 12px; }
+  .set-title { min-width: 0; }
+  .set-state { white-space: normal; }
+}
+
+/* Goods groups along the bottom, one colour each; goods buttons use the free room. */
+/* Both columns share one header height and one footer height, so edges line up. */
+.pos-body { --head: 56px; --foot: 60px; }
+.pos-strip, .cart-header { height: var(--head); flex: none; padding-top: 0; padding-bottom: 0; }
+.gk-pay-bar, .groups { height: var(--foot); flex: none; padding-top: 0; padding-bottom: 0; }
+#grid { grid-auto-rows: minmax(min-content, 150px); }
+/* The name sits in the middle of the button; the bottom edge shows the VAT kind. */
+#grid .sku-tile { padding: 0; justify-content: center; border-bottom: 5px solid #4a6b82; }
+#grid .sku-tile.vat-reduced { border-bottom-color: #5a9e6f; }
+#grid .sku-tile.vat-exempt { border-bottom-color: #b88446; }
+#grid .sku-vat { position: absolute; top: 6px; right: 6px; }
+#grid .sku-tile .sku-lbl { margin: 0; padding: 14px 8px 0; background: none; color: #222; font-size: 1.1rem; }
+.groups { gap: 2px; padding: 0; flex-wrap: nowrap; }
+#groups button {
+  position: relative; flex: 1 1 0; min-width: 0; height: 100%; display: block; padding: 0 8px;
+  border: 0; border-radius: 0; color: #fff; font-size: 1.1rem;
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+#groups button:nth-child(6n+1) { background: #2f7d40; }
+#groups button:nth-child(6n+2) { background: #a81f45; }
+#groups button:nth-child(6n+3) { background: #3f6079; }
+#groups button:nth-child(6n+4) { background: #8a5a12; }
+#groups button:nth-child(6n+5) { background: #5b3a6e; }
+#groups button:nth-child(6n) { background: #1f6f73; }
+/* Selected: a small notch pointing into the tab. Every tab keeps the same shape. */
+#groups button.on::before {
+  content: ""; position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+  border: 10px solid transparent; border-top-color: #f2f3f5; border-bottom: 0;
+}
+@media (max-height: 700px) {
+  .pos-body { --head: 46px; --foot: 48px; }
+  #groups button { font-size: .95rem; }
+  #grid .sku-tile .sku-lbl { font-size: .95rem; padding-top: 12px; }
+  .pos-strip .drawer-icon-btn { padding: 4px 12px; }
+}
+/* On a phone the page scrolls, so the groups stay above the goods. */
+@media (max-width: 700px) { .groups { order: -1; } }
+
+/* Optional picture on a goods button: fills it, the name sits in a band below. */
+.sku-tile img { position: absolute; top: 0; left: 0; width: 100%; height: calc(100% - 30px); object-fit: contain; padding: 4px; pointer-events: none; }
+.sku-tile .sku-vat { z-index: 1; }
+#grid .sku-tile.has-img { justify-content: flex-end; }
+.sku-tile.has-img .sku-lbl, #grid .sku-tile.has-img .sku-lbl { margin: 0; padding: 6px 6px; font-size: .95rem; line-height: 1.2; }
+/* Admin goods: every tile the same height and name bar, with or without a picture */
+.goods-grid .sku-tile { min-height: 110px; }
+.goods-grid .sku-tile.has-img .sku-lbl { margin: 0 -8px; }
+.goods-grid .sku-tile img { height: calc(100% - 32px); }
+.image-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.image-row img { width: 64px; height: 64px; object-fit: contain; border: 1px solid #d5d9df; border-radius: 6px; }
+#goods-modal .modal-box { max-height: calc(100vh - 40px); overflow-y: auto; }
+
+/* Narrow screens with many groups: show the whole name, on two lines if needed */
+@media (min-width: 701px) and (max-width: 1100px) {
+  #groups button { padding-left: 3px; padding-right: 3px; font-size: .85rem; line-height: 1.15; white-space: normal; overflow-wrap: anywhere; }
+}
+@media (min-width: 701px) and (max-width: 850px) {
+  #groups button { padding-left: 1px; padding-right: 1px; font-size: .74rem; }
+}
