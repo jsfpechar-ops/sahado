@@ -38,6 +38,9 @@ pub struct AppState {
     pub cloud_status: RwLock<serde_json::Value>,
     /// Short-lived staged restore session created by POST /api/admin/restore-preview.
     pub pending_restore: Mutex<Option<cloud::PendingRestore>>,
+    /// Serializes cloud backup uploads and restore downloads/commits, so two jobs
+    /// never write the same restore point or staging file.
+    pub cloud_jobs: tokio::sync::Mutex<()>,
     http: reqwest::Client,
 }
 
@@ -335,6 +338,7 @@ async fn async_main(lowspec: bool, config: Config) {
         signer: RwLock::new(None),
         cloud_status: RwLock::new(serde_json::json!({})),
         pending_restore: Mutex::new(None),
+        cloud_jobs: tokio::sync::Mutex::new(()),
     });
     reload_signer(&state);
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's

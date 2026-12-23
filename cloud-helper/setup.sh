@@ -69,6 +69,10 @@ node -e '
 echo "==> Applying D1 schema (schema.sql, idempotent)..."
 "$WRANGLER" d1 execute pos-helper-db --remote --yes --file=schema.sql
 
+echo "==> Upgrading backup columns (migrations/0002, skipped when already applied)..."
+"$WRANGLER" d1 execute pos-helper-db --remote --yes --file=migrations/0002_chunked_backups.sql \
+  || echo "    already applied (duplicate column) or fresh schema; continuing."
+
 for BUCKET in $(grep -Eo '^bucket_name = "[^"]+"' wrangler.toml | cut -d'"' -f2); do
   echo "==> Ensuring R2 bucket '$BUCKET' exists..."
   if ! R2_OUT="$("$WRANGLER" r2 bucket create "$BUCKET" 2>&1)"; then

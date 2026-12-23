@@ -4,8 +4,14 @@
 //   auth   : every /api/* request carries X-Device-Id + X-Device-Key (per-shop key derived from env.DEVICE_KEY)
 //   health : POST /api/health               -> upsert health row, touch devices.last_seen, auto-ack recovered alerts
 //   sales  : POST /api/sales/summary, GET /api/sales?from=&to=
-//   backup : POST /api/backup?name= (50 MB cap, keeps the newest 30 days per device),
-//            GET /api/backup/latest (D1 lookup), GET /api/backups
+//   backup : chunked, versioned restore points (see "Backup protocol" in README.md):
+//            POST /api/backup/part?upload=&index=&mode=&sha256=  (one staged part, <= 50 MB)
+//            POST /api/backup/commit?upload=&mode=              (JSON manifest, atomic publish)
+//            GET  /api/backup/manifest?mode=                    (latest restore point)
+//            GET  /api/backup/part?upload=&index=&mode=         (one part of it)
+//            GET  /api/backup/latest?mode=                      (whole zip, streamed)
+//            POST /api/backup?name=&mode=                       (single object, legacy register)
+//            GET  /api/backups?mode=                            (list)
 //   sales  : POST/GET /api/saleslog         -> one copy per sale, for restore
 //   dash   : GET /                         -> read-only inline-HTML dashboard behind HTTP Basic Auth
 //   cron   : scheduled() watchdog           -> alerts for stale (STALE_HOURS, default 18h) / cert_expiring / outbox_stuck
@@ -18,6 +24,13 @@ const OCTET_CT = "application/octet-stream";
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SAFE_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_BACKUP_BYTES = 50 * 1024 * 1024;
+const MAX_PART_BYTES = MAX_BACKUP_BYTES;
+const MAX_PARTS = 256;
+const MANIFEST_VERSION = 1;
+const MODES = ["production", "playground"];
+const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const STAGING_TTL_MS = 24 * 60 * 60 * 1000;
 const BACKUPS_KEPT = 30;
 
 // ---------- helpers ----------
@@ -325,105 +338,350 @@ async function handleSalesGet(url, env, deviceId) {
   return json({ rows: results ?? [] });
 }
 
-function modeFilterSql(mode) {
-  if (mode === "playground") {
-    return " AND name LIKE '%\\_playground\\_%' ESCAPE '\\'";
-  }
-  if (mode === "production") {
-    return " AND name NOT LIKE '%\\_playground\\_%' ESCAPE '\\'";
-  }
-  return "";
+// ---------- backups ----------
+//
+// A restore point is a zip of one SQLite file, stored as numbered parts of at most
+// MAX_PART_BYTES each. Parts are staged under a fresh upload id. One D1 batch then
+// publishes the restore point and drops the one it replaces. Until that batch
+// commits, the previous restore point is untouched and still restorable, and the
+// old objects are removed only after the new one is in place.
+// Every request names its mode. The mode is never read from a name.
+
+function parseMode(value) {
+  return MODES.includes(value) ? value : null;
 }
 
+function newUploadId() {
+  return [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+const partKey = (deviceId, uploadId, index) =>
+  `${deviceId}/chunks/${uploadId}/${String(index).padStart(5, "0")}`;
+const objectKey = (deviceId, name) => `${deviceId}/${name}`;
+
+// A name must start with this device and this mode, so a request cannot file a
+// backup under another shop's name or under the other mode.
+function nameBelongs(name, deviceId, mode) {
+  return typeof name === "string" && SAFE_NAME_RE.test(name) && name.startsWith(`${deviceId}_${mode}_`);
+}
+
+async function objectExists(bucket, key) {
+  const found = typeof bucket.head === "function" ? await bucket.head(key) : await bucket.get(key);
+  return found !== null && found !== undefined;
+}
+
+async function latestBackup(env, deviceId, mode) {
+  return env.DB.prepare(
+    `SELECT id, name, size_bytes, sha256, format, upload_id, manifest_json
+     FROM backups WHERE device_id = ? AND mode = ? ORDER BY id DESC LIMIT 1`
+  ).bind(deviceId, mode).first();
+}
+
+async function uploadIsCommitted(env, deviceId, uploadId) {
+  const row = await env.DB.prepare("SELECT id FROM backups WHERE device_id = ? AND upload_id = ?")
+    .bind(deviceId, uploadId).first();
+  return row !== null && row !== undefined;
+}
+
+// Returns false when the index already holds different content.
+async function stagePart(env, bucket, deviceId, uploadId, mode, index, body, sha256) {
+  const existing = await env.DB.prepare(
+    "SELECT mode, size_bytes, sha256 FROM backup_parts WHERE device_id = ? AND upload_id = ? AND part_index = ?"
+  ).bind(deviceId, uploadId, index).first();
+  if (existing && (existing.mode !== mode || existing.size_bytes !== body.byteLength || existing.sha256 !== sha256)) {
+    return false;
+  }
+  if (!existing) {
+    await env.DB.prepare(
+      `INSERT INTO backup_parts (device_id, upload_id, mode, part_index, size_bytes, sha256, uploaded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).bind(deviceId, uploadId, mode, index, body.byteLength, sha256, nowIso()).run();
+  }
+  // Written again even when the row exists, so a retry repairs an object lost after its row.
+  await bucket.put(partKey(deviceId, uploadId, index), body);
+  return true;
+}
+
+async function handleBackupPartPost(request, url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
+  const uploadId = url.searchParams.get("upload") ?? "";
+  const mode = parseMode(url.searchParams.get("mode"));
+  const index = Number(url.searchParams.get("index"));
+  const sha256 = url.searchParams.get("sha256") ?? "";
+  if (!UPLOAD_ID_RE.test(uploadId)) return err(400, "query param upload must be a valid upload id");
+  if (!mode) return err(400, "query param mode must be playground or production");
+  if (!Number.isInteger(index) || index < 0 || index >= MAX_PARTS) {
+    return err(400, `query param index must be 0 to ${MAX_PARTS - 1}`);
+  }
+  if (!SHA256_RE.test(sha256)) return err(400, "query param sha256 must be a lowercase hex SHA-256");
+  const cl = request.headers.get("Content-Length");
+  if (cl !== null && Number(cl) > MAX_PART_BYTES) return err(413, "backup part exceeds 50 MB limit");
+  const body = await request.arrayBuffer();
+  if (body.byteLength === 0) return err(400, "empty backup part");
+  if (body.byteLength > MAX_PART_BYTES) return err(413, "backup part exceeds 50 MB limit");
+  if ((await sha256Hex(body)) !== sha256) return err(400, "backup part does not match its sha256");
+  if (await uploadIsCommitted(env, deviceId, uploadId)) return err(409, "upload already committed");
+  if (!(await stagePart(env, bucket, deviceId, uploadId, mode, index, body, sha256))) {
+    return err(409, "part index already staged with different content");
+  }
+  return json({ ok: true, index, size: body.byteLength });
+}
+
+function manifestProblem(m, deviceId, mode) {
+  if (!m || typeof m !== "object") return "manifest must be a JSON object";
+  if (m.format_version !== MANIFEST_VERSION) return "unsupported manifest format_version";
+  if (m.mode !== mode) return "manifest mode does not match the request mode";
+  if (!nameBelongs(m.name, deviceId, mode)) return "manifest name must start with this device and mode";
+  if (!SHA256_RE.test(m.sha256)) return "manifest sha256 must be a lowercase hex SHA-256";
+  if (!Array.isArray(m.parts) || m.parts.length < 1 || m.parts.length > MAX_PARTS) {
+    return `manifest needs 1 to ${MAX_PARTS} parts`;
+  }
+  let total = 0;
+  for (let i = 0; i < m.parts.length; i++) {
+    const part = m.parts[i];
+    if (part?.index !== i) return "manifest parts must be numbered 0, 1, 2 in order";
+    if (!Number.isInteger(part.size) || part.size <= 0 || part.size > MAX_PART_BYTES) {
+      return `part ${i} has an invalid size`;
+    }
+    if (!SHA256_RE.test(part.sha256)) return `part ${i} has an invalid sha256`;
+    total += part.size;
+  }
+  if (m.total_size !== total) return "manifest total_size does not match its parts";
+  return null;
+}
+
+async function removeBackup(env, bucket, deviceId, row) {
+  if (row.format !== "chunked") {
+    await bucket.delete(objectKey(deviceId, row.name));
+    return;
+  }
+  const { results } = await env.DB.prepare(
+    "SELECT part_index FROM backup_parts WHERE device_id = ? AND upload_id = ?"
+  ).bind(deviceId, row.upload_id).all();
+  for (const part of results ?? []) {
+    await bucket.delete(partKey(deviceId, row.upload_id, part.part_index));
+  }
+  await env.DB.prepare("DELETE FROM backup_parts WHERE device_id = ? AND upload_id = ?")
+    .bind(deviceId, row.upload_id).run();
+}
+
+// Keeps the newest BACKUPS_KEPT restore points of one mode.
+async function pruneBackups(env, bucket, deviceId, mode) {
+  const { results } = await env.DB.prepare(
+    "SELECT id, name, format, upload_id FROM backups WHERE device_id = ? AND mode = ? ORDER BY id DESC"
+  ).bind(deviceId, mode).all();
+  for (const row of (results ?? []).slice(BACKUPS_KEPT)) {
+    await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
+    await removeBackup(env, bucket, deviceId, row);
+  }
+}
+
+// Removes parts of uploads that never committed (interrupted transfers) after a day.
+async function sweepStaging(env, bucket, deviceId) {
+  const cutoff = new Date(Date.now() - STAGING_TTL_MS).toISOString();
+  const { results } = await env.DB.prepare(
+    `SELECT DISTINCT upload_id FROM backup_parts
+     WHERE device_id = ? AND uploaded_at < ?
+       AND upload_id NOT IN (SELECT upload_id FROM backups WHERE device_id = ? AND upload_id IS NOT NULL)`
+  ).bind(deviceId, cutoff, deviceId).all();
+  for (const { upload_id: uploadId } of results ?? []) {
+    const { results: parts } = await env.DB.prepare(
+      "SELECT part_index FROM backup_parts WHERE device_id = ? AND upload_id = ?"
+    ).bind(deviceId, uploadId).all();
+    for (const part of parts ?? []) await bucket.delete(partKey(deviceId, uploadId, part.part_index));
+    await env.DB.prepare("DELETE FROM backup_parts WHERE device_id = ? AND upload_id = ?")
+      .bind(deviceId, uploadId).run();
+  }
+}
+
+// Publishes a staged upload as the newest restore point of its mode.
+async function commitBackup(env, bucket, deviceId, uploadId, manifest) {
+  const { name, mode, sha256, total_size: size, parts } = manifest;
+  const committed = await env.DB.prepare(
+    "SELECT name, size_bytes, sha256 FROM backups WHERE device_id = ? AND upload_id = ?"
+  ).bind(deviceId, uploadId).first();
+  if (committed) {
+    const same = committed.name === name && committed.size_bytes === size && committed.sha256 === sha256;
+    return same
+      ? json({ ok: true, name, size, parts: parts.length, replay: true })
+      : err(409, "upload id was committed with different content");
+  }
+  const { results: staged } = await env.DB.prepare(
+    "SELECT part_index, size_bytes, sha256, mode FROM backup_parts WHERE device_id = ? AND upload_id = ? ORDER BY part_index"
+  ).bind(deviceId, uploadId).all();
+  if ((staged ?? []).length !== parts.length) return err(409, "not every part of the backup is stored");
+  for (const [i, part] of parts.entries()) {
+    const have = staged[i];
+    if (have.part_index !== part.index || have.size_bytes !== part.size
+        || have.sha256 !== part.sha256 || have.mode !== mode) {
+      return err(409, `part ${part.index} does not match the stored copy`);
+    }
+    if (!(await objectExists(bucket, partKey(deviceId, uploadId, part.index)))) {
+      return err(409, `part ${part.index} is missing from storage`);
+    }
+  }
+  const { results: replaced } = await env.DB.prepare(
+    "SELECT id, name, format, upload_id FROM backups WHERE device_id = ? AND name = ?"
+  ).bind(deviceId, name).all();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at, mode, format, upload_id, manifest_json)
+       VALUES (?, ?, ?, ?, ?, ?, 'chunked', ?, ?)`
+    ).bind(deviceId, name, size, sha256, nowIso(), mode, uploadId, JSON.stringify(manifest)),
+    env.DB.prepare("DELETE FROM backups WHERE device_id = ? AND name = ? AND upload_id IS NOT ?")
+      .bind(deviceId, name, uploadId),
+  ]);
+  // The new restore point is published. Cleanup failures only leave garbage that the next
+  // commit or the 24 h sweep removes; they must not turn a published backup into an error.
+  try {
+    for (const row of replaced ?? []) {
+      if (row.upload_id !== uploadId) await removeBackup(env, bucket, deviceId, row);
+    }
+    await env.DB.prepare(
+      "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'backup_stale' AND acknowledged = 0"
+    ).bind(deviceId).run();
+    await pruneBackups(env, bucket, deviceId, mode);
+    await sweepStaging(env, bucket, deviceId);
+  } catch (e) {
+    console.warn(`backup cleanup after commit failed: ${e?.message ?? e}`);
+  }
+  return json({ ok: true, name, size, parts: parts.length });
+}
+
+async function handleBackupCommitPost(request, url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
+  const uploadId = url.searchParams.get("upload") ?? "";
+  const mode = parseMode(url.searchParams.get("mode"));
+  if (!UPLOAD_ID_RE.test(uploadId)) return err(400, "query param upload must be a valid upload id");
+  if (!mode) return err(400, "query param mode must be playground or production");
+  let manifest;
+  try {
+    manifest = await request.json();
+  } catch {
+    return err(400, "invalid manifest JSON");
+  }
+  const problem = manifestProblem(manifest, deviceId, mode);
+  if (problem) return err(400, problem);
+  return commitBackup(env, bucket, deviceId, uploadId, manifest);
+}
+
+// A single-object upload from a register built before chunking: one part, one commit.
 async function handleBackupPost(request, url, env, deviceId) {
   const bucket = bucketFor(env, deviceId);
   if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
   const name = url.searchParams.get("name");
-  if (!name || !SAFE_NAME_RE.test(name)) {
-    return err(400, "query param name must be a non-empty object name ([A-Za-z0-9._-]+)");
+  const mode = parseMode(url.searchParams.get("mode"));
+  if (!mode) return err(400, "query param mode must be playground or production");
+  if (!nameBelongs(name, deviceId, mode)) {
+    return err(400, "query param name must start with this device and mode");
   }
-  // L-5: reject oversized backups BEFORE buffering the body into memory.
   const cl = request.headers.get("Content-Length");
-  if (cl !== null && Number(cl) > MAX_BACKUP_BYTES) {
-    return err(413, "backup exceeds 50 MB limit");
-  }
+  if (cl !== null && Number(cl) > MAX_PART_BYTES) return err(413, "backup exceeds 50 MB limit");
   const body = await request.arrayBuffer();
-  if (body.byteLength === 0) {
-    return err(400, "empty backup");
-  }
-  if (body.byteLength > MAX_BACKUP_BYTES) {
-    return err(413, "backup exceeds 50 MB limit");
-  }
+  if (body.byteLength === 0) return err(400, "empty backup");
+  if (body.byteLength > MAX_PART_BYTES) return err(413, "backup exceeds 50 MB limit");
   const sha256 = await sha256Hex(body);
-  const key = `${deviceId}/${name}`;
-  await bucket.put(key, body);
-  // A later upload of the same day replaces the earlier one.
-  await env.DB.prepare("DELETE FROM backups WHERE device_id = ? AND name = ?").bind(deviceId, name).run();
-  await env.DB.prepare(
-    "INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at) VALUES (?, ?, ?, ?, ?)"
-  ).bind(deviceId, name, body.byteLength, sha256, nowIso()).run();
-  // Auto-acknowledge any stale backup alert once a fresh backup lands.
-  await env.DB.prepare(
-    "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'backup_stale' AND acknowledged = 0"
-  ).bind(deviceId).run();
-  // Prune per mode bucket (playground vs production) so playground tests never
-  // evict production snapshots from the 60-backup retention window.
-  const isPlayground = name.includes("_playground_");
-  const modeSql = modeFilterSql(isPlayground ? "playground" : "production");
-  const { results: rows } = await env.DB.prepare(
-    `SELECT id, name FROM backups WHERE device_id = ?${modeSql} ORDER BY id DESC`
-  ).bind(deviceId).all();
-  const all = rows ?? [];
-  const kept = all.slice(0, BACKUPS_KEPT);
-  const stale = all.slice(BACKUPS_KEPT);
-  const keptNames = new Set(kept.map((r) => r.name));
-  for (const row of stale) {
-    if (!keptNames.has(row.name)) {
-      await bucket.delete(`${deviceId}/${row.name}`);
-    }
-    await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
+  const uploadId = newUploadId();
+  if (!(await stagePart(env, bucket, deviceId, uploadId, mode, 0, body, sha256))) {
+    return err(409, "part index already staged with different content");
   }
-  return json({ ok: true, name, size: body.byteLength });
+  return commitBackup(env, bucket, deviceId, uploadId, {
+    format_version: MANIFEST_VERSION,
+    mode,
+    name,
+    total_size: body.byteLength,
+    sha256,
+    parts: [{ index: 0, size: body.byteLength, sha256 }],
+  });
+}
+
+// Streams the parts one at a time, so the Worker never holds a whole backup in memory.
+function streamParts(bucket, deviceId, uploadId, parts) {
+  let next = 0;
+  return new ReadableStream({
+    async pull(controller) {
+      if (next >= parts.length) {
+        controller.close();
+        return;
+      }
+      const index = parts[next++].part_index;
+      const object = await bucket.get(partKey(deviceId, uploadId, index));
+      if (!object) {
+        controller.error(new Error(`part ${index} missing from storage`));
+        return;
+      }
+      controller.enqueue(new Uint8Array(await object.arrayBuffer()));
+    },
+  });
 }
 
 async function handleBackupLatest(url, env, deviceId) {
   const bucket = bucketFor(env, deviceId);
   if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
-  const mode = url.searchParams.get("mode");
-  if (mode && mode !== "playground" && mode !== "production") {
-    return err(400, "query param mode must be playground or production");
+  const mode = parseMode(url.searchParams.get("mode"));
+  if (!mode) return err(400, "query param mode must be playground or production");
+  const row = await latestBackup(env, deviceId, mode);
+  if (!row) return err(404, `no ${mode} backups for this device`);
+  const headers = { "Content-Type": OCTET_CT, "X-Backup-Name": row.name, "X-Backup-Sha256": row.sha256 };
+  if (row.format !== "chunked") {
+    const object = await bucket.get(objectKey(deviceId, row.name));
+    if (!object) return err(404, "backup object missing in R2");
+    return new Response(object.body, { status: 200, headers });
   }
-  const modeSql = modeFilterSql(mode);
-  // H-14: ask D1 (paginated, authoritative) instead of an unpaginated R2 list.
-  const row = await env.DB.prepare(
-    `SELECT name, sha256 FROM backups WHERE device_id = ?${modeSql} ORDER BY id DESC LIMIT 1`
-  ).bind(deviceId).first();
-  if (!row) {
-    return err(404, mode ? `no ${mode} backups for this device` : "no backups for this device");
+  const { results } = await env.DB.prepare(
+    "SELECT part_index FROM backup_parts WHERE device_id = ? AND upload_id = ? ORDER BY part_index"
+  ).bind(deviceId, row.upload_id).all();
+  if (!results?.length) return err(404, "backup parts missing in R2");
+  return new Response(streamParts(bucket, deviceId, row.upload_id, results), {
+    status: 200,
+    headers: { ...headers, "Content-Length": String(row.size_bytes) },
+  });
+}
+
+async function handleBackupManifest(url, env, deviceId) {
+  const mode = parseMode(url.searchParams.get("mode"));
+  if (!mode) return err(400, "query param mode must be playground or production");
+  const row = await latestBackup(env, deviceId, mode);
+  if (!row) return err(404, `no ${mode} backups for this device`);
+  if (row.format !== "chunked") {
+    return json({ format: "object", name: row.name, size: row.size_bytes, sha256: row.sha256 });
   }
-  const object = await bucket.get(`${deviceId}/${row.name}`);
-  if (!object) {
-    return err(404, "backup object missing in R2");
-  }
+  return json({ format: "chunked", upload_id: row.upload_id, ...JSON.parse(row.manifest_json ?? "{}") });
+}
+
+async function handleBackupPart(url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
+  const uploadId = url.searchParams.get("upload") ?? "";
+  const mode = parseMode(url.searchParams.get("mode"));
+  const index = Number(url.searchParams.get("index"));
+  if (!UPLOAD_ID_RE.test(uploadId)) return err(400, "query param upload must be a valid upload id");
+  if (!mode) return err(400, "query param mode must be playground or production");
+  if (!Number.isInteger(index) || index < 0 || index >= MAX_PARTS) return err(400, "query param index is out of range");
+  const owned = await env.DB.prepare("SELECT id FROM backups WHERE device_id = ? AND upload_id = ? AND mode = ?")
+    .bind(deviceId, uploadId, mode).first();
+  const part = owned
+    ? await env.DB.prepare(
+      "SELECT size_bytes, sha256 FROM backup_parts WHERE device_id = ? AND upload_id = ? AND part_index = ?"
+    ).bind(deviceId, uploadId, index).first()
+    : null;
+  if (!part) return err(404, "no such backup part");
+  const object = await bucket.get(partKey(deviceId, uploadId, index));
+  if (!object) return err(404, "backup part missing in R2");
   return new Response(object.body, {
     status: 200,
-    headers: {
-      "Content-Type": OCTET_CT,
-      "X-Backup-Name": row.name,
-      "X-Backup-Sha256": row.sha256,
-    },
+    headers: { "Content-Type": OCTET_CT, "X-Part-Sha256": part.sha256, "X-Part-Size": String(part.size_bytes) },
   });
 }
 
 async function handleBackupsList(url, env, deviceId) {
-  const mode = url.searchParams.get("mode");
-  if (mode && mode !== "playground" && mode !== "production") {
-    return err(400, "query param mode must be playground or production");
-  }
-  const modeSql = modeFilterSql(mode);
+  const mode = parseMode(url.searchParams.get("mode"));
+  if (!mode) return err(400, "query param mode must be playground or production");
   const { results } = await env.DB.prepare(
-    `SELECT name, size_bytes AS size, uploaded_at FROM backups WHERE device_id = ?${modeSql} ORDER BY uploaded_at DESC`
-  ).bind(deviceId).all();
+    "SELECT name, size_bytes AS size, uploaded_at FROM backups WHERE device_id = ? AND mode = ? ORDER BY uploaded_at DESC"
+  ).bind(deviceId, mode).all();
   return json({ backups: results ?? [] });
 }
 
@@ -482,7 +740,11 @@ async function handleArchivePost(request, url, env, deviceId) {
   const bucket = bucketFor(env, deviceId);
   if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
   const name = url.searchParams.get("name");
-  if (!name || !SAFE_NAME_RE.test(name)) return err(400, "bad archive name");
+  const mode = parseMode(url.searchParams.get("mode"));
+  if (!mode) return err(400, "query param mode must be playground or production");
+  if (!name || !SAFE_NAME_RE.test(name) || !name.startsWith(`archive_${mode}_`) || !name.endsWith(".db.zip")) {
+    return err(400, "bad archive name");
+  }
   const body = await request.arrayBuffer();
   if (body.byteLength === 0) return err(400, "empty archive");
   if (body.byteLength > MAX_BACKUP_BYTES) return err(413, "archive exceeds 50 MB limit");
@@ -663,6 +925,14 @@ export default {
             return await handleSalesGet(url, env, deviceId);
           case "POST /api/backup":
             return await handleBackupPost(request, url, env, deviceId);
+          case "POST /api/backup/part":
+            return await handleBackupPartPost(request, url, env, deviceId);
+          case "POST /api/backup/commit":
+            return await handleBackupCommitPost(request, url, env, deviceId);
+          case "GET /api/backup/manifest":
+            return await handleBackupManifest(url, env, deviceId);
+          case "GET /api/backup/part":
+            return await handleBackupPart(url, env, deviceId);
           case "GET /api/backup/latest":
             return await handleBackupLatest(url, env, deviceId);
           case "GET /api/backups":
@@ -709,6 +979,8 @@ export default {
       const staleBackupMs = staleBackupHours * 60 * 60 * 1000;
 
       for (const r of rows ?? []) {
+        const bucket = bucketFor(env, r.device_id);
+        if (bucket) await sweepStaging(env, bucket, r.device_id).catch(() => {});
         const lastSeenMs = r.last_seen ? Date.parse(r.last_seen) : NaN;
         if (Number.isNaN(lastSeenMs) || now - lastSeenMs > staleMs) {
           await raise(r.device_id, "stale", `last_seen ${r.last_seen ?? "never"} (> ${staleHours}h ago)`);

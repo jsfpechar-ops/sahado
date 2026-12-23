@@ -32,13 +32,35 @@ CREATE TABLE IF NOT EXISTS sales_summary (
   PRIMARY KEY (device_id, date)
 );
 
+-- One row per committed restore point. mode is set explicitly by the register
+-- (production | playground), never derived from the name. format 'object' is a
+-- pre-chunking single object at "<device>/<name>"; format 'chunked' is assembled
+-- from backup_parts rows of upload_id, and manifest_json is its committed manifest.
 CREATE TABLE IF NOT EXISTS backups (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id     TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  size_bytes    INTEGER NOT NULL,
+  sha256        TEXT NOT NULL,
+  uploaded_at   TEXT NOT NULL,
+  mode          TEXT,
+  format        TEXT NOT NULL DEFAULT 'object',
+  upload_id     TEXT,
+  manifest_json TEXT
+);
+
+-- Parts of a backup upload. Rows exist before their object (so a crash never
+-- leaves an unlisted object) and stay until the backup they belong to is removed.
+-- Rows of an upload that never committed are swept after 24 h.
+CREATE TABLE IF NOT EXISTS backup_parts (
   device_id   TEXT NOT NULL,
-  name        TEXT NOT NULL,
+  upload_id   TEXT NOT NULL,
+  mode        TEXT NOT NULL,
+  part_index  INTEGER NOT NULL,
   size_bytes  INTEGER NOT NULL,
   sha256      TEXT NOT NULL,
-  uploaded_at TEXT NOT NULL
+  uploaded_at TEXT NOT NULL,
+  PRIMARY KEY (device_id, upload_id, part_index)
 );
 
 CREATE TABLE IF NOT EXISTS releases (
@@ -73,6 +95,7 @@ CREATE TABLE IF NOT EXISTS device_diagnostics (
 
 CREATE INDEX IF NOT EXISTS idx_sales_summary_device_date ON sales_summary (device_id, date);
 CREATE INDEX IF NOT EXISTS idx_backups_device_uploaded ON backups (device_id, uploaded_at);
+CREATE INDEX IF NOT EXISTS idx_backup_parts_uploaded ON backup_parts (uploaded_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts (created_at);
 
 -- One row per sale, sent seconds after it is made. Only needed until the next

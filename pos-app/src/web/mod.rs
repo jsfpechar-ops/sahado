@@ -2869,6 +2869,7 @@ mod tests {
             signer: std::sync::RwLock::new(None),
             cloud_status: std::sync::RwLock::new(serde_json::json!({})),
             pending_restore: std::sync::Mutex::new(None),
+            cloud_jobs: tokio::sync::Mutex::new(()),
             http: reqwest::Client::new(),
         })
     }

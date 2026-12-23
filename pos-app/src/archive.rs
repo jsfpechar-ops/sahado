@@ -13,10 +13,7 @@ pub const LIVE_YEARS_BACK: i32 = 2;
 
 pub fn zip_bytes(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .compression_level(Some(9));
-    zip.start_file(name, opts).map_err(|e| e.to_string())?;
+    zip.start_file(name, zip_options()).map_err(|e| e.to_string())?;
     zip.write_all(data).map_err(|e| e.to_string())?;
     Ok(zip.finish().map_err(|e| e.to_string())?.into_inner())
 }
@@ -28,6 +25,48 @@ pub fn unzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     file.read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+fn zip_options() -> zip::write::SimpleFileOptions {
+    zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(9))
+}
+
+/// Zips the file `src` into `dst`, streaming, so a large database is never held in memory twice.
+pub fn zip_file(name: &str, src: &Path, dst: &Path) -> Result<(), String> {
+    let mut input = std::io::BufReader::new(std::fs::File::open(src).map_err(|e| e.to_string())?);
+    let out = std::io::BufWriter::new(std::fs::File::create(dst).map_err(|e| e.to_string())?);
+    let mut zip = zip::ZipWriter::new(out);
+    zip.start_file(name, zip_options()).map_err(|e| e.to_string())?;
+    std::io::copy(&mut input, &mut zip).map_err(|e| e.to_string())?;
+    let mut out = zip.finish().map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    out.get_ref().sync_all().map_err(|e| e.to_string())
+}
+
+/// Streams the single file of one of our zips into `dst`. The CRC is checked while reading.
+pub fn unzip_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(src).map_err(|e| e.to_string())?))
+        .map_err(|e| e.to_string())?;
+    let mut file = zip.by_index(0).map_err(|e| e.to_string())?;
+    let mut out = std::fs::File::create(dst).map_err(|e| e.to_string())?;
+    std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
+    out.sync_all().map_err(|e| e.to_string())
+}
+
+/// Writes the database inside a backup to `dst`. Backups made before zipping were
+/// introduced are plain SQLite files and are copied as they are.
+pub fn unpack_to_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut magic = [0u8; 2];
+    let is_zip = std::fs::File::open(src)
+        .and_then(|mut f| f.read_exact(&mut magic).map(|_| magic == *b"PK"))
+        .unwrap_or(false);
+    if is_zip {
+        unzip_file(src, dst)
+    } else {
+        std::fs::copy(src, dst).map(|_| ()).map_err(|e| e.to_string())
+    }
 }
 
 /// What must be identical in the archive before anything is deleted.
@@ -59,6 +98,37 @@ fn fingerprint(conn: &Connection, year: i32) -> DbResult<Fingerprint> {
 /// clock, so a PC with a wrong date cannot archive recent sales. A year with a
 /// receipt still waiting for the tax office stays.
 pub fn years_to_archive(conn: &Connection, this_year: i32) -> DbResult<Vec<i32>> {
+    let mut out = Vec::new();
+    for year in candidate_years(conn, this_year)? {
+        if unconfirmed(conn, year)?.0 == 0 {
+            out.push(year);
+        }
+    }
+    Ok(out)
+}
+
+/// A year that is old enough but cannot move yet: receipts the tax office has not
+/// confirmed. `oldest_created_at` is the oldest of those receipts.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ArchiveBlocker {
+    pub year: i32,
+    pub unconfirmed: i64,
+    pub oldest_created_at: Option<String>,
+}
+
+pub fn archive_blockers(conn: &Connection, this_year: i32) -> DbResult<Vec<ArchiveBlocker>> {
+    let mut out = Vec::new();
+    for year in candidate_years(conn, this_year)? {
+        let (unconfirmed, oldest_created_at) = unconfirmed(conn, year)?;
+        if unconfirmed > 0 {
+            out.push(ArchiveBlocker { year, unconfirmed, oldest_created_at });
+        }
+    }
+    Ok(out)
+}
+
+/// Old enough by the clock and by the newest sale, before the EET check.
+fn candidate_years(conn: &Connection, this_year: i32) -> DbResult<Vec<i32>> {
     let newest: Option<String> = conn.query_row("SELECT MAX(substr(ts,1,4)) FROM sales", [], |r| r.get(0))?;
     let Some(newest) = newest.and_then(|y| y.parse::<i32>().ok()) else { return Ok(Vec::new()) };
     let cutoff = this_year.min(newest) - LIVE_YEARS_BACK;
@@ -68,18 +138,21 @@ pub fn years_to_archive(conn: &Connection, this_year: i32) -> DbResult<Vec<i32>>
     let years = stmt
         .query_map([cutoff.to_string()], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut out = Vec::new();
-    for year in years.iter().filter_map(|y| y.parse::<i32>().ok()) {
-        let unsent: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM eet_outbox WHERE status != 'sent' AND sale_id IN (SELECT id FROM sales WHERE {IN_YEAR})"),
-            [year.to_string()],
-            |r| r.get(0),
-        )?;
-        if unsent == 0 {
-            out.push(year);
-        }
-    }
-    Ok(out)
+    Ok(years.iter().filter_map(|y| y.parse::<i32>().ok()).collect())
+}
+
+/// Receipts of `year` that are not yet confirmed. Only `sent` (accepted) and
+/// `resolved` (support closed a permanent rejection, kept with its note) count as
+/// settled; `pending`, `retry`, `waiting_for_cert` and `failed` block the archive.
+fn unconfirmed(conn: &Connection, year: i32) -> DbResult<(i64, Option<String>)> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT COUNT(*), MIN(created_at) FROM eet_outbox \
+             WHERE status NOT IN ('sent','resolved') AND sale_id IN (SELECT id FROM sales WHERE {IN_YEAR})"
+        ),
+        [year.to_string()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
 }
 
 /// Archive files of one mode, e.g. `archive_production_2027.db.zip`.
@@ -275,6 +348,62 @@ mod tests {
         let second = archive_year(&mut shop(&[2027, 2027, 2030]), &d, "production", 2027).unwrap();
         assert_ne!(first, second);
         assert_eq!(std::fs::read(&first).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_resolved_receipt_moves_with_its_disposition() {
+        let mut conn = shop(&[2027, 2030]);
+        conn.execute("UPDATE eet_outbox SET status='failed' WHERE sale_id=1", []).unwrap();
+        assert!(years_to_archive(&conn, 2030).unwrap().is_empty(), "a permanent rejection blocks until resolved");
+        conn.execute(
+            "UPDATE eet_outbox SET status='resolved', resolved_at='2028-01-02T00:00:00Z', resolution_note='podpora uzavřela' WHERE sale_id=1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(years_to_archive(&conn, 2030).unwrap(), vec![2027]);
+
+        let d = dir("resolved");
+        let path = archive_year(&mut conn, &d, "production", 2027).unwrap();
+        let row = with_archive(&path, |c| {
+            Ok(c.query_row("SELECT status, resolution_note FROM eet_outbox", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?)
+        })
+        .unwrap();
+        assert_eq!(row, ("resolved".to_string(), "podpora uzavřela".to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unconfirmed_receipts_of_any_open_state_block_and_are_reported() {
+        for status in ["pending", "retry", "waiting_for_cert", "failed"] {
+            let conn = shop(&[2027, 2030]);
+            conn.execute("UPDATE eet_outbox SET status=?1 WHERE sale_id=1", [status]).unwrap();
+            assert!(years_to_archive(&conn, 2030).unwrap().is_empty(), "{status} must block");
+            assert_eq!(
+                archive_blockers(&conn, 2030).unwrap(),
+                vec![ArchiveBlocker { year: 2027, unconfirmed: 1, oldest_created_at: Some("x".into()) }],
+                "{status} is reported with its year, count and age"
+            );
+        }
+        let conn = shop(&[2027, 2030]);
+        assert!(archive_blockers(&conn, 2030).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_zipped_file_unpacks_to_the_same_bytes_and_plain_databases_pass_through() {
+        let d = dir("zipfile");
+        std::fs::create_dir_all(&d).unwrap();
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(d.join("in.db"), &data).unwrap();
+        zip_file("pos.db", &d.join("in.db"), &d.join("out.zip")).unwrap();
+        unpack_to_file(&d.join("out.zip"), &d.join("back.db")).unwrap();
+        assert_eq!(std::fs::read(d.join("back.db")).unwrap(), data);
+
+        std::fs::write(d.join("plain.db"), b"SQLite format 3\0 raw").unwrap();
+        unpack_to_file(&d.join("plain.db"), &d.join("plain_copy.db")).unwrap();
+        assert_eq!(std::fs::read(d.join("plain_copy.db")).unwrap(), b"SQLite format 3\0 raw");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -13,6 +13,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -146,15 +147,6 @@ pub fn would_lose_sales(live: &DbSummary, snapshot: &DbSummary) -> bool {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 fn random_token_hex() -> String {
     let mut buf = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut buf);
@@ -163,21 +155,6 @@ fn random_token_hex() -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
-}
-
-fn check_backup_name_mode(name: &str, expected_mode: &str) -> Result<(), String> {
-    if expected_mode == "production" && name.contains("_playground_") {
-        return Err(
-            "Záloha patří do režimu playground — nelze ji obnovit do produkční pokladny.".into(),
-        );
-    }
-    if expected_mode == "playground" && name.contains("_production_") {
-        return Err(
-            "Záloha patří do produkčního režimu — nelze ji obnovit do testovacího režimu (playground)."
-                .into(),
-        );
-    }
-    Ok(())
 }
 
 fn check_snapshot_mode(snapshot_mode: Option<&str>, expected_mode: &str) -> Result<(), String> {
@@ -245,17 +222,13 @@ pub fn daily_summary(conn: &Connection, date: &str) -> Value {
 
 fn pack_db_snapshot(
     db_path: &Path,
-    backup_dir: &Path,
+    job_dir: &Path,
     device_id: &str,
     install_id: &str,
     mode: &str,
     config_snapshot: &Value,
-) -> Result<(Vec<u8>, String), String> {
-    std::fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
-    let tmp = backup_dir.join(format!("snapshot_{mode}_tmp.db"));
-    let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
-    let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+) -> Result<(PathBuf, String), String> {
+    let tmp = job_dir.join(format!("snapshot_{mode}.db"));
     let src = db::open(db_path).map_err(|e| e.to_string())?;
     let escaped = tmp.to_string_lossy().replace('\'', "''");
     src.execute_batch(&format!("VACUUM INTO '{escaped}'"))
@@ -276,26 +249,31 @@ fn pack_db_snapshot(
         let _ = snap.execute_batch("PRAGMA journal_mode=DELETE;");
     }
 
-    let plain = std::fs::read(&tmp);
+    let zipped = job_dir.join("restore_point.zip");
+    let zipping = crate::archive::zip_file("pos.db", &tmp, &zipped);
     let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
-    let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
-    let plain = plain.map_err(|e| e.to_string())?;
-    let packed = crate::archive::zip_bytes("pos.db", &plain)?;
-    // One object per day: later uploads of the day replace it, so the cloud
+    zipping?;
+    // One restore point per day: later uploads of the day replace it, so the cloud
     // keeps days, not the last few hours. The install id keeps a replacement PC
     // from writing over the old PC's copies.
     let day = db::prague_today_ymd();
-    let name = format!("{device_id}_{mode}_{day}_{install_id}.zip");
-    Ok((packed, name))
+    Ok((zipped, format!("{device_id}_{mode}_{day}_{install_id}.zip")))
 }
 
-/// Soft warning threshold before hitting the 50 MB Cloudflare Worker upload cap.
-pub const BACKUP_WARN_BYTES: usize = 40 * 1024 * 1024;
-/// Hard ceiling matching `MAX_BACKUP_BYTES` in `cloud-helper/src/index.js`.
-pub const BACKUP_MAX_BYTES: usize = 50 * 1024 * 1024;
+/// Size of one uploaded part. Each part is its own request, so it stays well under
+/// the Worker's 50 MB request limit while one restore point can span many parts.
+pub const BACKUP_PART_BYTES: usize = 16 * 1024 * 1024;
+/// Most parts one restore point may have. Matches MAX_PARTS in cloud-helper/src/index.js.
+pub const BACKUP_MAX_PARTS: usize = 256;
+/// Largest restore point that can be uploaded at all.
+pub const BACKUP_MAX_BYTES: usize = BACKUP_PART_BYTES * BACKUP_MAX_PARTS;
+/// From here on the technician is told the database is large and needs yearly archiving.
+pub const BACKUP_WARN_BYTES: usize = 256 * 1024 * 1024;
+/// Largest single-object upload that a Worker from before chunked backups accepts.
+const LEGACY_SINGLE_OBJECT_MAX: usize = 50 * 1024 * 1024;
 
-/// Classify backup size against the 40 MB warning and 50 MB hard cap.
+/// Classifies the restore point's size for the technician. A large database is a
+/// warning only; a restore point that cannot be uploaded at all is an error.
 pub fn classify_backup_size(bytes: usize) -> (&'static str, Option<&'static str>, String) {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if bytes > BACKUP_MAX_BYTES {
@@ -303,21 +281,141 @@ pub fn classify_backup_size(bytes: usize) -> (&'static str, Option<&'static str>
             "error",
             Some(crate::ops::Code::CloudBackupFail.as_str()),
             format!(
-                "záloha má {mb:.1} MB a překračuje limit 50 MB — cloudové nahrání zastaveno; archivujte nebo zmenšete databázi"
+                "záloha má {mb:.1} MB a je větší než nejvyšší nahratelný objem {} MB — cloudové nahrání zastaveno; archivujte staré roky",
+                BACKUP_MAX_BYTES / (1024 * 1024)
             ),
         )
     } else if bytes >= BACKUP_WARN_BYTES {
         (
             "warn",
             Some(crate::ops::Code::CloudBackupFail.as_str()),
-            format!("záloha má {mb:.1} MB (blízko limitu 50 MB — naplánujte údržbu/archivaci DB)"),
+            format!("záloha má {mb:.1} MB (databáze roste — naplánujte roční archivaci)"),
         )
     } else {
         (
             "ok",
             None,
-            format!("velikost zálohy {mb:.2} MB (limit 50 MB)"),
+            format!("velikost zálohy {mb:.1} MB (nahrává se po částech po {} MB)", BACKUP_PART_BYTES / (1024 * 1024)),
         )
+    }
+}
+
+/// One part of a restore point: where it starts in the file, how big it is and its SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartPlan {
+    index: usize,
+    offset: u64,
+    size: usize,
+    sha256: String,
+}
+
+#[derive(Debug)]
+struct UploadPlan {
+    total_size: u64,
+    sha256: String,
+    parts: Vec<PartPlan>,
+}
+
+/// Reads the file once: the SHA-256 of each part and of the whole file.
+fn plan_parts(path: &Path, part_bytes: usize) -> Result<UploadPlan, String> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
+    let mut buf = vec![0u8; part_bytes];
+    let mut whole = Sha256::new();
+    let mut parts: Vec<PartPlan> = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let n = read_full(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        whole.update(&buf[..n]);
+        parts.push(PartPlan {
+            index: parts.len(),
+            offset,
+            size: n,
+            sha256: hex_string(&Sha256::digest(&buf[..n])),
+        });
+        offset += n as u64;
+        if n < part_bytes {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        return Err("záloha je prázdná".into());
+    }
+    if parts.len() > BACKUP_MAX_PARTS {
+        return Err(format!("záloha má {} částí, nejvíce jich je {BACKUP_MAX_PARTS}", parts.len()));
+    }
+    Ok(UploadPlan {
+        total_size: offset,
+        sha256: hex_string(&whole.finalize()),
+        parts,
+    })
+}
+
+fn read_part(path: &Path, part: &PartPlan) -> Result<Vec<u8>, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(part.offset)).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; part.size];
+    file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+/// Fills `buf` unless the file ends first; returns the number of bytes read.
+fn read_full(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize, String> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(filled)
+}
+
+/// SHA-256 of a file, read in pieces so a large restore point is never held in memory.
+pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = read_full(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_string(&hasher.finalize()))
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Scratch directory of one backup or restore job. It is removed when the job ends,
+/// successfully or not. Jobs run one at a time (`AppState::cloud_jobs`), so a new job
+/// also clears what an interrupted earlier run left behind.
+pub(crate) struct JobDir(PathBuf);
+
+impl JobDir {
+    pub(crate) fn create(backup_dir: &Path) -> Result<Self, String> {
+        let root = backup_dir.join("cloud_jobs");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join(random_token_hex());
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok(Self(dir))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for JobDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -375,7 +473,15 @@ pub(crate) fn install_id(conn: &Connection) -> Result<String, String> {
     Ok(id)
 }
 
+/// Uploads the database as one restore point. The parts are stored first and a
+/// manifest then publishes them in one step, so the previous restore point stays
+/// readable until the new one is complete.
 pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
+    upload_backup_in_parts(state, BACKUP_PART_BYTES).await
+}
+
+async fn upload_backup_in_parts(state: &Arc<AppState>, part_bytes: usize) -> Result<Value, String> {
+    let _job = state.cloud_jobs.lock().await;
     let (db_path, backup_dir, device_id, worker_url, mode, config_snapshot) = {
         let cfg = state.cfg();
         (
@@ -396,21 +502,16 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
         }
         install_id(&db)?
     };
-    let mode_for_url = mode.clone();
-    let (blob, name) = tokio::task::spawn_blocking(move || {
-        pack_db_snapshot(
-            &db_path,
-            &backup_dir,
-            &device_id,
-            &install_id,
-            &mode,
-            &config_snapshot,
-        )
+    let job = JobDir::create(&backup_dir)?;
+    let job_dir = job.path().to_path_buf();
+    let mode_c = mode.clone();
+    let (zip_path, name) = tokio::task::spawn_blocking(move || {
+        pack_db_snapshot(&db_path, &job_dir, &device_id, &install_id, &mode_c, &config_snapshot)
     })
     .await
     .map_err(|e| e.to_string())??;
-    let blob_len = blob.len();
-    let (size_level, size_code, size_msg) = classify_backup_size(blob_len);
+    let zip_len = std::fs::metadata(&zip_path).map_err(|e| e.to_string())?.len() as usize;
+    let (size_level, size_code, size_msg) = classify_backup_size(zip_len);
     crate::ops::set_status(state, "backup_size", size_level, size_code, &size_msg);
     if size_level != "ok" {
         crate::ops::record(
@@ -422,37 +523,48 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
         );
         let dedup_key = format!("backup_size_{}_{}", db::prague_today_ymd(), size_level);
         let subj = if size_level == "error" {
-            "CHYBA: Záloha pokladny překročila limit 50 MB"
+            "CHYBA: Záloha pokladny překročila nejvyšší nahratelný objem"
         } else {
-            "POZOR: Záloha pokladny se blíží limitu 50 MB"
+            "POZOR: Záloha pokladny je velká, naplánujte archivaci"
         };
         crate::mailer::send_owner_alert_once(state, &dedup_key, subj, &size_msg).await;
     }
-    if blob_len > BACKUP_MAX_BYTES {
+    if size_level == "error" {
         return Err(size_msg);
     }
-    let url = format!(
-        "{}/api/backup?name={}&mode={}",
-        worker_url.trim_end_matches('/'),
-        name,
-        mode_for_url
-    );
-    let mut req = state
-        .http_client()
-        .post(&url)
-        .header("Content-Type", "application/octet-stream")
-        .timeout(crate::BIG_TRANSFER_TIMEOUT)
-        .body(blob);
-    for (k, v) in auth_headers(state) {
-        req = req.header(k, v);
+
+    let plan_path = zip_path.clone();
+    let plan = tokio::task::spawn_blocking(move || plan_parts(&plan_path, part_bytes))
+        .await
+        .map_err(|e| e.to_string())??;
+    let base = worker_url.trim_end_matches('/').to_string();
+    let upload_id = random_token_hex();
+    if upload_parts(state, &base, &mode, &upload_id, &zip_path, &plan).await? {
+        let url = format!("{base}/api/backup/commit?upload={upload_id}&mode={mode}");
+        let manifest = manifest_json(&name, &mode, &plan);
+        let (status, text) =
+            send_backup_bytes(state, &url, "application/json", manifest.into_bytes()).await?;
+        if !status.is_success() {
+            return Err(format!("worker {status}: {text}"));
+        }
+    } else {
+        // A Worker from before chunked backups: it takes the whole zip as one object
+        // and publishes it itself.
+        if zip_len > LEGACY_SINGLE_OBJECT_MAX {
+            return Err(
+                "cloud helper je starší a záloha se do něj nevejde — aktualizujte ho (setup.sh)".into(),
+            );
+        }
+        let body = std::fs::read(&zip_path).map_err(|e| e.to_string())?;
+        let url = format!("{base}/api/backup?name={name}&mode={mode}");
+        let (status, text) =
+            send_backup_bytes(state, &url, "application/octet-stream", body).await?;
+        if !status.is_success() {
+            return Err(format!("worker {status}: {text}"));
+        }
     }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("worker {status}: {body}"));
-    }
-    // Persist verified cloud backup timestamp for restore-point age monitoring.
+
+    // Persist the verified cloud backup timestamp for restore-point age monitoring.
     {
         let db = state.db.lock().unwrap();
         let now_ts = OffsetDateTime::now_utc()
@@ -461,7 +573,91 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
         let _ = db::set_meta(&db, "last_cloud_backup_ts", &now_ts);
         let _ = db::set_meta(&db, "last_cloud_backup_name", &name);
     }
-    Ok(json!({"uploaded": name, "bytes": blob_len, "mode": mode_for_url}))
+    Ok(json!({"uploaded": name, "bytes": zip_len, "mode": mode, "parts": plan.parts.len()}))
+}
+
+/// Sends every part. Returns false when the Worker has no part route, which means it
+/// predates chunked backups.
+async fn upload_parts(
+    state: &AppState,
+    base: &str,
+    mode: &str,
+    upload_id: &str,
+    zip_path: &Path,
+    plan: &UploadPlan,
+) -> Result<bool, String> {
+    for part in &plan.parts {
+        let (zip_c, part_c) = (zip_path.to_path_buf(), part.clone());
+        let bytes = tokio::task::spawn_blocking(move || read_part(&zip_c, &part_c))
+            .await
+            .map_err(|e| e.to_string())??;
+        let url = format!(
+            "{base}/api/backup/part?upload={upload_id}&index={}&mode={mode}&sha256={}",
+            part.index, part.sha256
+        );
+        let (status, text) = send_backup_bytes(state, &url, "application/octet-stream", bytes).await?;
+        if status == reqwest::StatusCode::NOT_FOUND && part.index == 0 {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            return Err(format!("worker {status}: {text}"));
+        }
+    }
+    Ok(true)
+}
+
+fn manifest_json(name: &str, mode: &str, plan: &UploadPlan) -> String {
+    json!({
+        "format_version": 1,
+        "mode": mode,
+        "name": name,
+        "total_size": plan.total_size,
+        "sha256": plan.sha256,
+        "parts": plan
+            .parts
+            .iter()
+            .map(|p| json!({"index": p.index, "size": p.size, "sha256": p.sha256}))
+            .collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+/// POST of one body to the Worker. Network errors and 5xx answers are retried with a
+/// short backoff. Retrying is safe: the Worker stores a part under its index, and
+/// the commit is idempotent.
+async fn send_backup_bytes(
+    state: &AppState,
+    url: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Result<(reqwest::StatusCode, String), String> {
+    let mut last_error = String::new();
+    for attempt in 0..4u32 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(4u64 << (attempt - 1))).await;
+        }
+        let mut req = state
+            .http_client()
+            .post(url)
+            .header("Content-Type", content_type)
+            .timeout(crate::BIG_TRANSFER_TIMEOUT)
+            .body(body.clone());
+        for (k, v) in auth_headers(state) {
+            req = req.header(k, v);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_server_error() {
+                    return Ok((status, text));
+                }
+                last_error = format!("worker {status}: {text}");
+            }
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    Err(last_error)
 }
 
 /// Yearly archives live beside the backups and are never pruned. Sends the ones
@@ -504,7 +700,7 @@ pub async fn sync_archives(state: &Arc<AppState>) -> Result<(usize, usize), Stri
     let (mut sent, mut fetched) = (0, 0);
     for name in local.iter().filter(|n| !remote.contains(n)) {
         let blob = std::fs::read(dir.join(name)).map_err(|e| e.to_string())?;
-        send(client.post(format!("{worker_url}/api/archive?name={name}")).body(blob)).await?;
+        send(client.post(format!("{worker_url}/api/archive?name={name}&mode={mode}")).body(blob)).await?;
         sent += 1;
     }
     for name in remote.iter().filter(|n| !local.contains(n)) {
@@ -516,40 +712,116 @@ pub async fn sync_archives(state: &Arc<AppState>) -> Result<(usize, usize), Stri
     Ok((sent, fetched))
 }
 
-pub async fn fetch_latest_backup(
-    state: &AppState,
-) -> Result<(Vec<u8>, Option<String>), String> {
-    let (worker_url, mode) = {
-        let cfg = state.cfg();
-        (
-            cfg.cloud.worker_url.trim_end_matches('/').to_string(),
-            backup_mode_tag(&cfg),
-        )
-    };
-    let url = format!("{worker_url}/api/backup/latest?mode={mode}");
-    let mut req = state
-        .http_client()
-        .get(&url)
-        .timeout(crate::BIG_TRANSFER_TIMEOUT);
+async fn get_backup(state: &AppState, url: &str) -> Result<reqwest::Response, String> {
+    let mut req = state.http_client().get(url).timeout(crate::BIG_TRANSFER_TIMEOUT);
     for (k, v) in auth_headers(state) {
         req = req.header(k, v);
     }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("worker {status}"));
+    req.send().await.map_err(|e| e.to_string())
+}
+
+/// Streams a response body into `out`. Returns the bytes written and their SHA-256.
+async fn copy_response(mut resp: reqwest::Response, out: &mut std::fs::File) -> Result<(u64, String), String> {
+    let mut hasher = Sha256::new();
+    let mut len = 0u64;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        out.write_all(&chunk).map_err(|e| e.to_string())?;
+        hasher.update(&chunk);
+        len += chunk.len() as u64;
     }
-    let backup_name = resp
-        .headers()
-        .get("X-Backup-Name")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let bytes = resp
-        .bytes()
-        .await
-        .map(|b| b.to_vec())
+    Ok((len, hex_string(&hasher.finalize())))
+}
+
+/// Downloads the newest restore point of this mode into `job_dir`. Every part and the
+/// whole file are checked against the manifest before anything is restored.
+/// Returns the path of the zip and its name.
+async fn download_latest(state: &AppState, job_dir: &Path) -> Result<(PathBuf, String), String> {
+    let (base, mode) = {
+        let cfg = state.cfg();
+        (cfg.cloud.worker_url.trim_end_matches('/').to_string(), backup_mode_tag(&cfg))
+    };
+    let zip_path = job_dir.join("download.zip");
+    let manifest_resp = get_backup(state, &format!("{base}/api/backup/manifest?mode={mode}")).await?;
+    if manifest_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        // A Worker from before chunked backups has no manifest route; its latest route
+        // serves the whole zip.
+        return download_object(state, &base, mode, &zip_path, None).await;
+    }
+    if !manifest_resp.status().is_success() {
+        return Err(format!("worker {}", manifest_resp.status()));
+    }
+    let manifest: Value = serde_json::from_slice(&manifest_resp.bytes().await.map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    Ok((bytes, backup_name))
+    let expected_sha = manifest["sha256"].as_str().unwrap_or_default().to_string();
+    if manifest["format"] == "object" {
+        return download_object(state, &base, mode, &zip_path, Some(expected_sha)).await;
+    }
+
+    let name = manifest["name"].as_str().ok_or("záloha nemá název")?.to_string();
+    let upload_id = manifest["upload_id"].as_str().ok_or("záloha nemá identifikátor")?.to_string();
+    let total_size = manifest["total_size"].as_u64().ok_or("manifest nemá velikost")?;
+    let parts = manifest["parts"].as_array().ok_or("manifest nemá části")?;
+    if parts.is_empty() || parts.len() > BACKUP_MAX_PARTS {
+        return Err("manifest má neplatný počet částí — obnovení zastaveno".into());
+    }
+
+    let mut out = std::fs::File::create(&zip_path).map_err(|e| e.to_string())?;
+    for (expected_idx, part) in parts.iter().enumerate() {
+        let index = part["index"].as_u64().unwrap_or(u64::MAX);
+        if index != expected_idx as u64 {
+            return Err("manifest má neplatné pořadí částí — obnovení zastaveno".into());
+        }
+        let size = part["size"].as_u64().unwrap_or(u64::MAX);
+        let part_sha = part["sha256"].as_str().unwrap_or_default();
+        let url = format!("{base}/api/backup/part?upload={upload_id}&index={index}&mode={mode}");
+        let resp = get_backup(state, &url).await?;
+        if !resp.status().is_success() {
+            return Err(format!("část {index} zálohy: worker {}", resp.status()));
+        }
+        let (written, got_sha) = copy_response(resp, &mut out).await?;
+        if written != size || got_sha != part_sha {
+            return Err(format!(
+                "část {index} zálohy nesouhlasí s kontrolním součtem — obnovení zastaveno"
+            ));
+        }
+    }
+    drop(out);
+    let whole = sha256_file(&zip_path)?;
+    let written = std::fs::metadata(&zip_path).map_err(|e| e.to_string())?.len();
+    if written != total_size || whole != expected_sha {
+        return Err("záloha nesouhlasí s kontrolním součtem — obnovení zastaveno".into());
+    }
+    Ok((zip_path, name))
+}
+
+/// The whole zip as one object: a Worker from before chunked backups, or a restore
+/// point that was migrated from the old layout.
+async fn download_object(
+    state: &AppState,
+    base: &str,
+    mode: &str,
+    zip_path: &Path,
+    expected_sha: Option<String>,
+) -> Result<(PathBuf, String), String> {
+    let resp = get_backup(state, &format!("{base}/api/backup/latest?mode={mode}")).await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!("Na internetu není žádná záloha pro režim {mode}."));
+    }
+    if !resp.status().is_success() {
+        return Err(format!("worker {}", resp.status()));
+    }
+    let header = |key: &str| resp.headers().get(key).and_then(|v| v.to_str().ok()).map(String::from);
+    let name = header("X-Backup-Name").unwrap_or_else(|| format!("latest_{mode}.zip"));
+    let header_sha = header("X-Backup-Sha256");
+    let mut out = std::fs::File::create(zip_path).map_err(|e| e.to_string())?;
+    let (_, got_sha) = copy_response(resp, &mut out).await?;
+    drop(out);
+    if let Some(expected) = header_sha.or(expected_sha.filter(|s| !s.is_empty())) {
+        if got_sha != expected {
+            return Err("záloha nesouhlasí s kontrolním součtem — obnovení zastaveno".into());
+        }
+    }
+    Ok((zip_path.to_path_buf(), name))
 }
 
 fn cleanup_staging_files(staging: &Path) {
@@ -558,24 +830,26 @@ fn cleanup_staging_files(staging: &Path) {
     let _ = std::fs::remove_file(staging.with_extension("db-shm"));
 }
 
-/// Step 1 of explicit maintenance restore: download the latest
-/// mode-scoped snapshot into a staging file, inspect its contents vs. the live
-/// database, and return a short-lived `restore_token` for step 2.
-pub async fn preview_latest_restore(
-    state: &Arc<AppState>,
-) -> Result<Value, String> {
-    let (blob, header_name) = fetch_latest_backup(state).await?;
+/// Step 1 of explicit maintenance restore: download the newest restore point of this
+/// mode, check it against the cloud's manifest, compare it with the live database and
+/// return a short-lived `restore_token` for step 2.
+pub async fn preview_latest_restore(state: &Arc<AppState>) -> Result<Value, String> {
+    let _job = state.cloud_jobs.lock().await;
     let (backup_dir, expected_mode) = {
         let cfg = state.cfg();
         (cfg.backup_dir(), backup_mode_tag(&cfg).to_string())
     };
-    let backup_name = header_name.unwrap_or_else(|| format!("latest_{expected_mode}.zip"));
-    check_backup_name_mode(&backup_name, &expected_mode)?;
-
-    let copies = sales_since_backup(state, &blob, &backup_dir).await?;
+    let job = JobDir::create(&backup_dir)?;
+    let (zip_path, backup_name) = download_latest(state, job.path()).await?;
+    let plain = job.path().join("restore.db");
+    let (zip_c, plain_c) = (zip_path.clone(), plain.clone());
+    tokio::task::spawn_blocking(move || crate::archive::unpack_to_file(&zip_c, &plain_c))
+        .await
+        .map_err(|e| e.to_string())??;
+    let copies = sales_since_backup(state, &plain).await?;
     let state_c = state.clone();
-    tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        stage_restore(&state_c, blob, backup_name, expected_mode, backup_dir, &copies)
+    tokio::task::spawn_blocking(move || {
+        stage_restore(&state_c, &plain, backup_name, expected_mode, backup_dir, &copies)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -583,21 +857,19 @@ pub async fn preview_latest_restore(
 
 /// The sale copies to add to an internet backup: everything the same register
 /// sent since a day before the backup was made (clocks differ).
-async fn sales_since_backup(
-    state: &AppState,
-    blob: &[u8],
-    backup_dir: &Path,
-) -> Result<Vec<Value>, String> {
-    let plain = if blob.starts_with(b"PK") { crate::archive::unzip_bytes(blob)? } else { blob.to_vec() };
-    std::fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
-    let peek = backup_dir.join(format!("pos_restore_staging_{}.db", random_token_hex()));
-    std::fs::write(&peek, plain).map_err(|e| e.to_string())?;
-    let read = Connection::open(&peek).map_err(|e| e.to_string()).map(|conn| {
-        let meta = |key| db::get_meta(&conn, key).ok().flatten();
-        (meta("install_id"), meta("backup_created_at"))
-    });
-    cleanup_staging_files(&peek);
-    let (Some(install), Some(created)) = read? else {
+async fn sales_since_backup(state: &AppState, plain: &Path) -> Result<Vec<Value>, String> {
+    let plain_c = plain.to_path_buf();
+    let (install, created) = tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>), String> {
+        let conn = Connection::open_with_flags(&plain_c, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+        Ok((
+            db::get_meta(&conn, "install_id").ok().flatten(),
+            db::get_meta(&conn, "backup_created_at").ok().flatten(),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let (Some(install), Some(created)) = (install, created) else {
         return Ok(Vec::new());
     };
     let made = OffsetDateTime::parse(&created, &time::format_description::well_known::Rfc3339)
@@ -640,6 +912,7 @@ pub fn local_backups(backup_dir: &Path, mode: &str) -> Vec<Value> {
 /// Same first step as the internet restore, from a backup file on this PC.
 /// Works without internet.
 pub async fn preview_local_restore(state: &Arc<AppState>, name: &str) -> Result<Value, String> {
+    let _job = state.cloud_jobs.lock().await;
     let (backup_dir, mode) = {
         let cfg = state.cfg();
         (cfg.backup_dir(), backup_mode_tag(&cfg).to_string())
@@ -648,39 +921,42 @@ pub async fn preview_local_restore(state: &Arc<AppState>, name: &str) -> Result<
     if !local_backups(&backup_dir, &mode).iter().any(|b| b["name"] == name) {
         return Err("Tahle záloha v počítači není.".into());
     }
+    let src = backup_dir.join(name);
     let name = name.to_string();
+    let job = JobDir::create(&backup_dir)?;
+    let plain = job.path().join("restore.db");
     let state_c = state.clone();
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let bytes = std::fs::read(backup_dir.join(&name)).map_err(|e| e.to_string())?;
-        stage_restore(&state_c, bytes, name, mode, backup_dir, &[])
+        crate::archive::unpack_to_file(&src, &plain)?;
+        stage_restore(&state_c, &plain, name, mode, backup_dir, &[])
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Unpack a backup into a staging file, check it, compare it with the live
-/// database and remember it for the confirming second step.
+/// Checks a restore point (a plain SQLite file), stages a copy of it and compares it
+/// with the live database. The staged copy is kept for the confirming second step.
 fn stage_restore(
     state: &AppState,
-    mut plain: Vec<u8>,
+    plain: &Path,
     backup_name: String,
     mode: String,
     backup_dir: PathBuf,
     copies: &[Value],
 ) -> Result<Value, String> {
-    // Backups made before 0.5 are not zipped.
-    if plain.starts_with(b"PK") {
-        plain = crate::archive::unzip_bytes(&plain)?;
-    }
-    if plain.len() < 16 || &plain[..15] != b"SQLite format 3" {
+    let mut header = [0u8; 15];
+    let is_sqlite = std::fs::File::open(plain)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_ok()
+        && &header == b"SQLite format 3";
+    if !is_sqlite {
         return Err("Soubor zálohy není databáze pokladny.".into());
     }
     std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
     let token = random_token_hex();
     let staging = backup_dir.join(format!("pos_restore_staging_{token}.db"));
     cleanup_staging_files(&staging);
-    std::fs::write(&staging, &plain).map_err(|e| e.to_string())?;
-    let sha256 = sha256_hex(&plain);
+    std::fs::copy(plain, &staging).map_err(|e| e.to_string())?;
 
     let inspect_res = (|| -> Result<DbSummary, String> {
         let staging_conn = Connection::open(&staging).map_err(|e| e.to_string())?;
@@ -706,10 +982,14 @@ fn stage_restore(
         }
     };
 
-    // Re-hash after migrate (migrate may have upgraded an older schema in staging).
-    let final_sha = std::fs::read(&staging)
-        .map(|b| sha256_hex(&b))
-        .unwrap_or(sha256);
+    // Hashed after migrate, which may have upgraded an older schema in the staging copy.
+    let final_sha = match sha256_file(&staging) {
+        Ok(sha) => sha,
+        Err(e) => {
+            cleanup_staging_files(&staging);
+            return Err(e);
+        }
+    };
 
     let live = {
         let db_guard = state.db.lock().unwrap();
@@ -759,9 +1039,9 @@ pub fn apply_staged_restore(
     expected_sha256: &str,
     allow_data_loss: bool,
 ) -> Result<RestoreApplyOutcome, RestoreError> {
-    let staging_bytes = std::fs::read(staging_path)
+    let staged_sha = sha256_file(staging_path)
         .map_err(|e| RestoreError::Other(format!("připravený soubor zálohy chybí: {e}")))?;
-    if sha256_hex(&staging_bytes) != expected_sha256 {
+    if staged_sha != expected_sha256 {
         return Err(RestoreError::Other(
             "kontrolní součet připravené zálohy nesouhlasí — načtěte náhled znovu".into(),
         ));
@@ -852,6 +1132,7 @@ pub async fn commit_staged_restore(
     state: &Arc<AppState>,
     opts: RestoreCommitOptions,
 ) -> Result<Value, RestoreError> {
+    let _job = state.cloud_jobs.lock().await;
     let expected_mode = backup_mode_tag(&state.cfg()).to_string();
     let pending = {
         let mut slot = state.pending_restore.lock().unwrap();
@@ -1202,6 +1483,7 @@ mod tests {
     use super::*;
     use crate::config::VatRates;
     use crate::db::{SaleInput, SaleItemInput};
+    use std::sync::{Mutex, RwLock};
 
     fn add_sale(conn: &mut Connection, total_hale: i64, storno_of: Option<i64>) {
         let rates = VatRates::default();
@@ -1279,19 +1561,13 @@ mod tests {
         assert!(!cfg_snap_str.contains("SUPER_SECRET_DEV_KEY"));
         assert!(!cfg_snap_str.contains("SUPER_SECRET_SMTP_PW"));
 
-        let (packed, name) = pack_db_snapshot(
-            &db_path,
-            &dir.join("bkp"),
-            "pokladna-01",
-            "abc123",
-            "production",
-            &cfg_snap,
-        )
-        .unwrap();
+        let job = dir.join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        let (zip, name) = pack_db_snapshot(&db_path, &job, "pokladna-01", "abc123", "production", &cfg_snap).unwrap();
         assert!(name.starts_with("pokladna-01_production_"));
         assert!(name.ends_with("_abc123.zip"));
 
-        let plain = crate::archive::unzip_bytes(&packed).unwrap();
+        let plain = crate::archive::unzip_bytes(&std::fs::read(&zip).unwrap()).unwrap();
         let staged = dir.join("staged.db");
         std::fs::write(&staged, &plain).unwrap();
         let conn = Connection::open(&staged).unwrap();
@@ -1319,7 +1595,7 @@ mod tests {
             db::set_meta(&snap, "backup_mode", "production").unwrap();
             let _ = snap.execute_batch("PRAGMA journal_mode=DELETE;");
         }
-        let snap_sha = sha256_hex(&std::fs::read(&snap_path).unwrap());
+        let snap_sha = sha256_file(&snap_path).unwrap();
 
         // Live production DB has 3 sales (receipts #1..#3).
         let live_path = dir.join("live.db");
@@ -1402,19 +1678,21 @@ mod tests {
     }
 
     #[test]
-    fn backup_size_classifier_warns_at_40mb_and_blocks_over_50mb() {
+    fn backup_size_classifier_warns_when_large_and_blocks_only_beyond_the_maximum() {
         let (lvl_ok, code_ok, _) = classify_backup_size(5 * 1024 * 1024);
         assert_eq!((lvl_ok, code_ok), ("ok", None));
+        let (lvl_70, code_70, _) = classify_backup_size(70 * 1024 * 1024 + 210 * 1024);
+        assert_eq!((lvl_70, code_70), ("ok", None), "three years of data is no longer a failure");
 
         let (lvl_warn, code_warn, msg_warn) = classify_backup_size(BACKUP_WARN_BYTES);
         assert_eq!(lvl_warn, "warn");
         assert_eq!(code_warn, Some("CLOUD_BACKUP_FAIL"));
-        assert!(msg_warn.contains("50 MB"));
+        assert!(msg_warn.contains("archivaci"));
 
         let (lvl_err, code_err, msg_err) = classify_backup_size(BACKUP_MAX_BYTES + 1);
         assert_eq!(lvl_err, "error");
         assert_eq!(code_err, Some("CLOUD_BACKUP_FAIL"));
-        assert!(msg_err.contains("překračuje limit 50 MB"));
+        assert!(msg_err.contains("nahratelný objem"));
     }
 
     #[test]
@@ -1465,5 +1743,294 @@ mod tests {
             Some("2026-07-15T19:00:00+02:00"), // 17:00Z > 07:00Z
             old_attempt
         ));
+    }
+
+    fn block<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(fut)
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pos_cloud_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The real Worker (cloud-helper/test/loopback.mjs) served over HTTP with in-memory
+    /// D1 and R2. Needs Node 22+ on PATH.
+    struct Loopback {
+        child: std::process::Child,
+        url: String,
+        device: String,
+        key: String,
+    }
+
+    impl Loopback {
+        fn start(device: &str) -> Self {
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cloud-helper/test/loopback.mjs");
+            let mut child = std::process::Command::new("node")
+                .arg(&script)
+                .env("LOOPBACK_DEVICE", device)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("node 22+ must be on PATH to run the cloud tests");
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+            let info: Value = serde_json::from_str(&line).expect("loopback announces its address");
+            Self {
+                child,
+                url: info["url"].as_str().unwrap().into(),
+                device: info["device"].as_str().unwrap().into(),
+                key: info["key"].as_str().unwrap().into(),
+            }
+        }
+    }
+
+    impl Drop for Loopback {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// A register whose database, backups and cloud settings all live under `dir`.
+    fn register(dir: &Path, cloud: &Loopback, mode: &str) -> Arc<AppState> {
+        let mut cfg: Config = toml::from_str(include_str!("../config.toml")).unwrap();
+        cfg.paths.data_dir = dir.to_string_lossy().into_owned();
+        cfg.server.mode = mode.into();
+        cfg.shop.name = "Obchod U Parku".into();
+        cfg.cloud.enabled = true;
+        cfg.cloud.worker_url = cloud.url.clone();
+        cfg.cloud.device_id = cloud.device.clone();
+        cfg.cloud.device_key = cloud.key.clone();
+        let conn = db::open(&cfg.db_path()).unwrap();
+        db::migrate(&conn).unwrap();
+        let hw = crate::hardware::mock::MockHardware::new(&dir.join("logs")).unwrap();
+        Arc::new(AppState {
+            config: RwLock::new(cfg),
+            db: Mutex::new(conn),
+            hardware: Arc::new(hw),
+            scanner: crate::hardware::scanner::ScannerHub::new(),
+            signer: RwLock::new(None),
+            cloud_status: RwLock::new(json!({})),
+            pending_restore: Mutex::new(None),
+            cloud_jobs: tokio::sync::Mutex::new(()),
+            http: reqwest::Client::new(),
+        })
+    }
+
+    fn add_sales(state: &AppState, n: usize) {
+        let mut db = state.db.lock().unwrap();
+        for _ in 0..n {
+            add_sale(&mut db, 25_000, None);
+        }
+    }
+
+    fn restore_options(preview: &Value) -> RestoreCommitOptions {
+        RestoreCommitOptions {
+            token: preview["restore_token"].as_str().unwrap().to_string(),
+            allow_data_loss: false,
+            restore_config: false,
+        }
+    }
+
+    async fn post_raw(state: &AppState, url: String, body: Vec<u8>) -> reqwest::Response {
+        let mut req = state
+            .http_client()
+            .post(url)
+            .header("Content-Type", "application/octet-stream")
+            .body(body);
+        for (k, v) in auth_headers(state) {
+            req = req.header(k, v);
+        }
+        req.send().await.unwrap()
+    }
+
+    async fn get_json(state: &AppState, path: &str) -> Value {
+        let base = state.cfg().cloud.worker_url.clone();
+        let mut req = state.http_client().get(format!("{base}{path}"));
+        for (k, v) in auth_headers(state) {
+            req = req.header(k, v);
+        }
+        req.send().await.unwrap().json().await.unwrap()
+    }
+
+    #[test]
+    fn a_file_is_planned_as_numbered_parts_with_a_checksum_for_each_and_for_the_whole() {
+        let dir = test_dir("plan");
+        let path = dir.join("zip.bin");
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let plan = plan_parts(&path, 4096).unwrap();
+        assert_eq!(plan.total_size, 10_000);
+        assert_eq!(plan.sha256, sha256_file(&path).unwrap());
+        let sizes: Vec<usize> = plan.parts.iter().map(|p| p.size).collect();
+        assert_eq!(sizes, vec![4096, 4096, 1808]);
+        assert_eq!(plan.parts[2].sha256, hex_string(&Sha256::digest(&data[8192..])));
+        let joined: Vec<u8> = plan.parts.iter().flat_map(|p| read_part(&path, p).unwrap()).collect();
+        assert_eq!(joined, data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restore_point_over_50_mb_uploads_in_parts_and_restores_on_a_new_register() {
+        let cloud = Loopback::start("shop-01");
+        let root = test_dir("large");
+        let shop = register(&root.join("old"), &cloud, "production");
+        add_sales(&shop, 5);
+        {
+            // Incompressible filler: the zipped restore point must exceed the 50 MB request limit.
+            let db = shop.db.lock().unwrap();
+            db.execute_batch("CREATE TABLE filler (id INTEGER PRIMARY KEY, blob BLOB);").unwrap();
+            let mut chunk = vec![0u8; 1024 * 1024];
+            for id in 0..72 {
+                rand::rngs::OsRng.fill_bytes(&mut chunk);
+                db.execute("INSERT INTO filler (id, blob) VALUES (?1, ?2)", rusqlite::params![id, &chunk]).unwrap();
+            }
+        }
+        let up = block(upload_backup(&shop)).unwrap();
+        assert!(up["bytes"].as_u64().unwrap() > 50 * 1024 * 1024, "{up}");
+        assert!(up["parts"].as_u64().unwrap() >= 5, "{up}");
+
+        add_sales(&shop, 2);
+
+        let fresh = register(&root.join("new"), &cloud, "production");
+        let preview = block(preview_latest_restore(&fresh)).unwrap();
+        assert_eq!(preview["snapshot"]["sale_count"], 5);
+        assert_eq!(preview["snapshot"]["last_receipt_no"], 5);
+        assert_eq!(preview["would_lose_sales"], false);
+        let done = block(commit_staged_restore(&fresh, restore_options(&preview))).unwrap();
+        assert_eq!(done["receipt_no_floor"], 5);
+        {
+            let restored = fresh.db.lock().unwrap();
+            let summary = inspect_db(&restored).unwrap();
+            assert_eq!((summary.sale_count, summary.last_receipt_no), (5, 5));
+            assert!(summary.has_config_snapshot);
+            assert!(db::get_meta(&restored, "config_snapshot").unwrap().unwrap().contains("Obchod U Parku"));
+            let eet_rows: i64 = restored.query_row("SELECT COUNT(*) FROM eet_outbox", [], |r| r.get(0)).unwrap();
+            assert_eq!(eet_rows, 5);
+            let filler: i64 = restored.query_row("SELECT COUNT(*) FROM filler", [], |r| r.get(0)).unwrap();
+            assert_eq!(filler, 72);
+            assert_eq!(db::next_receipt_no(&restored).unwrap(), 6, "numbering continues after the restored receipts");
+        }
+        add_sales(&fresh, 1);
+        let newest: i64 = fresh.db.lock().unwrap().query_row("SELECT MAX(receipt_no) FROM sales", [], |r| r.get(0)).unwrap();
+        assert_eq!(newest, 6, "the restored register keeps selling");
+    }
+
+    #[test]
+    fn an_interrupted_upload_leaves_the_previous_restore_point_intact() {
+        let cloud = Loopback::start("shop-01");
+        let root = test_dir("interrupted");
+        let shop = register(&root.join("old"), &cloud, "production");
+        add_sales(&shop, 3);
+        block(upload_backup_in_parts(&shop, 4096)).unwrap();
+        add_sales(&shop, 2);
+
+        let partial = b"first part of a restore point that never finished".to_vec();
+        let url = format!(
+            "{}/api/backup/part?upload=interrupted00000000000000000001&index=0&mode=production&sha256={}",
+            cloud.url,
+            hex_string(&Sha256::digest(&partial))
+        );
+        assert!(block(post_raw(&shop, url, partial)).status().is_success());
+
+        let fresh = register(&root.join("new"), &cloud, "production");
+        let preview = block(preview_latest_restore(&fresh)).unwrap();
+        assert_eq!(preview["snapshot"]["sale_count"], 3, "the last complete restore point is still served");
+        assert_eq!(block(get_json(&shop, "/api/backups?mode=production"))["backups"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_part_that_does_not_match_its_checksum_is_refused_and_nothing_is_published() {
+        let cloud = Loopback::start("shop-01");
+        let root = test_dir("tampered");
+        let shop = register(&root.join("old"), &cloud, "production");
+        add_sales(&shop, 2);
+        let url = format!(
+            "{}/api/backup/part?upload=tampered0000000000000000000001&index=0&mode=production&sha256={}",
+            cloud.url,
+            hex_string(&Sha256::digest(b"original bytes"))
+        );
+        let resp = block(post_raw(&shop, url, b"tampered bytes".to_vec()));
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let fresh = register(&root.join("new"), &cloud, "production");
+        assert!(block(preview_latest_restore(&fresh)).is_err(), "no restore point was published");
+    }
+
+    #[test]
+    fn a_production_restore_point_is_never_offered_to_a_playground_register() {
+        let cloud = Loopback::start("shop-01");
+        let root = test_dir("modes");
+        let shop = register(&root.join("old"), &cloud, "production");
+        add_sales(&shop, 2);
+        block(upload_backup(&shop)).unwrap();
+
+        let playground = register(&root.join("play"), &cloud, "playground");
+        let err = block(preview_latest_restore(&playground)).unwrap_err();
+        assert!(err.contains("žádná záloha pro režim playground"), "{err}");
+    }
+
+    #[test]
+    fn a_zip_from_an_older_register_restores() {
+        let cloud = Loopback::start("shop-01");
+        let root = test_dir("legacy");
+        let old = register(&root.join("old"), &cloud, "production");
+        add_sales(&old, 4);
+        let job = root.join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        let install = install_id(&old.db.lock().unwrap()).unwrap();
+        let (zip, name) = pack_db_snapshot(
+            &old.cfg().db_path(),
+            &job,
+            "shop-01",
+            &install,
+            "production",
+            &build_non_secret_config_snapshot(&old.cfg()),
+        )
+        .unwrap();
+        let url = format!("{}/api/backup?name={name}&mode=production", cloud.url);
+        let body = std::fs::read(&zip).unwrap();
+        assert!(block(post_raw(&old, url, body)).status().is_success());
+
+        let fresh = register(&root.join("new"), &cloud, "production");
+        let preview = block(preview_latest_restore(&fresh)).unwrap();
+        assert_eq!(preview["snapshot"]["sale_count"], 4);
+        block(commit_staged_restore(&fresh, restore_options(&preview))).unwrap();
+        assert_eq!(inspect_db(&fresh.db.lock().unwrap()).unwrap().sale_count, 4);
+    }
+
+    #[test]
+    fn concurrent_backups_run_one_after_another() {
+        let cloud = Loopback::start("shop-01");
+        let root = test_dir("concurrent");
+        let shop = register(&root.join("old"), &cloud, "production");
+        add_sales(&shop, 3);
+        let (first, second) = block(async {
+            tokio::join!(upload_backup_in_parts(&shop, 4096), upload_backup_in_parts(&shop, 4096))
+        });
+        first.unwrap();
+        second.unwrap();
+        let listed = block(get_json(&shop, "/api/backups?mode=production"));
+        assert_eq!(listed["backups"].as_array().unwrap().len(), 1, "one restore point per name");
+    }
+
+    #[test]
+    fn an_expired_restore_session_is_refused() {
+        let cloud = Loopback::start("shop-01");
+        let root = test_dir("expired");
+        let shop = register(&root.join("old"), &cloud, "production");
+        add_sales(&shop, 2);
+        block(upload_backup(&shop)).unwrap();
+
+        let fresh = register(&root.join("new"), &cloud, "production");
+        let preview = block(preview_latest_restore(&fresh)).unwrap();
+        if let Some(pending) = fresh.pending_restore.lock().unwrap().as_mut() {
+            pending.created_at = OffsetDateTime::now_utc() - time::Duration::seconds(RESTORE_SESSION_TTL_SECS + 60);
+        }
+        let err = block(commit_staged_restore(&fresh, restore_options(&preview))).unwrap_err();
+        assert!(err.to_string().contains("vypršel"), "{err}");
     }
 }

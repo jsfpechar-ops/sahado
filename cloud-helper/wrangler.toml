@@ -12,7 +12,8 @@ binding = "DB"
 database_name = "pos-helper-db"
 database_id = "REPLACE_WITH_OUTPUT_OF_wrangler_d1_create"
 
-# R2 — one bucket per shop (client-side AES-256-GCM ciphertext only). The binding
+# R2 — one bucket per shop, holding the register's ZIP restore points (chunked
+# objects plus legacy single objects; no client-side encryption). The binding
 # name is BACKUPS_ + device id in capitals: "shop-01" -> BACKUPS_SHOP_01.
 [[r2_buckets]]
 binding = "BACKUPS_SHOP_01"
