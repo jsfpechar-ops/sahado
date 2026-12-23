@@ -122,3 +122,17 @@ test("the web dashboard does not exist without DASHBOARD_KEY", async () => {
   assert.equal((await open({ ...env, DASHBOARD_KEY: "d" }, "master-secret")).status, 401);
   assert.equal((await open({ ...env, DASHBOARD_KEY: "d" }, "d")).status, 200);
 });
+
+test("a yearly archive is listed, never overwritten and never the latest backup", async () => {
+  const bucket = fakeBucket();
+  bucket.list = async ({ prefix }) => ({ objects: [...bucket.m.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) });
+  const env = fakeEnv({ BACKUPS_SHOP_01: bucket });
+  const key = await keyFor(env, "shop-01");
+  const call = (method, path, body) => backup(env, "shop-01", key, method, path, body);
+  const name = "archive_production_2027.db.zip";
+  assert.equal((await call("POST", `/api/archive?name=${name}`, "first")).status, 200);
+  assert.equal((await call("POST", `/api/archive?name=${name}`, "second")).status, 200);
+  assert.equal(await new Response((await call("GET", `/api/archive?name=${name}`)).body).arrayBuffer().then((b) => b.byteLength), 5);
+  assert.deepEqual(await (await call("GET", "/api/archives")).json(), { archives: [name] });
+  assert.equal((await call("GET", "/api/backup/latest?mode=production")).status, 404);
+});

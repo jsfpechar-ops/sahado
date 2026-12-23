@@ -1741,7 +1741,7 @@ pub fn verified_backup_to(
     tag: &str,
 ) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
-    let target = backup_dir.join(format!("pos_{tag}.db"));
+    let target = backup_dir.join(format!("pos_{tag}.db.zip"));
     let tmp = backup_dir.join(format!("pos_{tag}.db.tmp"));
     let _ = std::fs::remove_file(&tmp);
     let escaped = tmp.to_string_lossy().replace('\'', "''");
@@ -1767,24 +1767,31 @@ pub fn verified_backup_to(
         return Err(e);
     }
 
-    if target.exists() {
-        let _ = std::fs::remove_file(&target);
-    }
-    std::fs::rename(&tmp, &target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("přesun ověřené zálohy selhal: {e}")
-    })?;
+    let zipped = std::fs::read(&tmp)
+        .map_err(|e| e.to_string())
+        .and_then(|data| crate::archive::zip_bytes(&format!("pos_{tag}.db"), &data));
+    let part = backup_dir.join(format!("pos_{tag}.db.part"));
+    let written = zipped.and_then(|z| std::fs::write(&part, z).map_err(|e| e.to_string()));
+    let _ = std::fs::remove_file(&tmp);
+    written
+        .and_then(|_| std::fs::rename(&part, &target).map_err(|e| e.to_string()))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("přesun ověřené zálohy selhal: {e}")
+        })?;
     let _ = prune_old_backups(backup_dir);
     Ok(target)
 }
 
 fn backup_bucket_and_limit(name: &str) -> (&'static str, usize) {
     if name.starts_with("pos_production_") {
-        ("production", 30)
+        ("production", 14)
     } else if name.starts_with("pos_playground_") {
-        ("playground", 30)
+        ("playground", 14)
     } else if name.starts_with("pos_pre_restore_") {
         ("pre_restore", 10)
+    } else if name.starts_with("pos_pre_archive_") {
+        ("pre_archive", 3)
     } else if name.starts_with("pos_pre_update_") {
         ("pre_update", 10)
     } else {
@@ -1797,7 +1804,7 @@ fn prune_old_backups(backup_dir: &Path) -> DbResult<()> {
         std::collections::HashMap::new();
     for entry in std::fs::read_dir(backup_dir)?.filter_map(|e| e.ok()) {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !(name.starts_with("pos_") && name.ends_with(".db")) {
+        if !(name.starts_with("pos_") && (name.ends_with(".db") || name.ends_with(".db.zip"))) {
             continue;
         }
         let (bucket, limit) = backup_bucket_and_limit(&name);
@@ -2567,9 +2574,9 @@ mod tests {
             .collect();
 
         let count_prefix = |p: &str| remaining.iter().filter(|n| n.starts_with(p)).count();
-        assert_eq!(count_prefix("pos_production_"), 30);
-        assert!(!remaining.contains("pos_production_2026-07-05.db"));
-        assert!(remaining.contains("pos_production_2026-07-06.db"));
+        assert_eq!(count_prefix("pos_production_"), 14);
+        assert!(!remaining.contains("pos_production_2026-07-21.db"));
+        assert!(remaining.contains("pos_production_2026-07-22.db"));
         assert!(remaining.contains("pos_production_2026-07-35.db"));
 
         assert_eq!(count_prefix("pos_playground_"), 3);

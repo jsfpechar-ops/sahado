@@ -4,9 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>POS pokladna</title>
+<link rel="icon" type="image/png" href="/logo-mark.png">
 <link rel="stylesheet" href="/style.css">
+<script src="/i18n-vi.js"></script>
+<script src="/i18n.js"></script>
 </head>
 <body class="pos-body">
+<div id="splash" role="status">
+  <img src="/logo-splash.webp" alt="SAHADO POS">
+  <div class="splash-spinner"></div>
+  <p id="splash-text" data-noi18n></p>
+  <small data-noi18n id="splash-skip"></small>
+</div>
+<script>
+  // Only on the first load of the window, not on every return from settings.
+  if (sessionStorage.getItem("splashSeen")) document.getElementById("splash").remove();
+</script>
 <div id="banner" class="banner hidden">ZKUŠEBNÍ REŽIM: účtenky nejsou platné</div>
 <div id="hw-alert" class="hw-alert hidden" role="alert"><span id="hw-alert-text"></span> <a href="/admin#tiskarna">Najít zařízení</a></div>
 <div id="print-fail-bar" class="banner ops-banner hidden">
@@ -27,9 +40,11 @@
 
 <header class="pos-topbar">
   <div class="topbar-left">
+    <img class="topbar-logo" src="/logo-mark.png" alt="">
     <h1 id="shop-name">POS</h1>
   </div>
   <div class="topbar-right">
+    <span class="lang-switch"></span>
     <button type="button" id="pos-signal" class="signal-pill ok">
       <span class="sig-dot"></span>
       <span id="pos-signal-text">…</span>

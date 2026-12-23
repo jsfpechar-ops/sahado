@@ -282,7 +282,8 @@ fn encrypt_db_snapshot(
     let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
     let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
     let plain = plain.map_err(|e| e.to_string())?;
-    let blob = crypto::encrypt(&plain, pass);
+    let packed = crate::archive::zip_bytes("pos.db", &plain)?;
+    let blob = crypto::encrypt(&packed, pass);
     let timestamp = db::prague_now()
         .format(&time::macros::format_description!(
             "[year]-[month]-[day]_[hour][minute][second]"
@@ -447,6 +448,63 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
     Ok(json!({"uploaded": name, "bytes": blob_len, "mode": mode_for_url}))
 }
 
+/// Yearly archives live beside the backups and are never pruned. Sends the ones
+/// the cloud lacks and brings back the ones this PC lacks (a replaced computer).
+pub async fn sync_archives(state: &Arc<AppState>) -> Result<(usize, usize), String> {
+    let (worker_url, mode, pass, dir) = {
+        let cfg = state.cfg();
+        (
+            cfg.cloud.worker_url.trim_end_matches('/').to_string(),
+            backup_mode_tag(&cfg).to_string(),
+            cfg.cloud.backup_passphrase.clone(),
+            cfg.backup_dir().join("archive"),
+        )
+    };
+    if pass.is_empty() {
+        return Err("cloud.backup_passphrase is empty".into());
+    }
+    let send = |mut req: reqwest::RequestBuilder| {
+        for (k, v) in auth_headers(state) {
+            req = req.header(k, v);
+        }
+        async move {
+            let resp = req.timeout(crate::BIG_TRANSFER_TIMEOUT).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("worker {}", resp.status()));
+            }
+            resp.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
+        }
+    };
+    let client = state.http_client();
+    let list: Value = serde_json::from_slice(&send(client.get(format!("{worker_url}/api/archives"))).await?)
+        .map_err(|e| e.to_string())?;
+    let prefix = format!("archive_{mode}_");
+    let remote: Vec<String> = list["archives"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        // Only plain archive names: this becomes a file name on the PC.
+        .filter(|n| n.starts_with(&prefix) && n.ends_with(".db.zip") && !n.contains(['/', '\\']))
+        .map(String::from)
+        .collect();
+    let local = crate::archive::archive_files(&dir, &mode);
+    let (mut sent, mut fetched) = (0, 0);
+    for name in local.iter().filter(|n| !remote.contains(n)) {
+        let blob = crypto::encrypt(&std::fs::read(dir.join(name)).map_err(|e| e.to_string())?, &pass);
+        send(client.post(format!("{worker_url}/api/archive?name={name}")).body(blob)).await?;
+        sent += 1;
+    }
+    for name in remote.iter().filter(|n| !local.contains(n)) {
+        let blob = send(client.get(format!("{worker_url}/api/archive?name={name}"))).await?;
+        let data = crypto::decrypt(&blob, &pass).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(name), data).map_err(|e| e.to_string())?;
+        fetched += 1;
+    }
+    Ok((sent, fetched))
+}
+
 pub async fn fetch_latest_backup(
     state: &AppState,
 ) -> Result<(Vec<u8>, Option<String>), String> {
@@ -509,7 +567,11 @@ pub async fn preview_latest_restore(
     let state_c = state.clone();
     let backup_name_c = backup_name.clone();
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let plain = crypto::decrypt(&blob, &pass).map_err(|e| e.to_string())?;
+        let mut plain = crypto::decrypt(&blob, &pass).map_err(|e| e.to_string())?;
+        // Backups made before 0.5 are not zipped.
+        if plain.starts_with(b"PK") {
+            plain = crate::archive::unzip_bytes(&plain)?;
+        }
         if plain.len() < 16 || &plain[..15] != b"SQLite format 3" {
             return Err("Dešifrovaný soubor není SQLite databáze (špatné heslo?).".into());
         }
@@ -910,6 +972,7 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
     // via /admin; re-check cloud_enabled() on every tick.
     let mut last_health = 0i64;
     let mut last_backup_attempt = 0i64;
+    let mut last_archive_sync = String::new();
     let mut last_sales_date = String::new();
     let mut last_sales_attempt = 0i64;
     let mut was_enabled = false;
@@ -986,6 +1049,18 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
                     record_status(&state, "last_sales_push", json!({"ok": false, "error": e}));
                     crate::ops::record(&state, "error", crate::ops::Code::CloudSalesFail.as_str(), "cloud", &format!("sales summary push failed: {e}"));
                     crate::ops::set_status(&state, "last_sales_push", "error", Some(crate::ops::Code::CloudSalesFail.as_str()), &format!("souhrn prodeje selhal: {e}"));
+                }
+            }
+        }
+
+        if !cfg.cloud.backup_passphrase.is_empty() && last_archive_sync != today {
+            last_archive_sync = today.clone();
+            match sync_archives(&state).await {
+                Ok((sent, fetched)) => crate::ops::set_status(&state, "cloud_archive", "ok", None, &format!("archivy na internetu v pořádku (odesláno {sent}, staženo {fetched})")),
+                Err(e) => {
+                    tracing::warn!("archive sync failed: {e}");
+                    // A helper that is not yet redeployed answers 404.
+                    crate::ops::set_status(&state, "cloud_archive", "warn", None, &format!("archiv se nepodařilo poslat na internet: {e}"));
                 }
             }
         }
@@ -1120,7 +1195,8 @@ mod tests {
         assert!(name.starts_with("pokladna-01_production_"));
         assert!(name.ends_with(".posbackup"));
 
-        let plain = crypto::decrypt(&blob, "pass1234").unwrap();
+        let packed = crypto::decrypt(&blob, "pass1234").unwrap();
+        let plain = crate::archive::unzip_bytes(&packed).unwrap();
         let staged = dir.join("staged.db");
         std::fs::write(&staged, &plain).unwrap();
         let conn = Connection::open(&staged).unwrap();

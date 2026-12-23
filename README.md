@@ -45,6 +45,20 @@ the backend or entered by the user through the /admin UI** — nobody edits
 
 All of these persist at runtime to `settings_overrides.json` (next to the db).
 
+## How long data lives
+
+- The live database holds **this year and the two before it**, so returns and
+  24-month complaints work.
+- Older years move into `backups/archive/archive_<mode>_<year>.db.zip` before the
+  first sale of a day. The zip is read back and compared before anything is
+  removed. Archives are **never deleted** (the law asks for 10 years).
+- Accountant exports for an archived month read the zip by themselves. The receipt
+  list and Storno only see the live years.
+- Daily backups on the PC: zipped, the last 14. Internet: the last 60 backups plus
+  every yearly archive (`cloud_archive` status; needs the current Worker).
+- Archives are locked with the backup passphrase. Change it and older archives
+  still need the old one.
+
 ## Browser tests
 
 Run them after every change of the cashier screen: [pos-app/e2e/README.md](pos-app/e2e/README.md).

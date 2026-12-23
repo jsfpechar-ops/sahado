@@ -4,12 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Přehledy a nastavení</title>
+<link rel="icon" type="image/png" href="/logo-mark.png">
 <link rel="stylesheet" href="/style.css">
+<script src="/i18n-vi.js"></script>
+<script src="/i18n.js"></script>
 </head>
 <body>
 <div id="banner" class="banner hidden">ZKUŠEBNÍ REŽIM: účtenky nejsou platné</div>
 <div class="admin">
-  <h1><span id="view-title">Dnešní přehled</span> <a href="/" class="ghost">← Pokladna</a></h1>
+  <h1><img class="page-logo" src="/logo-mark.png" alt=""><span id="view-title">Dnešní přehled</span> <a href="/" class="ghost">← Pokladna</a> <span class="lang-switch"></span></h1>
   <nav class="hw-toolbar" id="views">
     <a href="#dnes" class="ghost">Dnešní přehled</a>
     <a href="#nastaveni" class="ghost">Nastavení</a>
@@ -99,9 +102,11 @@
     <h2>Podklady pro účetní</h2>
     <label for="resend-ym">Měsíc</label>
     <select id="resend-ym"></select>
-    <button id="btn-resend" class="primary">Odeslat účetní e-mailem</button>
-    <button id="btn-ucetni" type="button" class="ghost">Uložit soubor do počítače</button>
-    <button id="btn-ucetni-detail" type="button" class="ghost">Uložit podrobně po účtenkách</button>
+    <div class="hw-actions">
+      <button id="btn-resend" class="primary">Odeslat účetní e-mailem</button>
+      <button id="btn-ucetni" type="button" class="ghost">Uložit soubor do počítače</button>
+      <button id="btn-ucetni-detail" type="button" class="ghost">Uložit podrobně po účtenkách</button>
+    </div>
     <div id="resend-result"></div>
   </div>
 
@@ -325,6 +330,8 @@ const OPS_KEY_LABELS = {
   last_backup: "Záloha na internet",
   backup_age: "Stáří ověřené zálohy",
   backup_size: "Velikost zálohy",
+  archive: "Roční archiv",
+  cloud_archive: "Archiv na internetu",
   last_health: "Spojení se zálohami",
   last_sales_push: "Poslední souhrn tržeb",
   last_update_check: "Poslední kontrola aktualizace",

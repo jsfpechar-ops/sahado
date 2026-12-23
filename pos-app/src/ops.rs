@@ -943,6 +943,34 @@ pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
     out
 }
 
+/// Move years older than the live window into zip files. Takes a safety copy
+/// first; any failure leaves the live database as it was.
+pub fn run_yearly_archive(state: &Arc<AppState>) {
+    let (backup_dir, mode) = {
+        let cfg = state.cfg();
+        let mode = if cfg.is_playground() { "playground" } else { "production" };
+        (cfg.backup_dir(), mode)
+    };
+    let result: Result<Vec<i32>, String> = (|| {
+        let mut db = state.db.lock().unwrap();
+        let years = crate::archive::years_to_archive(&db, crate::db::prague_now().year())
+            .map_err(|e| e.to_string())?;
+        for &year in &years {
+            crate::db::verified_backup_to(&db, &backup_dir, &format!("pre_archive_{mode}_{year}"))?;
+            crate::archive::archive_year(&mut db, &backup_dir.join("archive"), mode, year)?;
+        }
+        Ok(years)
+    })();
+    match result {
+        Ok(years) if years.is_empty() => {}
+        Ok(years) => set_status(state, "archive", "ok", None, &format!("roční archiv vytvořen: {years:?}")),
+        Err(e) => {
+            tracing::warn!("yearly archive failed: {e}");
+            set_status(state, "archive", "warn", None, &format!("roční archiv selhal: {e}"));
+        }
+    }
+}
+
 /// Run one integrity-verified local backup without holding `state.db` across
 /// error logging. A backup failure never blocks startup or checkout — it logs
 /// DB_BACKUP_FAIL and sets `local_backup` to warn so support is alerted.
@@ -1232,6 +1260,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     tracing::info!("ops loop started (check interval {interval_secs}s)");
     let mut last_update_check = 0i64;
     let mut last_local_backup_attempt = 0i64;
+    let mut last_archive_day = String::new();
     // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
     probe_eet_connectivity(&state).await;
     loop {
@@ -1266,6 +1295,17 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             last_local_backup_attempt = now;
             let s2 = state.clone();
             let _ = tokio::task::spawn_blocking(move || run_local_daily_backup(&s2)).await;
+        }
+        // Archiving only before the first sale of the day.
+        let sold_today: bool = {
+            let db = state.db.lock().unwrap();
+            db.query_row("SELECT COUNT(*) FROM sales WHERE substr(ts,1,10) = ?1", [&today], |r| r.get::<_, i64>(0))
+                .map_or(true, |n| n > 0)
+        };
+        if !sold_today && last_archive_day != today {
+            last_archive_day = today.clone();
+            let s2 = state.clone();
+            let _ = tokio::task::spawn_blocking(move || run_yearly_archive(&s2)).await;
         }
         check_backup_freshness(&state).await;
         let auto_update = state.cfg().cloud.auto_update;

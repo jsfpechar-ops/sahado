@@ -3,11 +3,15 @@
 
 pub mod static_assets {
     pub const INDEX_HTML: &str = include_str!("static/index.html");
+    pub const I18N_JS: &str = include_str!("static/i18n.js");
+    pub const I18N_VI_JS: &str = include_str!("static/i18n-vi.js");
     pub const APP_JS: &str = include_str!("static/app.js");
     pub const HW_WIZARD_JS: &str = include_str!("static/hw-wizard.js");
     pub const STYLE_CSS: &str = include_str!("static/style.css");
     pub const ADMIN_HTML: &str = include_str!("static/admin.html");
     pub const SETUP_HTML: &str = include_str!("static/setup.html");
+    pub const LOGO_MARK: &[u8] = include_bytes!("static/logo-mark.png");
+    pub const LOGO_SPLASH: &[u8] = include_bytes!("static/logo-splash.webp");
 }
 
 use crate::db::{self, SaleInput, SaleItemInput};
@@ -31,9 +35,13 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
+        .route("/i18n.js", get(i18n_js))
+        .route("/i18n-vi.js", get(i18n_vi_js))
         .route("/hw-wizard.js", get(hw_wizard_js))
         .route("/style.css", get(style_css))
-        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/favicon.ico", get(logo_mark))
+        .route("/logo-mark.png", get(logo_mark))
+        .route("/logo-splash.webp", get(logo_splash))
         .route("/admin", get(admin))
         .route("/setup", get(setup_page))
         .route("/api/ready", get(api_ready))
@@ -362,6 +370,18 @@ async fn style_css() -> Response {
         static_assets::STYLE_CSS,
     )
         .into_response()
+}
+async fn logo_mark() -> Response {
+    ([(header::CONTENT_TYPE, "image/png")], static_assets::LOGO_MARK).into_response()
+}
+async fn logo_splash() -> Response {
+    ([(header::CONTENT_TYPE, "image/webp")], static_assets::LOGO_SPLASH).into_response()
+}
+async fn i18n_js() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], static_assets::I18N_JS).into_response()
+}
+async fn i18n_vi_js() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], static_assets::I18N_VI_JS).into_response()
 }
 async fn admin() -> Html<&'static str> {
     Html(static_assets::ADMIN_HTML)
@@ -949,7 +969,7 @@ async fn api_outbox(State(s): State<Arc<AppState>>) -> Json<Value> {
         .query_row("SELECT COUNT(*) FROM eet_outbox WHERE status='failed'", [], |r| r.get::<_, i64>(0))
         .unwrap_or(0);
     let last_pok: Option<String> = db
-        .query_row("SELECT pok_code FROM eet_outbox WHERE status='sent' ORDER BY sent_at DESC LIMIT 1", [], |r| r.get(0))
+        .query_row("SELECT pok_code FROM eet_outbox WHERE +status='sent' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
         .unwrap_or(None);
     let cert = db.query_row(
         "SELECT eic, evidencni_jednotka, pokladni_zarizeni, cert_not_after FROM eet_config WHERE id=1",
@@ -1465,9 +1485,12 @@ async fn api_ucetni_export(
     let Some((y, m)) = parse_year_month(&ym) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
+    let (archive_dir, mode) = archive_place(&s);
     let csv = {
         let db = s.db.lock().unwrap();
-        crate::mailer::build_ucetni_doklady_csv(&db, y, m, detail)
+        crate::archive::with_month(&db, &archive_dir, mode, y, m, |c| {
+            crate::mailer::build_ucetni_doklady_csv(c, y, m, detail)
+        })
     };
     match csv {
         Ok(csv) => (
@@ -1478,8 +1501,14 @@ async fn api_ucetni_export(
             csv,
         )
             .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     }
+}
+
+/// Where this mode's yearly archives are.
+fn archive_place(s: &AppState) -> (std::path::PathBuf, &'static str) {
+    let cfg = s.cfg();
+    (cfg.backup_dir().join("archive"), crate::cloud::backup_mode_tag(&cfg))
 }
 
 async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>) -> Response {
@@ -1495,16 +1524,19 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
     if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     }
+    let (archive_dir, mode) = archive_place(&s);
     let (csv1, csv2, csv3) = {
         let db = s.db.lock().unwrap();
-        let a = crate::mailer::build_prehled_dph_csv(&db, y, m);
-        let b = crate::mailer::build_doklady_a4_csv(&db, y, m);
-        let c = crate::mailer::build_ucetni_doklady_csv(&db, y, m, false);
-        match (a, b, c) {
-            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
-            }
+        let built = crate::archive::with_month(&db, &archive_dir, mode, y, m, |c| {
+            Ok((
+                crate::mailer::build_prehled_dph_csv(c, y, m)?,
+                crate::mailer::build_doklady_a4_csv(c, y, m)?,
+                crate::mailer::build_ucetni_doklady_csv(c, y, m, false)?,
+            ))
+        });
+        match built {
+            Ok(csvs) => csvs,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
         }
     };
     let cfg = s.cfg().clone();

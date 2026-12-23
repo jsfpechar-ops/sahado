@@ -45,7 +45,7 @@ pub fn build_prehled_dph_csv(conn: &Connection, year: i32, month: u8) -> DbResul
                   COALESCE(SUM({rounding}), 0),
                   COALESCE(SUM(CASE WHEN is_qr=1 THEN total_hale ELSE 0 END), 0)
            FROM sales
-           WHERE substr(ts,1,7) = ?1
+           WHERE substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31'
            GROUP BY den ORDER BY den"#,
         rounding = crate::db::CASH_ROUNDING_SQL,
     ))?;
@@ -112,7 +112,7 @@ pub fn build_doklady_a4_csv(conn: &Connection, year: i32, month: u8) -> DbResult
                   CASE WHEN is_storno=1 THEN 'STORNO' ELSE 'PRODEJ' END,
                   COALESCE(CAST(storno_of AS TEXT), '')
            FROM sales
-           WHERE substr(ts,1,7)=?1
+           WHERE substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31'
              AND (ABS(total_hale) > 1000000 OR COALESCE(buyer_ico,'') != '' OR COALESCE(buyer_dic,'') != '' OR is_storno = 1)
            ORDER BY receipt_no"#,
         method = crate::db::METHOD_SQL,
@@ -162,7 +162,7 @@ fn csv_text(s: &str) -> String {
 pub fn build_ucetni_doklady_csv(conn: &Connection, year: i32, month: u8, detail: bool) -> DbResult<String> {
     use crate::receipt::{doc_kind, DocKind};
     use std::collections::BTreeMap;
-    let mut stmt = conn.prepare("SELECT receipt_no FROM sales WHERE substr(ts,1,7) = ?1 ORDER BY receipt_no")?;
+    let mut stmt = conn.prepare("SELECT receipt_no FROM sales WHERE substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31' ORDER BY receipt_no")?;
     let numbers = stmt
         .query_map(params![format!("{year:04}-{month:02}")], |r| r.get::<_, i64>(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -707,7 +707,7 @@ pub fn period_has_sales(conn: &Connection, months: &[(i32, u8)]) -> DbResult<boo
     for &(y, m) in months {
         let prefix = format!("{y:04}-{m:02}");
         let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sales WHERE substr(ts,1,7)=?1",
+            "SELECT COUNT(*) FROM sales WHERE substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31'",
             params![prefix],
             |r| r.get(0),
         )?;
