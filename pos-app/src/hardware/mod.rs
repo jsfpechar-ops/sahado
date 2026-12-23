@@ -36,6 +36,10 @@ pub trait HardwareAdapter: Send + Sync {
     fn pole_display(&self, line1: &str, line2: &str) -> Result<(), HardwareError>;
     /// Hot-reload hardware configuration without restarting pos.exe.
     fn reload_config(&self, _cfg: &HardwareCfg) {}
+    /// Why the customer display cannot be opened, if it cannot.
+    fn pole_busy(&self) -> Option<String> {
+        None
+    }
     /// Human-inspectable preview for GET /api/dev/hardware-preview (mock returns data).
     fn preview(&self) -> serde_json::Value {
         serde_json::json!({"supported": false})

@@ -536,6 +536,27 @@ impl WindowsShopHardware {
 }
 
 impl HardwareAdapter for WindowsShopHardware {
+    fn pole_busy(&self) -> Option<String> {
+        let cfg = self.cfg.read().unwrap().clone();
+        if cfg.pole_transport == "none" {
+            return None;
+        }
+        // Already open by us: nothing else can be holding it.
+        let guard = self.pole.lock().unwrap();
+        if guard.is_some() {
+            return None;
+        }
+        let id = SerialIdentity {
+            configured_port: &cfg.pole_port,
+            vid: cfg.pole_usb_vid,
+            pid: cfg.pole_usb_pid,
+            serial: cfg.pole_usb_serial.as_deref(),
+            location: cfg.pole_usb_location.as_deref(),
+        };
+        // Opened and closed again, so the test in Settings can still use it.
+        Self::open_serial(id, cfg.pole_baud).err().map(|e| e.to_string())
+    }
+
     fn print_receipt(&self, receipt_text: &str) -> Result<(), HardwareError> {
         let cfg = self.cfg.read().unwrap().clone();
         if cfg.printer_transport == "none" {

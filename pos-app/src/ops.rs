@@ -776,10 +776,30 @@ pub fn check_hardware_health(state: &Arc<AppState>) {
     } else {
         crate::hardware::discovery::scan_hardware()
     };
-    for dev in evaluate_hardware_devices(&hw, mock, &scan) {
+    let mut devices = evaluate_hardware_devices(&hw, mock, &scan);
+    let (mut level, mut code, mut msg) = evaluate_hardware_health(&hw, mock, &scan);
+    // Present in Windows is not enough: the network printer must answer and the
+    // display must not be taken by another program.
+    if !mock {
+        for dev in devices.iter_mut().filter(|d| d.level == "ok") {
+            let problem = match dev.key {
+                "hw_printer" if hw.printer_transport == "tcp" && !network_printer_answers(&hw.printer_port) => {
+                    Some(format!("síťová tiskárna {} neodpovídá", hw.printer_port))
+                }
+                "hw_pole" => state.hardware.pole_busy().map(|e| format!("displej nejde otevřít (používá ho jiný program?): {e}")),
+                _ => None,
+            };
+            if let Some(problem) = problem {
+                (dev.level, dev.code, dev.message) = ("warn", Some(Code::HwPrintFail.as_str()), problem.clone());
+                if level == "ok" {
+                    (level, code, msg) = ("warn", Some(Code::HwPrintFail.as_str()), problem);
+                }
+            }
+        }
+    }
+    for dev in devices {
         set_status(state, dev.key, dev.level, dev.code, &dev.message);
     }
-    let (level, code, msg) = evaluate_hardware_health(&hw, mock, &scan);
     // Checked every few seconds: log a problem once, not on every pass.
     let before: Option<String> = {
         let db = state.db.lock().unwrap();
@@ -797,14 +817,144 @@ pub fn check_hardware_health(state: &Arc<AppState>) {
     }
 }
 
+fn network_printer_answers(address: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let address = if address.contains(':') { address.to_string() } else { format!("{address}:9100") };
+    address.to_socket_addrs().ok().and_then(|mut a| a.next()).is_some_and(|a| {
+        std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(2)).is_ok()
+    })
+}
+
+/// A receipt printer by its name; office printers must never be picked by themselves.
+fn is_receipt_printer(name: &str, driver: &str) -> bool {
+    let text = format!("{name} {driver}").to_ascii_lowercase();
+    ["tm-", "srp-", "xp-", "tsp1", "pos-", "receipt", "thermal", "80mm", "58mm", "pokladn", "posiflex"]
+        .iter()
+        .any(|k| text.contains(k))
+}
+
+/// New settings for devices that are missing while exactly one obvious
+/// replacement is plugged in. With two possibilities nothing is guessed.
+fn find_replacement(
+    hw: &crate::config::HardwareCfg,
+    scan: &crate::hardware::discovery::HardwareScanResult,
+) -> Option<(crate::config::HardwareCfg, Vec<&'static str>)> {
+    let devices = evaluate_hardware_devices(hw, false, scan);
+    let missing = |key: &str| devices.iter().any(|d| d.key == key && d.level != "ok");
+    // Ports of devices that work belong to them.
+    let resolved = |port: &str, vid, pid, sn: Option<&str>, loc: Option<&str>| {
+        crate::hardware::discovery::resolve_serial_port_strict_from(
+            crate::hardware::discovery::SerialIdentity { configured_port: port, vid, pid, serial: sn, location: loc },
+            &scan.serial_ports,
+        )
+        .ok()
+    };
+    let taken: Vec<String> = [
+        (hw.printer_transport == "serial")
+            .then(|| resolved(&hw.printer_port, hw.printer_usb_vid, hw.printer_usb_pid, hw.printer_usb_serial.as_deref(), hw.printer_usb_location.as_deref())),
+        (hw.drawer_mode == "serial")
+            .then(|| resolved(&hw.drawer_port, hw.drawer_usb_vid, hw.drawer_usb_pid, hw.drawer_usb_serial.as_deref(), hw.drawer_usb_location.as_deref())),
+        (hw.pole_transport != "none")
+            .then(|| resolved(&hw.pole_port, hw.pole_usb_vid, hw.pole_usb_pid, hw.pole_usb_serial.as_deref(), hw.pole_usb_location.as_deref())),
+        (hw.scanner_mode == "serial")
+            .then(|| resolved(&hw.scanner_port, hw.scanner_usb_vid, hw.scanner_usb_pid, hw.scanner_usb_serial.as_deref(), hw.scanner_usb_location.as_deref())),
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    .collect();
+    let only_new = |role: &str| {
+        let mut found = scan
+            .serial_ports
+            .iter()
+            .filter(|p| p.is_usb && p.suggested_role == role && !taken.contains(&p.port_name));
+        found.next().filter(|_| found.next().is_none())
+    };
+
+    let mut new = hw.clone();
+    let mut changed = Vec::new();
+    macro_rules! adopt {
+        ($applies:expr, $key:literal, $role:literal, $name:literal, $port:ident, $vid:ident, $pid:ident, $sn:ident, $loc:ident) => {
+            if $applies && missing($key) {
+                if let Some(p) = only_new($role) {
+                    new.$port = p.port_name.clone();
+                    new.$vid = p.usb_vid;
+                    new.$pid = p.usb_pid;
+                    new.$sn = p.serial_number.clone();
+                    new.$loc = p.usb_location.clone();
+                    changed.push($name);
+                }
+            }
+        };
+    }
+    adopt!(hw.printer_transport == "serial", "hw_printer", "printer", "tiskárna", printer_port, printer_usb_vid, printer_usb_pid, printer_usb_serial, printer_usb_location);
+    adopt!(hw.drawer_mode == "serial", "hw_drawer", "drawer", "zásuvka", drawer_port, drawer_usb_vid, drawer_usb_pid, drawer_usb_serial, drawer_usb_location);
+    adopt!(hw.pole_transport != "none", "hw_pole", "pole", "displej", pole_port, pole_usb_vid, pole_usb_pid, pole_usb_serial, pole_usb_location);
+    adopt!(hw.scanner_mode == "serial", "hw_scanner", "scanner", "čtečka", scanner_port, scanner_usb_vid, scanner_usb_pid, scanner_usb_serial, scanner_usb_location);
+
+    if hw.printer_transport == "windows_spooler" && missing("hw_printer") {
+        let mut found = scan.windows_printers.iter().filter(|p| {
+            !p.is_offline
+                && !p.name.eq_ignore_ascii_case(&hw.printer_port)
+                && p.port_name.to_ascii_uppercase().starts_with("USB")
+                && is_receipt_printer(&p.name, &p.driver_name)
+        });
+        if let Some(p) = found.next().filter(|_| found.next().is_none()) {
+            new.printer_port = p.name.clone();
+            changed.push("tiskárna");
+        }
+    }
+    (!changed.is_empty() && new.validate().is_ok()).then_some((new, changed))
+}
+
+/// Switch to a replacement device once it has been there on two checks in a row.
+fn adopt_replacement(state: &Arc<AppState>, seen_before: &mut Option<String>) {
+    let (hw, mock) = {
+        let cfg = state.cfg();
+        (cfg.hardware.clone(), cfg.server.mock_hardware)
+    };
+    let missing = missing_device_label(state).is_some();
+    let proposal = (!mock && missing)
+        .then(|| find_replacement(&hw, &crate::hardware::discovery::scan_hardware()))
+        .flatten();
+    let Some((new, names)) = proposal else {
+        *seen_before = None;
+        return;
+    };
+    let value = serde_json::to_value(&new).unwrap_or_default();
+    let fingerprint = value.to_string();
+    if seen_before.as_deref() != Some(fingerprint.as_str()) {
+        *seen_before = Some(fingerprint);
+        return;
+    }
+    *seen_before = None;
+    if let Err(e) = state.config.write().unwrap().save_overrides(&serde_json::json!({ "hardware": value })) {
+        tracing::warn!("replacement device not saved: {e}");
+        return;
+    }
+    state.hardware.reload_config(&new);
+    state.scanner.reconfigure(&new, true);
+    record(state, "info", Code::HwPrintFail.as_str(), "hardware", &format!("nové zařízení připojeno samo: {}", names.join(", ")));
+    check_hardware_health(state);
+}
+
 /// Notices a pulled cable or a switched-off printer during the day.
 pub async fn watch_hardware(state: Arc<AppState>) {
     let every = std::time::Duration::from_secs(if lowspec() { 60 } else { 20 });
+    let mut seen_before = None;
     loop {
         tokio::time::sleep(every).await;
         let s = state.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || check_hardware_health(&s)).await {
-            tracing::warn!("hardware check failed: {e}");
+        let mut seen = seen_before.take();
+        let done = tokio::task::spawn_blocking(move || {
+            check_hardware_health(&s);
+            adopt_replacement(&s, &mut seen);
+            seen
+        })
+        .await;
+        match done {
+            Ok(seen) => seen_before = seen,
+            Err(e) => tracing::warn!("hardware check failed: {e}"),
         }
     }
 }
@@ -1701,7 +1851,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(
@@ -2070,5 +2220,38 @@ mod tests {
         let fname = name.expect("last_local_backup_name stored");
         assert!(dir.join("backups").join(&fname).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_single_new_device_replaces_a_missing_one() {
+        use crate::hardware::winspool::WindowsPrinterInfo;
+        let printer = |name: &str| WindowsPrinterInfo {
+            name: name.into(),
+            port_name: "USB001".into(),
+            driver_name: name.into(),
+            is_default: false,
+            is_offline: false,
+            likely_pos: true,
+        };
+        let hw = crate::config::HardwareCfg {
+            printer_transport: "windows_spooler".into(),
+            printer_port: "EPSON TM-T20".into(),
+            drawer_mode: "printer_rj11".into(),
+            pole_transport: "none".into(),
+            ..Default::default()
+        };
+        let scan = |printers| crate::hardware::discovery::HardwareScanResult {
+            platform: "windows",
+            windows_printers: printers,
+            serial_ports: Vec::new(),
+            presets: crate::hardware::discovery::presets(),
+        };
+        let (new, names) = find_replacement(&hw, &scan(vec![printer("XP-80C")])).unwrap();
+        assert_eq!(new.printer_port, "XP-80C");
+        assert_eq!(names, vec!["tiskárna"]);
+        // An office printer, two candidates or nothing missing: hands off.
+        assert!(find_replacement(&hw, &scan(vec![printer("EPSON ET-2850")])).is_none());
+        assert!(find_replacement(&hw, &scan(vec![printer("XP-80C"), printer("XP-58")])).is_none());
+        assert!(find_replacement(&hw, &scan(vec![printer("EPSON TM-T20"), printer("XP-80C")])).is_none());
     }
 }

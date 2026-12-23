@@ -1,4 +1,4 @@
-//! SQLite storage: WAL mode, migrations, seeded 30-SKU grid,
+//! SQLite storage: WAL mode, migrations, seeded goods grid,
 //! atomic sale + EET-outbox commits, and daily backups.
 
 use crate::config::VatRates;
@@ -422,6 +422,38 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v16: room for 60 goods buttons (10 in each of 6 groups). Some
+    // registers got this as their v15, so the sale queue is created here too.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 16 {
+        run_migration(
+            conn,
+            r#"
+            CREATE TABLE buttons_v16 (
+                position        INTEGER PRIMARY KEY CHECK (position BETWEEN 1 AND 60),
+                label           TEXT NOT NULL,
+                vat_rate        INTEGER NOT NULL,
+                typical_max_czk INTEGER NOT NULL DEFAULT 5000,
+                active          INTEGER NOT NULL DEFAULT 1
+            );
+            INSERT INTO buttons_v16 SELECT position, label, vat_rate, typical_max_czk, active FROM buttons;
+            DROP TABLE buttons;
+            ALTER TABLE buttons_v16 RENAME TO buttons;
+            CREATE TABLE IF NOT EXISTS cloud_queue (
+                seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+                sale_id INTEGER NOT NULL UNIQUE
+            );
+            CREATE TRIGGER IF NOT EXISTS cloud_queue_new AFTER INSERT ON sales BEGIN
+                INSERT OR REPLACE INTO cloud_queue (sale_id) VALUES (NEW.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS cloud_queue_eet AFTER UPDATE OF status ON eet_outbox BEGIN
+                INSERT OR REPLACE INTO cloud_queue (sale_id) VALUES (NEW.sale_id);
+            END;
+            PRAGMA user_version = 16;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -472,6 +504,10 @@ pub fn apply_vat_rate_change(conn: &Connection, rates: &VatRates) -> DbResult<bo
     Ok(changed)
 }
 
+/// Goods buttons there is room for, and how many of them one group can show.
+pub const MAX_BUTTONS: i64 = 60;
+const MAX_PER_GROUP: usize = 10;
+
 /// Fill the 30-button grid with placeholder goods if the table is empty. All of
 /// them get the basic VAT rate: the shop renames them, and a forgotten rate must
 /// not mean too little VAT.
@@ -496,6 +532,13 @@ pub fn seed_buttons(conn: &Connection, rates: &VatRates, label_prefix: &str, def
             )?;
         }
     }
+    // Spare buttons stay hidden until the shop adds goods to them.
+    for pos in 31..=MAX_BUTTONS {
+        conn.execute(
+            "INSERT OR IGNORE INTO buttons (position, label, vat_rate, typical_max_czk, active) VALUES (?1,?2,?3,?4,0)",
+            params![pos, placeholder(pos), rates.basic, default_max_czk],
+        )?;
+    }
     set_meta(conn, "basic_rate_placeholders", "1")
 }
 
@@ -507,24 +550,34 @@ pub fn take_goods_from_test_db(conn: &Connection, test_db: &Path) -> DbResult<bo
     if count > 0 || !test_db.is_file() {
         return Ok(false);
     }
-    conn.execute("ATTACH DATABASE ?1 AS test_db", params![test_db.to_string_lossy()])?;
+    replace_goods(conn, test_db).map(|()| true)
+}
+
+/// Make the goods in `conn` (buttons, groups, pictures, barcodes, VAT rates) the
+/// same as in the database at `source`. Used to fill the practice register with
+/// the real goods every time it is switched on. Sales are never touched.
+pub fn replace_goods(conn: &Connection, source: &Path) -> DbResult<()> {
+    conn.execute("ATTACH DATABASE ?1 AS source_db", params![source.to_string_lossy()])?;
     let copied = (|| -> DbResult<()> {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(
-            "INSERT INTO main.buttons (position, label, vat_rate, typical_max_czk, active)
-                 SELECT position, label, vat_rate, typical_max_czk, active FROM test_db.buttons;
-             INSERT OR IGNORE INTO main.barcodes (code, label, vat_rate, price_hale, button_position)
-                 SELECT code, label, vat_rate, price_hale, button_position FROM test_db.barcodes;
+            "DELETE FROM main.buttons;
+             INSERT INTO main.buttons (position, label, vat_rate, typical_max_czk, active)
+                 SELECT position, label, vat_rate, typical_max_czk, active FROM source_db.buttons;
+             DELETE FROM main.barcodes;
+             INSERT INTO main.barcodes (code, label, vat_rate, price_hale, button_position)
+                 SELECT code, label, vat_rate, price_hale, button_position FROM source_db.barcodes;
+             DELETE FROM main.app_meta WHERE key = 'button_groups' OR key LIKE 'button_image_%';
              INSERT OR REPLACE INTO main.app_meta (key, value)
-                 SELECT key, value FROM test_db.app_meta
+                 SELECT key, value FROM source_db.app_meta
                  WHERE key IN ('button_groups', 'vat_basic_rate', 'vat_reduced_rate', 'basic_rate_placeholders')
                     OR key LIKE 'button_image_%';",
         )?;
         tx.commit()?;
         Ok(())
     })();
-    conn.execute_batch("DETACH DATABASE test_db")?;
-    copied.map(|()| true)
+    conn.execute_batch("DETACH DATABASE source_db")?;
+    copied
 }
 
 /// Most goods groups that fit above the buttons on the cashier screen.
@@ -583,7 +636,7 @@ pub struct AdminButton {
     pub image: Option<String>,
 }
 
-/// All 30 buttons (active and inactive) for the /admin SKU editor.
+/// All buttons (active and inactive) for the /admin SKU editor.
 pub fn list_all_buttons(conn: &Connection) -> DbResult<Vec<AdminButton>> {
     let groups = button_groups(conn)?;
     let mut stmt = conn.prepare(
@@ -624,6 +677,30 @@ fn merged_groups(conn: &Connection, edited: &[AdminButton]) -> DbResult<BTreeMap
     Ok(groups)
 }
 
+/// A group shows at most 10 goods. A group that is already bigger (from an older
+/// version) can still be edited, it just cannot grow.
+fn check_group_sizes(conn: &Connection, edited: &[AdminButton], groups: &BTreeMap<i64, String>) -> DbResult<()> {
+    let old_groups = button_groups(conn)?;
+    let before_active: BTreeMap<i64, bool> =
+        list_all_buttons(conn)?.into_iter().map(|b| (b.position, b.active)).collect();
+    let mut after_active = before_active.clone();
+    after_active.extend(edited.iter().map(|b| (b.position, b.active)));
+    let count = |g: &BTreeMap<i64, String>, active: &BTreeMap<i64, bool>, name: &str| {
+        g.iter().filter(|(pos, n)| n.as_str() == name && active.get(pos) == Some(&true)).count()
+    };
+    for name in groups.values().collect::<std::collections::BTreeSet<_>>() {
+        let after = count(groups, &after_active, name);
+        // Renaming keeps the size, so compare with the group each button came from.
+        let came_from = groups.iter().find(|(_, n)| *n == name).and_then(|(pos, _)| old_groups.get(pos));
+        let before = count(&old_groups, &before_active, name)
+            .max(came_from.map_or(0, |o| count(&old_groups, &before_active, o)));
+        if after > MAX_PER_GROUP && after > before {
+            return Err(DbError::Invalid(format!("Ve skupině „{name}“ může být nejvýš {MAX_PER_GROUP} druhů zboží.")));
+        }
+    }
+    Ok(())
+}
+
 /// Pictures on goods buttons live in app_meta, so backups carry them and an
 /// older version of the program can still open the same database.
 fn button_image(conn: &Connection, position: i64) -> DbResult<Option<String>> {
@@ -651,9 +728,9 @@ pub fn bulk_update_buttons(
         return Err(DbError::Invalid("seznam tlačítek je prázdný".into()));
     }
     for b in buttons {
-        if !(1..=30).contains(&b.position) {
+        if !(1..=MAX_BUTTONS).contains(&b.position) {
             return Err(DbError::Invalid(format!(
-                "pozice tlačítka musí být 1 až 30 (zadáno {})",
+                "pozice tlačítka musí být 1 až 60 (zadáno {})",
                 b.position
             )));
         }
@@ -681,6 +758,7 @@ pub fn bulk_update_buttons(
         return Err(DbError::Invalid(format!("tlačítko {}: obrázek se nepodařilo uložit, zkuste jiný", b.position)));
     }
     let groups = merged_groups(conn, buttons)?;
+    check_group_sizes(conn, buttons, &groups)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     set_meta(&tx, "button_groups", &serde_json::to_string(&groups).unwrap_or_default())?;
     for b in buttons {
@@ -777,7 +855,7 @@ pub fn upsert_barcode(conn: &Connection, item: &BarcodeProduct, rates: &VatRates
             return Err(DbError::Invalid("cena musí být kladná".into()));
         }
     }
-    let pos = item.button_position.clamp(1, 30);
+    let pos = item.button_position.clamp(1, MAX_BUTTONS);
     conn.execute(
         r#"INSERT INTO barcodes (code, label, vat_rate, price_hale, button_position)
            VALUES (?1, ?2, ?3, ?4, ?5)
@@ -914,7 +992,7 @@ pub fn import_barcodes_csv(
         let button_position = if pos_raw.is_empty() {
             1
         } else {
-            pos_raw.parse::<i64>().unwrap_or(1).clamp(1, 30)
+            pos_raw.parse::<i64>().unwrap_or(1).clamp(1, MAX_BUTTONS)
         };
 
         let item = BarcodeProduct {
@@ -2178,13 +2256,28 @@ mod tests {
     }
 
     #[test]
+    fn a_register_that_got_sixty_buttons_as_v15_still_gets_the_sale_queue() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER cloud_queue_new; DROP TRIGGER cloud_queue_eet; DROP TABLE cloud_queue;
+             PRAGMA user_version = 15;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        conn.execute("INSERT INTO sales (receipt_no, ts, payment_method, total_hale) VALUES (1,'x','cash',1)", []).unwrap();
+        let queued: i64 = conn.query_row("SELECT COUNT(*) FROM cloud_queue", [], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 1);
+    }
+
+    #[test]
     fn migration_v4_adds_storno_of_and_failed_status() {
         // Fresh DB reaches latest schema (v12) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
         let conn = test_conn();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -2253,7 +2346,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -2367,7 +2460,7 @@ mod tests {
         ];
         assert_eq!(bulk_update_buttons(&mut conn, &edits, &rates).unwrap(), 2);
         let all = list_all_buttons(&conn).unwrap();
-        assert_eq!(all.len(), 30);
+        assert_eq!(all.len(), 60);
         assert_eq!(all[0].label, "Pečivo");
         assert_eq!(all[0].vat_rate, 12);
         assert!(!all[29].active);
@@ -2607,6 +2700,40 @@ mod tests {
         assert!(remaining.contains("pos_pre_restore_20260703.db"));
         assert_eq!(count_prefix("pos_pre_update_"), 2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_group_takes_ten_goods_and_practice_gets_the_real_ones() {
+        let dir = std::env::temp_dir().join(format!("pos_goods_copy_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real_path = dir.join("real.db");
+        let _ = std::fs::remove_file(&real_path);
+        let rates = VatRates::default();
+        let mut real = open(&real_path).unwrap();
+        migrate(&real).unwrap();
+        seed_buttons(&real, &rates, "Položka", 5000).unwrap();
+        let button = |position: i64| AdminButton {
+            position,
+            label: format!("Zboží {position}"),
+            vat_rate: rates.basic,
+            typical_max_czk: 500,
+            active: true,
+            group: Some("Hračky".into()),
+            image: None,
+        };
+        let ten: Vec<_> = (31..=40).map(button).collect();
+        bulk_update_buttons(&mut real, &ten, &rates).unwrap();
+        assert!(bulk_update_buttons(&mut real, &[button(41)], &rates).is_err());
+        // Renaming a full group is fine.
+        let renamed: Vec<_> = (31..=40).map(|p| AdminButton { group: Some("Dárky".into()), ..button(p) }).collect();
+        bulk_update_buttons(&mut real, &renamed, &rates).unwrap();
+
+        let practice = Connection::open_in_memory().unwrap();
+        migrate(&practice).unwrap();
+        seed_buttons(&practice, &rates, "Stará", 5000).unwrap();
+        replace_goods(&practice, &real_path).unwrap();
+        assert_eq!(list_all_buttons(&practice).unwrap(), list_all_buttons(&real).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -848,5 +848,12 @@ window.POS_VI = {
 "Zálohu se nepodařilo uložit.": "Không lưu được bản sao lưu.",
 "verze: {0} · heslo k zálohám:": "phiên bản: {0} · mật khẩu sao lưu:",
 "Pokladna se zálohuje sama: každou hodinu, když prodáváte, a po vytištění uzávěrky.": "Máy tự sao lưu: mỗi giờ khi đang bán hàng, và sau khi in báo cáo chốt ca.",
-"verze: {0}": "phiên bản: {0}"
+"verze: {0}": "phiên bản: {0}",
+"KASA": "KÉT TIỀN",
+"+ Přidat zboží": "+ Thêm hàng",
+"Ve skupině „{0}“ může být nejvýš {1} druhů zboží.": "Nhóm „{0}“ chỉ được tối đa {1} loại hàng.",
+"pozice tlačítka musí být 1 až 60 (zadáno {0})": "vị trí nút phải từ 1 đến 60 (đã nhập {0})",
+"síťová tiskárna {0} neodpovídá": "máy in mạng {0} không phản hồi",
+"displej nejde otevřít (používá ho jiný program?): {0}": "không mở được màn hình khách (chương trình khác đang dùng?): {0}",
+"nové zařízení připojeno samo: {0}": "thiết bị mới đã tự kết nối: {0}"
 };

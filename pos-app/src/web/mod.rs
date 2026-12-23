@@ -1919,6 +1919,23 @@ struct ModePost {
     printer_enabled: Option<bool>,
 }
 
+/// Practice starts with the same goods as real selling. A failure only means old
+/// goods in practice, so it never stops the switch.
+fn copy_goods_to_practice(s: &AppState) {
+    let (real, practice) = {
+        let cfg = s.cfg();
+        let data = cfg.resolve_path(&cfg.paths.data_dir);
+        (cfg.db_path(), data.join(&cfg.paths.db_playground))
+    };
+    let copied = crate::db::open(&practice).and_then(|conn| {
+        crate::db::migrate(&conn)?;
+        crate::db::replace_goods(&conn, &real)
+    });
+    if let Err(e) = copied {
+        tracing::warn!("goods could not be copied to practice mode: {e}");
+    }
+}
+
 async fn api_mode_post(State(s): State<Arc<AppState>>, Json(req): Json<ModePost>) -> Response {
     if let Some(m) = &req.mode {
         if m != "playground" && m != "production" {
@@ -1942,6 +1959,9 @@ async fn api_mode_post(State(s): State<Arc<AppState>>, Json(req): Json<ModePost>
             )
                 .into_response();
         }
+    }
+    if req.mode.as_deref() == Some("playground") && !s.cfg().is_playground() {
+        copy_goods_to_practice(&s);
     }
     let mut patch = json!({"server": {}});
     if let Some(v) = req.mode { patch["server"]["mode"] = json!(v); }
