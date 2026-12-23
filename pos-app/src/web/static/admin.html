@@ -153,7 +153,16 @@
   <div class="card" data-view="carove">
     <h2>Zboží s čárovým kódem</h2>
     <p>Když tohle zboží pípnete čtečkou, samo se přidá do nákupu. Nové zboží jde uložit i rovnou při prodeji: stačí ho pípnout.</p>
-    <div id="adm-bc-list" class="muted" style="margin-top:8px">načítám…</div>
+    <div class="hw-actions" style="margin-top:8px">
+      <input id="adm-bc-search" type="search" placeholder="Hledat kód nebo název" style="width:auto">
+      <span id="adm-bc-count" class="muted"></span>
+    </div>
+    <div id="adm-bc-list" class="muted" style="margin-top:8px"></div>
+    <div class="hw-actions">
+      <button type="button" id="adm-bc-prev" class="ghost">Předchozí</button>
+      <span id="adm-bc-page" class="muted"></span>
+      <button type="button" id="adm-bc-next" class="ghost">Další</button>
+    </div>
     <details id="bc-form">
       <summary>Přidat nebo změnit zboží</summary>
       <label for="adm-bc-code">Čárový kód (klikněte sem a pípněte zboží)</label><input id="adm-bc-code" placeholder="např. 8594001234567">
@@ -899,7 +908,13 @@ function fmtHale(h) {
   if (h === null || h === undefined) return "napíše se při prodeji";
   return Math.floor(h / 100) + "," + String(Math.abs(h) % 100).padStart(2, "0") + " Kč";
 }
+const BC_PAGE = 50;
+let bcOffset = 0;
+let bcQuery = "";
+let bcSeq = 0;
+let bcSearchTimer = 0;
 async function loadBarcodesAdmin() {
+  if (location.hash.slice(1) !== "carove") return;
   if (!adminButtons.length) {
     adminButtons = await (await fetch("/api/buttons")).json();
     const sel = $("adm-bc-btn");
@@ -912,11 +927,39 @@ async function loadBarcodesAdmin() {
       sel.appendChild(opt);
     }
   }
-  const d = await (await fetch("/api/admin/barcodes")).json();
+  await loadBarcodePage();
+}
+
+async function loadBarcodePage() {
+  const seq = ++bcSeq;
+  const qs = new URLSearchParams({ q: bcQuery, limit: BC_PAGE, offset: bcOffset });
+  let d;
+  try {
+    const r = await fetch(`/api/admin/barcodes?${qs}`);
+    d = await r.json();
+    if (seq !== bcSeq) return;
+    if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+  } catch (e) {
+    if (seq !== bcSeq) return;
+    $("adm-bc-list").textContent = "Seznam čárových kódů se nepodařilo načíst. Zkuste to znovu.";
+    return;
+  }
+  if (!d.items?.length && d.total > 0 && bcOffset >= d.total) {
+    bcOffset = Math.max(0, (Math.ceil(d.total / BC_PAGE) - 1) * BC_PAGE);
+    return loadBarcodePage();
+  }
+  renderBarcodePage(d);
+}
+
+function renderBarcodePage(d) {
   const items = d.items || [];
   const box = $("adm-bc-list");
+  $("adm-bc-count").textContent = d.total ? `Celkem: ${d.total}` : "";
+  $("adm-bc-page").textContent = items.length ? `${d.offset + 1}–${d.offset + items.length} z ${d.total}` : "";
+  $("adm-bc-prev").disabled = d.offset <= 0;
+  $("adm-bc-next").disabled = d.offset + items.length >= d.total;
   if (!items.length) {
-    box.textContent = "Zatím žádné uložené čárové kódy.";
+    box.textContent = bcQuery ? "Hledání nic nenašlo." : "Zatím žádné uložené čárové kódy.";
     return;
   }
   const tbl = document.createElement("table");
@@ -966,6 +1009,23 @@ async function loadBarcodesAdmin() {
   box.innerHTML = "";
   box.appendChild(tbl);
 }
+$("adm-bc-search").oninput = () => {
+  clearTimeout(bcSearchTimer);
+  bcSearchTimer = setTimeout(() => {
+    bcQuery = $("adm-bc-search").value.trim();
+    bcOffset = 0;
+    loadBarcodePage();
+  }, 250);
+};
+$("adm-bc-prev").onclick = () => {
+  bcOffset = Math.max(0, bcOffset - BC_PAGE);
+  loadBarcodePage();
+};
+$("adm-bc-next").onclick = () => {
+  bcOffset += BC_PAGE;
+  loadBarcodePage();
+};
+
 $("btn-bc-save").onclick = async () => {
   if (!$("adm-bc-btn").value) {
     $("adm-bc-res").className = "err";
@@ -1373,6 +1433,7 @@ function showView() {
   $("back-to-settings").classList.toggle("hidden", view === "dnes" || view === "nastaveni");
   document.querySelectorAll("#views a").forEach((a) => a.classList.toggle("on", (a.hash === "#dnes") === (view === "dnes")));
   if (view === "nastaveni") showSettingsList();
+  if (view === "carove") loadBarcodesAdmin();
   scrollTo(0, 0);
 }
 
@@ -1483,7 +1544,6 @@ fetch("/api/admin/ucetni-periods", { cache: "no-store" })
 
 loadForms();
 loadGoods();
-loadBarcodesAdmin();
 loadDailyReport();
 refreshLive();
 setInterval(() => {

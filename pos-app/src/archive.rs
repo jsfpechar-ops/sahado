@@ -4,7 +4,7 @@
 //! database before the zip has been read back and compared.
 
 use crate::db::{self, DbResult};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -127,28 +127,50 @@ pub fn archive_blockers(conn: &Connection, this_year: i32) -> DbResult<Vec<Archi
     Ok(out)
 }
 
-/// Old enough by the clock and by the newest sale, before the EET check.
+/// Old enough by the clock and by the newest sale, before the EET check. Both ends
+/// and each step use the `idx_sales_day` index on the calendar date: one lookup per
+/// year that has sales, never a scan of the whole table.
 fn candidate_years(conn: &Connection, this_year: i32) -> DbResult<Vec<i32>> {
-    let newest: Option<String> = conn.query_row("SELECT MAX(substr(ts,1,4)) FROM sales", [], |r| r.get(0))?;
-    let Some(newest) = newest.and_then(|y| y.parse::<i32>().ok()) else { return Ok(Vec::new()) };
+    let year_of = |day: &str| day.get(..4).and_then(|y| y.parse::<i32>().ok());
+    let newest: Option<String> = conn
+        .query_row(
+            "SELECT substr(ts,1,10) FROM sales ORDER BY substr(ts,1,10) DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(newest) = newest.as_deref().and_then(year_of) else { return Ok(Vec::new()) };
     let cutoff = this_year.min(newest) - LIVE_YEARS_BACK;
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT substr(ts,1,4) FROM sales WHERE substr(ts,1,10) < ?1 || '-01-01' ORDER BY 1",
-    )?;
-    let years = stmt
-        .query_map([cutoff.to_string()], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(years.iter().filter_map(|y| y.parse::<i32>().ok()).collect())
+    let mut years = Vec::new();
+    let mut lower = String::from("0000-01-01");
+    loop {
+        let next: Option<String> = conn
+            .query_row(
+                "SELECT substr(ts,1,10) FROM sales WHERE substr(ts,1,10) >= ?1 ORDER BY substr(ts,1,10) ASC LIMIT 1",
+                [&lower],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(year) = next.as_deref().and_then(year_of) else { break };
+        if year >= cutoff {
+            break;
+        }
+        years.push(year);
+        lower = format!("{:04}-01-01", year + 1);
+    }
+    Ok(years)
 }
 
 /// Receipts of `year` that are not yet confirmed. Only `sent` (accepted) and
 /// `resolved` (support closed a permanent rejection, kept with its note) count as
 /// settled; `pending`, `retry`, `waiting_for_cert` and `failed` block the archive.
+/// The open states are listed rather than written as `NOT IN`, so the status index
+/// can be used; the CHECK constraint limits `status` to these six values.
 fn unconfirmed(conn: &Connection, year: i32) -> DbResult<(i64, Option<String>)> {
     Ok(conn.query_row(
         &format!(
             "SELECT COUNT(*), MIN(created_at) FROM eet_outbox \
-             WHERE status NOT IN ('sent','resolved') AND sale_id IN (SELECT id FROM sales WHERE {IN_YEAR})"
+             WHERE status IN ('pending','retry','waiting_for_cert','failed') AND sale_id IN (SELECT id FROM sales WHERE {IN_YEAR})"
         ),
         [year.to_string()],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -277,19 +299,36 @@ pub fn with_month<T>(
     }
 }
 
-/// Move one year out of the live database. Returns the archive's path.
-pub fn archive_year(live: &mut Connection, dir: &Path, mode: &str, year: i32) -> Result<PathBuf, String> {
+/// A verified yearly archive file, waiting for `remove_archived_year`. `expected` is
+/// what the year held when the copy was taken.
+pub struct BuiltArchive {
+    pub path: PathBuf,
+    expected: Fingerprint,
+}
+
+/// First half of moving a year out. Copies `source` and keeps only `year` in the
+/// copy, then writes the zip and reads it back. `source` is only read, so this can
+/// run on a read-only connection while checkout keeps writing to the live database.
+pub fn build_archive(source: &Connection, dir: &Path, mode: &str, year: i32) -> Result<BuiltArchive, String> {
     let err = |e: rusqlite::Error| e.to_string();
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let expected = fingerprint(live, year).map_err(|e| e.to_string())?;
 
-    // A copy of everything, then cut down to the one year.
-    let tmp = dir.join("archive_building.db");
-    let _ = std::fs::remove_file(&tmp);
+    // The copy is a consistent snapshot, so its fingerprint is what the live year held.
+    let tmp = dir.join(format!("archive_building_{year}_{}.db", uuid::Uuid::new_v4().simple()));
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+        }
+    }
+    let _tmp_guard = RemoveOnDrop(tmp.clone());
     let escaped = tmp.to_string_lossy().replace('\'', "''");
-    live.execute_batch(&format!("VACUUM INTO '{escaped}'")).map_err(err)?;
-    {
+    source.execute_batch(&format!("VACUUM INTO '{escaped}'")).map_err(err)?;
+    let (expected, plain) = {
         let copy = Connection::open(&tmp).map_err(err)?;
+        let expected = fingerprint(&copy, year).map_err(|e| e.to_string())?;
         let others = format!("SELECT id FROM sales WHERE NOT (substr(ts,1,10) BETWEEN '{year}-01-01' AND '{year}-12-31')");
         copy.execute_batch(&format!(
             "PRAGMA foreign_keys = OFF; PRAGMA journal_mode = DELETE;
@@ -307,9 +346,11 @@ pub fn archive_year(live: &mut Connection, dir: &Path, mode: &str, year: i32) ->
         if check != "ok" || fingerprint(&copy, year).map_err(|e| e.to_string())? != expected {
             return Err(format!("archiv roku {year} nesouhlasí s databází — nic se nesmazalo"));
         }
-    }
-    let plain = std::fs::read(&tmp).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&tmp);
+        drop(copy);
+        let plain = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+        (expected, plain)
+    };
+    drop(_tmp_guard);
 
     // An existing archive is never overwritten.
     let mut target = dir.join(format!("archive_{mode}_{year}.db.zip"));
@@ -335,15 +376,26 @@ pub fn archive_year(live: &mut Connection, dir: &Path, mode: &str, year: i32) ->
         }
         std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
     }
+    Ok(BuiltArchive { path: target, expected })
+}
 
-    // Only now remove the year from the live database.
+/// Second half. Removes `year` from `live`, but only while it still holds exactly
+/// what `built` was taken from. The recheck, the deletes and the receipt-number floor
+/// are one transaction, and a difference removes nothing. This is the only part that
+/// needs the live database lock, and it is short.
+pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchive) -> Result<(), String> {
+    let err = |e: rusqlite::Error| e.to_string();
+    if !built.path.is_file() {
+        return Err(format!("archiv roku {year} chybí — nic se nesmazalo"));
+    }
+    let expected = &built.expected;
     let floor = db::get_meta(live, "receipt_no_floor")
         .map_err(|e| e.to_string())?
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0)
         .max(expected.last_no);
-    let tx = live.transaction().map_err(err)?;
-    if fingerprint(&tx, year).map_err(|e| e.to_string())? != expected {
+    let tx = live.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
+    if fingerprint(&tx, year).map_err(|e| e.to_string())? != *expected {
         return Err(format!("rok {year} se během archivace změnil — nic se nesmazalo"));
     }
     let ids = format!("SELECT id FROM sales WHERE {IN_YEAR}");
@@ -358,8 +410,16 @@ pub fn archive_year(live: &mut Connection, dir: &Path, mode: &str, year: i32) ->
     // Numbering must never start again, even if the live database gets empty.
     db::set_meta(&tx, "receipt_no_floor", &floor.to_string()).map_err(|e| e.to_string())?;
     tx.commit().map_err(err)?;
-    let _ = live.execute_batch("VACUUM");
-    Ok(target)
+    Ok(())
+}
+
+/// Both halves on one connection, for tests and for callers that already hold the lock.
+/// Freed pages are reused by later sales, so no VACUUM is run on the live database.
+#[cfg(test)]
+pub fn archive_year(live: &mut Connection, dir: &Path, mode: &str, year: i32) -> Result<PathBuf, String> {
+    let built = build_archive(live, dir, mode, year)?;
+    remove_archived_year(live, year, &built)?;
+    Ok(built.path)
 }
 
 #[cfg(test)]
@@ -591,5 +651,325 @@ mod tests {
         let count = |c: &Connection| Ok(c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0))?);
         assert_eq!(with_month(&live, &d, "production", 2027, 6, count).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn candidate_years_match_a_plain_scan_for_gappy_history() {
+        let conn = shop(&[2019, 2024, 2025, 2027, 2027, 2030]);
+        let plain = |this_year: i32| -> Vec<i32> {
+            let cutoff = this_year.min(2030) - LIVE_YEARS_BACK;
+            [2019, 2024, 2025, 2027, 2030].into_iter().filter(|y| *y < cutoff).collect()
+        };
+        for this_year in [2024, 2026, 2030, 2090] {
+            assert_eq!(candidate_years(&conn, this_year).unwrap(), plain(this_year), "clock {this_year}");
+        }
+        assert!(candidate_years(&shop(&[]), 2030).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_year_that_changes_after_its_copy_is_not_removed() {
+        let mut live = shop(&[2027, 2030]);
+        let d = dir("late_change");
+        let built = build_archive(&live, &d, "production", 2027).unwrap();
+        live.execute(
+            "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) VALUES (9,9,'2027-07-01T10:00:00+02:00','cash',500)",
+            [],
+        )
+        .unwrap();
+        let err = remove_archived_year(&mut live, 2027, &built).unwrap_err();
+        assert!(err.contains("nic se nesmazalo"), "{err}");
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 2, "nothing was deleted");
+        assert!(built.path.is_file());
+
+        let built = build_archive(&live, &d, "production", 2027).unwrap();
+        remove_archived_year(&mut live, 2027, &built).unwrap();
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_the_live_database_as_it_was() {
+        let live = shop(&[2027, 2030]);
+        let blocker = std::env::temp_dir().join(format!("pos_archive_blocker_{}", std::process::id()));
+        std::fs::write(&blocker, b"a file, not a folder").unwrap();
+        assert!(build_archive(&live, &blocker.join("archive"), "production", 2027).is_err());
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 1);
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn an_archive_built_from_a_snapshot_matches_the_live_year() {
+        let d = dir("snapshot_file");
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("pos.db");
+        let mut live = db::open(&path).unwrap();
+        db::migrate(&live).unwrap();
+        for (i, year) in [2027, 2027, 2030].into_iter().enumerate() {
+            let no = i as i64 + 1;
+            live.execute(
+                "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) VALUES (?1,?1,?2,'cash',1000)",
+                rusqlite::params![no, format!("{year}-06-15T12:00:00+02:00")],
+            )
+            .unwrap();
+        }
+        let snapshot = db::open_read_only(&path).unwrap();
+        let built = build_archive(&snapshot, &d.join("archive"), "production", 2027).unwrap();
+        drop(snapshot);
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 2, "the copy does not touch the live file");
+        remove_archived_year(&mut live, 2027, &built).unwrap();
+        assert_eq!(with_archive(&built.path, |c| fingerprint(c, 2027)).unwrap().sales, 2);
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `days` calendar days from `start` with `per_day` receipts each, half cash and a
+    /// third card, all confirmed. Returns the number of receipts.
+    fn seed_days(conn: &Connection, start: &str, first_id: i64, days: i64, per_day: i64) -> i64 {
+        let last_id = first_id + days * per_day - 1;
+        conn.execute_batch("BEGIN").unwrap();
+        conn.execute(
+            "WITH RECURSIVE k(i) AS (SELECT ?2 UNION ALL SELECT i + 1 FROM k WHERE i < ?3)
+             INSERT INTO sales (id, receipt_no, ts, payment_method, total_hale)
+             SELECT i, i,
+                    strftime('%Y-%m-%d', ?1, '+' || ((i - ?2) / ?4) || ' days') || printf('T%02d:%02d:00+01:00', 8 + i % 10, i % 60),
+                    CASE WHEN i % 3 = 0 THEN 'card' ELSE 'cash' END,
+                    10000 + (i % 7) * 1000
+             FROM k",
+            rusqlite::params![start, first_id, last_id, per_day],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sale_items (sale_id, position, label, vat_rate, qty, line_hale)
+             SELECT id, 1, 'Zboží', 21, 1, total_hale FROM sales WHERE id BETWEEN ?1 AND ?2",
+            rusqlite::params![first_id, last_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO eet_outbox (message_uuid, sale_id, status, attempts, next_retry_at, created_at)
+             SELECT 'u' || id, id, 'sent', 1, ts, ts FROM sales WHERE id BETWEEN ?1 AND ?2",
+            rusqlite::params![first_id, last_id],
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        days * per_day
+    }
+
+    fn checkout_input(n: i64) -> crate::db::SaleInput {
+        crate::db::SaleInput {
+            items: vec![crate::db::SaleItemInput {
+                position: 1,
+                label: "Test".into(),
+                vat_rate: 21,
+                qty: 1,
+                line_hale: 12_000,
+                orig_item_id: None,
+            }],
+            payment_method: (if n % 3 == 0 { "card" } else { "cash" }).into(),
+            buyer_ico: None,
+            buyer_dic: None,
+            buyer_name: None,
+            buyer_address: None,
+            storno_reason: None,
+            refund_account: None,
+            cash_given_hale: None,
+            is_storno: false,
+            storno_of: None,
+            checkout_id: None,
+        }
+    }
+
+    fn percentile(sorted: &[f64], p: f64) -> f64 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+    }
+
+    /// Runs the register's checkout in a loop while the yearly archive and a monthly
+    /// export run in parallel, with the same locking as the app: one mutex around the
+    /// live connection, and exports on their own read-only connection. The last year
+    /// gets a late sale between its copy and its removal, which must make the removal
+    /// refuse and leave the year in the live database.
+    fn checkout_during_maintenance(history_days: i64, recent_days: i64, per_day: i64) {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        let this_year = crate::db::prague_now().year();
+        let d = dir("checkout_maintenance");
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("pos.db");
+        let conn = db::open(&path).unwrap();
+        db::migrate(&conn).unwrap();
+        let history = seed_days(&conn, "2021-01-01", 1, history_days, per_day);
+        let recent = seed_days(&conn, &format!("{this_year}-11-01"), history + 1, recent_days, per_day);
+        let live = Mutex::new(conn);
+        let holds: Mutex<Vec<(&'static str, f64, f64)>> = Mutex::new(Vec::new());
+        let checkouts: Mutex<(Vec<f64>, Vec<f64>)> = Mutex::new((Vec::new(), Vec::new()));
+        let exports: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+        let builds: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+        let removed: Mutex<Vec<(i32, i64)>> = Mutex::new(Vec::new());
+        let refused: Mutex<Option<(i32, i64, String)>> = Mutex::new(None);
+        let rates = crate::config::VatRates { basic: 21, reduced: 12, exempt: 0 };
+        let (started, maintenance_on, done, stop) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let checkout_count = std::sync::atomic::AtomicI64::new(0);
+
+        // Waits for the lock like a checkout does, and records how long it waited and held it.
+        fn locked<R>(
+            live: &Mutex<Connection>,
+            holds: &Mutex<Vec<(&'static str, f64, f64)>>,
+            label: &'static str,
+            f: impl FnOnce(&mut Connection) -> R,
+        ) -> R {
+            let asked = Instant::now();
+            let mut guard = live.lock().unwrap();
+            let waited = asked.elapsed().as_secs_f64() * 1000.0;
+            let got = Instant::now();
+            let out = f(&mut guard);
+            let held = got.elapsed().as_secs_f64() * 1000.0;
+            drop(guard);
+            holds.lock().unwrap().push((label, waited, held));
+            out
+        }
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut n = 0i64;
+                while !stop.load(SeqCst) {
+                    let during = maintenance_on.load(SeqCst);
+                    let asked = Instant::now();
+                    {
+                        let mut guard = live.lock().unwrap();
+                        let sale = crate::db::commit_sale(&mut guard, &checkout_input(n), &rates);
+                        assert!(sale.is_ok(), "checkout failed: {:?}", sale.err());
+                    }
+                    let ms = asked.elapsed().as_secs_f64() * 1000.0;
+                    let mut buckets = checkouts.lock().unwrap();
+                    if during { buckets.1.push(ms) } else { buckets.0.push(ms) }
+                    drop(buckets);
+                    n += 1;
+                    checkout_count.store(n, SeqCst);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            });
+
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1500));
+                started.store(true, SeqCst);
+                maintenance_on.store(true, SeqCst);
+                let years = locked(&live, &holds, "pick years", |c| years_to_archive(c, this_year)).unwrap();
+                for (i, &year) in years.iter().enumerate() {
+                    let t = Instant::now();
+                    let snapshot = db::open_read_only(&path).unwrap();
+                    db::verified_backup_to(&snapshot, &d.join("backups"), &format!("pre_archive_production_{year}")).unwrap();
+                    let built = build_archive(&snapshot, &d.join("archive"), "production", year).unwrap();
+                    drop(snapshot);
+                    builds.lock().unwrap().push(t.elapsed().as_secs_f64() * 1000.0);
+                    let copied = built.expected.sales;
+                    if i + 1 == years.len() {
+                        locked(&live, &holds, "late sale", |c| {
+                            c.execute(
+                                "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) \
+                                 VALUES ((SELECT MAX(id)+1 FROM sales),(SELECT MAX(receipt_no)+1 FROM sales),?1,'cash',500)",
+                                [format!("{year}-02-15T10:00:00+01:00")],
+                            )
+                            .unwrap();
+                        });
+                        let outcome = locked(&live, &holds, "remove (refused)", |c| remove_archived_year(c, year, &built));
+                        *refused.lock().unwrap() = Some((year, copied, outcome.err().unwrap_or_default()));
+                    } else {
+                        locked(&live, &holds, "remove", |c| remove_archived_year(c, year, &built)).unwrap();
+                        removed.lock().unwrap().push((year, copied));
+                    }
+                }
+                maintenance_on.store(false, SeqCst);
+                done.store(true, SeqCst);
+                std::thread::sleep(Duration::from_millis(800));
+                stop.store(true, SeqCst);
+            });
+
+            s.spawn(|| {
+                while !started.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                loop {
+                    let t = Instant::now();
+                    let snapshot = db::open_read_only(&path).unwrap();
+                    with_month(&snapshot, &d.join("archive"), "production", 2021, 1, |c| crate::mailer::build_prehled_dph_csv(c, 2021, 1)).unwrap();
+                    with_month(&snapshot, &d.join("archive"), "production", this_year, 12, |c| {
+                        crate::mailer::build_ucetni_doklady_csv(c, this_year, 12, false)
+                    })
+                    .unwrap();
+                    drop(snapshot);
+                    exports.lock().unwrap().push(t.elapsed().as_secs_f64() * 1000.0);
+                    if done.load(SeqCst) {
+                        break;
+                    }
+                }
+            });
+        });
+
+        let (mut idle, mut busy) = checkouts.into_inner().unwrap();
+        idle.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        busy.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "checkout latency, idle: n={} p50 {:.2} ms p95 {:.2} ms p99 {:.2} ms",
+            idle.len(), percentile(&idle, 0.50), percentile(&idle, 0.95), percentile(&idle, 0.99)
+        );
+        println!(
+            "checkout latency, during archive+export: n={} p50 {:.2} ms p95 {:.2} ms p99 {:.2} ms max {:.2} ms",
+            busy.len(), percentile(&busy, 0.50), percentile(&busy, 0.95), percentile(&busy, 0.99), percentile(&busy, 1.0)
+        );
+        let mut hold_summary: std::collections::BTreeMap<&str, Vec<f64>> = Default::default();
+        for (label, _, held) in holds.into_inner().unwrap() {
+            hold_summary.entry(label).or_default().push(held);
+        }
+        for (label, mut held) in hold_summary {
+            held.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("state.db held by \"{label}\": n={} max {:.2} ms", held.len(), percentile(&held, 1.0));
+        }
+        let mut exports = exports.into_inner().unwrap();
+        exports.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("monthly export on a snapshot: n={} max {:.1} ms (no lock)", exports.len(), percentile(&exports, 1.0));
+        let builds = builds.into_inner().unwrap();
+        println!("copy + zip + read-back, outside the lock: {:.0} ms total", builds.iter().sum::<f64>());
+        let (late_year, copied, refusal) = refused.into_inner().unwrap().expect("the last year was reached");
+        println!("refused removal of {late_year}: {refusal}");
+        assert!(refusal.contains("nic se nesmazalo"), "the late sale must refuse the removal: {refusal}");
+        let removed = removed.into_inner().unwrap();
+        let live = live.into_inner().unwrap();
+
+        for &(year, sales) in &removed {
+            assert_eq!(fingerprint(&live, year).unwrap().sales, 0, "{year} left the live file");
+            let name = newest_archive_for_year(&d.join("archive"), "production", year).expect("archive exists");
+            let archived = with_archive(&d.join("archive").join(name), |c| fingerprint(c, year)).unwrap();
+            assert_eq!(archived.sales, sales);
+        }
+        assert_eq!(
+            fingerprint(&live, late_year).unwrap().sales,
+            copied + 1,
+            "the refused year keeps its receipts and the late sale"
+        );
+
+        let checkouts_done = checkout_count.load(SeqCst);
+        let live_total: i64 = live.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0)).unwrap();
+        let archived_total: i64 = removed.iter().map(|&(_, sales)| sales).sum();
+        assert_eq!(
+            live_total + archived_total,
+            history + recent + checkouts_done + 1,
+            "no receipt was lost or duplicated"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn checkout_keeps_running_while_the_archive_and_an_export_run() {
+        checkout_during_maintenance(60, 30, 300);
+    }
+
+    #[test]
+    #[ignore = "three years at 300 receipts/day; run with --release --ignored --nocapture"]
+    fn checkout_keeps_running_at_three_years_of_history() {
+        checkout_during_maintenance(1095, 60, 300);
     }
 }

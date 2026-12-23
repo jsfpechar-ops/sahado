@@ -1092,21 +1092,46 @@ pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
     out
 }
 
+/// Runs `f` on a read-only connection to the live database file. Long reads (exports,
+/// archive copies) go through their own connection, so checkout does not wait for
+/// them. An in-memory database has no file to open and is read under the lock.
+pub fn with_live_snapshot<T>(
+    state: &AppState,
+    f: impl FnOnce(&rusqlite::Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let path = state.cfg().db_path();
+    if path.exists() {
+        let conn = crate::db::open_read_only(&path).map_err(|e| e.to_string())?;
+        f(&conn)
+    } else {
+        let db = state.db.lock().unwrap();
+        f(&db)
+    }
+}
+
 /// Move years older than the live window into zip files. Takes a safety copy
-/// first; any failure leaves the live database as it was.
+/// first; any failure leaves the live database as it was. The copy, the zip and its
+/// read-back run on a snapshot. `state.db` is held only to pick the years and to
+/// remove each archived year, after the archive has been checked against the data.
 pub fn run_yearly_archive(state: &Arc<AppState>) {
     let (backup_dir, mode) = {
         let cfg = state.cfg();
         let mode = if cfg.is_playground() { "playground" } else { "production" };
         (cfg.backup_dir(), mode)
     };
+    let this_year = crate::db::prague_now().year();
     let result: Result<Vec<i32>, String> = (|| {
-        let mut db = state.db.lock().unwrap();
-        let years = crate::archive::years_to_archive(&db, crate::db::prague_now().year())
-            .map_err(|e| e.to_string())?;
+        let years = {
+            let db = state.db.lock().unwrap();
+            crate::archive::years_to_archive(&db, this_year).map_err(|e| e.to_string())?
+        };
         for &year in &years {
-            crate::db::verified_backup_to(&db, &backup_dir, &format!("pre_archive_{mode}_{year}"))?;
-            crate::archive::archive_year(&mut db, &backup_dir.join("archive"), mode, year)?;
+            let built = with_live_snapshot(state, |src| {
+                crate::db::verified_backup_to(src, &backup_dir, &format!("pre_archive_{mode}_{year}"))?;
+                crate::archive::build_archive(src, &backup_dir.join("archive"), mode, year)
+            })?;
+            let mut db = state.db.lock().unwrap();
+            crate::archive::remove_archived_year(&mut db, year, &built)?;
         }
         Ok(years)
     })();
@@ -1885,7 +1910,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, 19);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(

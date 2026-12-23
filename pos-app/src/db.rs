@@ -42,6 +42,17 @@ pub fn open(path: &Path) -> DbResult<Connection> {
     Ok(conn)
 }
 
+/// Read-only connection to the live database for exports and archive copies. In WAL
+/// mode a reader never blocks the checkout writer, so long reads run without `state.db`.
+pub fn open_read_only(path: &Path) -> DbResult<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    Ok(conn)
+}
+
 /// Run one schema upgrade step inside a single transaction. `PRAGMA user_version`
 /// is transactional in SQLite, so after a power cut the step is either complete
 /// (new version number) or did not happen at all.
@@ -483,6 +494,25 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v19: partial indexes over the outbox rows that still need the worker
+    // or the tax office. A healthy register has almost none of them, so the oldest
+    // and due lookups read a tiny index, with or without ANALYZE statistics. The
+    // predicates must match the queries in eet/worker.rs exactly, or SQLite will
+    // not use these indexes.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 19 {
+        run_migration(
+            conn,
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_eet_outbox_actionable_due
+                ON eet_outbox(next_retry_at, id) WHERE status IN ('pending','retry','waiting_for_cert');
+            CREATE INDEX IF NOT EXISTS idx_eet_outbox_unconfirmed_oldest
+                ON eet_outbox(created_at, id) WHERE status IN ('pending','retry','waiting_for_cert');
+            PRAGMA user_version = 19;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -862,6 +892,28 @@ pub fn list_barcodes(conn: &Connection) -> DbResult<Vec<BarcodeProduct>> {
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// One page of the barcode catalog, ordered like `list_barcodes`, with the number of
+/// all matches. `q` matches code or label as plain text (ASCII case ignored).
+pub fn list_barcodes_page(conn: &Connection, q: &str, limit: i64, offset: i64) -> DbResult<(Vec<BarcodeProduct>, i64)> {
+    let pattern = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let filter = "(code LIKE ?1 ESCAPE '\\' OR label LIKE ?1 ESCAPE '\\')";
+    let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM barcodes WHERE {filter}"), params![pattern], |r| r.get(0))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT code, label, vat_rate, price_hale, button_position FROM barcodes WHERE {filter} \
+         ORDER BY label, code LIMIT ?2 OFFSET ?3"
+    ))?;
+    let rows = stmt.query_map(params![pattern, limit, offset], |r| {
+        Ok(BarcodeProduct {
+            code: r.get(0)?,
+            label: r.get(1)?,
+            vat_rate: r.get::<_, i64>(2)? as u8,
+            price_hale: r.get(3)?,
+            button_position: r.get(4)?,
+        })
+    })?;
+    Ok((rows.collect::<Result<_, _>>()?, total))
 }
 
 pub fn upsert_barcode(conn: &Connection, item: &BarcodeProduct, rates: &VatRates) -> DbResult<()> {
@@ -1761,34 +1813,31 @@ pub fn get_sale_by_checkout_id(conn: &Connection, checkout_id: &str) -> DbResult
     }
 }
 
-pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
-    let mut stmt = conn.prepare(&format!(
+/// `SELECT` of one `Sale` row. `sale_from_row` reads these columns by position.
+fn sale_select() -> String {
+    format!(
         r#"SELECT id, receipt_no, ts, {METHOD_SQL}, total_hale,
                   zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
                   buyer_ico, buyer_dic, is_storno, kh_section, pok_code, storno_of,
                   buyer_name, buyer_address, storno_reason, cash_given_hale,
                   (SELECT o.total_hale FROM sales o WHERE o.receipt_no = sales.storno_of),
                   refund_account, received_hale, vat_basic_rate, vat_reduced_rate
-           FROM sales WHERE receipt_no = ?1"#,
-    ))?;
-    let mut rows = stmt.query(params![receipt_no])?;
-    let Some(row) = rows.next()? else { return Ok(None) };
-    let id: i64 = row.get(0)?;
-    let mut istmt = conn.prepare(
-        "SELECT position, label, vat_rate, qty, line_hale, orig_item_id FROM sale_items WHERE sale_id=?1 ORDER BY id",
-    )?;
-    let items = istmt
-        .query_map(params![id], |r| {
-            Ok(SaleItemInput {
-                position: r.get(0)?,
-                label: r.get(1)?,
-                vat_rate: r.get::<_, i64>(2)? as u8,
-                qty: r.get(3)?,
-                line_hale: r.get(4)?,
-                orig_item_id: r.get(5)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+           FROM sales"#
+    )
+}
+
+fn sale_item_from_row(r: &rusqlite::Row) -> rusqlite::Result<SaleItemInput> {
+    Ok(SaleItemInput {
+        position: r.get(0)?,
+        label: r.get(1)?,
+        vat_rate: r.get::<_, i64>(2)? as u8,
+        qty: r.get(3)?,
+        line_hale: r.get(4)?,
+        orig_item_id: r.get(5)?,
+    })
+}
+
+fn sale_from_row(row: &rusqlite::Row, items: Vec<SaleItemInput>) -> rusqlite::Result<Sale> {
     let vat = VatSummary {
         zaklad_basic: row.get(5)?,
         dph_basic: row.get(6)?,
@@ -1804,9 +1853,9 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
     } else {
         RatePair { basic: stored_basic.map(|r| r as u8), reduced: stored_reduced.map(|r| r as u8) }
     };
-    Ok(Some(Sale {
+    Ok(Sale {
         orig_total_hale: row.get(20)?,
-        id,
+        id: row.get(0)?,
         receipt_no: row.get(1)?,
         ts: row.get(2)?,
         payment_method: row.get(3)?,
@@ -1826,7 +1875,48 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
         items,
         stored_received_hale: row.get(22)?,
         rate_pair,
-    }))
+    })
+}
+
+pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
+    let mut stmt = conn.prepare(&format!("{} WHERE receipt_no = ?1", sale_select()))?;
+    let mut rows = stmt.query(params![receipt_no])?;
+    let Some(row) = rows.next()? else { return Ok(None) };
+    let id: i64 = row.get(0)?;
+    let mut istmt = conn.prepare(
+        "SELECT position, label, vat_rate, qty, line_hale, orig_item_id FROM sale_items WHERE sale_id=?1 ORDER BY id",
+    )?;
+    let items = istmt
+        .query_map(params![id], sale_item_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(sale_from_row(row, items)?))
+}
+
+/// Every sale of one Czech calendar month ("YYYY-MM"), oldest receipt first, each
+/// with its items. Two queries for the whole month, where `get_sale` per receipt
+/// would cost two queries each.
+pub fn sales_in_month(conn: &Connection, ym: &str) -> DbResult<Vec<Sale>> {
+    const IN_MONTH: &str = "substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31'";
+    let mut items: std::collections::HashMap<i64, Vec<SaleItemInput>> = std::collections::HashMap::new();
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, sale_id FROM sale_items \
+             WHERE sale_id IN (SELECT id FROM sales WHERE {IN_MONTH}) ORDER BY sale_id, id"
+        ))?;
+        let mut rows = stmt.query(params![ym])?;
+        while let Some(row) = rows.next()? {
+            let sale_id: i64 = row.get(6)?;
+            items.entry(sale_id).or_default().push(sale_item_from_row(row)?);
+        }
+    }
+    let mut stmt = conn.prepare(&format!("{} WHERE {IN_MONTH} ORDER BY receipt_no", sale_select()))?;
+    let mut rows = stmt.query(params![ym])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        out.push(sale_from_row(row, items.remove(&id).unwrap_or_default())?);
+    }
+    Ok(out)
 }
 
 pub fn get_sale_by_id(conn: &Connection, id: i64) -> DbResult<Option<Sale>> {
@@ -2611,7 +2701,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, 19);
         let stored: Option<i64> = conn
             .query_row("SELECT received_hale FROM sales WHERE receipt_no = 1", [], |r| r.get(0))
             .unwrap();
@@ -2685,7 +2775,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, 19);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -2754,7 +2844,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, 19);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -3143,6 +3233,74 @@ mod tests {
         replace_goods(&practice, &real_path).unwrap();
         assert_eq!(list_all_buttons(&practice).unwrap(), list_all_buttons(&real).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sales_in_month_matches_get_sale_receipt_by_receipt() {
+        let mut conn = test_conn();
+        let first = cash_sale(&mut conn, 10_000);
+        cash_sale(&mut conn, 12_345);
+        refund(&mut conn, first.receipt_no, -4_000);
+        cash_sale(&mut conn, 7_000);
+        let month = &first.ts[..7];
+        let bulk = sales_in_month(&conn, month).unwrap();
+        assert_eq!(bulk.len(), 4);
+        assert!(bulk.iter().any(|s| s.is_storno), "the refund is part of the month");
+        for sale in &bulk {
+            let single = get_sale(&conn, sale.receipt_no).unwrap().unwrap();
+            assert_eq!(format!("{sale:?}"), format!("{single:?}"), "receipt {}", sale.receipt_no);
+        }
+        assert!(sales_in_month(&conn, "1999-01").unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_only_snapshot_sees_committed_rows_and_cannot_write() {
+        let dir = std::env::temp_dir().join(format!("pos_ro_snapshot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("pos.db");
+        let mut live = open(&path).unwrap();
+        migrate(&live).unwrap();
+        cash_sale(&mut live, 10_000);
+
+        let ro = open_read_only(&path).unwrap();
+        let count = |c: &Connection| c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count(&ro), 1);
+        assert!(ro.execute("DELETE FROM sales", []).is_err());
+        assert_eq!(count(&live), 1, "a refused write changes nothing");
+        let copy = dir.join("copy.db");
+        ro.execute_batch(&format!("VACUUM INTO '{}'", copy.display())).unwrap();
+        assert!(copy.is_file(), "archive copies are taken from the snapshot");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn barcode_page_filters_and_counts_every_match() {
+        let conn = test_conn();
+        let rates = VatRates::default();
+        for i in 0..25 {
+            let label = if i % 5 == 0 { format!("Mýdlo {i}") } else { format!("Zboží {i}") };
+            let item = BarcodeProduct {
+                code: format!("859000{i:04}"),
+                label,
+                vat_rate: rates.basic,
+                price_hale: Some(1000),
+                button_position: 1,
+            };
+            upsert_barcode(&conn, &item, &rates).unwrap();
+        }
+        let (first, total) = list_barcodes_page(&conn, "", 10, 0).unwrap();
+        assert_eq!((first.len(), total), (10, 25));
+        let (last, _) = list_barcodes_page(&conn, "", 10, 20).unwrap();
+        assert_eq!(last.len(), 5);
+        let all = list_barcodes(&conn).unwrap();
+        assert_eq!(first[0], all[0], "same order as the full list");
+        let (found, total) = list_barcodes_page(&conn, "Mýdlo", 10, 0).unwrap();
+        assert_eq!((found.len(), total), (5, 5));
+        let (by_code, total) = list_barcodes_page(&conn, "859000001", 50, 0).unwrap();
+        assert_eq!(total, 10, "codes 8590000010 to 8590000019");
+        assert_eq!(by_code.len(), 10);
+        assert_eq!(list_barcodes_page(&conn, "%", 10, 0).unwrap().1, 0, "% is literal, not a wildcard");
+        assert_eq!(list_barcodes_page(&conn, "_", 10, 0).unwrap().1, 0, "_ is literal, not a wildcard");
     }
 
     #[test]

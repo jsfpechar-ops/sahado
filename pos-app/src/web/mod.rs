@@ -1549,12 +1549,16 @@ async fn api_ucetni_export(
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
     let (archive_dir, mode) = archive_place(&s);
-    let csv = {
-        let db = s.db.lock().unwrap();
-        crate::archive::with_month(&db, &archive_dir, mode, y, m, |c| {
-            crate::mailer::build_ucetni_doklady_csv_in(c, y, m, detail, format)
+    let st = s.clone();
+    let csv = tokio::task::spawn_blocking(move || {
+        crate::ops::with_live_snapshot(&st, |db| {
+            crate::archive::with_month(db, &archive_dir, mode, y, m, |c| {
+                crate::mailer::build_ucetni_doklady_csv_in(c, y, m, detail, format)
+            })
         })
-    };
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
     match csv {
         Ok(csv) => (
             [
@@ -1580,13 +1584,15 @@ async fn api_ucetni_export(
 /// listed. `archived` is true for months that only exist in an archive.
 async fn api_ucetni_periods(State(s): State<Arc<AppState>>) -> Response {
     let (archive_dir, mode) = archive_place(&s);
-    let live = {
-        let db = s.db.lock().unwrap();
-        crate::archive::months_with_sales(&db)
-    };
+    let st = s.clone();
+    let live = tokio::task::spawn_blocking(move || {
+        crate::ops::with_live_snapshot(&st, |db| crate::archive::months_with_sales(db).map_err(|e| e.to_string()))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
     let live = match live {
         Ok(months) => months,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     };
     let archived = tokio::task::spawn_blocking(move || crate::archive::archived_months(&archive_dir, mode))
         .await
@@ -1615,19 +1621,23 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
     let (archive_dir, mode) = archive_place(&s);
-    let (csv1, csv2, csv3) = {
-        let db = s.db.lock().unwrap();
-        let built = crate::archive::with_month(&db, &archive_dir, mode, y, m, |c| {
-            Ok((
-                crate::mailer::build_prehled_dph_csv(c, y, m)?,
-                crate::mailer::build_doklady_a4_csv(c, y, m)?,
-                crate::mailer::build_ucetni_doklady_csv(c, y, m, false)?,
-            ))
-        });
-        match built {
-            Ok(csvs) => csvs,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
-        }
+    let st = s.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        crate::ops::with_live_snapshot(&st, |db| {
+            crate::archive::with_month(db, &archive_dir, mode, y, m, |c| {
+                Ok((
+                    crate::mailer::build_prehled_dph_csv(c, y, m)?,
+                    crate::mailer::build_doklady_a4_csv(c, y, m)?,
+                    crate::mailer::build_ucetni_doklady_csv(c, y, m, false)?,
+                ))
+            })
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let (csv1, csv2, csv3) = match built {
+        Ok(csvs) => csvs,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     };
     let cfg = s.cfg().clone();
     match crate::mailer::send_report(
@@ -2264,10 +2274,19 @@ async fn api_barcode_lookup(State(s): State<Arc<AppState>>, Path(code): Path<Str
     }
 }
 
-async fn api_barcodes_list(State(s): State<Arc<AppState>>) -> Response {
+/// GET /api/admin/barcodes?q=&limit=&offset= — one page of the catalog, filtered by
+/// code or name. Without parameters it returns the first 50 rows; `total` counts
+/// every match so the admin page can paginate.
+async fn api_barcodes_list(
+    State(s): State<Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let limit = q.get("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(50).clamp(1, 200);
+    let offset = q.get("offset").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0);
+    let search = q.get("q").map(|v| v.trim().to_string()).unwrap_or_default();
     let db = s.db.lock().unwrap();
-    match db::list_barcodes(&db) {
-        Ok(items) => Json(json!({ "items": items })).into_response(),
+    match db::list_barcodes_page(&db, &search, limit, offset) {
+        Ok((items, total)) => Json(json!({ "items": items, "total": total, "offset": offset, "limit": limit })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }

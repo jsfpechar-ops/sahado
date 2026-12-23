@@ -85,12 +85,7 @@ pub struct FailedOutboxItem {
 pub fn oldest_unconfirmed_receipt(conn: &Connection) -> Option<OldestUnconfirmed> {
     let row = conn
         .query_row(
-            r#"SELECT o.id, s.receipt_no, o.created_at, o.status
-               FROM eet_outbox o
-               JOIN sales s ON s.id = o.sale_id
-               WHERE o.status IN ('pending','retry','waiting_for_cert')
-               ORDER BY o.created_at ASC, o.id ASC
-               LIMIT 1"#,
+            OLDEST_UNCONFIRMED_SQL,
             [],
             |r| {
                 Ok((
@@ -772,25 +767,76 @@ pub async fn send_outbox_row(
     Err(crate::eet::EetError::Http("unparseable EET response".into()))
 }
 
-fn due_outbox_ids(state: &AppState) -> Vec<i64> {
+/// Outbox rows taken per batch. Each batch is one short lock and one allocation of at
+/// most this many ids, however large the backlog is.
+pub const DUE_BATCH: i64 = 64;
+
+/// Due rows, earliest retry first. `INDEXED BY` is needed: without statistics the planner
+/// prefers `idx_outbox_status` and sorts the whole backlog into a temp table.
+const DUE_OUTBOX_SQL: &str = r#"SELECT id FROM eet_outbox INDEXED BY idx_eet_outbox_actionable_due
+    WHERE status IN ('pending','retry','waiting_for_cert')
+      AND next_retry_at <= ?1
+      AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?1)
+    ORDER BY next_retry_at ASC, id ASC
+    LIMIT ?2"#;
+
+/// Oldest unconfirmed receipt. Pinned to its partial index for the same reason as `DUE_OUTBOX_SQL`.
+const OLDEST_UNCONFIRMED_SQL: &str = r#"SELECT o.id,
+        (SELECT s.receipt_no FROM sales s WHERE s.id = o.sale_id),
+        o.created_at, o.status
+    FROM eet_outbox o INDEXED BY idx_eet_outbox_unconfirmed_oldest
+    WHERE o.status IN ('pending','retry','waiting_for_cert')
+      AND EXISTS (SELECT 1 FROM sales s WHERE s.id = o.sale_id)
+    ORDER BY o.created_at ASC, o.id ASC
+    LIMIT 1"#;
+
+pub fn due_outbox_ids_in(conn: &Connection, now: &str, limit: i64) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(DUE_OUTBOX_SQL)?;
+    let rows = stmt.query_map(params![now, limit], |r| r.get::<_, i64>(0))?;
+    rows.collect()
+}
+
+fn due_outbox_ids(state: &AppState, limit: i64) -> Vec<i64> {
     let db = state.db.lock().unwrap();
-    let now = now_utc_iso();
-    let mut stmt = match db.prepare(
-        r#"SELECT id FROM eet_outbox
-           WHERE status IN ('pending','retry','waiting_for_cert')
-             AND next_retry_at <= ?1
-             AND (claim_token IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?1)
-           ORDER BY id"#,
-    ) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-    let mapped = stmt.query_map(params![now], |r| r.get(0));
-    let out: Vec<i64> = match mapped {
-        Ok(m) => m.filter_map(|r| r.ok()).collect(),
-        Err(_) => Vec::new(),
-    };
-    out
+    due_outbox_ids_in(&db, &now_utc_iso(), limit).unwrap_or_default()
+}
+
+/// Maximum batches drained in one pass before yielding to refresh ops status.
+const MAX_BATCHES_PER_PASS: usize = 32;
+
+/// Sends due rows in batches of `DUE_BATCH` until a batch comes back short,
+/// nothing in a batch could be delivered (e.g. EET outage), or the pass cap is
+/// reached (the outer loop refreshes status and resumes on the next tick).
+async fn drain_due_outbox(state: &AppState) {
+    let mut seen = std::collections::HashSet::new();
+    let mut sent = 0usize;
+    let mut batches = 0usize;
+    while batches < MAX_BATCHES_PER_PASS {
+        let due = due_outbox_ids(state, DUE_BATCH);
+        let full = due.len() as i64 == DUE_BATCH;
+        let fresh: Vec<i64> = due.into_iter().filter(|id| seen.insert(*id)).collect();
+        if fresh.is_empty() {
+            break;
+        }
+        batches += 1;
+        let mut batch_sent = 0usize;
+        for id in fresh {
+            match send_outbox_row(state, id).await {
+                Ok(pok) => {
+                    sent += 1;
+                    batch_sent += 1;
+                    tracing::info!("EET sent: outbox #{id} pok={pok}");
+                }
+                Err(e) => tracing::warn!("EET outbox #{id} failed: {e}"),
+            }
+        }
+        if !full || batch_sent == 0 {
+            break;
+        }
+    }
+    if batches > 0 {
+        tracing::info!("EET outbox drain: {sent} sent in {batches} batch(es) of up to {DUE_BATCH}");
+    }
 }
 
 /// Background loop: drain due outbox rows every 5 s (30 s under POS_LOWSPEC=1,
@@ -799,14 +845,8 @@ fn due_outbox_ids(state: &AppState) -> Vec<i64> {
 pub async fn run_outbox_worker(state: std::sync::Arc<AppState>) {
     let poll_secs = if crate::ops::lowspec() { 30 } else { 5 };
     loop {
-        let due = due_outbox_ids(&state);
         refresh_outbox_ops_status(&state);
-        for id in due {
-            match send_outbox_row(&state, id).await {
-                Ok(pok) => tracing::info!("EET sent: outbox #{id} pok={pok}"),
-                Err(e) => tracing::warn!("EET outbox #{id} failed: {e}"),
-            }
-        }
+        drain_due_outbox(&state).await;
         refresh_outbox_ops_status(&state);
         tokio::time::sleep(Duration::from_secs(poll_secs)).await;
     }
@@ -1064,5 +1104,169 @@ mod tests {
             .unwrap();
         assert_eq!(st, "resolved");
         assert_eq!(note.as_deref(), Some("Vyřešeno s účetní — ruční evidence"));
+    }
+
+    /// Bulk-seeds `sent` confirmed rows and `open` rows that are due now. Every row has
+    /// a sale. Open rows get a scrambled retry time, so the due order differs from id
+    /// order, and every row is older than the sent ones, so only the partial index can
+    /// separate them.
+    fn seed_outbox(conn: &Connection, sent: i64, open: i64) {
+        let total = sent + open;
+        conn.execute_batch("BEGIN").unwrap();
+        conn.execute(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
+             INSERT INTO sales (id, receipt_no, ts, payment_method, total_hale)
+             SELECT i, i, '2027-06-01T10:00:00+02:00', 'cash', 1000 FROM k",
+            [total],
+        )
+        .unwrap();
+        conn.execute(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
+             INSERT INTO eet_outbox (message_uuid, sale_id, status, attempts, next_retry_at, created_at)
+             SELECT 'u' || i, i,
+                    CASE WHEN i <= ?2 THEN 'sent' ELSE 'pending' END,
+                    0,
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 1700000000 + (i * 7919) % 100000, 'unixepoch'),
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 1600000000 + i, 'unixepoch')
+             FROM k",
+            params![total, sent],
+        )
+        .unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+    }
+
+    fn plan(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt.query_map(p, |r| r.get::<_, String>(3)).unwrap();
+        rows.map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
+    }
+
+    fn assert_indexed(label: &str, plan: &str, index: &str) {
+        assert!(plan.contains(index), "{label}: expected {index}, got {plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{label}: sorts a temp table: {plan}");
+        assert!(
+            !plan.split(" | ").any(|step| step.starts_with("SCAN ") && !step.contains("USING")),
+            "{label}: full table scan: {plan}"
+        );
+    }
+
+    fn timed_ms(mut f: impl FnMut()) -> f64 {
+        let t = std::time::Instant::now();
+        f();
+        t.elapsed().as_secs_f64() * 1000.0
+    }
+
+    #[test]
+    fn outbox_lookups_use_partial_indexes_before_and_after_analyze() {
+        for (label, sent, open) in [("mostly sent", 300_000, 0), ("unconfirmed backlog", 300_000, 50_000)] {
+            let conn = test_db();
+            seed_outbox(&conn, sent, open);
+            let now = now_utc_iso();
+            for stage in ["without ANALYZE", "after ANALYZE"] {
+                if stage == "after ANALYZE" {
+                    conn.execute_batch("ANALYZE").unwrap();
+                }
+                let oldest = plan(&conn, OLDEST_UNCONFIRMED_SQL, []);
+                let due = plan(&conn, DUE_OUTBOX_SQL, params![now, DUE_BATCH]);
+                assert_indexed(&format!("{label} oldest {stage}"), &oldest, "idx_eet_outbox_unconfirmed_oldest");
+                assert_indexed(&format!("{label} due {stage}"), &due, "idx_eet_outbox_actionable_due");
+
+                let oldest_ms = timed_ms(|| {
+                    oldest_unconfirmed_receipt(&conn);
+                });
+                let due_ms = timed_ms(|| {
+                    due_outbox_ids_in(&conn, &now, DUE_BATCH).unwrap();
+                });
+                println!("[{label}, {stage}] oldest: {oldest}\n    due: {due}\n    oldest {oldest_ms:.3} ms, due batch {due_ms:.3} ms");
+                assert!(oldest_ms < 50.0 && due_ms < 50.0, "{label} {stage}: {oldest_ms} / {due_ms} ms");
+            }
+            let oldest = oldest_unconfirmed_receipt(&conn);
+            match open {
+                0 => assert!(oldest.is_none(), "a fully sent register has nothing unconfirmed"),
+                _ => assert_eq!(oldest.unwrap().outbox_id, 300_001, "oldest open row, not the older sent ones"),
+            }
+        }
+    }
+
+    #[test]
+    fn due_batches_are_bounded_in_retry_order_and_drain_completely() {
+        let mut conn = test_db();
+        seed_outbox(&conn, 2_000, 500);
+        let now = now_utc_iso();
+        let expected: Vec<i64> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM eet_outbox WHERE status IN ('pending','retry','waiting_for_cert') \
+                     AND next_retry_at <= ?1 ORDER BY next_retry_at, id",
+                )
+                .unwrap();
+            stmt.query_map([&now], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(expected.len(), 500);
+
+        let mut drained = Vec::new();
+        let mut batches = 0;
+        loop {
+            let ids = due_outbox_ids_in(&conn, &now_utc_iso(), DUE_BATCH).unwrap();
+            assert!(ids.len() <= DUE_BATCH as usize);
+            if ids.is_empty() {
+                break;
+            }
+            batches += 1;
+            for id in ids {
+                let claimed = claim_outbox_row(&mut conn, id, OffsetDateTime::now_utc(), 90).unwrap();
+                assert!(matches!(claimed, ClaimOutcome::Claimed(_)), "row {id}: {claimed:?}");
+                drained.push(id);
+            }
+        }
+        assert_eq!(drained, expected, "batches follow the retry order exactly");
+        assert_eq!(batches, 8, "500 rows in batches of 64");
+        assert!(due_outbox_ids_in(&conn, &now_utc_iso(), DUE_BATCH).unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "replays a 300,000-row backlog; run with --release --ignored --nocapture"]
+    fn replay_300k_outbox_backlog_in_bounded_batches() {
+        let mut conn = test_db();
+        seed_outbox(&conn, 0, 300_000);
+        let now = now_utc_iso();
+        println!("plan: {}", plan(&conn, DUE_OUTBOX_SQL, params![now, DUE_BATCH]));
+        let started = std::time::Instant::now();
+        let (mut batches, mut largest, mut sent) = (0usize, 0usize, 0usize);
+        let mut batch_ms = Vec::new();
+        loop {
+            let t = std::time::Instant::now();
+            let ids = due_outbox_ids_in(&conn, &now_utc_iso(), DUE_BATCH).unwrap();
+            batch_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            if ids.is_empty() {
+                break;
+            }
+            batches += 1;
+            largest = largest.max(ids.len());
+            for id in ids {
+                if matches!(claim_outbox_row(&mut conn, id, OffsetDateTime::now_utc(), 90), Ok(ClaimOutcome::Claimed(_))) {
+                    sent += 1;
+                }
+            }
+        }
+        batch_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let pct = |p: f64| batch_ms[((batch_ms.len() - 1) as f64 * p) as usize];
+        println!(
+            "replayed {sent} rows in {batches} batches (largest {largest} ids = {} bytes) in {:.1} s",
+            largest * std::mem::size_of::<i64>(),
+            started.elapsed().as_secs_f64()
+        );
+        println!(
+            "batch select latency over {} calls: p50 {:.3} ms, p95 {:.3} ms, p99 {:.3} ms, max {:.3} ms",
+            batch_ms.len(),
+            pct(0.50),
+            pct(0.95),
+            pct(0.99),
+            pct(1.0)
+        );
+        assert_eq!(sent, 300_000);
+        assert_eq!(batches, (300_000 + DUE_BATCH as usize - 1) / DUE_BATCH as usize);
+        conn.execute_batch("ANALYZE").unwrap();
+        println!("after ANALYZE, due plan: {}", plan(&conn, DUE_OUTBOX_SQL, params![now, DUE_BATCH]));
     }
 }

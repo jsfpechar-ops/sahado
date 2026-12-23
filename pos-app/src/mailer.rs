@@ -43,19 +43,13 @@ struct MonthDoc {
 
 /// Every receipt of the month (storno included), oldest first.
 fn month_docs(conn: &Connection, year: i32, month: u8) -> DbResult<Vec<MonthDoc>> {
-    let mut stmt = conn.prepare(
-        "SELECT receipt_no FROM sales WHERE substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31' ORDER BY receipt_no",
-    )?;
-    let numbers = stmt
-        .query_map(params![format!("{year:04}-{month:02}")], |r| r.get::<_, i64>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut docs = Vec::with_capacity(numbers.len());
-    for no in numbers {
-        let Some(sale) = crate::db::get_sale(conn, no)? else { continue };
-        let slots = sale.rate_slots()?;
-        docs.push(MonthDoc { sale, slots });
-    }
-    Ok(docs)
+    crate::db::sales_in_month(conn, &format!("{year:04}-{month:02}"))?
+        .into_iter()
+        .map(|sale| {
+            let slots = sale.rate_slots()?;
+            Ok(MonthDoc { sale, slots })
+        })
+        .collect()
 }
 
 /// The rate columns of a period: 21 % and 12 % first, then every other rate used.
@@ -664,16 +658,18 @@ pub fn missing_closed_periods(
     Ok(missing)
 }
 
-/// Discover all missing past sales days and closed reporting periods and
-/// persist their CSV packages into `pending_reports` so powered-off nights or
-/// multi-day SMTP outages never drop accountant reports.
-pub fn enqueue_missing_reports(
-    conn: &Connection,
-    today: Date,
-    quarterly: bool,
-) -> DbResult<usize> {
-    let now_s = utc_iso_now();
-    let mut enqueued = 0usize;
+/// A report found missing by `plan_missing_reports`: its CSVs are built, not yet stored.
+pub struct PlannedReport {
+    report_key: String,
+    subject: String,
+    body: String,
+    attachments_json: String,
+}
+
+/// Builds the CSV packages of every missing past sales day and closed reporting
+/// period. Read-only, so it can run on a snapshot while checkout keeps selling.
+pub fn plan_missing_reports(conn: &Connection, today: Date, quarterly: bool) -> DbResult<Vec<PlannedReport>> {
+    let mut planned = Vec::new();
 
     // 1. Missing daily reports (up to 90 days back, strictly before today).
     for day_str in missing_sales_days(conn, today, 90)? {
@@ -688,17 +684,12 @@ pub fn enqueue_missing_reports(
             name: format!("prehled_DPH_{y:04}-{m:02}.csv"),
             content_utf8: csv,
         }];
-        let attachments_json = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into());
-        let report_key = format!("daily_{day_str}");
-        let subject = format!("POS denní přehled DPH {y:04}-{m:02} ({day_str})");
-        let body = "V příloze denní přehled DPH.";
-        let changed = conn.execute(
-            r#"INSERT OR IGNORE INTO pending_reports
-               (report_key, subject, body, attachments_json, created_at, attempts, last_error, next_retry_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?5)"#,
-            params![report_key, subject, body, attachments_json, now_s],
-        )?;
-        enqueued += changed;
+        planned.push(PlannedReport {
+            report_key: format!("daily_{day_str}"),
+            subject: format!("POS denní přehled DPH {y:04}-{m:02} ({day_str})"),
+            body: "V příloze denní přehled DPH.".into(),
+            attachments_json: serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into()),
+        });
     }
 
     // 2. Missing closed periodic packages (monthly or quarterly).
@@ -721,23 +712,43 @@ pub fn enqueue_missing_reports(
                 content_utf8: b,
             });
         }
-        let attachments_json = serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into());
-        let subject = format!("POS {cadence} balíček {period_label}");
-        let body = format!(
-            "V příloze {cadence} DPH přehled a doklady A.4 nad 10 000 Kč za období {period_label}.\n\n\
-             Sloupec Zaokrouhleni_hotovosti obsahuje haléřové vyrovnání hotovostních plateb. \
-             Kontrola: Trzba_celkem_s_DPH + Zaokrouhleni_hotovosti = Skutecne_prijato_EET (součet v DIS+)."
-        );
-        let changed = conn.execute(
+        planned.push(PlannedReport {
+            report_key: period_key,
+            subject: format!("POS {cadence} balíček {period_label}"),
+            body: format!(
+                "V příloze {cadence} DPH přehled a doklady A.4 nad 10 000 Kč za období {period_label}.\n\n\
+                 Sloupec Zaokrouhleni_hotovosti obsahuje haléřové vyrovnání hotovostních plateb. \
+                 Kontrola: Trzba_celkem_s_DPH + Zaokrouhleni_hotovosti = Skutecne_prijato_EET (součet v DIS+)."
+            ),
+            attachments_json: serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into()),
+        });
+    }
+    Ok(planned)
+}
+
+/// Stores planned reports in `pending_reports`. A key that is already queued or sent
+/// is left alone. Only the inserts need the write lock, so this is the short step.
+pub fn store_pending_reports(conn: &Connection, planned: &[PlannedReport]) -> DbResult<usize> {
+    let now_s = utc_iso_now();
+    let mut enqueued = 0usize;
+    for p in planned {
+        enqueued += conn.execute(
             r#"INSERT OR IGNORE INTO pending_reports
                (report_key, subject, body, attachments_json, created_at, attempts, last_error, next_retry_at)
                VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?5)"#,
-            params![period_key, subject, body, attachments_json, now_s],
+            params![p.report_key, p.subject, p.body, p.attachments_json, now_s],
         )?;
-        enqueued += changed;
     }
-
     Ok(enqueued)
+}
+
+/// Discover all missing past sales days and closed reporting periods and
+/// persist their CSV packages into `pending_reports` so powered-off nights or
+/// multi-day SMTP outages never drop accountant reports.
+#[cfg(test)]
+pub fn enqueue_missing_reports(conn: &Connection, today: Date, quarterly: bool) -> DbResult<usize> {
+    let planned = plan_missing_reports(conn, today, quarterly)?;
+    store_pending_reports(conn, &planned)
 }
 
 /// Atomically mark a queued report as sent: record in `sent_reports` and
@@ -903,10 +914,19 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
 
     // 1. Scan past sales days + closed periods and persist any missing reports
     //    so powered-off days or multi-day SMTP outages never drop reports.
-    let enqueue_res = {
-        let db = state.db.lock().unwrap();
-        enqueue_missing_reports(&db, today, quarterly)
+    // The CSVs are built on a snapshot in a blocking task; the lock is taken to store them.
+    let planned = {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::ops::with_live_snapshot(&st, |c| plan_missing_reports(c, today, quarterly).map_err(|e| e.to_string()))
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
     };
+    let enqueue_res = planned.and_then(|planned| {
+        let db = state.db.lock().unwrap();
+        store_pending_reports(&db, &planned).map_err(|e| e.to_string())
+    });
     if let Err(e) = enqueue_res {
         tracing::error!("enqueue_missing_reports failed: {e}");
         crate::ops::record(
