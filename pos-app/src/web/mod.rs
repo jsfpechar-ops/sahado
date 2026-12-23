@@ -438,6 +438,7 @@ async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
         "position": b.position, "label": b.label,
         "vat_rate": b.vat_rate, "typical_max_czk": b.typical_max_czk,
         "group": b.group,
+        "image": b.image,
     })).collect::<Vec<_>>()))
 }
 

@@ -266,6 +266,13 @@
     <label>DPH</label>
     <div id="g-vat" class="vat-choice"></div>
     <p class="muted">Sazbu DPH určujete vy. Když si nejste jistí, zeptejte se své účetní.</p>
+    <label for="g-image">Obrázek (nemusí být)</label>
+    <div class="image-row">
+      <img id="g-image-preview" alt="" class="hidden">
+      <button type="button" id="g-image-pick" class="ghost">Vybrat obrázek</button>
+      <input type="file" id="g-image" accept="image/*" class="hidden">
+      <button type="button" id="g-image-remove" class="ghost hidden">Odebrat</button>
+    </div>
     <label><input type="checkbox" id="g-active"> Ukazovat na pokladně</label>
     <details>
       <summary>Ochrana proti překlepu</summary>
@@ -934,6 +941,13 @@ async function loadGoods() {
         span.textContent = text;
         tile.appendChild(span);
       }
+      if (b.image) {
+        const img = document.createElement("img");
+        img.src = b.image;
+        img.alt = "";
+        tile.classList.add("has-img");
+        tile.prepend(img);
+      }
       tile.onclick = () => editGoods(b);
       grid.appendChild(tile);
     }
@@ -965,6 +979,8 @@ function editGoods(b) {
   chooseVat(b.vat_rate);
   $("g-active").checked = b.active;
   $("g-max").value = b.typical_max_czk;
+  $("g-image").value = "";
+  showPicture(b.image || "");
   $("g-result").textContent = "";
   $("goods-modal").classList.remove("hidden");
   $("g-label").focus();
@@ -975,6 +991,36 @@ $("g-group").onchange = () => {
   $("g-group-new").classList.toggle("hidden", !isNew);
   if (isNew) $("g-group-new").focus();
 };
+// The picture shown in the window is the one that gets saved.
+let picture = "";
+function showPicture(data) {
+  picture = data;
+  $("g-image-preview").src = data;
+  $("g-image-preview").classList.toggle("hidden", !data);
+  $("g-image-remove").classList.toggle("hidden", !data);
+}
+// Any photo is shrunk here, so nobody has to prepare files.
+$("g-image").onchange = async () => {
+  const file = $("g-image").files[0];
+  if (!file) return;
+  try {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, 240 / Math.max(bmp.width, bmp.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bmp.width * scale));
+    canvas.height = Math.max(1, Math.round(bmp.height * scale));
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    showPicture(canvas.toDataURL("image/jpeg", 0.75));
+    $("g-result").textContent = "";
+  } catch (e) {
+    $("g-result").textContent = "Tento soubor není obrázek, který umíme otevřít. Zkuste JPG nebo PNG.";
+  }
+};
+$("g-image-pick").onclick = () => $("g-image").click();
+$("g-image-remove").onclick = () => { $("g-image").value = ""; showPicture(""); };
 $("g-cancel").onclick = () => $("goods-modal").classList.add("hidden");
 addEventListener("keydown", (e) => { if (e.key === "Escape") $("goods-modal").classList.add("hidden"); });
 
@@ -1003,6 +1049,7 @@ $("g-save").onclick = async () => {
     vat_rate: Number(document.querySelector("#g-vat .on").dataset.rate),
     typical_max_czk: parseInt($("g-max").value.replace(/\s/g, ""), 10) || editedGoods.typical_max_czk,
     active: $("g-active").checked,
+    image: picture,
   }]);
   $("g-result").textContent = error;
   if (error) return;

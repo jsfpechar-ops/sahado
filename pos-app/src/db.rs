@@ -495,7 +495,8 @@ pub fn take_goods_from_test_db(conn: &Connection, test_db: &Path) -> DbResult<bo
                  SELECT code, label, vat_rate, price_hale, button_position FROM test_db.barcodes;
              INSERT OR REPLACE INTO main.app_meta (key, value)
                  SELECT key, value FROM test_db.app_meta
-                 WHERE key IN ('button_groups', 'vat_basic_rate', 'vat_reduced_rate', 'basic_rate_placeholders');",
+                 WHERE key IN ('button_groups', 'vat_basic_rate', 'vat_reduced_rate', 'basic_rate_placeholders')
+                    OR key LIKE 'button_image_%';",
         )?;
         tx.commit()?;
         Ok(())
@@ -522,6 +523,8 @@ pub struct Button {
     pub vat_rate: i64,
     pub typical_max_czk: i64,
     pub group: String,
+    /// Small JPEG as a data URL. In a save request: missing = keep, "" = remove.
+    pub image: Option<String>,
 }
 
 pub fn list_buttons(conn: &Connection) -> DbResult<Vec<Button>> {
@@ -534,6 +537,7 @@ pub fn list_buttons(conn: &Connection) -> DbResult<Vec<Button>> {
         Ok(Button {
             position,
             group: groups.get(&position).cloned().unwrap_or_default(),
+            image: button_image(conn, position).ok().flatten(),
             label: r.get(1)?,
             vat_rate: r.get(2)?,
             typical_max_czk: r.get(3)?,
@@ -552,6 +556,9 @@ pub struct AdminButton {
     /// Missing in the request = keep the saved group.
     #[serde(default)]
     pub group: Option<String>,
+    /// Small JPEG as a data URL. In a save request: missing = keep, "" = remove.
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 /// All 30 buttons (active and inactive) for the /admin SKU editor.
@@ -565,6 +572,7 @@ pub fn list_all_buttons(conn: &Connection) -> DbResult<Vec<AdminButton>> {
         Ok(AdminButton {
             position,
             group: Some(groups.get(&position).cloned().unwrap_or_default()),
+            image: button_image(conn, position).ok().flatten(),
             label: r.get(1)?,
             vat_rate: r.get::<_, i64>(2)? as u8,
             typical_max_czk: r.get(3)?,
@@ -592,6 +600,23 @@ fn merged_groups(conn: &Connection, edited: &[AdminButton]) -> DbResult<BTreeMap
         return Err(DbError::Invalid(format!("Skupin je {count}. Nejvýš jich může být {MAX_GROUPS}.")));
     }
     Ok(groups)
+}
+
+/// Pictures on goods buttons live in app_meta, so backups carry them and an
+/// older version of the program can still open the same database.
+fn button_image(conn: &Connection, position: i64) -> DbResult<Option<String>> {
+    Ok(get_meta(conn, &format!("button_image_{position}"))?.filter(|s| !s.is_empty()))
+}
+
+/// The browser shrinks a picture before sending it, so anything big is wrong.
+const MAX_IMAGE_CHARS: usize = 60_000;
+
+fn valid_image(data: &str) -> bool {
+    data.is_empty()
+        || (data.len() <= MAX_IMAGE_CHARS
+            && data.strip_prefix("data:image/jpeg;base64,").is_some_and(|b| {
+                b.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+            }))
 }
 
 /// Validate and atomically save edited cashier buttons.
@@ -630,10 +655,16 @@ pub fn bulk_update_buttons(
             )));
         }
     }
+    if let Some(b) = buttons.iter().find(|b| !b.image.as_deref().is_none_or(valid_image)) {
+        return Err(DbError::Invalid(format!("tlačítko {}: obrázek se nepodařilo uložit, zkuste jiný", b.position)));
+    }
     let groups = merged_groups(conn, buttons)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     set_meta(&tx, "button_groups", &serde_json::to_string(&groups).unwrap_or_default())?;
     for b in buttons {
+        if let Some(image) = &b.image {
+            set_meta(&tx, &format!("button_image_{}", b.position), image)?;
+        }
         tx.execute(
             r#"INSERT INTO buttons (position, label, vat_rate, typical_max_czk, active)
                VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1792,6 +1823,26 @@ mod tests {
     }
 
     #[test]
+    fn button_pictures_are_saved_kept_removed_and_checked() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let rates = VatRates::default();
+        seed_buttons(&conn, &rates, "P", 5000).unwrap();
+        let mut b = list_all_buttons(&conn).unwrap()[0].clone();
+        let pic = "data:image/jpeg;base64,AAAA".to_string();
+        b.image = Some(pic.clone());
+        bulk_update_buttons(&mut conn, &[b.clone()], &rates).unwrap();
+        b.image = None; // a save that says nothing about the picture keeps it
+        bulk_update_buttons(&mut conn, &[b.clone()], &rates).unwrap();
+        assert_eq!(list_buttons(&conn).unwrap()[0].image.as_deref(), Some(pic.as_str()));
+        b.image = Some("data:text/html;base64,AAAA".into());
+        assert!(bulk_update_buttons(&mut conn, &[b.clone()], &rates).is_err());
+        b.image = Some(String::new());
+        bulk_update_buttons(&mut conn, &[b], &rates).unwrap();
+        assert_eq!(list_buttons(&conn).unwrap()[0].image, None);
+    }
+
+    #[test]
     fn prague_offset_winter_and_summer() {
         assert_eq!(
             prague_offset(utc("2026-01-15T10:00:00Z")),
@@ -2273,6 +2324,7 @@ mod tests {
                 typical_max_czk: 800,
                 active: true,
                 group: None,
+                image: None,
             },
             AdminButton {
                 position: 30,
@@ -2281,6 +2333,7 @@ mod tests {
                 typical_max_czk: 500,
                 active: false,
                 group: None,
+                image: None,
             },
         ];
         assert_eq!(bulk_update_buttons(&mut conn, &edits, &rates).unwrap(), 2);
@@ -2300,6 +2353,7 @@ mod tests {
             typical_max_czk: 500,
             active: true,
             group: None,
+            image: None,
         }];
         assert!(bulk_update_buttons(&mut conn, &bad, &rates).is_err());
         assert_eq!(list_all_buttons(&conn).unwrap()[0].label, "Pečivo");
