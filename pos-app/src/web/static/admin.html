@@ -317,6 +317,17 @@
 <script src="/hw-wizard.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
+// Server values go in as text nodes only. A line is a list of parts: a string or
+// number is plain text, [tag, value] is an element holding text (e.g. ["b", "12"]).
+function fillWithText(el, lines) {
+  el.replaceChildren(...lines.flatMap((parts, i) => {
+    const nodes = parts.map((p) => Array.isArray(p)
+      ? Object.assign(document.createElement(p[0]), { textContent: String(p[1] ?? "") })
+      : document.createTextNode(String(p ?? "")));
+    if (i < lines.length - 1) nodes.push(document.createElement("br"));
+    return nodes;
+  }));
+}
 
 /* --- brief 02: ops card (health, statuses, 24h error counts, log viewer) --- */
 const OPS_KEY_LABELS = {
@@ -548,12 +559,13 @@ async function refreshLive() {
   }
   const cs = await (await fetch("/api/admin/cloud")).json();
   const st = cs.status || {};
-  $("cloud-status").innerHTML =
-    `zálohy na internet: <b>${cs.enabled ? "zapnuté" : "vypnuté"}</b><br>` +
-    `verze: ${cs.version}<br>` +
-    `poslední spojení: ${st.last_health ? (st.last_health.ok ? "OK" : "chyba: " + st.last_health.error) : "—"}<br>` +
-    `poslední záloha: ${st.last_backup ? (st.last_backup.ok ? String(st.last_backup.name) : "chyba: " + st.last_backup.error) : "—"}<br>` +
-    `poslední kontrola aktualizace: ${st.last_update_check ? (st.last_update_check.ok ? String(st.last_update_check.msg) : "chyba: " + st.last_update_check.error) : "—"}`;
+  fillWithText($("cloud-status"), [
+    ["zálohy na internet: ", ["b", cs.enabled ? "zapnuté" : "vypnuté"]],
+    [`verze: ${cs.version}`],
+    [`poslední spojení: ${st.last_health ? (st.last_health.ok ? "OK" : "chyba: " + st.last_health.error) : "—"}`],
+    [`poslední záloha: ${st.last_backup ? (st.last_backup.ok ? String(st.last_backup.name) : "chyba: " + st.last_backup.error) : "—"}`],
+    [`poslední kontrola aktualizace: ${st.last_update_check ? (st.last_update_check.ok ? String(st.last_update_check.msg) : "chyba: " + st.last_update_check.error) : "—"}`],
+  ]);
   $("update-status").textContent = `Aktuální verze: ${cs.version}`;
 }
 function showQrTry(account) {
@@ -648,7 +660,10 @@ $("btn-backup").onclick = async () => {
 $("btn-backups").onclick = async () => {
   const r = await fetch("/api/admin/backups");
   const d = await r.json();
-  $("backups-list").innerHTML = (d.backups || []).map(b => `${b.name} (${b.size ?? b.size_bytes} B, ${b.uploaded_at})`).join("<br>") || "žádné zálohy";
+  const backups = d.backups || [];
+  fillWithText($("backups-list"), backups.length
+    ? backups.map((b) => [`${b.name} (${b.size ?? b.size_bytes} B, ${b.uploaded_at})`])
+    : [["žádné zálohy"]]);
 };
 const localWhen = (unix) => new Date(unix * 1000).toLocaleString("cs-CZ",
   { day: "numeric", month: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -752,10 +767,11 @@ $("btn-restore-preview").onclick = async () => {
   pendingRestore = d;
   const snapDate = d.snapshot?.backup_created_at || d.snapshot?.last_sale_ts || "neznámé";
   const liveDate = d.live?.last_sale_ts || "žádné prodeje";
-  $("restore-preview-text").innerHTML =
-    `<b>Záloha (${d.mode}):</b> <code>${d.backup_name}</code><br>` +
-    `Datum zálohy: <b>${snapDate}</b> · účtenek: <b>${d.snapshot.sale_count}</b> · poslední č.: <b>${d.snapshot.last_receipt_no}</b><br>` +
-    `Živá DB nyní: účtenek: <b>${d.live.sale_count}</b> · poslední č.: <b>${d.live.last_receipt_no}</b> (${liveDate})`;
+  fillWithText($("restore-preview-text"), [
+    [["b", `Záloha (${d.mode}):`], " ", ["code", d.backup_name]],
+    ["Datum zálohy: ", ["b", snapDate], " · účtenek: ", ["b", d.snapshot.sale_count], " · poslední č.: ", ["b", d.snapshot.last_receipt_no]],
+    ["Živá DB nyní: účtenek: ", ["b", d.live.sale_count], " · poslední č.: ", ["b", d.live.last_receipt_no], ` (${liveDate})`],
+  ]);
   $("restore-allow-loss").checked = false;
   $("restore-loss-wrap").classList.toggle("hidden", !d.would_lose_sales);
   $("restore-cfg-wrap").classList.toggle("hidden", !d.has_config_snapshot);

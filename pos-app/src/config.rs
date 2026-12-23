@@ -558,6 +558,7 @@ impl Config {
                 self.config_version, SUPPORTED_CONFIG_VERSION
             )));
         }
+        loopback_listen_addr(&self.server.bind, self.server.port).map_err(v)?;
         if !self.is_playground() && self.server.mode != "production" {
             return Err(v(format!("server.mode must be \"playground\" or \"production\", got {:?}", self.server.mode)));
         }
@@ -984,6 +985,24 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     apply_opt_str(&mut cfg.hardware.scanner_usb_location, "scanner_usb_location");
 }
 
+/// `host:port` the register may listen on. There is no admin login, so the
+/// register only accepts local connections: loopback IPs or `localhost`, which is
+/// bound as 127.0.0.1 so the listener never depends on name resolution.
+pub fn loopback_listen_addr(bind: &str, port: u16) -> Result<String, String> {
+    let host = bind.trim();
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return Ok(format!("127.0.0.1:{port}"));
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() && ip.is_ipv4() => Ok(format!("{ip}:{port}")),
+        Ok(ip) if ip.is_loopback() => Ok(format!("[{ip}]:{port}")),
+        _ => Err(format!(
+            "server.bind musí být 127.0.0.1, ::1 nebo localhost (jen tento počítač), zadáno {host:?}"
+        )),
+    }
+}
+
 /// Validate EIČ format: "CZ" + 8..=10 ASCII digits.
 pub fn validate_eic(eic: &str) -> Result<(), String> {
     let d = match eic.strip_prefix("CZ") {
@@ -1370,6 +1389,30 @@ mod tests {
             cfg.validate().is_ok(),
             "missing production cert must allow boot into degraded state so /admin stays reachable"
         );
+    }
+
+    #[test]
+    fn listen_address_must_be_loopback() {
+        use super::loopback_listen_addr;
+        assert_eq!(loopback_listen_addr("127.0.0.1", 8080).unwrap(), "127.0.0.1:8080");
+        assert_eq!(loopback_listen_addr("[::1]", 8080).unwrap(), "[::1]:8080");
+        assert_eq!(loopback_listen_addr("::1", 8080).unwrap(), "[::1]:8080");
+        assert_eq!(loopback_listen_addr("localhost", 8080).unwrap(), "127.0.0.1:8080");
+        assert_eq!(loopback_listen_addr("127.0.0.1", 0).unwrap(), "127.0.0.1:0");
+        for bad in ["0.0.0.0", "192.168.1.5", "10.0.0.7", "[::]", "::", "evil.example", "", "127.0.0.1.evil.example"] {
+            assert!(loopback_listen_addr(bad, 8080).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn validate_refuses_non_loopback_bind_from_config() {
+        let mut cfg = dev_cfg();
+        assert!(cfg.validate().is_ok());
+        cfg.server.bind = "192.168.1.5".into();
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, ConfigError::Validate(ref m) if m.contains("server.bind")), "{err:?}");
+        cfg.server.bind = "0.0.0.0".into();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

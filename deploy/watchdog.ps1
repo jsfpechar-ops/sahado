@@ -21,6 +21,8 @@ if (-not (Test-Path $logDir)) {
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 }
 
+# Port pos.exe listens on. Same order as the app's emergency page: the port in
+# config.toml, then the port of the last healthy start (last_listen_port), then 80.
 function Get-PosPort([string]$baseDir) {
     $cfg = Join-Path $baseDir "config.toml"
     if (Test-Path $cfg) {
@@ -31,7 +33,14 @@ function Get-PosPort([string]$baseDir) {
             }
         } catch {}
     }
-    return 8080
+    try {
+        $remembered = Join-Path $baseDir "last_listen_port"
+        if (Test-Path $remembered) {
+            $port = [int]((Get-Content -LiteralPath $remembered -Raw).Trim())
+            if ($port -gt 0 -and $port -le 65535) { return $port }
+        }
+    } catch {}
+    return 80
 }
 
 # True only when a NEW pos.exe is already in place and not yet confirmed. The

@@ -283,6 +283,8 @@ a.topbar-icon-btn { text-decoration: none; }
 button.primary, a.primary { background: #1a73e8; color: #fff; border: none; border-radius: 8px; padding: 12px; font-size: 1.05rem; font-weight: 700; cursor: pointer; text-decoration: none; display: inline-block; }
 button.primary:disabled { background: #9db8e8; cursor: not-allowed; }
 button.ghost, a.ghost { background: none; border: 1px solid #c9ced6; border-radius: 8px; padding: 8px 14px; font-size: .92rem; cursor: pointer; text-decoration: none; color: #1c1c1c; display: inline-block; vertical-align: middle; }
+/* Destructive action (restore, overwrite): same red everywhere, white text on it passes 4.5:1. */
+button.danger { background: #b91c1c; border: 1px solid #b91c1c; color: #fff; border-radius: 8px; cursor: pointer; }
 
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; z-index: 40; }
 .modal-box { background: #fff; border-radius: 12px; padding: 20px; width: min(440px, 92vw); max-height: 96vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
@@ -576,4 +578,3 @@ body.has-banner #splash { top: 29px; }
 .admin .local-box p { margin: 4px 0; font-size: 1.1em; }
 .admin #local-loss-wrap:not(.hidden) { display: block; margin: 10px 0; font-weight: 700; }
 .admin .local-pick b { margin-left: 8px; }
-.admin .local-box button.danger { background: #b91c1c; border: 1px solid #b91c1c; color: #fff; }

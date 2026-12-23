@@ -107,63 +107,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/printer/toggle", post(api_printer_toggle))
         .route("/api/display", post(api_pole_display))
         .route("/api/print/{receipt_no}", post(api_print_receipt))
-        .layer(axum::middleware::from_fn(csrf_guard))
+        // H-10/DNS-rebinding guard, shared with the emergency router (local_trust.rs).
+        // Deliberately NO admin PIN: localhost + the UI header keeps checkout zero-friction.
+        .layer(axum::middleware::from_fn(crate::local_trust::guard))
         .with_state(state)
-}
-
-/// Block DNS rebinding: a web page can point its own domain at 127.0.0.1 and then
-/// talk to the register as "same origin". It cannot fake the Host header, so only
-/// our own names and plain IP addresses are accepted.
-fn is_local_host_name(host_header: &str) -> bool {
-    let host = host_header.trim().to_ascii_lowercase();
-    if host.starts_with('[') {
-        return host.contains(']'); // [::1] or [::1]:8080
-    }
-    let name = host.split(':').next().unwrap_or("");
-    name == "localhost" || name == "pokladna.local" || name.parse::<std::net::Ipv4Addr>().is_ok()
-}
-
-/// H-10: CSRF guard on every `POST`/`DELETE /api/*`. The cashier/admin UI is served from
-/// this same origin and always sends `X-Requested-With: pos-ui`; a cross-site
-/// form/fetch cannot set that header without a CORS preflight, which we never
-/// grant. Deliberately NO admin PIN — localhost + this header keeps checkout
-/// zero-friction for non-technical shopkeepers.
-async fn csrf_guard(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !is_local_host_name(host) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "pokladnu otevírejte jen na adrese http://pokladna.local"})),
-        )
-            .into_response();
-    }
-    let mutating = matches!(
-        *req.method(),
-        axum::http::Method::POST | axum::http::Method::DELETE | axum::http::Method::PUT
-    );
-    if mutating && req.uri().path().starts_with("/api/") {
-        let ok = req
-            .headers()
-            .get("x-requested-with")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.eq_ignore_ascii_case("pos-ui"))
-            .unwrap_or(false);
-        if !ok {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "chybí hlavička X-Requested-With: pos-ui"})),
-            )
-                .into_response();
-        }
-    }
-    next.run(req).await
 }
 
 /// M-7/N-9: trim + validate an optional buyer identifier (IČO/DIČ). Whitespace-
@@ -2853,13 +2800,11 @@ mod tests {
     }
 
     #[test]
-    fn only_local_names_and_ip_addresses_are_accepted_as_host() {
-        for ok in ["localhost", "localhost:8080", "127.0.0.1:8080", "pokladna.local", "Pokladna.Local:80", "[::1]:80", "192.168.1.20"] {
-            assert!(super::is_local_host_name(ok), "{ok}");
-        }
-        for bad in ["", "evil.example", "evil.example:80", "pokladna.local.evil.example", "127.0.0.1.evil.example"] {
-            assert!(!super::is_local_host_name(bad), "{bad}");
-        }
+    fn cashier_router_enforces_local_trust_contract() {
+        run(crate::local_trust::test_support::assert_local_trust(
+            super::router(test_state()),
+            "/api/__contract_probe",
+        ));
     }
 
     #[test]

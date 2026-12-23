@@ -79,6 +79,8 @@ if (Test-Path $cfg) {
     }
 }
 if ($port -ne 80) { $url = "http://${hostname}:$port" }
+# Port for the emergency page when config.toml is damaged (pos.exe rewrites it on every healthy start).
+if (Test-Path $cfg) { [IO.File]::WriteAllText("C:\POS\last_listen_port", "$port", (New-Object System.Text.UTF8Encoding($false))) }
 
 # 3) Úloha běží jako SYSTEM, proto do C:\POS nesmí zapisovat běžný uživatel
 #    (jinak by mohl podstrčit vlastní pos.exe / watchdog.ps1) ani číst hesla
