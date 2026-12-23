@@ -57,8 +57,8 @@ Run them after every change of the cashier screen: [pos-app/e2e/README.md](pos-a
   watchdog puts the old version back and bans the new one if it does not start, or if it
   crashes 3 times in its first 3 days. The owner gets an e-mail about that, and also
   when an update waits longer than 7 days. The fix needs a higher version number.
-- Release flow: bump `pos-app/Cargo.toml` version → push a `vX.Y.Z` tag → GitHub
-  Actions builds `pos.exe` + `SHA256SUMS` and publishes a GitHub Release
+- Release flow: bump `pos-app/Cargo.toml` version on `main` → GitHub → **Actions → Release →
+  Run workflow** (or push a `vX.Y.Z` tag) → GitHub Actions builds `pos.exe` + `SHA256SUMS` and publishes a GitHub Release
   (pre-releases like `vX.Y.Z-rc1` are ignored by the app so you can test on
   playground first).
 - On Windows, `deploy/install.ps1` runs `pos.exe --service` under `deploy/watchdog.ps1`:

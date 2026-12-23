@@ -1,6 +1,8 @@
 # Release pipeline for the POS appliance.
 #
-# Push a tag like `v1.2.3` and this workflow builds pos.exe for Windows,
+# To publish: GitHub -> Actions -> Release -> "Run workflow" (branch main). The
+# version comes from pos-app/Cargo.toml and the tag is created by itself.
+# Pushing a tag like `v1.2.3` still works too. This workflow builds pos.exe for Windows,
 # signs nothing (sha256 only), and publishes a full GitHub Release with:
 #   - pos.exe          (the updater picks the asset whose name contains "pos" and ends in .exe)
 #   - SHA256SUMS       (the updater reads the hash from here)
@@ -13,9 +15,13 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*.*.*"
+
+# Never two publications at once.
+concurrency: release
 
 permissions:
   contents: write   # needed to create the release + upload assets
@@ -32,11 +38,40 @@ jobs:
         shell: pwsh
         run: |
           # codeload serves the source without git; repo is public so no auth.
-          curl -sL "https://codeload.github.com/${{ github.repository }}/tar.gz/${{ github.ref_name }}" -o src.tgz
+          curl -sL "https://codeload.github.com/${{ github.repository }}/tar.gz/${{ github.sha }}" -o src.tgz
           tar -xzf src.tgz
           $src = (Get-ChildItem -Directory | Select-Object -First 1).Name
           Get-ChildItem $src | Move-Item -Destination . -Force
           Remove-Item $src -Recurse -Force
+
+      # A pushed tag names the version. With the button it comes from Cargo.toml.
+      - name: Decide the version tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            if ("${{ github.ref }}" -ne "refs/heads/main") {
+              Write-Error "Publish from the branch main only."
+              exit 1
+            }
+            $cargoToml = Get-Content pos-app/Cargo.toml -Raw
+            if ($cargoToml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+              Write-Error "Could not read version from pos-app/Cargo.toml"
+              exit 1
+            }
+            $tag = "v$($Matches[1])"
+            $tags = @(gh api "repos/${{ github.repository }}/git/matching-refs/tags/$tag" --jq '.[].ref')
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            if ($tags -contains "refs/tags/$tag") {
+              Write-Error "$tag is already published. Raise the version in pos-app/Cargo.toml first."
+              exit 1
+            }
+          }
+          Write-Host "Publishing $tag"
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install Rust (stable, MSVC target)
         uses: dtolnay/rust-toolchain@stable
@@ -49,7 +84,7 @@ jobs:
       - name: Verify Cargo.toml version matches release tag
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:TAG
           $tagBase = ($tag -replace '^[vV]', '') -replace '-.*$', ''
           $cargoToml = Get-Content pos-app/Cargo.toml -Raw
           if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
@@ -77,7 +112,7 @@ jobs:
           WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:TAG
           $exe = "target/x86_64-pc-windows-msvc/release/pos.exe"
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item $exe dist/pos.exe
@@ -143,7 +178,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:TAG
           # Tags with a prerelease suffix (-rc1, -beta2, ...) become GitHub
           # prereleases, which the app's updater deliberately ignores.
           # Plain vX.Y.Z tags become full releases the shop offers.
@@ -151,7 +186,7 @@ jobs:
           # tarball (no .git) because runner git cannot read sha256 repos.
           # -R is required: without a .git checkout, gh cannot infer the repo.
           $bundleZip = "dist/pos-setup-$tag.zip"
-          $cmd = @('release', 'create', $tag, 'dist/pos.exe', $bundleZip, 'dist/SHA256SUMS', '--title', $tag, '--notes', "pos.exe, pos-setup-$tag.zip (watchdog + installer + EET CA bundle), and SHA256SUMS for $tag", '-R', '${{ github.repository }}')
+          $cmd = @('release', 'create', $tag, 'dist/pos.exe', $bundleZip, 'dist/SHA256SUMS', '--title', $tag, '--notes', "pos.exe, pos-setup-$tag.zip (watchdog + installer + EET CA bundle), and SHA256SUMS for $tag", '-R', '${{ github.repository }}', '--target', '${{ github.sha }}')
           if ($tag -match '-') { $cmd += '--prerelease' }
           gh @cmd
           Write-Host "Released $tag with pos.exe + $bundleZip + SHA256SUMS"
