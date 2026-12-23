@@ -70,7 +70,6 @@
     <label>Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
     <label>Název této pokladny</label><input id="c-devid">
     <label>Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
-    <label>Heslo k šifrovaným zálohám</label><input id="c-pass" type="password" placeholder="ponechte prázdné = beze změny">
     <button id="btn-cloud-save" class="primary">Uložit nastavení záloh</button>
     <div id="cloudset-result"></div>
   </div>
@@ -192,8 +191,7 @@ $("btn-mail-test").onclick = async () => {
 $("btn-cloud-save").onclick = async () => {
   const r = await fetch("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ enabled: $("c-enabled").checked, worker_url: $("c-url").value.trim(),
-      device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
-      backup_passphrase: $("c-pass").value }) });
+      device_id: $("c-devid").value.trim(), device_key: $("c-key").value }) });
   const d = await r.json();
   $("cloudset-result").textContent = r.ok ? "Uloženo." : `Chyba: ${d.error}`;
   refreshStatus();

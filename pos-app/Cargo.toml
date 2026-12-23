@@ -30,8 +30,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Client-side encrypted offsite backup (pure Rust, no OpenSSL)
-aes-gcm = "0.10"
-argon2 = "0.5"
 rand = "0.8"
 hex = "0.4"
 # Draws the bank payment code (no dependencies of its own)

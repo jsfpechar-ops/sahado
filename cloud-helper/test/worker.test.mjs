@@ -106,13 +106,25 @@ const backup = (env, id, key, method, path, body) =>
 test("each shop stores and reads backups only in its own bucket", async () => {
   const env = fakeEnv({ BACKUPS_SHOP_01: fakeBucket(), BACKUPS_SHOP_02: fakeBucket() });
   const [k1, k2, k9] = [await keyFor(env, "shop-01"), await keyFor(env, "shop-02"), await keyFor(env, "shop-09")];
-  const name = "shop-01_production_2026-12-22_120000.posbackup";
+  const name = "shop-01_production_2026-12-22_abc123.zip";
   assert.equal((await backup(env, "shop-01", k1, "POST", `/api/backup?name=${name}`, "secret")).status, 200);
   assert.deepEqual([env.BACKUPS_SHOP_01.m.size, env.BACKUPS_SHOP_02.m.size], [1, 0]);
   const back = await backup(env, "shop-01", k1, "GET", "/api/backup/latest?mode=production");
   assert.equal(await back.text(), "secret");
   assert.equal((await backup(env, "shop-02", k2, "GET", "/api/backup/latest?mode=production")).status, 404);
   assert.equal((await backup(env, "shop-09", k9, "POST", `/api/backup?name=${name}`, "x")).status, 409);
+});
+
+test("a later upload of the same day replaces the earlier one", async () => {
+  const env = fakeEnv({ BACKUPS_SHOP_01: fakeBucket() });
+  const sql = [];
+  const prepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (q) => (sql.push(q), prepare(q));
+  const key = await keyFor(env, "shop-01");
+  await backup(env, "shop-01", key, "POST", "/api/backup?name=shop-01_production_2026-12-22_abc.zip", "x");
+  const del = sql.findIndex((q) => q.startsWith("DELETE FROM backups WHERE device_id = ? AND name = ?"));
+  const add = sql.findIndex((q) => q.startsWith("INSERT INTO backups"));
+  assert.ok(del >= 0 && del < add);
 });
 
 test("the web dashboard does not exist without DASHBOARD_KEY", async () => {

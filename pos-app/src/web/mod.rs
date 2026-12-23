@@ -72,6 +72,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/diagnostics.txt", get(api_diagnostics_txt))
         .route("/api/admin/backup-now", post(api_backup_now))
         .route("/api/admin/backups", get(api_backups_list))
+        .route("/api/admin/local-backups", get(api_local_backups))
         .route("/api/admin/restore-preview", post(api_restore_preview))
         .route("/api/admin/restore-latest", post(api_restore_latest))
         .route("/api/admin/update", get(api_update_check))
@@ -237,12 +238,10 @@ pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> V
         && recipient_ok;
     let cloud_ok = cfg.cloud.enabled
         && !cfg.cloud.worker_url.is_empty()
-        && !cfg.cloud.device_key.is_empty()
-        && !cfg.cloud.backup_passphrase.is_empty();
+        && !cfg.cloud.device_key.is_empty();
     let cloud_ever_configured = cfg.cloud.enabled
         || !cfg.cloud.worker_url.is_empty()
-        || !cfg.cloud.device_key.is_empty()
-        || !cfg.cloud.backup_passphrase.is_empty();
+        || !cfg.cloud.device_key.is_empty();
     // In production the shipped test identity or simulated hardware is NOT "done".
     let production_ok = cfg.is_playground() || (!cfg.has_test_identity() && !cfg.server.mock_hardware);
     let complete = shop_identity_ok && eet_cert_ok && production_ok;
@@ -1645,19 +1644,35 @@ async fn api_cloud_status(State(s): State<Arc<AppState>>) -> Json<Value> {
         "push_sales": cfg.cloud.push_sales,
         "auto_update": cfg.cloud.auto_update,
         "github_repo": crate::updater::GITHUB_REPO,
-        "has_backup_passphrase": !cfg.cloud.backup_passphrase.is_empty(),
         "version": env!("CARGO_PKG_VERSION"),
         "status": s.cloud_status.read().unwrap().clone(),
     }))
 }
 
-async fn api_backup_now(State(s): State<Arc<AppState>>) -> Response {
-    if !s.cfg().cloud.enabled {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "cloud.enabled=false"}))).into_response();
+/// A copy on this PC, and on the internet when that is set up. Returns the
+/// name sent to the internet, if any.
+async fn back_up_everywhere(s: &Arc<AppState>) -> Result<Value, (StatusCode, String)> {
+    let s2 = s.clone();
+    let saved = tokio::task::spawn_blocking(move || crate::ops::run_local_daily_backup(&s2))
+        .await
+        .unwrap_or(false);
+    if s.cfg().cloud.enabled {
+        return crate::cloud::upload_backup(s)
+            .await
+            .map(|v| v["uploaded"].clone())
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e));
     }
-    match crate::cloud::upload_backup(&s).await {
-        Ok(v) => Json(json!({"ok": true, "uploaded": v["uploaded"]})).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e}))).into_response(),
+    if saved {
+        Ok(Value::Null)
+    } else {
+        Err((StatusCode::INTERNAL_SERVER_ERROR, "Zálohu se nepodařilo uložit.".into()))
+    }
+}
+
+async fn api_backup_now(State(s): State<Arc<AppState>>) -> Response {
+    match back_up_everywhere(&s).await {
+        Ok(uploaded) => Json(json!({"ok": true, "uploaded": uploaded})).into_response(),
+        Err((code, e)) => (code, Json(json!({"error": e}))).into_response(),
     }
 }
 
@@ -1689,20 +1704,33 @@ async fn api_backups_list(State(s): State<Arc<AppState>>) -> Response {
 
 #[derive(Deserialize)]
 struct RestorePreviewReq {
-    passphrase: String,
+    /// File name of a backup on this PC; without it the newest internet backup.
+    #[serde(default)]
+    local: Option<String>,
+}
+
+async fn api_local_backups(State(s): State<Arc<AppState>>) -> Response {
+    let (dir, mode) = {
+        let cfg = s.cfg();
+        (cfg.backup_dir(), crate::cloud::backup_mode_tag(&cfg))
+    };
+    Json(json!({"backups": crate::cloud::local_backups(&dir, mode)})).into_response()
 }
 
 async fn api_restore_preview(
     State(s): State<Arc<AppState>>,
     Json(req): Json<RestorePreviewReq>,
 ) -> Response {
+    if let Some(name) = req.local.as_deref() {
+        return match crate::cloud::preview_local_restore(&s, name).await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        };
+    }
     if !s.cfg().cloud.enabled {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "cloud.enabled=false"}))).into_response();
     }
-    if req.passphrase.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Zadejte heslo k záloze."}))).into_response();
-    }
-    match crate::cloud::preview_latest_restore(&s, &req.passphrase).await {
+    match crate::cloud::preview_latest_restore(&s).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }
@@ -1847,7 +1875,6 @@ async fn api_cloud_get(State(s): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "enabled": c.cloud.enabled, "worker_url": c.cloud.worker_url,
         "device_id": c.cloud.device_id, "has_device_key": !c.cloud.device_key.is_empty(),
-        "has_backup_passphrase": !c.cloud.backup_passphrase.is_empty(),
         "push_sales": c.cloud.push_sales, "auto_update": c.cloud.auto_update,
         "github_repo": crate::updater::GITHUB_REPO, "health_interval_secs": c.cloud.health_interval_secs,
     }))
@@ -1859,7 +1886,6 @@ struct CloudPost {
     worker_url: Option<String>,
     device_id: Option<String>,
     device_key: Option<String>,
-    backup_passphrase: Option<String>,
     push_sales: Option<bool>,
     auto_update: Option<bool>,
     health_interval_secs: Option<u64>,
@@ -1871,7 +1897,6 @@ async fn api_cloud_post(State(s): State<Arc<AppState>>, Json(req): Json<CloudPos
     if let Some(v) = req.worker_url { patch["cloud"]["worker_url"] = json!(v); }
     if let Some(v) = req.device_id { patch["cloud"]["device_id"] = json!(v); }
     if let Some(v) = req.device_key { if !v.is_empty() { patch["cloud"]["device_key"] = json!(v); } }
-    if let Some(v) = req.backup_passphrase { if !v.is_empty() { patch["cloud"]["backup_passphrase"] = json!(v); } }
     if let Some(v) = req.push_sales { patch["cloud"]["push_sales"] = json!(v); }
     if let Some(v) = req.auto_update { patch["cloud"]["auto_update"] = json!(v); }
     if let Some(v) = req.health_interval_secs { patch["cloud"]["health_interval_secs"] = json!(v); }
@@ -2335,6 +2360,9 @@ async fn api_daily_report_print(
     State(s): State<Arc<AppState>>,
     body: Option<Json<DailyPrintReq>>,
 ) -> Response {
+    // The end of the day is the moment to save a copy, printer or no printer.
+    let s2 = s.clone();
+    tokio::spawn(async move { back_up_everywhere(&s2).await });
     let ymd = body
         .and_then(|Json(r)| r.date)
         .map(|d| d.trim().to_string())
@@ -2870,9 +2898,8 @@ mod tests {
         cfg.cloud.worker_url = "https://w.example.workers.dev".into();
         let v = setup_completeness(&cfg, false);
         assert_eq!(v["cloud_ever_configured"], true);
-        assert_eq!(v["cloud_ok"], false, "missing device_key + passphrase");
+        assert_eq!(v["cloud_ok"], false, "missing device_key");
         cfg.cloud.device_key = "k".into();
-        cfg.cloud.backup_passphrase = "p".into();
         let v = setup_completeness(&cfg, false);
         assert_eq!(v["cloud_ok"], true);
         // cloud alone never makes setup complete

@@ -27,7 +27,7 @@ fi
 WRANGLER="./node_modules/.bin/wrangler"
 
 echo "==> Checking Cloudflare login..."
-if ! "$WRANGLER" whoami >/dev/null 2>&1; then
+if ! WHO="$("$WRANGLER" whoami 2>&1)" || grep -qi "not authenticated" <<<"$WHO"; then
   echo "    Opening browser for one-time Cloudflare login..."
   "$WRANGLER" login
 fi
@@ -98,7 +98,13 @@ else
 fi
 
 echo "==> Deploying pos-helper Worker..."
-DEPLOY_OUT="$("$WRANGLER" deploy 2>&1)"
+if ! DEPLOY_OUT="$("$WRANGLER" deploy 2>&1)"; then
+  echo "$DEPLOY_OUT" >&2
+  echo "" >&2
+  echo "Tip: on a new account, open https://dash.cloudflare.com -> Workers & Pages once," >&2
+  echo "then run this script again." >&2
+  exit 1
+fi
 echo "$DEPLOY_OUT"
 
 WORKER_URL="$(echo "$DEPLOY_OUT" | grep -Eo 'https://[A-Za-z0-9._-]+\.workers\.dev' | head -n 1 || true)"
@@ -118,7 +124,6 @@ for N in 01 02 03 04 05; do
     echo "      shop-$N  /  (unchanged)"
   fi
 done
-echo "    Backup passphrase : <pick a strong passphrase per shop & write in safe>"
 echo ""
 echo "  Your remote logs & backup dashboard:"
 echo "    URL               : ${WORKER_URL:-https://pos-helper.<your-subdomain>.workers.dev}"

@@ -1,3 +1,5 @@
+> Backups no longer use a passphrase; the passages about it below are historical.
+
 # Agentic ops — "set up once, then it just works"
 
 Design doc for making the POS appliance self-sustaining for non-technical users.
