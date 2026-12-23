@@ -26,4 +26,9 @@ $auto = Join-Path ([Environment]::GetFolderPath("CommonStartup")) "Pokladna.lnk"
 if (Test-Path $auto) { Remove-Item $auto -Force; Write-Host "Odstraněno: $auto" }
 $openDir = Join-Path $env:ProgramFiles "Pokladna"
 if (Test-Path (Join-Path $openDir "otevrit-pokladnu.ps1")) { Remove-Item $openDir -Recurse -Force }
+
+# odeber výjimku Windows Defender / remove Windows Defender exclusion
+if (Get-Command Remove-MpPreference -ErrorAction SilentlyContinue) {
+    Remove-MpPreference -ExclusionPath "C:\POS" -ErrorAction SilentlyContinue
+}
 Write-Host "Odinstalováno."
