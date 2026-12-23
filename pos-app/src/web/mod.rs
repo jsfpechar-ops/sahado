@@ -72,6 +72,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/diagnostics.txt", get(api_diagnostics_txt))
         .route("/api/admin/backup-now", post(api_backup_now))
         .route("/api/admin/backups", get(api_backups_list))
+        .route("/api/admin/local-backups", get(api_local_backups))
         .route("/api/admin/restore-preview", post(api_restore_preview))
         .route("/api/admin/restore-latest", post(api_restore_latest))
         .route("/api/admin/update", get(api_update_check))
@@ -1652,8 +1653,17 @@ async fn api_cloud_status(State(s): State<Arc<AppState>>) -> Json<Value> {
 }
 
 async fn api_backup_now(State(s): State<Arc<AppState>>) -> Response {
+    // Always a copy on this PC; the internet one only when it is set up.
+    let s2 = s.clone();
+    let saved = tokio::task::spawn_blocking(move || crate::ops::run_local_daily_backup(&s2))
+        .await
+        .unwrap_or(false);
     if !s.cfg().cloud.enabled {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "cloud.enabled=false"}))).into_response();
+        return if saved {
+            Json(json!({"ok": true})).into_response()
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Zálohu se nepodařilo uložit."}))).into_response()
+        };
     }
     match crate::cloud::upload_backup(&s).await {
         Ok(v) => Json(json!({"ok": true, "uploaded": v["uploaded"]})).into_response(),
@@ -1689,13 +1699,31 @@ async fn api_backups_list(State(s): State<Arc<AppState>>) -> Response {
 
 #[derive(Deserialize)]
 struct RestorePreviewReq {
+    /// File name of a backup on this PC; without it the newest internet backup.
+    #[serde(default)]
+    local: Option<String>,
+    #[serde(default)]
     passphrase: String,
+}
+
+async fn api_local_backups(State(s): State<Arc<AppState>>) -> Response {
+    let (dir, mode) = {
+        let cfg = s.cfg();
+        (cfg.backup_dir(), crate::cloud::backup_mode_tag(&cfg))
+    };
+    Json(json!({"backups": crate::cloud::local_backups(&dir, mode)})).into_response()
 }
 
 async fn api_restore_preview(
     State(s): State<Arc<AppState>>,
     Json(req): Json<RestorePreviewReq>,
 ) -> Response {
+    if let Some(name) = req.local.as_deref() {
+        return match crate::cloud::preview_local_restore(&s, name).await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        };
+    }
     if !s.cfg().cloud.enabled {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "cloud.enabled=false"}))).into_response();
     }

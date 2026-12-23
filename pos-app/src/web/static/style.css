@@ -554,3 +554,11 @@ body.has-banner #splash { top: 29px; }
 .admin .card summary::-webkit-details-marker { display: none; }
 .admin .card summary::after { content: "▼"; margin-left: auto; color: #4a6b82; }
 .admin .card details[open] > summary::after { content: "▲"; }
+
+/* restore from a backup on this PC */
+.admin .local-pick { display: block; width: 100%; min-height: 56px; margin: 6px 0; text-align: left; }
+.admin .local-box { margin-top: 10px; padding: 12px; border: 2px solid #b91c1c; border-radius: 10px; }
+.admin .local-box p { margin: 4px 0; font-size: 1.1em; }
+.admin #local-loss-wrap:not(.hidden) { display: block; margin: 10px 0; font-weight: 700; }
+.admin .local-pick b { margin-left: 8px; }
+.admin .local-box button.danger { background: #b91c1c; border: 1px solid #b91c1c; color: #fff; }

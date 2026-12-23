@@ -1676,7 +1676,7 @@ pub fn list_receipts(
     if let Some(d) = date_filter {
         validate_ymd(d).map_err(DbError::Invalid)?;
     }
-    let lim = limit.clamp(1, 500) as i64;
+    let lim = limit.clamp(1, 10_000) as i64;
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ReceiptSummary> {
         Ok(ReceiptSummary {
             receipt_no: r.get(0)?,

@@ -563,90 +563,149 @@ pub async fn preview_latest_restore(
     check_backup_name_mode(&backup_name, &expected_mode)?;
 
     let pass = passphrase.to_string();
-    let mode_c = expected_mode.clone();
     let state_c = state.clone();
-    let backup_name_c = backup_name.clone();
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let mut plain = crypto::decrypt(&blob, &pass).map_err(|e| e.to_string())?;
-        // Backups made before 0.5 are not zipped.
-        if plain.starts_with(b"PK") {
-            plain = crate::archive::unzip_bytes(&plain)?;
-        }
-        if plain.len() < 16 || &plain[..15] != b"SQLite format 3" {
-            return Err("Dešifrovaný soubor není SQLite databáze (špatné heslo?).".into());
-        }
-        std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
-        let token = random_token_hex();
-        let staging = backup_dir.join(format!("pos_restore_staging_{token}.db"));
-        cleanup_staging_files(&staging);
-        std::fs::write(&staging, &plain).map_err(|e| e.to_string())?;
-        let sha256 = sha256_hex(&plain);
-
-        let inspect_res = (|| -> Result<DbSummary, String> {
-            let staging_conn = Connection::open(&staging).map_err(|e| e.to_string())?;
-            let quick_check: String = staging_conn
-                .query_row("PRAGMA quick_check", [], |r| r.get(0))
-                .map_err(|e| e.to_string())?;
-            if quick_check != "ok" {
-                return Err(format!(
-                    "Kontrola integrity zálohy (PRAGMA quick_check) selhala: {quick_check}"
-                ));
-            }
-            db::migrate(&staging_conn).map_err(|e| e.to_string())?;
-            let summary = inspect_db(&staging_conn)?;
-            check_snapshot_mode(summary.backup_mode.as_deref(), &mode_c)?;
-            Ok(summary)
-        })();
-        let snapshot = match inspect_res {
-            Ok(s) => s,
-            Err(e) => {
-                cleanup_staging_files(&staging);
-                return Err(e);
-            }
-        };
-
-        // Re-hash after migrate (migrate may have upgraded an older schema in staging).
-        let final_sha = std::fs::read(&staging)
-            .map(|b| sha256_hex(&b))
-            .unwrap_or(sha256);
-
-        let live = {
-            let db_guard = state_c.db.lock().unwrap();
-            inspect_db(&db_guard)?
-        };
-        let lose_sales = would_lose_sales(&live, &snapshot);
-
-        // Replace any previous staged restore session and clean up its temp file.
-        {
-            let mut slot = state_c.pending_restore.lock().unwrap();
-            if let Some(prev) = slot.take() {
-                cleanup_staging_files(&prev.staging_path);
-            }
-            *slot = Some(PendingRestore {
-                token: token.clone(),
-                mode: mode_c.clone(),
-                backup_name: backup_name_c.clone(),
-                sha256: final_sha,
-                staging_path: staging,
-                snapshot: snapshot.clone(),
-                created_at: OffsetDateTime::now_utc(),
-            });
-        }
-
-        Ok(json!({
-            "ok": true,
-            "restore_token": token,
-            "expires_in_secs": RESTORE_SESSION_TTL_SECS,
-            "mode": mode_c,
-            "backup_name": backup_name_c,
-            "snapshot": snapshot,
-            "live": live,
-            "would_lose_sales": lose_sales,
-            "has_config_snapshot": snapshot.has_config_snapshot,
-        }))
+        let plain = crypto::decrypt(&blob, &pass).map_err(|e| e.to_string())?;
+        stage_restore(&state_c, plain, backup_name, expected_mode, backup_dir)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Backups on this PC that the register can go back to, newest first: the daily
+/// copies of the current mode and the copies taken just before a restore.
+pub fn local_backups(backup_dir: &Path, mode: &str) -> Vec<Value> {
+    let daily = format!("pos_{mode}_");
+    let undo = format!("pos_pre_restore_{mode}_");
+    let mut found: Vec<(i64, Value)> = Vec::new();
+    for entry in std::fs::read_dir(backup_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let kind = if name.starts_with(&daily) && name.ends_with(".db.zip") {
+            "daily"
+        } else if name.starts_with(&undo) && name.ends_with(".db") {
+            "undo"
+        } else {
+            continue;
+        };
+        let Ok(saved) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        let unix = saved
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        found.push((unix, json!({"name": name, "kind": kind, "saved_unix": unix})));
+    }
+    found.sort_by_key(|(unix, _)| std::cmp::Reverse(*unix));
+    found.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Same first step as the internet restore, from a backup file on this PC.
+/// Works without internet and without the backup passphrase.
+pub async fn preview_local_restore(state: &Arc<AppState>, name: &str) -> Result<Value, String> {
+    let (backup_dir, mode) = {
+        let cfg = state.cfg();
+        (cfg.backup_dir(), backup_mode_tag(&cfg).to_string())
+    };
+    // Only a name from the list: it becomes a file name.
+    if !local_backups(&backup_dir, &mode).iter().any(|b| b["name"] == name) {
+        return Err("Tahle záloha v počítači není.".into());
+    }
+    let name = name.to_string();
+    let state_c = state.clone();
+    tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let bytes = std::fs::read(backup_dir.join(&name)).map_err(|e| e.to_string())?;
+        stage_restore(&state_c, bytes, name, mode, backup_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Unpack a backup into a staging file, check it, compare it with the live
+/// database and remember it for the confirming second step.
+fn stage_restore(
+    state: &AppState,
+    mut plain: Vec<u8>,
+    backup_name: String,
+    mode: String,
+    backup_dir: PathBuf,
+) -> Result<Value, String> {
+    // Backups made before 0.5 are not zipped.
+    if plain.starts_with(b"PK") {
+        plain = crate::archive::unzip_bytes(&plain)?;
+    }
+    if plain.len() < 16 || &plain[..15] != b"SQLite format 3" {
+        return Err("Dešifrovaný soubor není SQLite databáze (špatné heslo?).".into());
+    }
+    std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
+    let token = random_token_hex();
+    let staging = backup_dir.join(format!("pos_restore_staging_{token}.db"));
+    cleanup_staging_files(&staging);
+    std::fs::write(&staging, &plain).map_err(|e| e.to_string())?;
+    let sha256 = sha256_hex(&plain);
+
+    let inspect_res = (|| -> Result<DbSummary, String> {
+        let staging_conn = Connection::open(&staging).map_err(|e| e.to_string())?;
+        let quick_check: String = staging_conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if quick_check != "ok" {
+            return Err(format!(
+                "Kontrola integrity zálohy (PRAGMA quick_check) selhala: {quick_check}"
+            ));
+        }
+        db::migrate(&staging_conn).map_err(|e| e.to_string())?;
+        let summary = inspect_db(&staging_conn)?;
+        check_snapshot_mode(summary.backup_mode.as_deref(), &mode)?;
+        Ok(summary)
+    })();
+    let snapshot = match inspect_res {
+        Ok(s) => s,
+        Err(e) => {
+            cleanup_staging_files(&staging);
+            return Err(e);
+        }
+    };
+
+    // Re-hash after migrate (migrate may have upgraded an older schema in staging).
+    let final_sha = std::fs::read(&staging)
+        .map(|b| sha256_hex(&b))
+        .unwrap_or(sha256);
+
+    let live = {
+        let db_guard = state.db.lock().unwrap();
+        inspect_db(&db_guard)?
+    };
+    let lose_sales = would_lose_sales(&live, &snapshot);
+
+    // Replace any previous staged restore session and clean up its temp file.
+    {
+        let mut slot = state.pending_restore.lock().unwrap();
+        if let Some(prev) = slot.take() {
+            cleanup_staging_files(&prev.staging_path);
+        }
+        *slot = Some(PendingRestore {
+            token: token.clone(),
+            mode: mode.clone(),
+            backup_name: backup_name.clone(),
+            sha256: final_sha,
+            staging_path: staging,
+            snapshot: snapshot.clone(),
+            created_at: OffsetDateTime::now_utc(),
+        });
+    }
+
+    Ok(json!({
+        "ok": true,
+        "restore_token": token,
+        "expires_in_secs": RESTORE_SESSION_TTL_SECS,
+        "mode": mode,
+        "backup_name": backup_name,
+        "snapshot": snapshot,
+        "live": live,
+        "would_lose_sales": lose_sales,
+        "has_config_snapshot": snapshot.has_config_snapshot,
+    }))
 }
 
 /// Core restore transition on an already-locked live SQLite connection.
@@ -718,7 +777,7 @@ pub fn apply_staged_restore(
 
     std::fs::create_dir_all(backup_dir).map_err(|e| RestoreError::Other(e.to_string()))?;
     let pre_path = backup_dir.join(format!(
-        "pos_pre_restore_{}.db",
+        "pos_pre_restore_{expected_mode}_{}.db",
         db::prague_now().unix_timestamp()
     ));
     let mut pre_conn =
@@ -844,7 +903,7 @@ pub async fn commit_staged_restore(
     }
 
     let msg = format!(
-        "Obnoveno ze zálohy {} (účetek: {}, další účtenka bude od č. {}, bezpečnostní kopie: {}).{}",
+        "Obnoveno ze zálohy {} (účtenek: {}, další účtenka bude od č. {}, bezpečnostní kopie: {}).{}",
         pending.backup_name,
         outcome.snapshot.sale_count,
         outcome.receipt_no_floor + 1,
