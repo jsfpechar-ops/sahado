@@ -6,6 +6,7 @@
 //   sales  : POST /api/sales/summary, GET /api/sales?from=&to=
 //   backup : POST /api/backup?name= (50 MB cap, keeps the newest 30 days per device),
 //            GET /api/backup/latest (D1 lookup), GET /api/backups
+//   sales  : POST/GET /api/saleslog         -> one copy per sale, for restore
 //   dash   : GET /                         -> read-only inline-HTML dashboard behind HTTP Basic Auth
 //   cron   : scheduled() watchdog           -> alerts for stale (STALE_HOURS, default 18h) / cert_expiring / outbox_stuck
 //
@@ -426,6 +427,53 @@ async function handleBackupsList(url, env, deviceId) {
   return json({ backups: results ?? [] });
 }
 
+// A copy of each sale, sent seconds after it is made; a restore adds them to the
+// last full backup. A changed sale (tax office confirmed it) overwrites itself.
+const SALE_BATCH = 20;
+const SALE_PAGE = 200;
+
+async function handleSalesLogPost(request, env, deviceId) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return err(400, "invalid JSON body");
+  }
+  const { mode, install, sales } = body;
+  if (!["playground", "production"].includes(mode) || !SAFE_NAME_RE.test(install || "")) {
+    return err(400, "bad mode or install");
+  }
+  if (!Array.isArray(sales) || sales.length > SALE_BATCH) return err(400, "bad sales");
+  if (sales.some((s) => !Number.isInteger(s?.receipt_no) || typeof s.record !== "object")) {
+    return err(400, "bad sale");
+  }
+  const now = nowIso();
+  for (const sale of sales) {
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO sales_log (device_id, mode, install_id, receipt_no, record, uploaded_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).bind(deviceId, mode, install, sale.receipt_no, JSON.stringify(sale.record), now).run();
+  }
+  // The full backups cover anything this old.
+  const cutoff = new Date(Date.now() - BACKUPS_KEPT * 86400000).toISOString();
+  await env.DB.prepare("DELETE FROM sales_log WHERE device_id = ? AND uploaded_at < ?").bind(deviceId, cutoff).run();
+  return json({ ok: true, stored: sales.length });
+}
+
+async function handleSalesLogGet(url, env, deviceId) {
+  const q = (name) => url.searchParams.get(name) || "";
+  const { results } = await env.DB.prepare(
+    `SELECT receipt_no, record FROM sales_log
+     WHERE device_id = ? AND mode = ? AND install_id = ? AND uploaded_at >= ? AND receipt_no > ?
+     ORDER BY receipt_no LIMIT ${SALE_PAGE}`
+  ).bind(deviceId, q("mode"), q("install"), q("since"), Number(q("after")) || 0).all();
+  const rows = results ?? [];
+  return json({
+    sales: rows.map((r) => JSON.parse(r.record)),
+    next: rows.length === SALE_PAGE ? rows[rows.length - 1].receipt_no : null,
+  });
+}
+
 // Yearly archives: kept for good, apart from the rotating backups, so they are
 // never pruned and never returned as "the latest backup".
 const archiveKey = (deviceId, name) => `${deviceId}/archive/${name}`;
@@ -619,6 +667,10 @@ export default {
             return await handleBackupLatest(url, env, deviceId);
           case "GET /api/backups":
             return await handleBackupsList(url, env, deviceId);
+          case "POST /api/saleslog":
+            return await handleSalesLogPost(request, env, deviceId);
+          case "GET /api/saleslog":
+            return await handleSalesLogGet(url, env, deviceId);
           case "POST /api/archive":
             return await handleArchivePost(request, url, env, deviceId);
           case "GET /api/archive":

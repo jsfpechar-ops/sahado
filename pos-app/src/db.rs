@@ -400,6 +400,28 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v15: sales waiting to be copied to the cloud (see salelog.rs). A new
+    // number on every change, so a copy already on its way cannot clear it.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 15 {
+        run_migration(
+            conn,
+            r#"
+            CREATE TABLE IF NOT EXISTS cloud_queue (
+                seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+                sale_id INTEGER NOT NULL UNIQUE
+            );
+            CREATE TRIGGER IF NOT EXISTS cloud_queue_new AFTER INSERT ON sales BEGIN
+                INSERT OR REPLACE INTO cloud_queue (sale_id) VALUES (NEW.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS cloud_queue_eet AFTER UPDATE OF status ON eet_outbox BEGIN
+                INSERT OR REPLACE INTO cloud_queue (sale_id) VALUES (NEW.sale_id);
+            END;
+            PRAGMA user_version = 15;
+            "#,
+        )?;
+    }
     Ok(())
 }
 
@@ -2162,7 +2184,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -2231,7 +2253,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(

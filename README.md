@@ -58,9 +58,12 @@ All of these persist at runtime to `settings_overrides.json` (next to the db).
   a day, when the end-of-day report is printed, and on "Zálohovat teď".
 - On the PC: one zipped copy per day, the last 14. Internet: one per day, the last
   30, plus every yearly archive (`cloud_archive` status; needs the current Worker).
+- Every sale is also copied to the cloud seconds after it is made. Without
+  internet the copies wait on the PC, with no time limit. A restore adds them on
+  top of the last full backup.
 - An empty register is never uploaded, so a replacement PC cannot hide the old
-  copies. Sales made after the last backup are lost with a dead PC, and their
-  receipt numbers would be used again: tell the accountant.
+  copies. Sales not yet sent when a PC dies are lost, and their receipt numbers
+  would be used again: tell the accountant.
 
 ## Browser tests
 

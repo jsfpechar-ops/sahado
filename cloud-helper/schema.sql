@@ -74,3 +74,16 @@ CREATE TABLE IF NOT EXISTS device_diagnostics (
 CREATE INDEX IF NOT EXISTS idx_sales_summary_device_date ON sales_summary (device_id, date);
 CREATE INDEX IF NOT EXISTS idx_backups_device_uploaded ON backups (device_id, uploaded_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts (created_at);
+
+-- One row per sale, sent seconds after it is made. Only needed until the next
+-- full backup, so rows older than the backups are dropped.
+CREATE TABLE IF NOT EXISTS sales_log (
+  device_id   TEXT NOT NULL,
+  mode        TEXT NOT NULL,
+  install_id  TEXT NOT NULL,
+  receipt_no  INTEGER NOT NULL,
+  record      TEXT NOT NULL,
+  uploaded_at TEXT NOT NULL,
+  PRIMARY KEY (device_id, mode, install_id, receipt_no)
+);
+CREATE INDEX IF NOT EXISTS idx_sales_log_uploaded ON sales_log (device_id, uploaded_at);

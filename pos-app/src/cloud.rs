@@ -191,12 +191,12 @@ fn check_snapshot_mode(snapshot_mode: Option<&str>, expected_mode: &str) -> Resu
     Ok(())
 }
 
-fn cloud_enabled(state: &AppState) -> bool {
+pub(crate) fn cloud_enabled(state: &AppState) -> bool {
     let c = state.cfg();
     c.cloud.enabled && !c.cloud.worker_url.is_empty() && !c.cloud.device_key.is_empty()
 }
 
-fn auth_headers(state: &AppState) -> Vec<(String, String)> {
+pub(crate) fn auth_headers(state: &AppState) -> Vec<(String, String)> {
     let c = state.cfg();
     vec![
         ("X-Device-Id".into(), c.cloud.device_id.clone()),
@@ -364,6 +364,17 @@ pub fn should_upload_cloud_backup(
     false
 }
 
+/// Names this register's copies in the cloud. It is part of the database, so a
+/// replacement PC takes it over with the restore.
+pub(crate) fn install_id(conn: &Connection) -> Result<String, String> {
+    if let Some(id) = db::get_meta(conn, "install_id").ok().flatten() {
+        return Ok(id);
+    }
+    let id = random_token_hex()[..8].to_string();
+    db::set_meta(conn, "install_id", &id).map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
 pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
     let (db_path, backup_dir, device_id, worker_url, mode, config_snapshot) = {
         let cfg = state.cfg();
@@ -383,14 +394,7 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
         if inspect_db(&db)?.sale_count == 0 {
             return Ok(json!({"uploaded": null}));
         }
-        match db::get_meta(&db, "install_id").ok().flatten() {
-            Some(id) => id,
-            None => {
-                let id = random_token_hex()[..8].to_string();
-                db::set_meta(&db, "install_id", &id).map_err(|e| e.to_string())?;
-                id
-            }
-        }
+        install_id(&db)?
     };
     let mode_for_url = mode.clone();
     let (blob, name) = tokio::task::spawn_blocking(move || {
@@ -568,12 +572,41 @@ pub async fn preview_latest_restore(
     let backup_name = header_name.unwrap_or_else(|| format!("latest_{expected_mode}.zip"));
     check_backup_name_mode(&backup_name, &expected_mode)?;
 
+    let copies = sales_since_backup(state, &blob, &backup_dir).await?;
     let state_c = state.clone();
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        stage_restore(&state_c, blob, backup_name, expected_mode, backup_dir)
+        stage_restore(&state_c, blob, backup_name, expected_mode, backup_dir, &copies)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The sale copies to add to an internet backup: everything the same register
+/// sent since a day before the backup was made (clocks differ).
+async fn sales_since_backup(
+    state: &AppState,
+    blob: &[u8],
+    backup_dir: &Path,
+) -> Result<Vec<Value>, String> {
+    let plain = if blob.starts_with(b"PK") { crate::archive::unzip_bytes(blob)? } else { blob.to_vec() };
+    std::fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
+    let peek = backup_dir.join(format!("pos_restore_staging_{}.db", random_token_hex()));
+    std::fs::write(&peek, plain).map_err(|e| e.to_string())?;
+    let read = Connection::open(&peek).map_err(|e| e.to_string()).map(|conn| {
+        let meta = |key| db::get_meta(&conn, key).ok().flatten();
+        (meta("install_id"), meta("backup_created_at"))
+    });
+    cleanup_staging_files(&peek);
+    let (Some(install), Some(created)) = read? else {
+        return Ok(Vec::new());
+    };
+    let made = OffsetDateTime::parse(&created, &time::format_description::well_known::Rfc3339)
+        .map_err(|e| e.to_string())?;
+    let since = (made - time::Duration::days(1))
+        .to_offset(time::UtcOffset::UTC)
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|e| e.to_string())?;
+    crate::salelog::fetch(state, &install, &since).await
 }
 
 /// Backups on this PC that the register can go back to, newest first: the daily
@@ -619,7 +652,7 @@ pub async fn preview_local_restore(state: &Arc<AppState>, name: &str) -> Result<
     let state_c = state.clone();
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let bytes = std::fs::read(backup_dir.join(&name)).map_err(|e| e.to_string())?;
-        stage_restore(&state_c, bytes, name, mode, backup_dir)
+        stage_restore(&state_c, bytes, name, mode, backup_dir, &[])
     })
     .await
     .map_err(|e| e.to_string())?
@@ -633,6 +666,7 @@ fn stage_restore(
     backup_name: String,
     mode: String,
     backup_dir: PathBuf,
+    copies: &[Value],
 ) -> Result<Value, String> {
     // Backups made before 0.5 are not zipped.
     if plain.starts_with(b"PK") {
@@ -659,6 +693,7 @@ fn stage_restore(
             ));
         }
         db::migrate(&staging_conn).map_err(|e| e.to_string())?;
+        crate::salelog::apply(&staging_conn, copies)?;
         let summary = inspect_db(&staging_conn)?;
         check_snapshot_mode(summary.backup_mode.as_deref(), &mode)?;
         Ok(summary)
