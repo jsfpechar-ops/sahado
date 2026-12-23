@@ -1669,7 +1669,7 @@ dependencies = [
 
 [[package]]
 name = "pos"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
