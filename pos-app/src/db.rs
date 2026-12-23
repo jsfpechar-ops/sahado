@@ -1747,16 +1747,37 @@ pub fn verified_backup_to(
     Ok(target)
 }
 
+fn backup_bucket_and_limit(name: &str) -> (&'static str, usize) {
+    if name.starts_with("pos_production_") {
+        ("production", 30)
+    } else if name.starts_with("pos_playground_") {
+        ("playground", 30)
+    } else if name.starts_with("pos_pre_restore_") {
+        ("pre_restore", 10)
+    } else if name.starts_with("pos_pre_update_") {
+        ("pre_update", 10)
+    } else {
+        ("other", 30)
+    }
+}
+
 fn prune_old_backups(backup_dir: &Path) -> DbResult<()> {
-    let mut entries: Vec<_> = std::fs::read_dir(backup_dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| n.starts_with("pos_") && n.ends_with(".db"))
-        .collect();
-    entries.sort();
-    while entries.len() > 30 {
-        let old = entries.remove(0);
-        let _ = std::fs::remove_file(backup_dir.join(old));
+    let mut buckets: std::collections::HashMap<&'static str, (usize, Vec<String>)> =
+        std::collections::HashMap::new();
+    for entry in std::fs::read_dir(backup_dir)?.filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !(name.starts_with("pos_") && name.ends_with(".db")) {
+            continue;
+        }
+        let (bucket, limit) = backup_bucket_and_limit(&name);
+        buckets.entry(bucket).or_insert_with(|| (limit, Vec::new())).1.push(name);
+    }
+    for (_, (limit, mut entries)) in buckets {
+        entries.sort();
+        while entries.len() > limit {
+            let old = entries.remove(0);
+            let _ = std::fs::remove_file(backup_dir.join(old));
+        }
     }
     Ok(())
 }
@@ -2459,5 +2480,50 @@ mod tests {
         set_meta(&conn, "receipt_no_floor", "42").unwrap();
         let s = commit_sale(&mut conn, &sale_input(10_000), &rates).unwrap();
         assert_eq!(s.receipt_no, 43);
+    }
+
+    #[test]
+    fn prune_old_backups_scopes_retention_by_prefix() {
+        let dir = std::env::temp_dir().join(format!(
+            "pos_prune_test_{}_{}",
+            std::process::id(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for i in 1..=35 {
+            std::fs::write(dir.join(format!("pos_production_2026-07-{i:02}.db")), b"").unwrap();
+        }
+        for i in 1..=3 {
+            std::fs::write(dir.join(format!("pos_playground_2026-07-{i:02}.db")), b"").unwrap();
+        }
+        for i in 1..=12 {
+            std::fs::write(dir.join(format!("pos_pre_restore_202607{i:02}.db")), b"").unwrap();
+        }
+        for i in 1..=2 {
+            std::fs::write(dir.join(format!("pos_pre_update_v0.3.{i}.db")), b"").unwrap();
+        }
+
+        prune_old_backups(&dir).unwrap();
+
+        let remaining: std::collections::BTreeSet<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+
+        let count_prefix = |p: &str| remaining.iter().filter(|n| n.starts_with(p)).count();
+        assert_eq!(count_prefix("pos_production_"), 30);
+        assert!(!remaining.contains("pos_production_2026-07-05.db"));
+        assert!(remaining.contains("pos_production_2026-07-06.db"));
+        assert!(remaining.contains("pos_production_2026-07-35.db"));
+
+        assert_eq!(count_prefix("pos_playground_"), 3);
+        assert_eq!(count_prefix("pos_pre_restore_"), 10);
+        assert!(!remaining.contains("pos_pre_restore_20260702.db"));
+        assert!(remaining.contains("pos_pre_restore_20260703.db"));
+        assert_eq!(count_prefix("pos_pre_update_"), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
