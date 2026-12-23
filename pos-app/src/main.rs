@@ -410,6 +410,7 @@ async fn async_main(lowspec: bool, config: Config) {
     tokio::spawn(cloud::run_cloud_loop(state.clone()));
     // Brief 03: consolidated ops loop (health refresh + maintenance-window updates).
     tokio::spawn(ops::run_ops_loop(state.clone()));
+    tokio::spawn(ops::watch_hardware(state.clone()));
 
     // --- web server ---
     // Retry bind briefly in case the previous pos.exe is still releasing the port

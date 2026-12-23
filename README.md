@@ -34,7 +34,9 @@ the backend or entered by the user through the /admin UI** — nobody edits
 - **Provozovatel** — shop identity (název, adresa, IČO, DIČ, provozovatel,
   číslo provozovny), format-validated; attached to every accountant e-mail
   as `subjekt.txt` + body block (CSV stays machine-clean)
-- **Provozní režim** — playground vs production + mock hardware (restart applies)
+- **Ostrý / zkušební provoz** — real selling starts by itself once company, certificate
+  and hardware are real; one button switches practice mode on and back
+- **Sazby DPH** — two boxes; goods move to the new rate at restart
 - **E-mail účetní** — Seznam address + "heslo pro aplikace" + recipients, with
   "Otestovat odeslání" button
 - **Cloud** — worker URL, device id/key, backup passphrase; takes effect live

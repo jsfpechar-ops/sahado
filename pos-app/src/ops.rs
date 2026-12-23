@@ -460,7 +460,17 @@ pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
         &levels.5,
     );
     let ram_avail_mb = available_ram_bytes().map(|b| b / (1024 * 1024));
+    // Shown on the selling screen even when a more urgent message holds the light.
+    let hardware_alert = missing_device_label(state);
+    let (label, detail) = match &hardware_alert {
+        Some(missing) if label == "Zkontrolujte tiskárnu" => (
+            missing.clone(),
+            "Zkontrolujte kabel, papír a zapnutí. Po výměně zařízení ho vyberte v Nastavení.".to_string(),
+        ),
+        _ => (label, detail),
+    };
     json!({
+        "hardware_alert": hardware_alert,
         "level": level,
         "label": label,
         "detail": detail,
@@ -770,8 +780,13 @@ pub fn check_hardware_health(state: &Arc<AppState>) {
         set_status(state, dev.key, dev.level, dev.code, &dev.message);
     }
     let (level, code, msg) = evaluate_hardware_health(&hw, mock, &scan);
+    // Checked every few seconds: log a problem once, not on every pass.
+    let before: Option<String> = {
+        let db = state.db.lock().unwrap();
+        db.query_row("SELECT message FROM ops_status WHERE key='hardware'", [], |r| r.get(0)).ok()
+    };
     set_status(state, "hardware", level, code, &msg);
-    if level != "ok" {
+    if level != "ok" && before.as_deref() != Some(msg.as_str()) {
         record(
             state,
             "warn",
@@ -780,6 +795,32 @@ pub fn check_hardware_health(state: &Arc<AppState>) {
             &format!("kontrola hardwaru: {msg}"),
         );
     }
+}
+
+/// Notices a pulled cable or a switched-off printer during the day.
+pub async fn watch_hardware(state: Arc<AppState>) {
+    let every = std::time::Duration::from_secs(if lowspec() { 60 } else { 20 });
+    loop {
+        tokio::time::sleep(every).await;
+        let s = state.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || check_hardware_health(&s)).await {
+            tracing::warn!("hardware check failed: {e}");
+        }
+    }
+}
+
+/// Which configured device is missing, in the shopkeeper's words.
+fn missing_device_label(state: &AppState) -> Option<String> {
+    let db = state.db.lock().unwrap();
+    let names: Vec<&str> = [("hw_printer", "tiskárna"), ("hw_drawer", "zásuvka"), ("hw_pole", "displej"), ("hw_scanner", "čtečka")]
+        .into_iter()
+        .filter(|(key, _)| {
+            db.query_row("SELECT level FROM ops_status WHERE key=?1", [key], |r| r.get::<_, String>(0))
+                .is_ok_and(|level| level != "ok")
+        })
+        .map(|(_, name)| name)
+        .collect();
+    (!names.is_empty()).then(|| format!("Nepřipojeno: {}", names.join(", ")))
 }
 
 /// Build a secret-free plain-text diagnostic report for 1-click download from

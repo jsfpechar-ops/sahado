@@ -8,6 +8,7 @@
 </head>
 <body class="pos-body">
 <div id="banner" class="banner hidden">ZKUŠEBNÍ REŽIM: účtenky nejsou platné</div>
+<div id="hw-alert" class="hw-alert hidden" role="alert"><span id="hw-alert-text"></span> <a href="/admin#tiskarna">Najít zařízení</a></div>
 <div id="print-fail-bar" class="banner ops-banner hidden">
   <span id="print-fail-text">Prodej uložen. Vytisknout účtenku</span>
   <button type="button" id="print-fail-retry" class="topbar-btn" style="margin-left:10px;background:#1c1c1c;color:#fff">Vytisknout účtenku</button>
@@ -323,6 +324,9 @@ async function checkOpsHealth() {
     pill.className = "signal-pill " + (sig.level === "error" ? "err" : sig.level === "warn" ? "warn" : "ok");
     txt.textContent = sig.label || "Vše v pořádku";
     pill.dataset.detail = sig.detail || "";
+    const hw = document.getElementById("hw-alert");
+    hw.classList.toggle("hidden", !sig.hardware_alert);
+    if (sig.hardware_alert) document.getElementById("hw-alert-text").textContent = sig.hardware_alert + ". Zkontrolujte kabel a zapnutí.";
     if (typeof window.reconcilePendingCheckout === "function") {
       window.reconcilePendingCheckout();
     }

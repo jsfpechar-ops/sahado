@@ -734,10 +734,23 @@ impl Config {
         // after restart (the open DB and EET endpoint must not split-brain).
         let prev_mode = self.server.mode.clone();
         let prev_mock = self.server.mock_hardware;
+        // VAT too: goods move to the new rate only at the next start.
+        let prev_vat = self.vat.clone();
         apply_override_json(self, &cur);
+        self.vat = prev_vat;
         self.server.mode = prev_mode;
         self.server.mock_hardware = prev_mock;
         Ok(())
+    }
+
+    /// Mode somebody already chose (or the app chose once), even if not yet active.
+    pub fn saved_mode(&self) -> Option<String> {
+        match read_saved_settings(&self.overrides_path()) {
+            SavedSettings::Good(v) | SavedSettings::FromBackup(v) => {
+                v.get("server")?.get("mode")?.as_str().map(str::to_string)
+            }
+            _ => None,
+        }
     }
 
     pub fn backup_dir(&self) -> PathBuf {
@@ -1271,6 +1284,22 @@ mod tests {
         // open DB / endpoint before restart)
         assert_eq!(cfg.server.mode, "playground");
         assert!(cfg.server.mock_hardware);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_vat_rates_wait_for_restart_and_chosen_mode_is_remembered() {
+        let dir = temp_data_dir("vat");
+        let mut cfg = dev_cfg();
+        cfg.paths.data_dir = dir.to_string_lossy().to_string();
+        assert_eq!(cfg.saved_mode(), None);
+        cfg.save_overrides(&serde_json::json!({"vat": {"basic_rate": 23, "reduced_rate": 12}}))
+            .unwrap();
+        assert_eq!(cfg.vat.basic_rate, 21, "selling keeps the old rate until restart");
+        cfg.save_overrides(&serde_json::json!({"server": {"mode": "playground"}})).unwrap();
+        assert_eq!(cfg.saved_mode().as_deref(), Some("playground"));
+        let saved = std::fs::read_to_string(cfg.overrides_path()).unwrap();
+        assert!(saved.contains("23"), "new rate must be on disk: {saved}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

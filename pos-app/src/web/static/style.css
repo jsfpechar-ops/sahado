@@ -29,6 +29,9 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 .topbar-btn:hover { background: rgba(255,255,255,.22); }
 
 /* Live EET / internet / RAM / system traffic-light badge in the top bar */
+/* A missing device: a strip in the page flow, so it never covers buttons. */
+.hw-alert { flex: none; background: #d97706; color: #fff; padding: 7px 14px; text-align: center; font-weight: 700; }
+.hw-alert a { color: #fff; margin-left: 10px; }
 .signal-pill {
   display: inline-flex; align-items: center; gap: 7px;
   padding: 5px 12px; border-radius: 999px; font-size: .85rem; font-weight: 700;

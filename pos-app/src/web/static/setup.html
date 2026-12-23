@@ -13,7 +13,6 @@
   <div class="card">
     <h2>Stav nastavení</h2>
     <div id="checklist">načítám…</div>
-    <p class="muted">Aktuální režim: <b id="cur-mode">?</b> (změna začne platit po restartu pokladny).</p>
   </div>
 
   <div class="card">
@@ -80,15 +79,6 @@
   </div>
 
   <div class="card">
-    <h2>6. Ostrý provoz — až nakonec</h2>
-    <p class="muted">Ostrý provoz zapněte, až budou předchozí kroky hotové. Pokladna sama řekne, co ještě chybí.</p>
-    <label>Režim</label>
-    <select id="m-mode"><option value="playground">Zkušební (nic se neodesílá)</option><option value="production">Ostrý provoz</option></select>
-    <button id="btn-mode" class="primary">Uložit režim</button>
-    <div id="mode-result"></div>
-  </div>
-
-  <div class="card">
     <h2>Dokončení</h2>
     <button id="btn-finish" class="primary">Dokončit nastavení</button>
     <div id="finish-result"></div>
@@ -108,8 +98,6 @@ const CHECK_ITEMS = [
 
 async function refreshStatus() {
   const st = await (await fetch("/api/setup/status")).json();
-  $("cur-mode").textContent = st.mode === "production" ? "Ostrý provoz" : "Zkušební";
-  if (!$("m-mode").dataset.touched) $("m-mode").value = st.mode === "production" ? "production" : "playground";
   $("checklist").innerHTML = CHECK_ITEMS.map(([k, label]) => {
     const ok = !!st[k];
     return `<div class="ops-row"><span class="ops-key">${ok ? "✓" : "✗"} ${label}</span>` +
@@ -120,12 +108,11 @@ async function refreshStatus() {
 }
 
 async function loadCurrent() {
-  const [shop, settings, mail, cloud, mode] = await Promise.all([
+  const [shop, settings, mail, cloud] = await Promise.all([
     fetch("/api/admin/shop").then(r => r.json()),
     fetch("/api/admin/settings").then(r => r.json()),
     fetch("/api/admin/mailset").then(r => r.json()),
     fetch("/api/admin/cloudset").then(r => r.json()),
-    fetch("/api/admin/modeset").then(r => r.json()),
   ]);
   $("sh-name").value = shop.name || "";
   $("sh-addr").value = shop.address || "";
@@ -135,7 +122,6 @@ async function loadCurrent() {
   $("sh-prov").value = shop.provozovatel || "";
   $("sh-pc").value = shop.provozovna_cislo || "";
   if (settings) { $("s-eic").value = settings.eic; $("s-jednotka").value = settings.evidencni_jednotka; $("s-zarizeni").value = settings.pokladni_zarizeni; }
-  $("m-mode").value = mode.mode;
   $("mail-enabled").checked = !!mail.enabled;
   $("mail-user").value = mail.smtp_user || "";
   $("mail-accountant").value = mail.accountant_email || "";
@@ -146,15 +132,7 @@ async function loadCurrent() {
   $("c-devid").value = cloud.device_id || "";
 }
 
-$("m-mode").onchange = () => { $("m-mode").dataset.touched = "1"; };
 
-$("btn-mode").onclick = async () => {
-  const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
-    body: JSON.stringify({ mode: $("m-mode").value }) });
-  const d = await r.json();
-  $("mode-result").textContent = r.ok ? `Uloženo. ${d.note || ""}` : `Chyba: ${d.error}`;
-  refreshStatus();
-};
 
 $("btn-shop-save").onclick = async () => {
   const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
@@ -220,6 +198,17 @@ $("btn-cloud-save").onclick = async () => {
 
 $("btn-finish").onclick = async () => {
   const st = await refreshStatus();
+  // Everything real: finishing setup means real selling, no mode to pick.
+  if (st.mode !== "production" && (st.production_blockers || []).length === 0) {
+    if (!confirm("Začít doopravdy prodávat? Od teď budou účtenky platné a budou se posílat na finanční úřad.")) return;
+    const headers = { "Content-Type": "application/json", "X-Requested-With": "pos-ui" };
+    const r = await fetch("/api/admin/modeset", { method: "POST", headers, body: JSON.stringify({ mode: "production" }) });
+    if (!r.ok) { $("finish-result").innerHTML = '<span class="err">Nepodařilo se přepnout do ostrého provozu.</span>'; return; }
+    await fetch("/api/admin/restart", { method: "POST", headers });
+    $("finish-result").innerHTML = '<span class="ok">Pokladna se restartuje. Počkejte asi minutu…</span>';
+    setTimeout(() => { location.href = "/"; }, 20000);
+    return;
+  }
   if (st.complete) {
     $("finish-result").innerHTML = '<span class="ok">Nastavení je dokončeno — přecházím do pokladny…</span>';
     location.href = "/";
