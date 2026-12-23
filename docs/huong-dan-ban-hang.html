@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<title>Hướng dẫn bán hàng</title>
+<style>
+  @page { size: A4; margin: 8mm 11mm; }
+  * { box-sizing: border-box; }
+  body { font: 12.2pt/1.3 "Segoe UI", Arial, "Noto Sans", sans-serif; margin: 0; color: #111; }
+  h1 { font-size: 18pt; margin: 0 0 1mm; }
+  h2 { font-size: 13.5pt; margin: 3mm 0 1.2mm; padding: 1.5mm 3mm; color: #fff; border-radius: 2mm; background: #2e7d68; }
+  h2.red { background: #b91c1c; }
+  h2.grey { background: #3b3f45; }
+  ol, ul { margin: 0; padding-left: 7mm; }
+  li { margin: .7mm 0; }
+  b.k { display: inline-block; border: .5mm solid #111; border-radius: 1.5mm; padding: 0 2mm; white-space: nowrap; }
+  table { border-collapse: collapse; width: 100%; }
+  td { border: .3mm solid #999; padding: 1.2mm 3mm; vertical-align: top; }
+  td:first-child { width: 45%; font-weight: 700; }
+  .call { border: 1mm solid #b91c1c; border-radius: 3mm; padding: 2mm 4mm; margin-top: 4mm; font-size: 13pt; }
+  .call p { margin: 2mm 0 1mm; }
+  .line { display: inline-block; border-bottom: .4mm solid #111; width: 70mm; height: 6mm; }
+</style>
+<h1>Hướng dẫn bán hàng — SAHADO POS</h1>
+
+<h2>BÁN HÀNG</h2>
+<ol>
+  <li>Gõ <b>giá</b> bằng các số, rồi bấm <b>ô loại hàng</b>. Hàng có mã vạch: chỉ cần <b>quét</b>.</li>
+  <li>Nhiều cái cùng giá: gõ số lượng, bấm <b class="k">×</b>, gõ giá, rồi bấm ô hàng. Ví dụ: <b>2 × 99</b>.</li>
+  <li>Xong hết hàng thì bấm <b class="k">THANH TOÁN</b>.</li>
+  <li><b>Tiền mặt:</b> bấm các tờ tiền khách đưa, hoặc <b class="k">Vừa đủ</b>.<br>
+      <b>Thẻ:</b> bấm <b class="k">Thẻ</b>, cho khách quẹt trên máy thẻ. Máy thẻ báo thành công thì mới làm bước 5.</li>
+  <li>Bấm <b class="k">XÁC NHẬN THANH TOÁN</b>. Trả lại khách số tiền ở dòng <b>TIỀN THỐI</b>.</li>
+  <li>Bấm <b class="k">XONG</b>. Khách cần hóa đơn mà máy chưa in: bấm <b class="k">In hóa đơn</b>.</li>
+</ol>
+
+<h2 class="grey">BẤM NHẦM (chưa thanh toán)</h2>
+<ul>
+  <li>Gõ sai số: bấm <b class="k">C</b></li>
+  <li>Bỏ một món: bấm dấu <b class="k">✕</b> bên cạnh món đó. Bỏ hết: bấm hình <b>thùng rác</b>.</li>
+</ul>
+
+<h2 class="red">HỦY HÓA ĐƠN (đã thanh toán rồi)</h2>
+<ol>
+  <li>Bấm <b class="k">Hủy hóa đơn</b> ở phía trên.</li>
+  <li>Chọn đúng hóa đơn (hoặc gõ số hóa đơn rồi bấm <b class="k">Xem hóa đơn</b>).</li>
+  <li>Chỉ trả lại vài món: bấm <b>Chỉ trả lại một phần</b> và chọn món.</li>
+  <li>Chọn <b>Lý do</b>, rồi bấm nút xanh <b class="k">Hủy và trả lại … Kč</b>.</li>
+  <li>Đưa lại tiền cho khách. Nếu khách trả bằng thẻ: hoàn tiền trên máy thẻ.</li>
+</ol>
+
+<h2 class="grey">CUỐI NGÀY</h2>
+<ul><li>Bấm <b class="k">Quản lý</b> → <b class="k">🖨 In báo cáo chốt ca</b>.</li></ul>
+
+<h2 class="grey">KHI CÓ VẤN ĐỀ</h2>
+<table>
+  <tr><td>Nút màu cam “Mất internet, cứ bán tiếp”</td><td>Cứ bán bình thường. Máy tự gửi sau.</td></tr>
+  <tr><td>Máy không in</td><td>Kiểm tra giấy, dây cắm, nút nguồn máy in. Bán hàng đã được lưu — đừng bán lại lần nữa.</td></tr>
+  <tr><td>Màn hình đứng, bấm không được</td><td>Tắt máy tính, bật lại. Kiểm tra hóa đơn cuối trong “Hủy hóa đơn” trước khi bán lại.</td></tr>
+  <tr><td>Màn hình báo đỏ “KHÔNG ĐƯỢC BÁN” / “Đừng bán”</td><td>Dừng bán. Gọi ngay.</td></tr>
+</table>
+
+<div class="call">
+  <b>GỌI AI KHI CẦN GIÚP</b>
+  <p>Người hỗ trợ: <span class="line"></span> ĐT: <span class="line" style="width:45mm"></span></p>
+  <p>Kế toán: <span class="line" style="margin-left:13mm"></span> ĐT: <span class="line" style="width:45mm"></span></p>
+</div>
+</html>
