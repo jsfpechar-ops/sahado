@@ -130,10 +130,16 @@ jobs:
           Copy-Item deploy/nastavit-windows.ps1 "$bundleDir/nastavit-windows.ps1"
           Copy-Item deploy/NASTAVIT-WINDOWS.cmd "$bundleDir/NASTAVIT-WINDOWS.cmd"
           Copy-Item deploy/README.md "$bundleDir/README.md"
-          if (Test-Path docs/eet2) {
-            Copy-Item docs/eet2/*.crt "$bundleDir/docs/eet2/" -ErrorAction SilentlyContinue
-            Copy-Item docs/eet2/*.pem "$bundleDir/docs/eet2/" -ErrorAction SilentlyContinue
+          if (-not (Test-Path pos-app/docs/eet2)) {
+            Write-Error "pos-app/docs/eet2 not found — cannot bundle EET CA certificates"
+            exit 1
           }
+          $eetCerts = @(Get-ChildItem -Path pos-app/docs/eet2 -File | Where-Object { $_.Extension -in '.crt', '.pem' })
+          if ($eetCerts.Count -eq 0) {
+            Write-Error "No .crt or .pem EET CA certificates found in pos-app/docs/eet2"
+            exit 1
+          }
+          Copy-Item -Path $eetCerts.FullName -Destination "$bundleDir/docs/eet2/"
 
           # Authenticode-sign pos.exe and PowerShell scripts when signing
           # secrets are configured on the repository.
