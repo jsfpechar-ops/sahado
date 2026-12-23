@@ -2,6 +2,7 @@
 //! All XML tags follow docs/eet2/EETXMLSchema.xsd (v4.1) and the official
 //! sample requests (CZ*.eet.v4.req.xml).
 
+pub mod certs;
 pub mod p12val;
 pub mod signer;
 pub mod worker;

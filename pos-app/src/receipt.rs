@@ -523,6 +523,7 @@ mod tests {
                 orig_item_id: None,
             }],
             stored_received_hale: None,
+            rate_pair: crate::db::RatePair { basic: Some(21), reduced: None },
         }
     }
 

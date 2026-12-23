@@ -155,29 +155,102 @@ fn unconfirmed(conn: &Connection, year: i32) -> DbResult<(i64, Option<String>)> 
     )?)
 }
 
-/// Archive files of one mode, e.g. `archive_production_2027.db.zip`.
+/// Archive file names of one mode, oldest first: by year, then by version number.
+/// Versions are compared as numbers, so `_10` comes after `_9`.
 pub fn archive_files(dir: &Path, mode: &str) -> Vec<String> {
-    let prefix = format!("archive_{mode}_");
-    let mut names: Vec<String> = std::fs::read_dir(dir)
+    let mut versions: Vec<(i32, u32, String)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| n.starts_with(&prefix) && n.ends_with(".db.zip"))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let (year, version) = parse_archive_name(&name, mode)?;
+            Some((year, version, name))
+        })
         .collect();
-    names.sort();
-    names
+    versions.sort();
+    versions.into_iter().map(|(_, _, name)| name).collect()
 }
 
-/// Unpack an archive into a temporary database, run `f` on it, clean up.
+/// `archive_{mode}_{year}.db.zip` is version 1; `archive_{mode}_{year}_{n}.db.zip`
+/// is version n (n >= 2). Anything else is not an archive of this mode.
+pub fn parse_archive_name(name: &str, mode: &str) -> Option<(i32, u32)> {
+    let rest = name.strip_prefix(&format!("archive_{mode}_"))?.strip_suffix(".db.zip")?;
+    let (year, version) = match rest.split_once('_') {
+        Some((year, n)) => {
+            let version = n
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| n.parse::<u32>().ok())
+                .flatten()
+                .filter(|v| *v >= 2)?;
+            (year, version)
+        }
+        None => (rest, 1),
+    };
+    if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((year.parse().ok()?, version))
+}
+
+/// The archive file holding `year` for this mode: its newest version.
+pub fn newest_archive_for_year(dir: &Path, mode: &str, year: i32) -> Option<String> {
+    archive_files(dir, mode)
+        .into_iter()
+        .filter(|n| parse_archive_name(n, mode).is_some_and(|(y, _)| y == year))
+        .next_back()
+}
+
+/// Months ("YYYY-MM") with sales in the yearly archives of one mode. Only the
+/// newest version of each year counts, the one exports read.
+pub fn archived_months(dir: &Path, mode: &str) -> Vec<String> {
+    let mut years: Vec<i32> = archive_files(dir, mode)
+        .iter()
+        .filter_map(|n| parse_archive_name(n, mode).map(|(y, _)| y))
+        .collect();
+    years.sort_unstable();
+    years.dedup();
+    let mut months = Vec::new();
+    for year in years {
+        let Some(name) = newest_archive_for_year(dir, mode, year) else { continue };
+        match with_archive(&dir.join(&name), months_with_sales) {
+            Ok(found) => months.extend(found),
+            Err(e) => tracing::warn!("archiv {name} nelze přečíst: {e}"),
+        }
+    }
+    months
+}
+
+/// Months ("YYYY-MM") with sales in this database.
+pub fn months_with_sales(conn: &Connection) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT DISTINCT substr(ts,1,7) FROM sales ORDER BY 1")?;
+    let months = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(months
+        .into_iter()
+        .filter(|m| m.len() == 7 && m.as_bytes()[4] == b'-' && m[..4].bytes().all(|b| b.is_ascii_digit()))
+        .collect())
+}
+
+/// Unpack an archive into a temporary database, run `f` on it, clean up. The
+/// copy is brought up to the current schema first, because an archive keeps
+/// the columns of the version that wrote it.
 fn with_archive<T>(path: &Path, f: impl FnOnce(&Connection) -> DbResult<T>) -> Result<T, String> {
     let data = unzip_bytes(&std::fs::read(path).map_err(|e| e.to_string())?)?;
-    let tmp = path.with_extension("reading");
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("archive");
+    let tmp = path.with_file_name(format!("{stem}.{}.reading", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
     let result = Connection::open(&tmp)
         .map_err(|e| e.to_string())
-        .and_then(|c| f(&c).map_err(|e| e.to_string()));
+        .and_then(|c| {
+            db::migrate(&c).map_err(|e| e.to_string())?;
+            f(&c).map_err(|e| e.to_string())
+        });
     let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(format!("{}-wal", tmp.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", tmp.display()));
     result
 }
 
@@ -198,8 +271,7 @@ pub fn with_month<T>(
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    let stem = format!("archive_{mode}_{year}");
-    match archive_files(dir, mode).into_iter().filter(|n| n.starts_with(&stem)).next_back() {
+    match newest_archive_for_year(dir, mode, year) {
         Some(name) if in_live == 0 => with_archive(&dir.join(name), f),
         _ => f(live).map_err(|e| e.to_string()),
     }
@@ -404,6 +476,120 @@ mod tests {
         std::fs::write(d.join("plain.db"), b"SQLite format 3\0 raw").unwrap();
         unpack_to_file(&d.join("plain.db"), &d.join("plain_copy.db")).unwrap();
         assert_eq!(std::fs::read(d.join("plain_copy.db")).unwrap(), b"SQLite format 3\0 raw");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn june_2027(n: u32) -> Vec<String> {
+        (1..=n).map(|d| format!("2027-06-{d:02}T10:00:00+02:00")).collect()
+    }
+
+    fn write_archive(dir: &Path, name: &str, sale_ts: &[String], before_v18: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        let tmp = dir.join(format!("{name}.plain"));
+        let _ = std::fs::remove_file(&tmp);
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            db::migrate(&conn).unwrap();
+            for (i, ts) in sale_ts.iter().enumerate() {
+                let no = i as i64 + 1;
+                conn.execute(
+                    "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) VALUES (?1,?1,?2,'cash',1000)",
+                    rusqlite::params![no, ts],
+                )
+                .unwrap();
+            }
+            if before_v18 {
+                conn.execute_batch(
+                    "ALTER TABLE sales DROP COLUMN vat_basic_rate;
+                     ALTER TABLE sales DROP COLUMN vat_reduced_rate;
+                     PRAGMA user_version = 17;",
+                )
+                .unwrap();
+            }
+            conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        }
+        let plain = std::fs::read(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::write(dir.join(name), zip_bytes("pos.db", &plain).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn archive_names_parse_and_sort_by_version_number() {
+        assert_eq!(parse_archive_name("archive_production_2027.db.zip", "production"), Some((2027, 1)));
+        assert_eq!(parse_archive_name("archive_production_2027_10.db.zip", "production"), Some((2027, 10)));
+        assert_eq!(parse_archive_name("archive_production_2027_1.db.zip", "production"), None);
+        assert_eq!(parse_archive_name("archive_production_2027_x.db.zip", "production"), None);
+        assert_eq!(parse_archive_name("archive_production_20271.db.zip", "production"), None);
+        assert_eq!(parse_archive_name("archive_playground_2027.db.zip", "production"), None);
+        assert_eq!(parse_archive_name("archive_production_2027.db.zip.part", "production"), None);
+
+        let d = dir("names");
+        std::fs::create_dir_all(&d).unwrap();
+        for name in [
+            "archive_production_2027_10.db.zip",
+            "archive_production_2027_9.db.zip",
+            "archive_production_2027.db.zip",
+            "archive_production_2027_2.db.zip",
+            "archive_production_2026.db.zip",
+            "archive_playground_2027_20.db.zip",
+            "archive_building.db",
+        ] {
+            std::fs::write(d.join(name), b"").unwrap();
+        }
+        assert_eq!(
+            archive_files(&d, "production"),
+            vec![
+                "archive_production_2026.db.zip",
+                "archive_production_2027.db.zip",
+                "archive_production_2027_2.db.zip",
+                "archive_production_2027_9.db.zip",
+                "archive_production_2027_10.db.zip",
+            ]
+        );
+        assert_eq!(
+            newest_archive_for_year(&d, "production", 2027).as_deref(),
+            Some("archive_production_2027_10.db.zip")
+        );
+        assert_eq!(newest_archive_for_year(&d, "production", 2028), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn with_month_reads_the_newest_numbered_version_of_a_year() {
+        let d = dir("newest");
+        write_archive(&d, "archive_production_2027.db.zip", &june_2027(1), false);
+        write_archive(&d, "archive_production_2027_2.db.zip", &june_2027(2), false);
+        write_archive(&d, "archive_production_2027_9.db.zip", &june_2027(9), false);
+        write_archive(&d, "archive_production_2027_10.db.zip", &june_2027(10), false);
+        let live = shop(&[2030]);
+        let count = |c: &Connection| Ok(c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0))?);
+        assert_eq!(with_month(&live, &d, "production", 2027, 6, count).unwrap(), 10);
+        assert_eq!(archived_months(&d, "production"), vec!["2027-06".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_archive_from_before_v18_is_read_with_the_current_columns() {
+        let d = dir("old");
+        write_archive(&d, "archive_production_2022.db.zip", &["2022-06-15T10:00:00+02:00".to_string()], true);
+        let live = shop(&[2030]);
+        let rates = |c: &Connection| {
+            Ok(c.query_row("SELECT COUNT(*), COUNT(vat_basic_rate) FROM sales", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?)
+        };
+        assert_eq!(with_month(&live, &d, "production", 2022, 6, rates).unwrap(), (1, 0));
+        assert_eq!(archived_months(&d, "production"), vec!["2022-06".to_string()]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_month_still_in_the_live_database_is_not_read_from_the_archive() {
+        let d = dir("live_first");
+        write_archive(&d, "archive_production_2027.db.zip", &june_2027(3), false);
+        let live = shop(&[2027]);
+        let count = |c: &Connection| Ok(c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0))?);
+        assert_eq!(with_month(&live, &d, "production", 2027, 6, count).unwrap(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

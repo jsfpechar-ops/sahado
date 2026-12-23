@@ -65,6 +65,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/test-sale", post(api_test_sale))
         .route("/api/admin/resend-month/{ym}", post(api_resend_month))
         .route("/api/admin/ucetni-export/{ym}", get(api_ucetni_export))
+        .route("/api/admin/ucetni-periods", get(api_ucetni_periods))
         .route("/api/admin/cloud", get(api_cloud_status))
         .route("/api/admin/ops", get(api_ops))
         .route("/api/admin/ops/events", get(api_ops_events))
@@ -1242,11 +1243,12 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
     // place, so the previous working file stays intact alongside its password).
     let (rel_cert, cert_path, prev_working) = {
         let cfg = s.cfg();
+        let stamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
         let rel = format!(
             "{}/eet_{}_{}.p12",
             cfg.paths.cert_dir.trim_end_matches(['/', '\\']),
             eic,
-            now
+            stamp
         );
         let abs = cfg.resolve_path(&rel);
         let had_working_signer = s.signer.read().unwrap().is_some();
@@ -1298,6 +1300,7 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
             return save_err_response(e);
         }
     }
+    prune_old_certs(&s);
 
     let na = time::OffsetDateTime::from_unix_timestamp(info.not_after_unix)
         .map(|d| d.format(&time::format_description::well_known::Rfc3339).unwrap())
@@ -1341,6 +1344,21 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
         );
     }
     Json(json!({"ok": true, "not_after": na, "cn": info.subject_cn})).into_response()
+}
+
+/// Deletes uploaded certificate files that are neither the active nor the rollback
+/// certificate. Called only after the new state has been saved.
+fn prune_old_certs(s: &AppState) {
+    let cfg = s.cfg();
+    let dir = cfg.resolve_path(&cfg.paths.cert_dir);
+    let keep: Vec<std::path::PathBuf> = [&cfg.eet.cert_path, &cfg.eet.prev_cert_path]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| cfg.resolve_path(p))
+        .collect();
+    if let Err(e) = crate::eet::certs::prune_unreferenced(&dir, &keep) {
+        tracing::warn!("úklid starých certifikátů selhal: {e}");
+    }
 }
 
 /// POST /api/admin/cert/rollback — restore the previously working EET
@@ -1406,6 +1424,7 @@ async fn api_rollback_cert(State(s): State<Arc<AppState>>) -> Response {
             return save_err_response(e);
         }
     }
+    prune_old_certs(&s);
     let na = info.and_then(|i| {
         time::OffsetDateTime::from_unix_timestamp(i.not_after_unix)
             .ok()
@@ -1500,21 +1519,32 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// "YYYY-MM" -> (year, month) in a sane range.
+/// "YYYY-MM" -> (year, month). Years 2000 to 9999 with the calendar check that
+/// `db::validate_ymd` applies to dates; there is no 2100 cap.
 fn parse_year_month(ym: &str) -> Option<(i32, u8)> {
     let (y, m) = ym.split_once('-')?;
+    if y.len() != 4 || m.len() != 2 {
+        return None;
+    }
     let (y, m) = (y.parse::<i32>().ok()?, m.parse::<u8>().ok()?);
-    ((2020..=2100).contains(&y) && (1..=12).contains(&m)).then_some((y, m))
+    let first_day = format!("{y:04}-{m:02}-01");
+    ((2000..=9999).contains(&y) && db::validate_ymd(&first_day).is_ok()).then_some((y, m))
 }
 
 /// GET /api/admin/ucetni-export/{ym} — one row per document for the accountant.
 /// `?detail=1` lists every A.5 receipt separately instead of daily totals.
+/// `?format=v1` keeps the original 21/12 layout and refuses months with other rates.
 async fn api_ucetni_export(
     State(s): State<Arc<AppState>>,
     Path(ym): Path<String>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let detail = q.get("detail").is_some_and(|v| v == "1");
+    let format = if q.get("format").is_some_and(|v| v == "v1") {
+        crate::mailer::AccountingFormat::Legacy
+    } else {
+        crate::mailer::AccountingFormat::Current
+    };
     let Some((y, m)) = parse_year_month(&ym) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
@@ -1522,7 +1552,7 @@ async fn api_ucetni_export(
     let csv = {
         let db = s.db.lock().unwrap();
         crate::archive::with_month(&db, &archive_dir, mode, y, m, |c| {
-            crate::mailer::build_ucetni_doklady_csv(c, y, m, detail)
+            crate::mailer::build_ucetni_doklady_csv_in(c, y, m, detail, format)
         })
     };
     match csv {
@@ -1534,8 +1564,43 @@ async fn api_ucetni_export(
             csv,
         )
             .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+        Err(e) => {
+            let status = if e.contains("starý formát ji nezobrazí") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({"error": e}))).into_response()
+        }
     }
+}
+
+/// GET /api/admin/ucetni-periods — months the accountant can export: the live
+/// database and every yearly archive, newest first. The current month is always
+/// listed. `archived` is true for months that only exist in an archive.
+async fn api_ucetni_periods(State(s): State<Arc<AppState>>) -> Response {
+    let (archive_dir, mode) = archive_place(&s);
+    let live = {
+        let db = s.db.lock().unwrap();
+        crate::archive::months_with_sales(&db)
+    };
+    let live = match live {
+        Ok(months) => months,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    };
+    let archived = tokio::task::spawn_blocking(move || crate::archive::archived_months(&archive_dir, mode))
+        .await
+        .unwrap_or_default();
+    let now = db::prague_now();
+    let mut months: std::collections::BTreeSet<String> = live.iter().chain(archived.iter()).cloned().collect();
+    months.insert(format!("{:04}-{:02}", now.year(), u8::from(now.month())));
+    let periods: Vec<Value> = months
+        .iter()
+        .rev()
+        .filter(|ym| parse_year_month(ym).is_some())
+        .map(|ym| json!({"ym": ym, "archived": archived.contains(ym) && !live.contains(ym)}))
+        .collect();
+    Json(json!({"periods": periods})).into_response()
 }
 
 /// Where this mode's yearly archives are.
@@ -1545,18 +1610,10 @@ fn archive_place(s: &AppState) -> (std::path::PathBuf, &'static str) {
 }
 
 async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>) -> Response {
-    // ym = "YYYY-MM"
-    let parts: Vec<&str> = ym.split('-').collect();
-    if parts.len() != 2 {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
-    }
-    let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u8>()) else {
+    // M-7: validate the range before touching the DB/mailer.
+    let Some((y, m)) = parse_year_month(&ym) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
-    // M-7: validate the range before touching the DB/mailer.
-    if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
-    }
     let (archive_dir, mode) = archive_place(&s);
     let (csv1, csv2, csv3) = {
         let db = s.db.lock().unwrap();
@@ -2791,6 +2848,7 @@ async fn api_hw_probe_pole(
 #[cfg(test)]
 mod tests {
     use super::{sanitize_alnum_opt, setup_completeness};
+    use std::collections::HashMap;
 
     #[test]
     fn buyer_text_is_single_line_without_csv_separators() {
@@ -3103,5 +3161,198 @@ mod tests {
         // Untouched fields keep base defaults.
         assert_eq!(merged.pole_port, "COM4");
         assert_eq!(merged.scanner_mode, "keyboard_wedge");
+    }
+
+    #[test]
+    fn year_month_has_no_2100_cap_and_rejects_impossible_months() {
+        for ym in ["2000-01", "2099-12", "2100-02", "2100-12", "2101-01", "2400-02", "9999-12"] {
+            assert!(super::parse_year_month(ym).is_some(), "{ym} must be accepted");
+        }
+        for ym in ["1999-12", "2024-00", "2024-13", "2024-1", "24-01", "2024-02-01", "10000-01", "abcd-01", ""] {
+            assert!(super::parse_year_month(ym).is_none(), "{ym} must be refused");
+        }
+    }
+
+    fn temp_data_dir(name: &str, s: &crate::AppState) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pos_web_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = s.config.write().unwrap();
+        cfg.paths.data_dir = dir.to_string_lossy().into_owned();
+        cfg.paths.cert_dir = dir.join("certs").to_string_lossy().into_owned();
+        dir
+    }
+
+    async fn body_text(resp: axum::response::Response) -> (axum::http::StatusCode, String) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn periods_list_archived_months_older_than_24_months_newest_first() {
+        let s = test_state();
+        let dir = temp_data_dir("periods", &s);
+        {
+            let mut db = s.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) VALUES (1,1,'2022-06-15T10:00:00+02:00','cash',1000)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) VALUES (2,2,'2026-11-03T10:00:00+01:00','card',1000)",
+                [],
+            )
+            .unwrap();
+            let (archive_dir, mode) = super::archive_place(&s);
+            crate::archive::archive_year(&mut db, &archive_dir, mode, 2022).unwrap();
+        }
+        let now = crate::db::prague_now();
+        let current = format!("{:04}-{:02}", now.year(), u8::from(now.month()));
+
+        let (status, body) = run(async { reply(super::api_ucetni_periods(axum::extract::State(s.clone())).await).await });
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let periods: Vec<(String, bool)> = body["periods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["ym"].as_str().unwrap().to_string(), p["archived"].as_bool().unwrap()))
+            .collect();
+        assert!(periods.contains(&("2022-06".to_string(), true)), "{periods:?}");
+        assert!(periods.contains(&("2026-11".to_string(), false)), "{periods:?}");
+        assert!(periods.contains(&(current.clone(), false)), "{periods:?}");
+        let order: Vec<&String> = periods.iter().map(|p| &p.0).collect();
+        let mut newest_first = order.clone();
+        newest_first.sort();
+        newest_first.reverse();
+        assert_eq!(order, newest_first);
+
+        for query in [HashMap::new(), HashMap::from([("detail".to_string(), "1".to_string())])] {
+            let (status, csv) = run(async {
+                body_text(
+                    super::api_ucetni_export(
+                        axum::extract::State(s.clone()),
+                        axum::extract::Path("2022-06".to_string()),
+                        axum::extract::Query(query),
+                    )
+                    .await,
+                )
+                .await
+            });
+            assert_eq!(status, axum::http::StatusCode::OK, "{csv}");
+            assert!(csv.trim_start_matches('\u{FEFF}').starts_with("Cislo_dokladu,"), "{csv}");
+        }
+        let (status, csv) = run(async {
+            body_text(
+                super::api_ucetni_export(
+                    axum::extract::State(s.clone()),
+                    axum::extract::Path("2022-06".to_string()),
+                    axum::extract::Query(HashMap::from([("format".to_string(), "v1".to_string())])),
+                )
+                .await,
+            )
+            .await
+        });
+        assert_eq!(status, axum::http::StatusCode::OK, "{csv}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn name_of(path: &str) -> String {
+        std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    fn eet_files(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("eet_") && n.ends_with(".p12"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn upload_form(p12: &[u8], password: &str, eic: &str) -> axum::extract::Multipart {
+        use axum::extract::FromRequest;
+        let boundary = "posTestBoundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"cert\"; filename=\"cert.p12\"\r\nContent-Type: application/x-pkcs12\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(p12);
+        body.extend_from_slice(b"\r\n");
+        for (name, value) in [("password", password), ("eic", eic)] {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
+            );
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/admin/cert")
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        axum::extract::Multipart::from_request(req, &()).await.unwrap()
+    }
+
+    fn upload_cert(s: &std::sync::Arc<crate::AppState>, p12: &[u8]) {
+        run(async {
+            let form = upload_form(p12, "aaaa1111", "CZ00000019").await;
+            let (status, body) = reply(super::api_upload_cert(axum::extract::State(s.clone()), form).await).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        });
+    }
+
+    fn rollback_cert(s: &std::sync::Arc<crate::AppState>) {
+        run(async {
+            let (status, body) = reply(super::api_rollback_cert(axum::extract::State(s.clone())).await).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        });
+    }
+
+    #[test]
+    fn certificate_uploads_keep_the_active_and_rollback_files_and_prune_the_rest() {
+        let s = test_state();
+        let dir = temp_data_dir("certs", &s);
+        let cert_dir = dir.join("certs");
+        let p12 = std::fs::read("docs/eet2/CA_EET-Playground-CZ00000019.p12").unwrap();
+        let active = || name_of(&s.cfg().eet.cert_path);
+        let rollback = || name_of(&s.cfg().eet.prev_cert_path);
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+
+        upload_cert(&s, &p12);
+        let first = active();
+        assert_eq!(rollback(), "", "a first install has nothing to roll back to");
+        assert_eq!(eet_files(&cert_dir), vec![first.clone()]);
+
+        upload_cert(&s, &p12);
+        let second = active();
+        assert_eq!(rollback(), first, "the first install is kept as the rollback");
+        assert_eq!(eet_files(&cert_dir), sorted(vec![first.clone(), second.clone()]));
+
+        // The playground certificate shipped next to the uploads is never pruned.
+        std::fs::copy("docs/eet2/CA_EET-Playground-CZ00000019.p12", cert_dir.join("CA_EET-Playground-CZ00000019.p12"))
+            .unwrap();
+        upload_cert(&s, &p12);
+        let third = active();
+        assert_eq!(rollback(), second);
+        assert_eq!(eet_files(&cert_dir), sorted(vec![second.clone(), third.clone()]), "the first install is pruned");
+        assert!(cert_dir.join("CA_EET-Playground-CZ00000019.p12").exists());
+
+        rollback_cert(&s);
+        assert_eq!(active(), second, "rollback restores the previous file");
+        assert_eq!(rollback(), third, "the file it replaced becomes the rollback");
+        assert_eq!(eet_files(&cert_dir), sorted(vec![second.clone(), third.clone()]));
+
+        upload_cert(&s, &p12);
+        let fourth = active();
+        assert_eq!(rollback(), second);
+        assert_eq!(eet_files(&cert_dir), sorted(vec![second.clone(), fourth.clone()]), "the replaced third is pruned");
+        assert!(cert_dir.join("CA_EET-Playground-CZ00000019.p12").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

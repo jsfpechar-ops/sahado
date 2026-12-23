@@ -78,7 +78,7 @@ async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000 } = {}) {
   };
   const receipts = async () => (await get("/api/receipts?limit=100")).receipts;
   const lastText = async () => (await get(`/api/receipts/${(await receipts())[0].receipt_no}`)).text;
-  return { url, get, post, stop, receipts, lastText };
+  return { url, dir, get, post, stop, receipts, lastText };
 }
 
 // Stand-in for the EET server: "ok" confirms, "hang" never answers, stop() = offline.
