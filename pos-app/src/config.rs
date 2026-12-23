@@ -372,9 +372,6 @@ pub struct CloudCfg {
     pub device_id: String,
     /// Shared secret checked by the Worker (X-Device-Key header).
     pub device_key: String,
-    /// Passphrase for client-side AES-256-GCM backup encryption.
-    /// The Worker/R2 never sees this — backups are zero-knowledge.
-    pub backup_passphrase: String,
     /// Push daily aggregated sales summary (totals only, no items) for
     /// remote visibility.
     pub push_sales: bool,
@@ -392,7 +389,6 @@ impl Default for CloudCfg {
             worker_url: String::new(),
             device_id: "pos-01".into(),
             device_key: String::new(),
-            backup_passphrase: String::new(),
             push_sales: true,
             health_interval_secs: 300,
             auto_update: true,
@@ -548,7 +544,6 @@ impl Config {
         if let Some(v) = env("POS_EET_CERT_PATH") { self.eet.cert_path = v; }
         if let Some(v) = env("POS_MAIL_SMTP_PASSWORD") { self.mail.smtp_password = v; }
         if let Some(v) = env("POS_CLOUD_DEVICE_KEY") { self.cloud.device_key = v; }
-        if let Some(v) = env("POS_CLOUD_BACKUP_PASSPHRASE") { self.cloud.backup_passphrase = v; }
         if let Some(v) = env("POS_CLOUD_WORKER_URL") { self.cloud.worker_url = v; }
     }
 
@@ -826,7 +821,6 @@ fn strip_empty_secrets(patch: &mut serde_json::Value) {
     for (sect, key) in [
         ("mail", "smtp_password"),
         ("cloud", "device_key"),
-        ("cloud", "backup_passphrase"),
         ("eet", "cert_password"),
     ] {
         let empty = patch
@@ -878,7 +872,6 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     }
     for (dst, key) in [
         (&mut cfg.cloud.device_key, "device_key"),
-        (&mut cfg.cloud.backup_passphrase, "backup_passphrase"),
     ] {
         if let Some(x) = get("cloud", key) {
             if let Some(s) = x.as_str() {

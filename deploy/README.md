@@ -9,7 +9,7 @@ jako samostatné okno bez adresního řádku (Edge/Chrome `--app`).
    to the hosts file, sets port 80, locks `C:\POS` to SYSTEM + admins, installs the
    auto-restarting POS service, and creates the desktop shortcuts.
 3. **EN:** Double-click **Pokladna** and finish provisioning in
-   `http://pokladna.local/setup` (EET cert, SMTP, backup passphrase, shop identity).
+   `http://pokladna.local/setup` (EET cert, SMTP, shop identity).
    In the morning the shop only turns the PC on: the register window opens by itself.
    (A PC installed earlier needs `install.ps1` run once more for this.)
 4. **EN:** Health check any time at `http://pokladna.local/admin` (green card = all good).

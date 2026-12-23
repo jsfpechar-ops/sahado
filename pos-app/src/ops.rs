@@ -975,7 +975,7 @@ fn missing_device_label(state: &AppState) -> Option<String> {
 
 /// Build a secret-free plain-text diagnostic report for 1-click download from
 /// `/admin` (`GET /api/admin/diagnostics.txt`). Never outputs any password,
-/// device key, or backup passphrase.
+/// or device key.
 pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
     let cfg = state.cfg().clone();
     let scan = crate::hardware::discovery::scan_hardware();
@@ -1005,11 +1005,10 @@ pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
         !cfg.mail.smtp_password.is_empty()
     ));
     out.push_str(&format!(
-        "Cloud        : enabled={} | device_id={} | key_nastaven={} | backup_heslo_nastaveno={}\n",
+        "Cloud        : enabled={} | device_id={} | key_nastaven={}\n",
         cfg.cloud.enabled,
         cfg.cloud.device_id,
-        !cfg.cloud.device_key.is_empty(),
-        !cfg.cloud.backup_passphrase.is_empty()
+        !cfg.cloud.device_key.is_empty()
     ));
     out.push_str(&format!(
         "EET          : eic={} | jednotka={} | zarizeni={} | signer_nacten={} | heslo_nastaveno={}\n",
@@ -1093,6 +1092,34 @@ pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
     out
 }
 
+/// Move years older than the live window into zip files. Takes a safety copy
+/// first; any failure leaves the live database as it was.
+pub fn run_yearly_archive(state: &Arc<AppState>) {
+    let (backup_dir, mode) = {
+        let cfg = state.cfg();
+        let mode = if cfg.is_playground() { "playground" } else { "production" };
+        (cfg.backup_dir(), mode)
+    };
+    let result: Result<Vec<i32>, String> = (|| {
+        let mut db = state.db.lock().unwrap();
+        let years = crate::archive::years_to_archive(&db, crate::db::prague_now().year())
+            .map_err(|e| e.to_string())?;
+        for &year in &years {
+            crate::db::verified_backup_to(&db, &backup_dir, &format!("pre_archive_{mode}_{year}"))?;
+            crate::archive::archive_year(&mut db, &backup_dir.join("archive"), mode, year)?;
+        }
+        Ok(years)
+    })();
+    match result {
+        Ok(years) if years.is_empty() => {}
+        Ok(years) => set_status(state, "archive", "ok", None, &format!("roční archiv vytvořen: {years:?}")),
+        Err(e) => {
+            tracing::warn!("yearly archive failed: {e}");
+            set_status(state, "archive", "warn", None, &format!("roční archiv selhal: {e}"));
+        }
+    }
+}
+
 /// Run one integrity-verified local backup without holding `state.db` across
 /// error logging. A backup failure never blocks startup or checkout — it logs
 /// DB_BACKUP_FAIL and sets `local_backup` to warn so support is alerted.
@@ -1106,9 +1133,14 @@ pub fn run_local_daily_backup(state: &Arc<AppState>) -> bool {
     let tag = format!("{mode}_{today}");
     // Scope the DB mutex guard strictly around the backup call so it is ALWAYS
     // dropped before ops::record / ops::set_status acquire the same mutex.
-    let res = {
-        let db = state.db.lock().unwrap();
-        crate::db::verified_backup_to(&db, &backup_dir, &tag)
+    // A connection of its own: copying and zipping must not hold up the till.
+    let db_path = state.cfg().db_path();
+    let res = match db_path.exists().then(|| crate::db::open(&db_path)) {
+        Some(Ok(own)) => crate::db::verified_backup_to(&own, &backup_dir, &tag),
+        _ => {
+            let db = state.db.lock().unwrap();
+            crate::db::verified_backup_to(&db, &backup_dir, &tag)
+        }
     };
     match res {
         Ok(path) => {
@@ -1382,6 +1414,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     tracing::info!("ops loop started (check interval {interval_secs}s)");
     let mut last_update_check = 0i64;
     let mut last_local_backup_attempt = 0i64;
+    let mut last_archive_day = String::new();
     // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
     probe_eet_connectivity(&state).await;
     loop {
@@ -1392,8 +1425,8 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
         check_memory_health(&state);
         probe_eet_connectivity(&state).await;
 
-        // 1b. Routine verified local backup during uptime (daily, or refreshed
-        //     after 12h when new sales arrived; never blocks startup or checkout).
+        // 1b. Routine verified local backup during uptime (daily, then hourly
+        //     while new sales arrive; never blocks startup or checkout).
         let now_utc = OffsetDateTime::now_utc();
         let now = now_utc.unix_timestamp();
         let today = crate::db::prague_today_ymd();
@@ -1416,6 +1449,17 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             last_local_backup_attempt = now;
             let s2 = state.clone();
             let _ = tokio::task::spawn_blocking(move || run_local_daily_backup(&s2)).await;
+        }
+        // Archiving only before the first sale of the day.
+        let sold_today: bool = {
+            let db = state.db.lock().unwrap();
+            db.query_row("SELECT COUNT(*) FROM sales WHERE substr(ts,1,10) = ?1", [&today], |r| r.get::<_, i64>(0))
+                .map_or(true, |n| n > 0)
+        };
+        if !sold_today && last_archive_day != today {
+            last_archive_day = today.clone();
+            let s2 = state.clone();
+            let _ = tokio::task::spawn_blocking(move || run_yearly_archive(&s2)).await;
         }
         check_backup_freshness(&state).await;
         let auto_update = state.cfg().cloud.auto_update;
@@ -1807,7 +1851,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(
@@ -2015,7 +2059,6 @@ mod tests {
             cfg.eet.cert_password = "SUPER_SECRET_CERT_PW".into();
             cfg.mail.smtp_password = "SUPER_SECRET_SMTP_PW".into();
             cfg.cloud.device_key = "SUPER_SECRET_DEV_KEY".into();
-            cfg.cloud.backup_passphrase = "SUPER_SECRET_BACKUP_PW".into();
         }
         let report = build_diagnostics_report(&state);
         assert!(report.contains("=== POS DIAGNOSTIKA"));

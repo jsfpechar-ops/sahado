@@ -113,9 +113,15 @@ async function fakeEet(mode = "ok") {
 }
 
 // A cashier in front of the screen. `errors` collects JavaScript errors.
-async function openCashier(app, { ares = true } = {}) {
+async function openCashier(app, { ares = true, lang = "cs" } = {}) {
   const browser = await chromium.launch();
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, acceptDownloads: true });
+  // The tests read the Czech texts and do not wait for the loading screen.
+  await context.addInitScript((lang) => {
+    if (location.protocol !== "http:") return; // blank pages have no storage
+    if (!localStorage.getItem("pos_lang")) localStorage.setItem("pos_lang", lang);
+    if (lang === "cs") sessionStorage.setItem("splashSeen", "1");
+  }, lang);
   const errors = [];
   context.on("page", (p) => p.on("pageerror", (e) => errors.push(e.message)));
   if (ares) {

@@ -4,20 +4,21 @@
 //   auth   : every /api/* request carries X-Device-Id + X-Device-Key (per-shop key derived from env.DEVICE_KEY)
 //   health : POST /api/health               -> upsert health row, touch devices.last_seen, auto-ack recovered alerts
 //   sales  : POST /api/sales/summary, GET /api/sales?from=&to=
-//   backup : POST /api/backup?name= (50 MB cap, keeps newest 60 per device),
+//   backup : POST /api/backup?name= (50 MB cap, keeps the newest 30 days per device),
 //            GET /api/backup/latest (D1 lookup), GET /api/backups
+//   sales  : POST/GET /api/saleslog         -> one copy per sale, for restore
 //   dash   : GET /                         -> read-only inline-HTML dashboard behind HTTP Basic Auth
 //   cron   : scheduled() watchdog           -> alerts for stale (STALE_HOURS, default 18h) / cert_expiring / outbox_stuck
 //
-// Zero-knowledge: backup bodies are AES-256-GCM ciphertext produced client-side;
-// this Worker only ever stores/forwards ciphertext and records its sha256.
+// Backup bodies are zipped SQLite databases, not encrypted by the register (the
+// shop has no password to forget). Only the shop's device key can read them.
 
 const JSON_CT = "application/json; charset=utf-8";
 const OCTET_CT = "application/octet-stream";
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const SAFE_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const MAX_BACKUP_BYTES = 50 * 1024 * 1024;
-const BACKUPS_KEPT = 60;
+const BACKUPS_KEPT = 30;
 
 // ---------- helpers ----------
 
@@ -346,20 +347,22 @@ async function handleBackupPost(request, url, env, deviceId) {
   if (cl !== null && Number(cl) > MAX_BACKUP_BYTES) {
     return err(413, "backup exceeds 50 MB limit");
   }
-  const ciphertext = await request.arrayBuffer();
-  if (ciphertext.byteLength === 0) {
+  const body = await request.arrayBuffer();
+  if (body.byteLength === 0) {
     return err(400, "empty backup");
   }
-  if (ciphertext.byteLength > MAX_BACKUP_BYTES) {
+  if (body.byteLength > MAX_BACKUP_BYTES) {
     return err(413, "backup exceeds 50 MB limit");
   }
-  const sha256 = await sha256Hex(ciphertext);
+  const sha256 = await sha256Hex(body);
   const key = `${deviceId}/${name}`;
-  await bucket.put(key, ciphertext);
+  await bucket.put(key, body);
+  // A later upload of the same day replaces the earlier one.
+  await env.DB.prepare("DELETE FROM backups WHERE device_id = ? AND name = ?").bind(deviceId, name).run();
   await env.DB.prepare(
     "INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at) VALUES (?, ?, ?, ?, ?)"
-  ).bind(deviceId, name, ciphertext.byteLength, sha256, nowIso()).run();
-  // Auto-acknowledge any stale backup alert once a fresh encrypted backup lands.
+  ).bind(deviceId, name, body.byteLength, sha256, nowIso()).run();
+  // Auto-acknowledge any stale backup alert once a fresh backup lands.
   await env.DB.prepare(
     "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'backup_stale' AND acknowledged = 0"
   ).bind(deviceId).run();
@@ -380,7 +383,7 @@ async function handleBackupPost(request, url, env, deviceId) {
     }
     await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
   }
-  return json({ ok: true, name, size: ciphertext.byteLength });
+  return json({ ok: true, name, size: body.byteLength });
 }
 
 async function handleBackupLatest(url, env, deviceId) {
@@ -422,6 +425,88 @@ async function handleBackupsList(url, env, deviceId) {
     `SELECT name, size_bytes AS size, uploaded_at FROM backups WHERE device_id = ?${modeSql} ORDER BY uploaded_at DESC`
   ).bind(deviceId).all();
   return json({ backups: results ?? [] });
+}
+
+// A copy of each sale, sent seconds after it is made; a restore adds them to the
+// last full backup. A changed sale (tax office confirmed it) overwrites itself.
+const SALE_BATCH = 20;
+const SALE_PAGE = 200;
+
+async function handleSalesLogPost(request, env, deviceId) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return err(400, "invalid JSON body");
+  }
+  const { mode, install, sales } = body;
+  if (!["playground", "production"].includes(mode) || !SAFE_NAME_RE.test(install || "")) {
+    return err(400, "bad mode or install");
+  }
+  if (!Array.isArray(sales) || sales.length > SALE_BATCH) return err(400, "bad sales");
+  if (sales.some((s) => !Number.isInteger(s?.receipt_no) || typeof s.record !== "object")) {
+    return err(400, "bad sale");
+  }
+  const now = nowIso();
+  for (const sale of sales) {
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO sales_log (device_id, mode, install_id, receipt_no, record, uploaded_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).bind(deviceId, mode, install, sale.receipt_no, JSON.stringify(sale.record), now).run();
+  }
+  // The full backups cover anything this old.
+  const cutoff = new Date(Date.now() - BACKUPS_KEPT * 86400000).toISOString();
+  await env.DB.prepare("DELETE FROM sales_log WHERE device_id = ? AND uploaded_at < ?").bind(deviceId, cutoff).run();
+  return json({ ok: true, stored: sales.length });
+}
+
+async function handleSalesLogGet(url, env, deviceId) {
+  const q = (name) => url.searchParams.get(name) || "";
+  const { results } = await env.DB.prepare(
+    `SELECT receipt_no, record FROM sales_log
+     WHERE device_id = ? AND mode = ? AND install_id = ? AND uploaded_at >= ? AND receipt_no > ?
+     ORDER BY receipt_no LIMIT ${SALE_PAGE}`
+  ).bind(deviceId, q("mode"), q("install"), q("since"), Number(q("after")) || 0).all();
+  const rows = results ?? [];
+  return json({
+    sales: rows.map((r) => JSON.parse(r.record)),
+    next: rows.length === SALE_PAGE ? rows[rows.length - 1].receipt_no : null,
+  });
+}
+
+// Yearly archives: kept for good, apart from the rotating backups, so they are
+// never pruned and never returned as "the latest backup".
+const archiveKey = (deviceId, name) => `${deviceId}/archive/${name}`;
+
+async function handleArchivePost(request, url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
+  const name = url.searchParams.get("name");
+  if (!name || !SAFE_NAME_RE.test(name)) return err(400, "bad archive name");
+  const body = await request.arrayBuffer();
+  if (body.byteLength === 0) return err(400, "empty archive");
+  if (body.byteLength > MAX_BACKUP_BYTES) return err(413, "archive exceeds 50 MB limit");
+  // The first upload wins: a stored year can never be replaced.
+  if (!(await bucket.get(archiveKey(deviceId, name)))) await bucket.put(archiveKey(deviceId, name), body);
+  return json({ ok: true, name });
+}
+
+async function handleArchiveGet(url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
+  const name = url.searchParams.get("name");
+  if (!name || !SAFE_NAME_RE.test(name)) return err(400, "bad archive name");
+  const object = await bucket.get(archiveKey(deviceId, name));
+  if (!object) return err(404, "no such archive");
+  return new Response(object.body, { status: 200, headers: { "Content-Type": OCTET_CT } });
+}
+
+async function handleArchiveList(env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
+  const prefix = archiveKey(deviceId, "");
+  const listed = await bucket.list({ prefix });
+  return json({ archives: listed.objects.map((o) => o.key.slice(prefix.length)) });
 }
 
 // ---------- dashboard (GET /) ----------
@@ -582,6 +667,16 @@ export default {
             return await handleBackupLatest(url, env, deviceId);
           case "GET /api/backups":
             return await handleBackupsList(url, env, deviceId);
+          case "POST /api/saleslog":
+            return await handleSalesLogPost(request, env, deviceId);
+          case "GET /api/saleslog":
+            return await handleSalesLogGet(url, env, deviceId);
+          case "POST /api/archive":
+            return await handleArchivePost(request, url, env, deviceId);
+          case "GET /api/archive":
+            return await handleArchiveGet(url, env, deviceId);
+          case "GET /api/archives":
+            return await handleArchiveList(env, deviceId);
           default:
             return err(404, "not found");
         }

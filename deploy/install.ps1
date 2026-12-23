@@ -94,6 +94,17 @@ icacls "C:\POS\*" /reset /T /C /Q | Out-Null
 # Ikona zástupce na ploše se čte z pos.exe — ten smí uživatelé jen číst.
 icacls $exe /grant "*S-1-5-32-545:RX" | Out-Null
 
+# Výjimka Windows Defender pro C:\POS — nepodepsané pos.exe po OTA aktualizaci
+# by jinak mohl Defender zablokovat; složka je výše zamčená jen pro SYSTEM a správce.
+if (Get-Command Add-MpPreference -ErrorAction SilentlyContinue) {
+    try {
+        Add-MpPreference -ExclusionPath "C:\POS" -ErrorAction Stop
+        Write-Host "Windows Defender: přidána výjimka pro C:\POS"
+    } catch {
+        Write-Warning "Windows Defender: výjimku pro C:\POS se nepodařilo přidat ($($_.Exception.Message))."
+    }
+}
+
 # 4) Naplánovaná úloha POS přes watchdog.ps1 (skutečný autorestart po pádu
 #    i po OTA aktualizaci s kódem 42 + automatický rollback při pádu nové verze).
 #    Task Scheduler RestartCount restartuje jen selhání startu, ne exit(42).
@@ -128,7 +139,8 @@ function New-AppShortcut([string]$Name, [string]$Link, [string]$Browser) {
     $sc = $ws.CreateShortcut($path)
     $sc.TargetPath = $Browser
     $sc.Arguments = "--app=$Link --window-size=1280,800"
-    $sc.IconLocation = "$exe,0"
+    $icon = Join-Path (Split-Path $exe) "pokladna.ico"
+    $sc.IconLocation = if (Test-Path $icon) { "$icon,0" } else { "$exe,0" }
     $sc.Description = "POS — místní pokladna"
     $sc.Save()
     Write-Host "Zástupce vytvořen: $path"

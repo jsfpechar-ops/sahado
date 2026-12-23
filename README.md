@@ -2,7 +2,7 @@
 
 Migration of a legacy Windows XAMPP cash register to a **single-binary Rust + SQLite
 appliance** (`pos.exe`, fully offline-capable) with a **Cloudflare free-tier sidecar**
-for encrypted offsite backups, remote health/sales visibility, OTA updates and
+for offsite backups, remote health/sales visibility, OTA updates and
 one-click rollback.
 
 ```
@@ -18,8 +18,8 @@ docs are inside pos-app/docs/eet2/   Official Finanční správa EET 2.0 specs &
 
 - **Checkout never touches the cloud.** Sales, VAT, printing, drawer, EET signing
   all run locally in `pos.exe`; cloud traffic happens only in a background task.
-- **Zero-knowledge backups.** The DB is encrypted locally (AES-256-GCM, Argon2id
-  key from `cloud.backup_passphrase`) before upload; R2 stores ciphertext only.
+- **Backups need no password.** The DB is zipped and sent to the shop's own R2
+  bucket, readable only with the shop's device key. Not encrypted by the register.
 - **Single portable folder.** On Windows everything lives in `C:\POS\` and all
   paths resolve relative to the exe (safe as a Windows Service).
 - **Windows build** from macOS: `cargo xwin build --release --target x86_64-pc-windows-msvc`
@@ -39,11 +39,31 @@ the backend or entered by the user through the /admin UI** — nobody edits
 - **Sazby DPH** — two boxes; goods move to the new rate at restart
 - **E-mail účetní** — Seznam address + "heslo pro aplikace" + recipients, with
   "Otestovat odeslání" button
-- **Cloud** — worker URL, device id/key, backup passphrase; takes effect live
+- **Cloud** — worker URL, device id/key; takes effect live
 - **EET** — outbox status, settings, safe cert swap, test sale, resend month
 - **Cloud operace** — backup now, remote backup list, restore, update, rollback
 
 All of these persist at runtime to `settings_overrides.json` (next to the db).
+
+## How long data lives
+
+- The live database holds **this year and the two before it**, so returns and
+  24-month complaints work.
+- Older years move into `backups/archive/archive_<mode>_<year>.db.zip` before the
+  first sale of a day. The zip is read back and compared before anything is
+  removed. Archives are **never deleted** (the law asks for 10 years).
+- Accountant exports for an archived month read the zip by themselves. The receipt
+  list and Storno only see the live years.
+- Backups happen by themselves: every hour while selling, at the first start of
+  a day, when the end-of-day report is printed, and on "Zálohovat teď".
+- On the PC: one zipped copy per day, the last 14. Internet: one per day, the last
+  30, plus every yearly archive (`cloud_archive` status; needs the current Worker).
+- Every sale is also copied to the cloud seconds after it is made. Without
+  internet the copies wait on the PC, with no time limit. A restore adds them on
+  top of the last full backup.
+- An empty register is never uploaded, so a replacement PC cannot hide the old
+  copies. Sales not yet sent when a PC dies are lost, and their receipt numbers
+  would be used again: tell the accountant.
 
 ## Browser tests
 

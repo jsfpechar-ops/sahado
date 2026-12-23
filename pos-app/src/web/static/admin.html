@@ -4,12 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Přehledy a nastavení</title>
+<link rel="icon" type="image/png" href="/logo-mark.png">
 <link rel="stylesheet" href="/style.css">
+<script src="/i18n-vi.js"></script>
+<script src="/i18n.js"></script>
 </head>
 <body>
 <div id="banner" class="banner hidden">ZKUŠEBNÍ REŽIM: účtenky nejsou platné</div>
 <div class="admin">
-  <h1><span id="view-title">Dnešní přehled</span> <a href="/" class="ghost">← Pokladna</a></h1>
+  <h1><img class="page-logo" src="/logo-mark.png" alt=""><span id="view-title">Dnešní přehled</span> <a href="/" class="ghost">← Pokladna</a> <span class="lang-switch"></span></h1>
   <nav class="hw-toolbar" id="views">
     <a href="#dnes" class="ghost">Dnešní přehled</a>
     <a href="#nastaveni" class="ghost">Nastavení</a>
@@ -99,9 +102,11 @@
     <h2>Podklady pro účetní</h2>
     <label for="resend-ym">Měsíc</label>
     <select id="resend-ym"></select>
-    <button id="btn-resend" class="primary">Odeslat účetní e-mailem</button>
-    <button id="btn-ucetni" type="button" class="ghost">Uložit soubor do počítače</button>
-    <button id="btn-ucetni-detail" type="button" class="ghost">Uložit podrobně po účtenkách</button>
+    <div class="hw-actions">
+      <button id="btn-resend" class="primary">Odeslat účetní e-mailem</button>
+      <button id="btn-ucetni" type="button" class="ghost">Uložit soubor do počítače</button>
+      <button id="btn-ucetni-detail" type="button" class="ghost">Uložit podrobně po účtenkách</button>
+    </div>
     <div id="resend-result"></div>
   </div>
 
@@ -203,11 +208,35 @@
     <h2>Zálohy</h2>
     <div id="cloud-status">načítám…</div>
     <button id="btn-backup" class="ghost">Zálohovat teď</button>
+    <p>Pokladna se zálohuje sama: každou hodinu, když prodáváte, a po vytištění uzávěrky.</p>
+    <details id="backup-tech">
+      <summary>Pro technika: připojení záloh</summary>
+    <label><input type="checkbox" id="c-enabled"> Zapnout zálohy na internet</label>
+    <label>Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
+    <label>Název této pokladny</label><input id="c-devid">
+    <label>Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
+    <label><input type="checkbox" id="c-sales"> Ukládat i denní součty tržeb</label>
+    <label><input type="checkbox" id="c-autoupdate"> Automatické aktualizace</label>
+    <label>Odkud se stahují aktualizace</label><code id="c-repo"></code>
+    <button id="btn-cloud-save" class="primary">Uložit nastavení záloh</button>
+    <div id="cloudset-result"></div>
     <button id="btn-backups" class="ghost">Ukázat zálohy</button>
     <div id="backups-list"></div>
+    <details id="local-restore">
+      <summary>Vrátit data ze zálohy v tomto počítači</summary>
+      <p><b>Jen když se něco pokazilo. Nejdřív zavolejte pomocníkovi.</b></p>
+      <p>Vyberte den. Nic se nezmění, dokud nestisknete červené tlačítko.</p>
+      <div id="local-list"></div>
+      <div id="local-box" class="hidden local-box">
+        <div id="local-text"></div>
+        <label id="local-loss-wrap" class="hidden err"><input type="checkbox" id="local-allow-loss"> Rozumím, že novější účtenky z pokladny zmizí.</label>
+        <button id="btn-local-restore" class="danger">Ano, vrátit tuto zálohu</button>
+        <button id="btn-local-cancel" class="ghost">Ne, nic neměnit</button>
+      </div>
+      <div id="local-result"></div>
+    </details>
     <details>
-      <summary>Obnovit data ze zálohy (jen když se počítač pokazil)</summary>
-    <label>Heslo k záloze</label><input id="restore-pass" type="password">
+      <summary>Nový počítač: obnovit data z internetu</summary>
     <button id="btn-restore-preview" class="ghost">Najít poslední zálohu</button>
     <div id="restore-preview-box" class="hidden" style="margin-top:8px;padding:10px;border:1px solid #d0d7de;border-radius:8px;background:#f8fafc">
       <div id="restore-preview-text"></div>
@@ -224,18 +253,6 @@
     </div>
     <div id="restore-result"></div>
     </details>
-    <details>
-      <summary>Pro technika: připojení záloh</summary>
-    <label><input type="checkbox" id="c-enabled"> Zapnout zálohy na internet</label>
-    <label>Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
-    <label>Název této pokladny</label><input id="c-devid">
-    <label>Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
-    <label>Heslo k šifrovaným zálohám</label><input id="c-pass" type="password" placeholder="ponechte prázdné = beze změny">
-    <label><input type="checkbox" id="c-sales"> Ukládat i denní součty tržeb</label>
-    <label><input type="checkbox" id="c-autoupdate"> Automatické aktualizace</label>
-    <label>Odkud se stahují aktualizace</label><code id="c-repo"></code>
-    <button id="btn-cloud-save" class="primary">Uložit nastavení záloh</button>
-    <div id="cloudset-result"></div>
     </details>
   </div>
 
@@ -325,6 +342,8 @@ const OPS_KEY_LABELS = {
   last_backup: "Záloha na internet",
   backup_age: "Stáří ověřené zálohy",
   backup_size: "Velikost zálohy",
+  archive: "Roční archiv",
+  cloud_archive: "Archiv na internetu",
   last_health: "Spojení se zálohami",
   last_sales_push: "Poslední souhrn tržeb",
   last_update_check: "Poslední kontrola aktualizace",
@@ -531,7 +550,7 @@ async function refreshLive() {
   const st = cs.status || {};
   $("cloud-status").innerHTML =
     `zálohy na internet: <b>${cs.enabled ? "zapnuté" : "vypnuté"}</b><br>` +
-    `verze: ${cs.version} · heslo k zálohám: ${cs.has_backup_passphrase ? "uložené" : "<b>chybí</b>"}<br>` +
+    `verze: ${cs.version}<br>` +
     `poslední spojení: ${st.last_health ? (st.last_health.ok ? "OK" : "chyba: " + st.last_health.error) : "—"}<br>` +
     `poslední záloha: ${st.last_backup ? (st.last_backup.ok ? String(st.last_backup.name) : "chyba: " + st.last_backup.error) : "—"}<br>` +
     `poslední kontrola aktualizace: ${st.last_update_check ? (st.last_update_check.ok ? String(st.last_update_check.msg) : "chyba: " + st.last_update_check.error) : "—"}`;
@@ -614,7 +633,7 @@ $("btn-cloud-save").onclick = async () => {
   const r = await fetch("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
     body: JSON.stringify({ enabled: $("c-enabled").checked, worker_url: $("c-url").value.trim(),
       device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
-      backup_passphrase: $("c-pass").value, push_sales: $("c-sales").checked,
+      push_sales: $("c-sales").checked,
       auto_update: $("c-autoupdate").checked }) });
   const d = await r.json();
   $("cloudset-result").textContent = r.ok ? "Uloženo." : `Chyba: ${d.error}`;
@@ -622,13 +641,98 @@ $("btn-cloud-save").onclick = async () => {
 $("btn-backup").onclick = async () => {
   const r = await fetch("/api/admin/backup-now", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
   const d = await r.json();
-  alert(r.ok ? `Záloha odeslána: ${d.uploaded}` : `Chyba: ${d.error}`);
+  alert(!r.ok ? `Chyba: ${d.error}` : d.uploaded ? `Záloha odeslána: ${d.uploaded}` : "Záloha je uložená v počítači.");
+  if ($("local-restore").open) loadLocalBackups();
   refreshLive();
 };
 $("btn-backups").onclick = async () => {
   const r = await fetch("/api/admin/backups");
   const d = await r.json();
   $("backups-list").innerHTML = (d.backups || []).map(b => `${b.name} (${b.size ?? b.size_bytes} B, ${b.uploaded_at})`).join("<br>") || "žádné zálohy";
+};
+const localWhen = (unix) => new Date(unix * 1000).toLocaleString("cs-CZ",
+  { day: "numeric", month: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" });
+let pendingLocal = null;
+function closeLocal() {
+  pendingLocal = null;
+  $("local-box").classList.add("hidden");
+}
+async function loadLocalBackups() {
+  closeLocal();
+  $("local-result").textContent = "";
+  const r = await fetch("/api/admin/local-backups");
+  const d = await r.json().catch(() => ({}));
+  const list = $("local-list");
+  list.innerHTML = "";
+  if (!(d.backups || []).length) list.textContent = "V tomto počítači zatím žádná záloha není.";
+  for (const b of d.backups || []) {
+    const btn = document.createElement("button");
+    btn.className = "ghost local-pick";
+    const kind = document.createElement("span");
+    kind.textContent = b.kind === "undo" ? "Stav před posledním vrácením" : "Záloha";
+    const when = document.createElement("b");
+    when.textContent = localWhen(b.saved_unix);
+    btn.append(kind, " ", when);
+    btn.onclick = () => previewLocal(b);
+    list.appendChild(btn);
+  }
+}
+async function previewLocal(b) {
+  closeLocal();
+  $("local-result").textContent = "Kontroluji zálohu…";
+  const r = await fetch("/api/admin/restore-preview", {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
+    body: JSON.stringify({ local: b.name }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    $("local-result").textContent = `Chyba: ${d.error}`;
+    return;
+  }
+  pendingLocal = d;
+  const lost = Math.max(0, d.live.sale_count - d.snapshot.sale_count);
+  const lines = [
+    `Záloha z ${localWhen(b.saved_unix)}`,
+    `Účtenek v záloze: ${d.snapshot.sale_count}`,
+    `Účtenek teď v pokladně: ${d.live.sale_count}`,
+    `Zmizí účtenek: ${lost}`,
+  ];
+  if (d.would_lose_sales) lines.push("Zmizelé prodeje znovu nenamarkujte. Řekněte o nich účetní.");
+  $("local-text").replaceChildren(...lines.map((t) => Object.assign(document.createElement("p"), { textContent: t })));
+  $("local-allow-loss").checked = false;
+  $("local-loss-wrap").classList.toggle("hidden", !d.would_lose_sales);
+  $("local-result").textContent = "";
+  $("local-box").classList.remove("hidden");
+  $("local-box").scrollIntoView({ block: "nearest" });
+}
+$("local-restore").addEventListener("toggle", () => { if ($("local-restore").open) loadLocalBackups(); });
+$("btn-local-cancel").onclick = closeLocal;
+$("btn-local-restore").onclick = async () => {
+  if (!pendingLocal) return;
+  if (pendingLocal.would_lose_sales && !$("local-allow-loss").checked) {
+    $("local-result").textContent = "Nejdřív zaškrtněte, že tomu rozumíte.";
+    return;
+  }
+  if (!confirm("Opravdu vrátit tuto zálohu?")) return;
+  const r = await fetch("/api/admin/restore-latest", {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
+    body: JSON.stringify({
+      restore_token: pendingLocal.restore_token,
+      confirm: true,
+      allow_data_loss: $("local-allow-loss").checked,
+      restore_config: false,
+    }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    $("local-result").textContent = `Chyba: ${d.error}`;
+    return;
+  }
+  await loadLocalBackups();
+  $("local-result").textContent = "Hotovo. Záloha je vrácená.";
+  refreshLive();
 };
 let pendingRestore = null;
 $("btn-restore-preview").onclick = async () => {
@@ -638,7 +742,7 @@ $("btn-restore-preview").onclick = async () => {
   const r = await fetch("/api/admin/restore-preview", {
     method: "POST",
     headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
-    body: JSON.stringify({ passphrase: $("restore-pass").value }),
+    body: "{}",
   });
   const d = await r.json();
   if (!r.ok) {
@@ -1144,7 +1248,7 @@ async function loadDailyReport() {
     kpiBox.appendChild(card);
   }
 
-  const rr = await fetch(`/api/receipts?date=${encodeURIComponent(rep.date)}&limit=100`);
+  const rr = await fetch(`/api/receipts?date=${encodeURIComponent(rep.date)}&limit=10000`);
   const rd = await rr.json().catch(() => ({}));
   const list = rd.receipts || [];
   const box = $("z-receipts");

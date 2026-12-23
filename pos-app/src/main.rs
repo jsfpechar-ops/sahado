@@ -1,10 +1,10 @@
 //! POS appliance entry point: config -> SQLite (WAL) -> hardware -> EET worker
 //! -> mailer scheduler -> axum on 127.0.0.1:8080 (playground default).
 
+mod archive;
 mod ares;
 mod cloud;
 mod config;
-mod crypto;
 mod db;
 mod eet;
 mod hardware;
@@ -14,6 +14,7 @@ mod ops;
 mod qrpay;
 mod receipt;
 mod recovery;
+mod salelog;
 mod updater;
 mod vat;
 mod web;
@@ -408,6 +409,7 @@ async fn async_main(lowspec: bool, config: Config) {
     tokio::spawn(eet::worker::run_outbox_worker(state.clone()));
     tokio::spawn(mailer::run_mail_scheduler(state.clone()));
     tokio::spawn(cloud::run_cloud_loop(state.clone()));
+    tokio::spawn(salelog::run_sale_copy_loop(state.clone()));
     // Brief 03: consolidated ops loop (health refresh + maintenance-window updates).
     tokio::spawn(ops::run_ops_loop(state.clone()));
     tokio::spawn(ops::watch_hardware(state.clone()));

@@ -130,6 +130,7 @@ jobs:
           Copy-Item deploy/nastavit-windows.ps1 "$bundleDir/nastavit-windows.ps1"
           Copy-Item deploy/NASTAVIT-WINDOWS.cmd "$bundleDir/NASTAVIT-WINDOWS.cmd"
           Copy-Item deploy/README.md "$bundleDir/README.md"
+          Copy-Item deploy/pokladna.ico "$bundleDir/pokladna.ico"
           if (-not (Test-Path pos-app/docs/eet2)) {
             Write-Error "pos-app/docs/eet2 not found — cannot bundle EET CA certificates"
             exit 1

@@ -106,7 +106,7 @@ const backup = (env, id, key, method, path, body) =>
 test("each shop stores and reads backups only in its own bucket", async () => {
   const env = fakeEnv({ BACKUPS_SHOP_01: fakeBucket(), BACKUPS_SHOP_02: fakeBucket() });
   const [k1, k2, k9] = [await keyFor(env, "shop-01"), await keyFor(env, "shop-02"), await keyFor(env, "shop-09")];
-  const name = "shop-01_production_2026-12-22_120000.posbackup";
+  const name = "shop-01_production_2026-12-22_abc123.zip";
   assert.equal((await backup(env, "shop-01", k1, "POST", `/api/backup?name=${name}`, "secret")).status, 200);
   assert.deepEqual([env.BACKUPS_SHOP_01.m.size, env.BACKUPS_SHOP_02.m.size], [1, 0]);
   const back = await backup(env, "shop-01", k1, "GET", "/api/backup/latest?mode=production");
@@ -115,10 +115,36 @@ test("each shop stores and reads backups only in its own bucket", async () => {
   assert.equal((await backup(env, "shop-09", k9, "POST", `/api/backup?name=${name}`, "x")).status, 409);
 });
 
+test("a later upload of the same day replaces the earlier one", async () => {
+  const env = fakeEnv({ BACKUPS_SHOP_01: fakeBucket() });
+  const sql = [];
+  const prepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (q) => (sql.push(q), prepare(q));
+  const key = await keyFor(env, "shop-01");
+  await backup(env, "shop-01", key, "POST", "/api/backup?name=shop-01_production_2026-12-22_abc.zip", "x");
+  const del = sql.findIndex((q) => q.startsWith("DELETE FROM backups WHERE device_id = ? AND name = ?"));
+  const add = sql.findIndex((q) => q.startsWith("INSERT INTO backups"));
+  assert.ok(del >= 0 && del < add);
+});
+
 test("the web dashboard does not exist without DASHBOARD_KEY", async () => {
   const env = fakeEnv();
   const open = (e, key) => worker.fetch(new Request("https://w.example/", { headers: { "X-Device-Key": key } }), e, {});
   assert.equal((await open(env, "master-secret")).status, 404);
   assert.equal((await open({ ...env, DASHBOARD_KEY: "d" }, "master-secret")).status, 401);
   assert.equal((await open({ ...env, DASHBOARD_KEY: "d" }, "d")).status, 200);
+});
+
+test("a yearly archive is listed, never overwritten and never the latest backup", async () => {
+  const bucket = fakeBucket();
+  bucket.list = async ({ prefix }) => ({ objects: [...bucket.m.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) });
+  const env = fakeEnv({ BACKUPS_SHOP_01: bucket });
+  const key = await keyFor(env, "shop-01");
+  const call = (method, path, body) => backup(env, "shop-01", key, method, path, body);
+  const name = "archive_production_2027.db.zip";
+  assert.equal((await call("POST", `/api/archive?name=${name}`, "first")).status, 200);
+  assert.equal((await call("POST", `/api/archive?name=${name}`, "second")).status, 200);
+  assert.equal(await new Response((await call("GET", `/api/archive?name=${name}`)).body).arrayBuffer().then((b) => b.byteLength), 5);
+  assert.deepEqual(await (await call("GET", "/api/archives")).json(), { archives: [name] });
+  assert.equal((await call("GET", "/api/backup/latest?mode=production")).status, 404);
 });

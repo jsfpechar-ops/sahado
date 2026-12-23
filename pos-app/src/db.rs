@@ -401,23 +401,56 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
         )?;
     }
 
-    // Schema v15: room for 60 goods buttons (10 in each of 6 groups).
+    // Schema v15: sales waiting to be copied to the cloud (see salelog.rs). A new
+    // number on every change, so a copy already on its way cannot clear it.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 15 {
         run_migration(
             conn,
             r#"
-            CREATE TABLE buttons_v15 (
+            CREATE TABLE IF NOT EXISTS cloud_queue (
+                seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+                sale_id INTEGER NOT NULL UNIQUE
+            );
+            CREATE TRIGGER IF NOT EXISTS cloud_queue_new AFTER INSERT ON sales BEGIN
+                INSERT OR REPLACE INTO cloud_queue (sale_id) VALUES (NEW.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS cloud_queue_eet AFTER UPDATE OF status ON eet_outbox BEGIN
+                INSERT OR REPLACE INTO cloud_queue (sale_id) VALUES (NEW.sale_id);
+            END;
+            PRAGMA user_version = 15;
+            "#,
+        )?;
+    }
+
+    // Schema v16: room for 60 goods buttons (10 in each of 6 groups). Some
+    // registers got this as their v15, so the sale queue is created here too.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 16 {
+        run_migration(
+            conn,
+            r#"
+            CREATE TABLE buttons_v16 (
                 position        INTEGER PRIMARY KEY CHECK (position BETWEEN 1 AND 60),
                 label           TEXT NOT NULL,
                 vat_rate        INTEGER NOT NULL,
                 typical_max_czk INTEGER NOT NULL DEFAULT 5000,
                 active          INTEGER NOT NULL DEFAULT 1
             );
-            INSERT INTO buttons_v15 SELECT position, label, vat_rate, typical_max_czk, active FROM buttons;
+            INSERT INTO buttons_v16 SELECT position, label, vat_rate, typical_max_czk, active FROM buttons;
             DROP TABLE buttons;
-            ALTER TABLE buttons_v15 RENAME TO buttons;
-            PRAGMA user_version = 15;
+            ALTER TABLE buttons_v16 RENAME TO buttons;
+            CREATE TABLE IF NOT EXISTS cloud_queue (
+                seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+                sale_id INTEGER NOT NULL UNIQUE
+            );
+            CREATE TRIGGER IF NOT EXISTS cloud_queue_new AFTER INSERT ON sales BEGIN
+                INSERT OR REPLACE INTO cloud_queue (sale_id) VALUES (NEW.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS cloud_queue_eet AFTER UPDATE OF status ON eet_outbox BEGIN
+                INSERT OR REPLACE INTO cloud_queue (sale_id) VALUES (NEW.sale_id);
+            END;
+            PRAGMA user_version = 16;
             "#,
         )?;
     }
@@ -1743,7 +1776,7 @@ pub fn list_receipts(
     if let Some(d) = date_filter {
         validate_ymd(d).map_err(DbError::Invalid)?;
     }
-    let lim = limit.clamp(1, 500) as i64;
+    let lim = limit.clamp(1, 10_000) as i64;
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ReceiptSummary> {
         Ok(ReceiptSummary {
             receipt_no: r.get(0)?,
@@ -1808,7 +1841,7 @@ pub fn verified_backup_to(
     tag: &str,
 ) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
-    let target = backup_dir.join(format!("pos_{tag}.db"));
+    let target = backup_dir.join(format!("pos_{tag}.db.zip"));
     let tmp = backup_dir.join(format!("pos_{tag}.db.tmp"));
     let _ = std::fs::remove_file(&tmp);
     let escaped = tmp.to_string_lossy().replace('\'', "''");
@@ -1834,24 +1867,31 @@ pub fn verified_backup_to(
         return Err(e);
     }
 
-    if target.exists() {
-        let _ = std::fs::remove_file(&target);
-    }
-    std::fs::rename(&tmp, &target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("přesun ověřené zálohy selhal: {e}")
-    })?;
+    let zipped = std::fs::read(&tmp)
+        .map_err(|e| e.to_string())
+        .and_then(|data| crate::archive::zip_bytes(&format!("pos_{tag}.db"), &data));
+    let part = backup_dir.join(format!("pos_{tag}.db.part"));
+    let written = zipped.and_then(|z| std::fs::write(&part, z).map_err(|e| e.to_string()));
+    let _ = std::fs::remove_file(&tmp);
+    written
+        .and_then(|_| std::fs::rename(&part, &target).map_err(|e| e.to_string()))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("přesun ověřené zálohy selhal: {e}")
+        })?;
     let _ = prune_old_backups(backup_dir);
     Ok(target)
 }
 
 fn backup_bucket_and_limit(name: &str) -> (&'static str, usize) {
     if name.starts_with("pos_production_") {
-        ("production", 30)
+        ("production", 14)
     } else if name.starts_with("pos_playground_") {
-        ("playground", 30)
+        ("playground", 14)
     } else if name.starts_with("pos_pre_restore_") {
         ("pre_restore", 10)
+    } else if name.starts_with("pos_pre_archive_") {
+        ("pre_archive", 3)
     } else if name.starts_with("pos_pre_update_") {
         ("pre_update", 10)
     } else {
@@ -1864,7 +1904,7 @@ fn prune_old_backups(backup_dir: &Path) -> DbResult<()> {
         std::collections::HashMap::new();
     for entry in std::fs::read_dir(backup_dir)?.filter_map(|e| e.ok()) {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !(name.starts_with("pos_") && name.ends_with(".db")) {
+        if !(name.starts_with("pos_") && (name.ends_with(".db") || name.ends_with(".db.zip"))) {
             continue;
         }
         let (bucket, limit) = backup_bucket_and_limit(&name);
@@ -2216,13 +2256,28 @@ mod tests {
     }
 
     #[test]
+    fn a_register_that_got_sixty_buttons_as_v15_still_gets_the_sale_queue() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER cloud_queue_new; DROP TRIGGER cloud_queue_eet; DROP TABLE cloud_queue;
+             PRAGMA user_version = 15;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        conn.execute("INSERT INTO sales (receipt_no, ts, payment_method, total_hale) VALUES (1,'x','cash',1)", []).unwrap();
+        let queued: i64 = conn.query_row("SELECT COUNT(*) FROM cloud_queue", [], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 1);
+    }
+
+    #[test]
     fn migration_v4_adds_storno_of_and_failed_status() {
         // Fresh DB reaches latest schema (v12) with storno_of + barcodes + checkout_id + outbox lease/identity + pending_reports.
         let conn = test_conn();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -2291,7 +2346,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -2634,9 +2689,9 @@ mod tests {
             .collect();
 
         let count_prefix = |p: &str| remaining.iter().filter(|n| n.starts_with(p)).count();
-        assert_eq!(count_prefix("pos_production_"), 30);
-        assert!(!remaining.contains("pos_production_2026-07-05.db"));
-        assert!(remaining.contains("pos_production_2026-07-06.db"));
+        assert_eq!(count_prefix("pos_production_"), 14);
+        assert!(!remaining.contains("pos_production_2026-07-21.db"));
+        assert!(remaining.contains("pos_production_2026-07-22.db"));
         assert!(remaining.contains("pos_production_2026-07-35.db"));
 
         assert_eq!(count_prefix("pos_playground_"), 3);
