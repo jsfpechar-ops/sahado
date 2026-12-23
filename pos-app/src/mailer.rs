@@ -1261,6 +1261,36 @@ mod tests {
         assert_eq!(crate::db::get_sale(&conn, 2).unwrap().unwrap().payment_method, "qr");
     }
 
+    fn month_total_cols(conn: &Connection) -> Vec<String> {
+        conn.execute("UPDATE sales SET ts='2026-07-15T10:00:00+02:00'", []).unwrap();
+        let csv = build_prehled_dph_csv(conn, 2026, 7).unwrap();
+        let total = csv.lines().find(|l| l.starts_with("CELKEM_MESIC")).unwrap();
+        total.split(';').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn monthly_csv_of_a_split_refund_nets_to_zero_cash_and_rounding() {
+        let mut conn = test_db();
+        add_sale(&mut conn, 10_049, "cash", false, None, None);
+        add_sale(&mut conn, 5_050, "cash", true, None, Some(1));
+        add_sale(&mut conn, 4_999, "cash", true, None, Some(1));
+        let cols = month_total_cols(&conn);
+        assert_eq!(cols[3], "0,00", "Hotovost_celkem: {cols:?}");
+        assert_eq!(cols[11], "0,00", "Trzba_celkem_s_DPH: {cols:?}");
+        assert_eq!(cols[13], "0,00", "Zaokrouhleni_hotovosti: {cols:?}");
+        assert_eq!(cols[14], "0,00", "Skutecne_prijato_EET: {cols:?}");
+    }
+
+    #[test]
+    fn monthly_csv_of_a_partly_refunded_cash_sale_shows_the_real_cash() {
+        let mut conn = test_db();
+        add_sale(&mut conn, 10_049, "cash", false, None, None);
+        add_sale(&mut conn, 5_050, "cash", true, None, Some(1));
+        let cols = month_total_cols(&conn);
+        assert_eq!(cols[13], "-0,99", "Zaokrouhleni_hotovosti: {cols:?}");
+        assert_eq!(cols[14], "49,00", "Skutecne_prijato_EET: {cols:?}");
+    }
+
     #[test]
     fn monthly_overview_reconciles_vat_total_rounding_and_eet_total() {
         let mut conn = test_db();

@@ -174,6 +174,7 @@ async function openCashier(app, { ares = true, lang = "cs" } = {}) {
       await page.click("#storno-show");
       await shown("storno-preview");
       await page.waitForFunction((n) => stornoReceiptNo === n, receiptNo);
+      await page.waitForFunction(() => stornoPreview !== null);
     },
     async confirmStorno() {
       await page.click("#storno-confirm");

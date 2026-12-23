@@ -216,6 +216,9 @@ a.topbar-icon-btn { text-decoration: none; }
   background: #a5abb3; color: #fff;
 }
 .pm-pill.selected { background: #5ea897; }
+.pm-pill:disabled { background: #d0d4da; color: #6b7280; cursor: not-allowed; }
+.pm-cash-limit { margin: 0; color: #b00020; font-weight: 600; }
+.price-error { color: #b00020 !important; font-weight: 700; }
 
 .checkout-cash { display: flex; flex-direction: column; gap: 14px; }
 .czk-coins { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; justify-items: center; }

@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::db::Sale;
-use crate::vat::{cash_rounding_hale, fmt_czk_comma};
+use crate::vat::fmt_czk_comma;
 
 /// Which of the three legal document types a sale is printed as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +154,7 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     lines.push(dash.clone());
 
     // --- Totals ---
-    let rounding = cash_rounding_hale(sale.total_hale, &sale.payment_method);
+    let rounding = sale.rounding_hale();
     pair(&mut lines, if kind == DocKind::Full { "Celkem s DPH:" } else { "Celkem za položky:" }, &kc(sale.total_hale));
     if rounding != 0 {
         pair(&mut lines, "Zaokrouhlení (hotovost):", &kc(rounding));
@@ -522,6 +522,7 @@ mod tests {
                 line_hale: total_hale,
                 orig_item_id: None,
             }],
+            stored_received_hale: None,
         }
     }
 
@@ -642,6 +643,22 @@ mod tests {
         let mut sale = storno(test_sale(-10_000));
         sale.orig_total_hale = Some(1_249_040);
         check(&render_receipt(&test_cfg(), &sale), &["STORNO DOKLADU O PRODEJI"], &["OPRAVNÝ"]);
+    }
+
+    #[test]
+    fn cash_receipt_prints_the_rounded_amount_that_was_paid() {
+        let mut sale = test_sale(10_049);
+        sale.stored_received_hale = Some(10_000);
+        let txt = render_receipt(&test_cfg(), &sale);
+        check(&txt, &["Zaokrouhlení (hotovost):", "-0,49 Kč", "K ÚHRADĚ:", "100,00 Kč", "Evidovaná částka: 100,00 Kč"], &[]);
+    }
+
+    #[test]
+    fn partial_cash_refund_prints_the_cash_really_returned() {
+        let mut sale = storno(test_sale(-5_050));
+        sale.stored_received_hale = Some(-5_100);
+        let txt = render_receipt(&test_cfg(), &sale);
+        check(&txt, &["VRÁCENO:", "-51,00 Kč", "Zaokrouhlení (hotovost):", "-0,50 Kč"], &[]);
     }
 
     #[test]

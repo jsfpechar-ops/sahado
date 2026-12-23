@@ -54,6 +54,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/sale", post(api_sale))
         .route("/api/sale/by-checkout/{checkout_id}", get(api_sale_by_checkout))
         .route("/api/storno", post(api_storno))
+        .route("/api/storno/preview", post(api_storno_preview))
         .route("/api/dev/hardware-preview", get(api_hw_preview))
         .route("/api/admin/outbox", get(api_outbox))
         .route("/api/admin/outbox/failed", get(api_outbox_failed))
@@ -776,6 +777,9 @@ struct StornoRequest {
     refund_account: Option<String>,
     /// Same idempotency key as for sales: a retry never refunds twice.
     checkout_id: Option<String>,
+    /// The cash the cashier was shown in the preview (`received_hale`, negative).
+    /// If the receipt changed since, the refund is refused instead of paying a different amount.
+    expected_received_hale: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -784,11 +788,95 @@ struct RefundPart {
     amount_hale: i64,
 }
 
+/// Lines to return: the picked amounts, or everything still left on the receipt.
+/// Too much is refused later in the database transaction.
+fn refund_items(refundable: &[db::RefundableItem], parts: Option<&[RefundPart]>) -> Vec<SaleItemInput> {
+    let wanted = |id: i64| match parts {
+        None => i64::MAX,
+        Some(parts) => parts.iter().filter(|p| p.item_id == id).map(|p| p.amount_hale.max(0)).sum(),
+    };
+    refundable
+        .iter()
+        .filter_map(|i| {
+            let back = match wanted(i.item_id) {
+                i64::MAX => i.remaining_hale,
+                n => n,
+            };
+            (back > 0).then(|| SaleItemInput {
+                position: i.position,
+                label: if back < i.line_hale { format!("{} (část)", i.label) } else { i.label.clone() },
+                vat_rate: i.vat_rate,
+                qty: 1,
+                line_hale: -back,
+                orig_item_id: Some(i.item_id),
+            })
+        })
+        .collect()
+}
+
+const STALE_REFUND_MSG: &str =
+    "Účtenka se mezitím změnila. Vrácená částka je jiná, než jste viděli. Stornujte ji znovu z aktuálního náhledu.";
+
+#[derive(Deserialize)]
+struct StornoPreviewRequest {
+    receipt_no: i64,
+    items: Option<Vec<RefundPart>>,
+}
+
+/// POST /api/storno/preview — what the cashier will hand back for the picked lines.
+/// The same calculation as the refund itself, so the amount on the screen is the amount paid.
+async fn api_storno_preview(State(s): State<Arc<AppState>>, Json(req): Json<StornoPreviewRequest>) -> Response {
+    let db = s.db.lock().unwrap();
+    let original = match db::get_sale(&db, req.receipt_no) {
+        Ok(Some(sale)) if !sale.is_storno => sale,
+        Ok(Some(_)) => return (StatusCode::CONFLICT, Json(json!({"error": "Tohle už je storno."}))).into_response(),
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "Účtenka s tímto číslem není."}))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    };
+    let refundable = db::refundable_items(&db, req.receipt_no).unwrap_or_default();
+    let items = refund_items(&refundable, req.items.as_deref());
+    if items.is_empty() {
+        return (StatusCode::CONFLICT, Json(json!({"error": "vyberte, co se vrací"}))).into_response();
+    }
+    for it in &items {
+        let Some(orig_it) = refundable.iter().find(|r| Some(r.item_id) == it.orig_item_id) else {
+            return (StatusCode::CONFLICT, Json(json!({"error": "neplatná položka ke stornu"}))).into_response();
+        };
+        if -it.line_hale > orig_it.remaining_hale {
+            return (StatusCode::CONFLICT, Json(json!({"error": "Tolik u této položky vrátit nejde."}))).into_response();
+        }
+    }
+    let exact: i64 = items.iter().map(|i| i.line_hale).sum();
+    match db::refund_received_hale(&db, &original, exact) {
+        Ok(received) => Json(json!({
+            "total_hale": exact,
+            "received_hale": received,
+            "payment_method": original.payment_method,
+        }))
+        .into_response(),
+        Err(db::DbError::Invalid(msg)) => (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoRequest>) -> Response {
     if let Some(resp) = settings_lost_response(&s) {
         return resp;
     }
     let reason = clean_buyer_text(req.reason.as_deref()).unwrap_or_else(|| db::STORNO_REASONS[0].to_string());
+    let checkout = req.checkout_id.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    let already = checkout.and_then(|cid| {
+        let db = s.db.lock().unwrap();
+        db::get_sale_by_checkout_id(&db, cid).ok().flatten()
+    });
+    if let Some(sale) = already.filter(|sale| sale.is_storno && sale.storno_of == Some(req.receipt_no)) {
+        return Json(json!({
+            "ok": true, "duplicate": true, "storno_of": sale.storno_of, "receipt_no": sale.receipt_no,
+            "total_hale": sale.total_hale, "received_hale": sale.received_hale(),
+            "pok": sale.pok_code, "print_failed": false,
+        }))
+        .into_response();
+    }
     let original = {
         let db = s.db.lock().unwrap();
         match db::get_sale(&db, req.receipt_no) {
@@ -808,31 +896,14 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         let db = s.db.lock().unwrap();
         db::refundable_items(&db, req.receipt_no).unwrap_or_default()
     };
-    let wanted = |id: i64| match &req.items {
-        None => i64::MAX,
-        Some(parts) => parts.iter().filter(|p| p.item_id == id).map(|p| p.amount_hale.max(0)).sum(),
-    };
-    let items: Vec<SaleItemInput> = refundable
-        .iter()
-        .filter_map(|i| {
-            let back = match wanted(i.item_id) {
-                i64::MAX => i.remaining_hale,
-                n => n, // too much is refused in the database transaction
-            };
-            (back > 0).then(|| SaleItemInput {
-                position: i.position,
-                label: if back < i.line_hale { format!("{} (část)", i.label) } else { i.label.clone() },
-                vat_rate: i.vat_rate,
-                qty: 1,
-                line_hale: -back,
-                orig_item_id: Some(i.item_id),
-            })
-        })
-        .collect();
+    let items = refund_items(&refundable, req.items.as_deref());
     if items.is_empty() {
         let msg = if req.items.is_some() { "vyberte, co se vrací" } else { "tato účtenka již byla stornována" };
         return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response();
     }
+    let Some(expected) = req.expected_received_hale else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Účtenka se změnila. Stornujte ji znovu z aktuálního náhledu."}))).into_response();
+    };
     let input = SaleInput {
         items,
         payment_method: original.payment_method.clone(),
@@ -853,12 +924,27 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         let eet_id = db::EetIdentity::from_cfg(&cfg.eet);
         drop(cfg);
         let mut db = s.db.lock().unwrap();
+        let committed_before = checkout
+            .and_then(|cid| db::get_sale_by_checkout_id(&db, cid).ok().flatten())
+            .is_some();
+        if !committed_before {
+            let exact: i64 = input.items.iter().map(|i| i.line_hale).sum();
+            match db::refund_received_hale(&db, &original, exact) {
+                Ok(received) if received == expected => {}
+                Ok(_) => return (StatusCode::CONFLICT, Json(json!({"error": STALE_REFUND_MSG}))).into_response(),
+                Err(db::DbError::Invalid(msg)) => {
+                    return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response()
+                }
+                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+            }
+        }
         match db::commit_sale_idempotent_with_identity(&mut db, &input, &rates, Some(&eet_id)) {
             Ok((sale, false)) => sale,
             Ok((sale, true)) => {
                 return Json(json!({
                     "ok": true, "duplicate": true, "storno_of": sale.storno_of, "receipt_no": sale.receipt_no,
-                    "total_hale": sale.total_hale, "pok": sale.pok_code, "print_failed": false,
+                    "total_hale": sale.total_hale, "received_hale": sale.received_hale(),
+                    "pok": sale.pok_code, "print_failed": false,
                 }))
                 .into_response()
             }
@@ -884,8 +970,9 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         }
     }
     let receipt = render_receipt(&s.cfg(), &sale);
-    // A cash refund needs the drawer, exactly like a cash sale.
-    if sale.payment_method == "cash" {
+    // A cash refund needs the drawer, exactly like a cash sale. Nothing moves when
+    // the rounded share is zero (a small partial refund of a rounded receipt).
+    if sale.payment_method == "cash" && sale.received_hale() != 0 {
         if let Err(e) = s.hardware.kick_drawer() {
             crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("pokladní zásuvka storna {}: {e}", sale.receipt_no));
             crate::ops::set_status(&s, "hw_drawer", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("zásuvka selhala: {e}"));
@@ -941,8 +1028,8 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
     }
     Json(json!({
         "ok": true, "storno_of": req.receipt_no, "receipt_no": sale.receipt_no,
-        "total_hale": sale.total_hale, "kh_section": sale.kh_section,
-        "pok": sale.pok_code, "receipt": receipt,
+        "total_hale": sale.total_hale, "received_hale": sale.received_hale(),
+        "kh_section": sale.kh_section, "pok": sale.pok_code, "receipt": receipt,
         "print_failed": print_failed,
         "print_error": print_error,
     }))
@@ -2822,6 +2909,128 @@ mod tests {
         let mut prod = dev_cfg();
         prod.server.mode = "production".into();
         assert_eq!(setup_completeness(&prod, true)["complete"], false);
+    }
+
+    fn test_state() -> std::sync::Arc<crate::AppState> {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        let cfg: crate::config::Config = toml::from_str(include_str!("../../config.toml")).unwrap();
+        let hw = crate::hardware::mock::MockHardware::new(&std::env::temp_dir().join("pos_storno_test_logs")).unwrap();
+        std::sync::Arc::new(crate::AppState {
+            config: std::sync::RwLock::new(cfg),
+            db: std::sync::Mutex::new(conn),
+            hardware: std::sync::Arc::new(hw),
+            scanner: crate::hardware::scanner::ScannerHub::new(),
+            signer: std::sync::RwLock::new(None),
+            cloud_status: std::sync::RwLock::new(serde_json::json!({})),
+            pending_restore: std::sync::Mutex::new(None),
+            http: reqwest::Client::new(),
+        })
+    }
+
+    fn cash_sale_input(hale: i64) -> crate::db::SaleInput {
+        crate::db::SaleInput {
+            items: vec![crate::db::SaleItemInput {
+                position: 1,
+                label: "Zboží".into(),
+                vat_rate: 21,
+                qty: 1,
+                line_hale: hale,
+                orig_item_id: None,
+            }],
+            payment_method: "cash".into(),
+            buyer_ico: None,
+            buyer_dic: None,
+            buyer_name: None,
+            buyer_address: None,
+            storno_reason: None,
+            refund_account: None,
+            cash_given_hale: None,
+            is_storno: false,
+            storno_of: None,
+            checkout_id: None,
+        }
+    }
+
+    fn run<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(fut)
+    }
+
+    async fn reply(resp: axum::response::Response) -> (axum::http::StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn storno_count(s: &crate::AppState) -> i64 {
+        let db = s.db.lock().unwrap();
+        db.query_row("SELECT COUNT(*) FROM sales WHERE storno_of = 1", [], |r| r.get(0)).unwrap()
+    }
+
+    fn storno_body(item_id: i64, hale: i64, expected: Option<i64>, checkout: Option<&str>) -> super::StornoRequest {
+        serde_json::from_value(serde_json::json!({
+            "receipt_no": 1,
+            "items": [{"item_id": item_id, "amount_hale": hale}],
+            "checkout_id": checkout,
+            "expected_received_hale": expected,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn cash_storno_pays_only_the_amount_that_was_previewed() {
+        let s = test_state();
+        let item_id = {
+            let mut db = s.db.lock().unwrap();
+            crate::db::commit_sale(&mut db, &cash_sale_input(10_049), &crate::config::VatRates::default()).unwrap();
+            crate::db::refundable_items(&db, 1).unwrap()[0].item_id
+        };
+        let preview = |hale: i64| {
+            let req: super::StornoPreviewRequest = serde_json::from_value(serde_json::json!({
+                "receipt_no": 1, "items": [{"item_id": item_id, "amount_hale": hale}],
+            }))
+            .unwrap();
+            run(async { reply(super::api_storno_preview(axum::extract::State(s.clone()), axum::Json(req)).await).await })
+        };
+        let (status, shown) = preview(4_999);
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(shown["received_hale"], -5_000);
+
+        let storno = |hale: i64, expected: i64, checkout: Option<&str>| {
+            let req = storno_body(item_id, hale, Some(expected), checkout);
+            run(async { reply(super::api_storno(axum::extract::State(s.clone()), axum::Json(req)).await).await })
+        };
+        assert_eq!(storno(5_050, -5_100, Some("chk-other")).0, axum::http::StatusCode::OK);
+
+        let (status, body) = storno(4_999, -5_000, Some("chk-stale"));
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body["error"], super::STALE_REFUND_MSG);
+        assert_eq!(storno_count(&s), 1, "the stale request added nothing");
+
+        let (status, fresh) = preview(4_999);
+        assert_eq!((status, fresh["received_hale"].clone()), (axum::http::StatusCode::OK, serde_json::json!(-4_900)));
+        let (status, paid) = storno(4_999, -4_900, Some("chk-fresh"));
+        assert_eq!((status, paid["received_hale"].clone()), (axum::http::StatusCode::OK, serde_json::json!(-4_900)));
+        assert_eq!(storno_count(&s), 2);
+
+        let (status, again) = storno(4_999, -4_900, Some("chk-fresh"));
+        assert_eq!(status, axum::http::StatusCode::OK, "a retry after a lost answer");
+        assert_eq!(again["duplicate"], true);
+        assert_eq!(storno_count(&s), 2, "the retry refunded nothing twice");
+    }
+
+    #[test]
+    fn storno_without_the_previewed_amount_is_refused() {
+        let s = test_state();
+        let item_id = {
+            let mut db = s.db.lock().unwrap();
+            crate::db::commit_sale(&mut db, &cash_sale_input(10_049), &crate::config::VatRates::default()).unwrap();
+            crate::db::refundable_items(&db, 1).unwrap()[0].item_id
+        };
+        let req = storno_body(item_id, 5_050, None, None);
+        let (status, _) = run(async { reply(super::api_storno(axum::extract::State(s.clone()), axum::Json(req)).await).await });
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(storno_count(&s), 0);
     }
 
     #[test]
