@@ -1485,9 +1485,12 @@ async fn api_ucetni_export(
     let Some((y, m)) = parse_year_month(&ym) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
+    let (archive_dir, mode) = archive_place(&s);
     let csv = {
         let db = s.db.lock().unwrap();
-        crate::mailer::build_ucetni_doklady_csv(&db, y, m, detail)
+        crate::archive::with_month(&db, &archive_dir, mode, y, m, |c| {
+            crate::mailer::build_ucetni_doklady_csv(c, y, m, detail)
+        })
     };
     match csv {
         Ok(csv) => (
@@ -1498,8 +1501,14 @@ async fn api_ucetni_export(
             csv,
         )
             .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     }
+}
+
+/// Where this mode's yearly archives are.
+fn archive_place(s: &AppState) -> (std::path::PathBuf, &'static str) {
+    let cfg = s.cfg();
+    (cfg.backup_dir().join("archive"), crate::cloud::backup_mode_tag(&cfg))
 }
 
 async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>) -> Response {
@@ -1515,16 +1524,19 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
     if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     }
+    let (archive_dir, mode) = archive_place(&s);
     let (csv1, csv2, csv3) = {
         let db = s.db.lock().unwrap();
-        let a = crate::mailer::build_prehled_dph_csv(&db, y, m);
-        let b = crate::mailer::build_doklady_a4_csv(&db, y, m);
-        let c = crate::mailer::build_ucetni_doklady_csv(&db, y, m, false);
-        match (a, b, c) {
-            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()
-            }
+        let built = crate::archive::with_month(&db, &archive_dir, mode, y, m, |c| {
+            Ok((
+                crate::mailer::build_prehled_dph_csv(c, y, m)?,
+                crate::mailer::build_doklady_a4_csv(c, y, m)?,
+                crate::mailer::build_ucetni_doklady_csv(c, y, m, false)?,
+            ))
+        });
+        match built {
+            Ok(csvs) => csvs,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
         }
     };
     let cfg = s.cfg().clone();

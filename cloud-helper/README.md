@@ -26,6 +26,8 @@ Unknown device ids are registered in D1 on first sight.
 | `GET /api/sales?from=YYYY-MM-DD&to=YYYY-MM-DD` | — | `{rows:[...]}` |
 | `POST /api/backup?name=<object-name>` | raw ciphertext (`application/octet-stream`, max 50 MB) | `{ok:true, name, size}` |
 | `GET /api/backup/latest` | — | raw bytes + `X-Backup-Name` + `X-Backup-Sha256` headers (latest row from D1) |
+| `POST /api/archive?name=` | ciphertext | yearly archive; kept for good, never overwritten |
+| `GET /api/archive?name=`, `GET /api/archives` | — | one archive / `{archives:[name]}` |
 | `GET /api/backups` | — | `{backups:[{name,size,uploaded_at}]}` |
 | `GET /` | `Authorization: Basic <b64(user:password)>` or `X-Device-Key` | read-only HTML dashboard (401 without valid credentials) |
 

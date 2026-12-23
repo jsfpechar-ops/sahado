@@ -817,5 +817,11 @@ window.POS_VI = {
 "Na firmu": "Cho công ty",
 "nastavení načteno": "đã tải cài đặt",
 "verze {0}": "phiên bản {0}",
-"běží {0}": "đã chạy {0}"
+"běží {0}": "đã chạy {0}",
+"Roční archiv": "Lưu trữ theo năm",
+"Archiv na internetu": "Lưu trữ trên internet",
+"roční archiv vytvořen: {0}": "đã lưu trữ năm: {0}",
+"roční archiv selhal: {0}": "lưu trữ theo năm lỗi: {0}",
+"archivy na internetu v pořádku (odesláno {0}, staženo {1})": "lưu trữ internet ổn (đã gửi {0}, đã tải {1})",
+"archiv se nepodařilo poslat na internet: {0}": "không gửi được bản lưu trữ lên internet: {0}"
 };

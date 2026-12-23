@@ -36,3 +36,5 @@ rand = "0.8"
 hex = "0.4"
 # Draws the bank payment code (no dependencies of its own)
 qrcodegen = "1.8"
+# Zipped archives and backups (pure Rust; Windows opens them by itself)
+zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -424,6 +424,41 @@ async function handleBackupsList(url, env, deviceId) {
   return json({ backups: results ?? [] });
 }
 
+// Yearly archives: kept for good, apart from the rotating backups, so they are
+// never pruned and never returned as "the latest backup".
+const archiveKey = (deviceId, name) => `${deviceId}/archive/${name}`;
+
+async function handleArchivePost(request, url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
+  const name = url.searchParams.get("name");
+  if (!name || !SAFE_NAME_RE.test(name)) return err(400, "bad archive name");
+  const body = await request.arrayBuffer();
+  if (body.byteLength === 0) return err(400, "empty archive");
+  if (body.byteLength > MAX_BACKUP_BYTES) return err(413, "archive exceeds 50 MB limit");
+  // The first upload wins: a stored year can never be replaced.
+  if (!(await bucket.get(archiveKey(deviceId, name)))) await bucket.put(archiveKey(deviceId, name), body);
+  return json({ ok: true, name });
+}
+
+async function handleArchiveGet(url, env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
+  const name = url.searchParams.get("name");
+  if (!name || !SAFE_NAME_RE.test(name)) return err(400, "bad archive name");
+  const object = await bucket.get(archiveKey(deviceId, name));
+  if (!object) return err(404, "no such archive");
+  return new Response(object.body, { status: 200, headers: { "Content-Type": OCTET_CT } });
+}
+
+async function handleArchiveList(env, deviceId) {
+  const bucket = bucketFor(env, deviceId);
+  if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
+  const prefix = archiveKey(deviceId, "");
+  const listed = await bucket.list({ prefix });
+  return json({ archives: listed.objects.map((o) => o.key.slice(prefix.length)) });
+}
+
 // ---------- dashboard (GET /) ----------
 
 function esc(s) {
@@ -582,6 +617,12 @@ export default {
             return await handleBackupLatest(url, env, deviceId);
           case "GET /api/backups":
             return await handleBackupsList(url, env, deviceId);
+          case "POST /api/archive":
+            return await handleArchivePost(request, url, env, deviceId);
+          case "GET /api/archive":
+            return await handleArchiveGet(url, env, deviceId);
+          case "GET /api/archives":
+            return await handleArchiveList(env, deviceId);
           default:
             return err(404, "not found");
         }
