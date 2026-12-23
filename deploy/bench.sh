@@ -32,8 +32,10 @@ RSS_MB=$(( RSS_KB / 1024 ))
 BODY='{"items":[{"position":1,"price_czk":"100"}],"payment_method":"cash"}'
 TIMES_FILE=$(mktemp)
 for _ in $(seq 1 30); do
-    MS=$(curl -s -o /dev/null -w '%{time_total}' -X POST \
-        -H 'Content-Type: application/json' -d "$BODY" \
+    MS=$(curl -sf -o /dev/null -w '%{time_total}' -X POST \
+        -H 'Content-Type: application/json' \
+        -H 'X-Requested-With: pos-ui' \
+        -d "$BODY" \
         http://127.0.0.1:8080/api/sale)
     # time_total is seconds (float) -> milliseconds, integer
     echo "$MS" | awk '{ printf "%d\n", $1 * 1000 }' >> "$TIMES_FILE"
