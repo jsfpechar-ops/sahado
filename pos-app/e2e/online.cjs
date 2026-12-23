@@ -26,11 +26,20 @@ test("official EET test server confirms a sale and its storno", async () => {
   assert.match(await app.lastText(), POK);
 });
 
-test("ARES fills in the company, and says so when it does not exist", async () => {
-  await c.page.check("#toggle-b2b");
+test("live ARES fills in the company, and says so when it does not exist", async () => {
+  await c.add("12000");
+  await c.page.click("#btn-pay");
+  await c.shown("firm-modal");
+  await c.page.click("#firm-yes");
   await c.page.fill("#buyer-ico", "27082440");
   await c.page.click("#btn-ares");
   await c.page.waitForFunction(() => document.getElementById("buyer-name").value);
+  assert.equal(await c.page.inputValue("#buyer-name"), "Alza.cz a.s.");
   assert.equal(await c.page.inputValue("#buyer-dic"), "CZ27082440");
-  assert.equal((await fetch(app.url + "/api/ares/00000000")).status, 404);
+
+  await c.page.fill("#buyer-ico", "99999999");
+  await c.page.click("#btn-ares");
+  await c.page.waitForFunction(() => document.getElementById("toast").textContent.includes("neexistuje"));
+  assert.equal(await c.page.inputValue("#buyer-name"), "");
+  assert.equal((await fetch(app.url + "/api/ares/99999999")).status, 404);
 });

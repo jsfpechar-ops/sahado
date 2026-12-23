@@ -45,7 +45,7 @@ function configFor({ port, eetUrl = NOWHERE, eetTimeoutMs = 2000, autoUpdate = f
   return set(cfg, "auto_update", String(autoUpdate));
 }
 
-async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000 } = {}) {
+async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000, aresUrl } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pos-e2e-"));
   const port = await freePort();
   fs.writeFileSync(path.join(dir, "config.toml"), configFor({ port, eetUrl, eetTimeoutMs }));
@@ -54,6 +54,7 @@ async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000 } = {}) {
   fs.copyFileSync(binary(), exe);
   fs.chmodSync(exe, 0o755);
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("POS_")));
+  if (aresUrl) env.POS_ARES_URL = aresUrl;
   const child = spawn(exe, [], { cwd: dir, stdio: "ignore", env });
   const url = `http://127.0.0.1:${port}`;
   const get = (u) => fetch(url + u).then((r) => r.json());

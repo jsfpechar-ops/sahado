@@ -41,10 +41,34 @@ fn parse_company(v: &Value) -> Option<Company> {
     })
 }
 
+/// `POS_ARES_URL` points the lookup at a loopback mock for deterministic tests. Any other
+/// host is ignored, so the register cannot be redirected to a server off the machine.
+fn ares_base() -> String {
+    let configured = std::env::var("POS_ARES_URL")
+        .ok()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty());
+    match configured {
+        Some(url) if is_loopback_url(&url) => url,
+        Some(_) => {
+            tracing::warn!("POS_ARES_URL ignored: only a loopback address is accepted");
+            ARES_URL.to_string()
+        }
+        None => ARES_URL.to_string(),
+    }
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    })
+}
+
 /// Ok(None) = ARES answered that no such company exists.
 pub async fn lookup(client: &reqwest::Client, ico: &str) -> Result<Option<Company>, String> {
     let resp = client
-        .get(format!("{ARES_URL}/{ico}"))
+        .get(format!("{}/{ico}", ares_base()))
         .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
@@ -70,6 +94,22 @@ mod tests {
         assert_eq!(normalize_ico("270 82 440").as_deref(), Some("27082440"));
         for bad in ["", "123456789", "2708244A", "../x"] {
             assert_eq!(normalize_ico(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ares_override_is_limited_to_loopback() {
+        assert!(is_loopback_url("http://127.0.0.1:8123/ekonomicke-subjekty"));
+        assert!(is_loopback_url("http://localhost:9/x"));
+        assert!(is_loopback_url("http://[::1]:9/x"));
+        for bad in [
+            "http://ares.gov.cz/x",
+            "http://127.0.0.1@ares.gov.cz/x",
+            "http://127.0.0.1:80@ares.gov.cz/x",
+            "ftp://127.0.0.1/x",
+            "not a url",
+        ] {
+            assert!(!is_loopback_url(bad), "{bad}");
         }
     }
 

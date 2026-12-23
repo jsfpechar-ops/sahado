@@ -29,6 +29,12 @@ const QUARANTINE: &str = "update_quarantine.json";
 /// the sha256 check would not help since they would also control SHA256SUMS.
 pub const GITHUB_REPO: &str = "jsfpechar-ops/sahado";
 
+/// SHA-1 thumbprint of the Authenticode certificate that signs official releases.
+/// The release workflow pins it at compile time from the signing certificate. A build
+/// without it trusts only the signer of the running pos.exe, and only if that is valid.
+#[cfg_attr(not(windows), allow(dead_code))]
+const PINNED_PUBLISHER_THUMBPRINT: Option<&str> = option_env!("POS_PUBLISHER_THUMBPRINT");
+
 fn apply_github_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     match std::env::var("POS_GITHUB_TOKEN")
         .ok()
@@ -302,6 +308,122 @@ fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Authenticode verdict for one file, as Windows reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Authenticode {
+    /// `Get-AuthenticodeSignature` status such as `Valid`, `NotSigned` or `UnknownError`.
+    status: String,
+    /// SHA-1 thumbprint of the signer certificate when the file carries a signature.
+    thumbprint: Option<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_thumbprint(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// Trust rule on top of the OS verdict: Windows must report `Valid` (intact file, chain
+/// to a trusted root) AND the signer must be the expected publisher certificate.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_publisher(sig: &Authenticode, trusted_thumbprint: &str) -> Result<(), String> {
+    let trusted = normalize_thumbprint(trusted_thumbprint);
+    if trusted.is_empty() {
+        return Err("no trusted publisher configured".into());
+    }
+    if sig.status != "Valid" {
+        return Err(format!("Authenticode signature is not valid (status {})", sig.status));
+    }
+    match sig.thumbprint.as_deref().map(normalize_thumbprint) {
+        Some(signer) if signer == trusted => Ok(()),
+        Some(signer) => Err(format!("signed by another publisher (certificate {signer}, expected {trusted})")),
+        None => Err("signature has no signer certificate".into()),
+    }
+}
+
+#[cfg(windows)]
+fn powershell_path() -> PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Windows' own verdict: Get-AuthenticodeSignature runs WinVerifyTrust. The file reaches
+/// the script through the environment, never spliced into the script text.
+#[cfg(windows)]
+fn read_authenticode(path: &Path) -> Result<Authenticode, String> {
+    const SCRIPT: &str = "$s = Get-AuthenticodeSignature -LiteralPath $env:POS_SIGNED_FILE; $t = $null; if ($s.SignerCertificate) { $t = $s.SignerCertificate.Thumbprint }; [pscustomobject]@{ status = [string]$s.Status; thumbprint = $t } | ConvertTo-Json -Compress";
+    let out = std::process::Command::new(powershell_path())
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("POS_SIGNED_FILE", path)
+        .output()
+        .map_err(|e| format!("Authenticode check could not start: {e}"))?;
+    if !out.status.success() {
+        return Err("Authenticode check failed".into());
+    }
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Authenticode check returned unreadable output: {e}"))?;
+    Ok(Authenticode {
+        status: v["status"].as_str().unwrap_or("Unknown").to_string(),
+        thumbprint: v["thumbprint"].as_str().map(str::to_string),
+    })
+}
+
+/// The publisher this build accepts: the pinned certificate, or else the signer of the
+/// running pos.exe when that binary is itself validly signed.
+#[cfg(windows)]
+fn trusted_publisher() -> Result<String, String> {
+    if let Some(pinned) = PINNED_PUBLISHER_THUMBPRINT.map(normalize_thumbprint).filter(|t| !t.is_empty()) {
+        return Ok(pinned);
+    }
+    let running = read_authenticode(&exe_path())?;
+    match running.thumbprint {
+        Some(t) if running.status == "Valid" => Ok(normalize_thumbprint(&t)),
+        _ => Err("no trusted publisher: this build pins none and the running pos.exe is not validly signed".into()),
+    }
+}
+
+#[cfg(windows)]
+fn verify_publisher_with(path: &Path, trusted_thumbprint: &str) -> Result<(), String> {
+    check_publisher(&read_authenticode(path)?, trusted_thumbprint)
+}
+
+/// Refuses any file that is not signed by the trusted publisher. Runs before a staged
+/// binary is executed or swapped into place.
+#[cfg(windows)]
+fn verify_publisher(path: &Path) -> Result<(), String> {
+    verify_publisher_with(path, &trusted_publisher()?)
+}
+
+/// Accepts downloaded bytes as the staged update only if the sha256 matches, the file
+/// is signed by the trusted publisher and it answers `--version`. Rejected files are removed.
+fn accept_staged_bytes(staged: &Path, bytes: &[u8], sha256: &str) -> Result<(), String> {
+    verify_sha256(bytes, sha256)?;
+    std::fs::write(staged, bytes).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        if let Err(e) = verify_publisher(staged) {
+            let _ = std::fs::remove_file(staged);
+            return Err(e);
+        }
+        let smoke = std::process::Command::new(staged).arg("--version").output();
+        let valid = smoke
+            .as_ref()
+            .map(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).starts_with("pos ")
+            })
+            .unwrap_or(false);
+        if !valid {
+            let _ = std::fs::remove_file(staged);
+            return Err("staged binary failed --version smoke test".into());
+        }
+    }
+    Ok(())
+}
+
 /// True when a previously downloaded + sha256-verified `<exe>.new` exists.
 pub fn has_staged() -> bool {
     staged_path().exists()
@@ -340,23 +462,7 @@ async fn stage_release(state: &AppState, release: &ReleaseInfo) -> Result<String
         return Err(format!("download {}", resp.status()));
     }
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    verify_sha256(&bytes, &sha)?;
-    std::fs::write(&staged, &bytes).map_err(|e| e.to_string())?;
-    #[cfg(windows)]
-    {
-        let smoke = std::process::Command::new(&staged).arg("--version").output();
-        let valid = smoke
-            .as_ref()
-            .map(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).starts_with("pos ")
-            })
-            .unwrap_or(false);
-        if !valid {
-            let _ = std::fs::remove_file(&staged);
-            return Err("staged binary failed --version smoke test".into());
-        }
-    }
+    accept_staged_bytes(&staged, &bytes, &sha)?;
     // marker BEFORE swapping so a crash mid-swap is detectable
     write_marker_at(&marker_path(), release, &staged, &old_path(), false)?;
     Ok(release.tag.clone())
@@ -490,6 +596,15 @@ pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
             release.tag
         ));
     }
+    #[cfg(windows)]
+    {
+        // The staged file sat on disk since the download: check it again before the swap.
+        let staged = staged_path();
+        if let Err(e) = verify_publisher(&staged) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
+        }
+    }
     let safe_tag: String = release
         .tag
         .chars()
@@ -607,7 +722,7 @@ mod tests {
     #[test]
     fn windows_scripts_start_with_utf8_byte_order_mark() {
         let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy");
-        for name in ["install.ps1", "uninstall.ps1", "watchdog.ps1", "audit.ps1", "nastavit-windows.ps1"] {
+        for name in ["install.ps1", "uninstall.ps1", "watchdog.ps1", "audit.ps1", "nastavit-windows.ps1", "verify-bundle.ps1"] {
             let bytes = std::fs::read(deploy.join(name)).unwrap();
             assert!(
                 bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
@@ -743,6 +858,98 @@ mod tests {
         crate::db::migrate(&conn).unwrap();
         let bkp = create_verified_pre_update_backup(&conn, &dir, "v0.3.2").unwrap();
         assert!(bkp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sig(status: &str, thumbprint: Option<&str>) -> Authenticode {
+        Authenticode { status: status.into(), thumbprint: thumbprint.map(str::to_string) }
+    }
+
+    #[test]
+    fn publisher_check_accepts_valid_signature_from_the_trusted_certificate() {
+        let trusted = "ab cd:ef 01";
+        assert!(check_publisher(&sig("Valid", Some("ABCDEF01")), trusted).is_ok());
+        assert!(check_publisher(&sig("Valid", Some("abcdef01")), trusted).is_ok());
+        assert!(check_publisher(&sig("Valid", Some("AB:CD:EF:01")), trusted).is_ok());
+    }
+
+    #[test]
+    fn publisher_check_rejects_every_status_that_is_not_valid() {
+        for status in ["NotSigned", "HashMismatch", "NotTrusted", "UnknownError", "Incompatible"] {
+            let err = check_publisher(&sig(status, Some("ABCDEF01")), "ABCDEF01").unwrap_err();
+            assert!(err.contains(status), "{err}");
+        }
+    }
+
+    #[test]
+    fn publisher_check_rejects_another_publisher_and_missing_identity() {
+        let err = check_publisher(&sig("Valid", Some("00112233")), "ABCDEF01").unwrap_err();
+        assert!(err.contains("another publisher"), "{err}");
+        assert!(check_publisher(&sig("Valid", None), "ABCDEF01").is_err());
+        assert!(check_publisher(&sig("Valid", Some("ABCDEF01")), "  ").is_err(), "an empty pin trusts nobody");
+    }
+
+    #[test]
+    fn staged_bytes_with_a_wrong_digest_are_never_written() {
+        let path = std::env::temp_dir().join(format!("pos-stage-{}.exe.new", uuid::Uuid::new_v4()));
+        assert!(accept_staged_bytes(&path, b"update", &sha256_hex(b"other")).is_err());
+        assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    fn sign_with_throwaway_certificate(file: &Path) -> String {
+        // The certificate is created in the current user's store only to sign, then
+        // removed together with its key. No trust store is touched.
+        const SCRIPT: &str = r#"$c = New-SelfSignedCertificate -Subject 'CN=POS updater test (untrusted)' -Type CodeSigningCert -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256; try { $null = Set-AuthenticodeSignature -LiteralPath $env:POS_SIGNED_FILE -Certificate $c -HashAlgorithm SHA256; $c.Thumbprint } finally { Remove-Item -LiteralPath ('Cert:\CurrentUser\My\' + $c.Thumbprint) -DeleteKey -Force }"#;
+        let out = std::process::Command::new(powershell_path())
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env("POS_SIGNED_FILE", file)
+            .output()
+            .expect("start powershell");
+        assert!(out.status.success(), "signing failed: {}", String::from_utf8_lossy(&out.stderr));
+        let thumb = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(thumb.len(), 40, "unexpected thumbprint output: {thumb}");
+        thumb
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsigned_test_binary_is_reported_not_signed_and_refused() {
+        let exe = std::env::current_exe().unwrap();
+        let verdict = read_authenticode(&exe).unwrap();
+        assert_eq!(verdict.status, "NotSigned");
+        assert_eq!(verdict.thumbprint, None);
+        assert!(verify_publisher_with(&exe, "ABCDEF01").is_err());
+        assert!(verify_publisher(&exe).is_err(), "an unsigned running binary pins no publisher");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsigned_binary_is_deleted_before_it_can_be_accepted_as_staged() {
+        let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let path = std::env::temp_dir().join(format!("pos-stage-{}.exe.new", uuid::Uuid::new_v4()));
+        let err = accept_staged_bytes(&path, &bytes, &sha256_hex(&bytes)).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!path.exists(), "a rejected staged file must not stay on disk");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn self_signed_copy_of_the_test_binary_is_rejected_by_windows() {
+        let dir = std::env::temp_dir().join(format!("pos-authenticode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("pos.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        let thumb = sign_with_throwaway_certificate(&copy);
+
+        let verdict = read_authenticode(&copy).unwrap();
+        assert_ne!(verdict.status, "Valid", "Windows must not trust a self-signed publisher");
+        assert_eq!(verdict.thumbprint.as_deref(), Some(thumb.as_str()));
+        assert!(
+            verify_publisher_with(&copy, &thumb).is_err(),
+            "a matching thumbprint alone is not enough: the chain must be trusted"
+        );
+        assert!(verify_publisher_with(&copy, "0000000000000000000000000000000000000000").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
