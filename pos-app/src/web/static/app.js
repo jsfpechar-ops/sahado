@@ -1549,7 +1549,16 @@ $("storno-confirm").onclick = async () => {
   }
 };
 
-loadConfig().then(loadButtons).then(() => {
+const splashStarted = Date.now();
+function hideSplash() {
+  const splash = $("splash");
+  if (!splash) return;
+  sessionStorage.setItem("splashSeen", "1");
+  // Long enough to be seen, never a flash.
+  setTimeout(() => splash.remove(), Math.max(0, 700 - (Date.now() - splashStarted)));
+}
+
+loadConfig().then(loadButtons).finally(hideSplash).then(() => {
   renderCart();
   syncPriceInput();
   renderParkedButton();

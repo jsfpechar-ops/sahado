@@ -128,7 +128,8 @@ function New-AppShortcut([string]$Name, [string]$Link, [string]$Browser) {
     $sc = $ws.CreateShortcut($path)
     $sc.TargetPath = $Browser
     $sc.Arguments = "--app=$Link --window-size=1280,800"
-    $sc.IconLocation = "$exe,0"
+    $icon = Join-Path (Split-Path $exe) "pokladna.ico"
+    $sc.IconLocation = if (Test-Path $icon) { "$icon,0" } else { "$exe,0" }
     $sc.Description = "POS — místní pokladna"
     $sc.Save()
     Write-Host "Zástupce vytvořen: $path"

@@ -8,6 +8,8 @@ pub mod static_assets {
     pub const STYLE_CSS: &str = include_str!("static/style.css");
     pub const ADMIN_HTML: &str = include_str!("static/admin.html");
     pub const SETUP_HTML: &str = include_str!("static/setup.html");
+    pub const LOGO_MARK: &[u8] = include_bytes!("static/logo-mark.png");
+    pub const LOGO_SPLASH: &[u8] = include_bytes!("static/logo-splash.webp");
 }
 
 use crate::db::{self, SaleInput, SaleItemInput};
@@ -33,7 +35,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/app.js", get(app_js))
         .route("/hw-wizard.js", get(hw_wizard_js))
         .route("/style.css", get(style_css))
-        .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/favicon.ico", get(logo_mark))
+        .route("/logo-mark.png", get(logo_mark))
+        .route("/logo-splash.webp", get(logo_splash))
         .route("/admin", get(admin))
         .route("/setup", get(setup_page))
         .route("/api/ready", get(api_ready))
@@ -362,6 +366,12 @@ async fn style_css() -> Response {
         static_assets::STYLE_CSS,
     )
         .into_response()
+}
+async fn logo_mark() -> Response {
+    ([(header::CONTENT_TYPE, "image/png")], static_assets::LOGO_MARK).into_response()
+}
+async fn logo_splash() -> Response {
+    ([(header::CONTENT_TYPE, "image/webp")], static_assets::LOGO_SPLASH).into_response()
 }
 async fn admin() -> Html<&'static str> {
     Html(static_assets::ADMIN_HTML)
