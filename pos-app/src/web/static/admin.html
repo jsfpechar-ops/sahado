@@ -906,10 +906,14 @@ $("btn-bc-import").onclick = async () => {
 let goods = [];
 let vatRates = [21, 12, 0];
 let editedGoods = null;
+let spareGoods = [];
 
 async function loadGoods() {
   const d = await (await fetch("/api/admin/buttons")).json();
-  goods = d.buttons || [];
+  const all = d.buttons || [];
+  const isSpare = (b) => b.position > 30 && !b.active && !b.group && !b.image && /\s\d\d$/.test(b.label);
+  spareGoods = all.filter(isSpare);
+  goods = all.filter((b) => !isSpare(b));
   vatRates = d.vat_rates || vatRates;
   const box = $("goods-list");
   box.innerHTML = "";
@@ -950,6 +954,15 @@ async function loadGoods() {
       }
       tile.onclick = () => editGoods(b);
       grid.appendChild(tile);
+    }
+    const inGroup = goods.filter((x) => x.group === name && x.active).length;
+    if (spareGoods.length && (!name || inGroup < 10)) {
+      const add = document.createElement("button");
+      add.type = "button";
+      add.className = "sku-tile add-goods";
+      add.textContent = "+ Přidat zboží";
+      add.onclick = () => editGoods({ ...spareGoods[0], label: "", group: name, active: true });
+      grid.appendChild(add);
     }
     box.append(head, grid);
   }

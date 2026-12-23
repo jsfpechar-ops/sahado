@@ -446,7 +446,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 
 /* Goods groups along the bottom, one colour each; goods buttons use the free room. */
 /* Both columns share one header height and one footer height, so edges line up. */
-.pos-body { --head: 56px; --foot: 60px; }
+.pos-body { --head: 76px; --foot: 60px; }
 .pos-strip, .cart-header { height: var(--head); flex: none; padding-top: 0; padding-bottom: 0; }
 .gk-pay-bar, .groups { height: var(--foot); flex: none; padding-top: 0; padding-bottom: 0; }
 #grid { grid-auto-rows: minmax(min-content, 150px); }
@@ -474,10 +474,11 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   border: 10px solid transparent; border-top-color: #f2f3f5; border-bottom: 0;
 }
 @media (max-height: 700px) {
-  .pos-body { --head: 46px; --foot: 48px; }
+  .pos-body { --head: 60px; --foot: 48px; }
   #groups button { font-size: .95rem; }
   #grid .sku-tile .sku-lbl { font-size: .95rem; padding-top: 12px; }
-  .pos-strip .drawer-icon-btn { padding: 4px 12px; }
+  .pos-strip .drawer-icon-btn { width: 92px; gap: 0; }
+  .pos-strip .drawer-icon-btn svg { width: 28px; height: 28px; }
 }
 /* On a phone the page scrolls, so the groups stay above the goods. */
 @media (max-width: 700px) { .groups { order: -1; } }
@@ -502,3 +503,14 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 @media (min-width: 701px) and (max-width: 850px) {
   #groups button { padding-left: 1px; padding-right: 1px; font-size: .74rem; }
 }
+
+/* The cash drawer button: a big block in the upper left corner */
+.pos-strip { padding-left: 0; }
+.pos-strip .drawer-icon-btn {
+  align-self: stretch; flex-direction: column; justify-content: center; gap: 2px; width: 112px; padding: 0;
+  border: 0; border-radius: 0; background: #2f4858; color: #fff; font-size: .95rem; letter-spacing: .04em;
+}
+.pos-strip .drawer-icon-btn:hover:not(:disabled):not(.on) { background: #3b5a6e; }
+.pos-strip .drawer-icon-btn:active { background: #22353f; }
+.pos-strip .drawer-icon-btn:disabled { background: #9aa3ab; color: #fff; }
+.goods-grid .add-goods { align-items: center; justify-content: center; border-style: dashed; color: #1a5fb4; font-weight: 600; }
