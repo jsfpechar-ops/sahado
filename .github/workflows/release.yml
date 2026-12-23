@@ -92,6 +92,8 @@ jobs:
           Copy-Item deploy/install.ps1 "$bundleDir/install.ps1"
           Copy-Item deploy/uninstall.ps1 "$bundleDir/uninstall.ps1"
           Copy-Item deploy/audit.ps1 "$bundleDir/audit.ps1"
+          Copy-Item deploy/nastavit-windows.ps1 "$bundleDir/nastavit-windows.ps1"
+          Copy-Item deploy/NASTAVIT-WINDOWS.cmd "$bundleDir/NASTAVIT-WINDOWS.cmd"
           Copy-Item deploy/README.md "$bundleDir/README.md"
           if (Test-Path docs/eet2) {
             Copy-Item docs/eet2/*.crt "$bundleDir/docs/eet2/" -ErrorAction SilentlyContinue
@@ -113,7 +115,8 @@ jobs:
               "$bundleDir/pos.exe",
               "$bundleDir/watchdog.ps1",
               "$bundleDir/install.ps1",
-              "$bundleDir/uninstall.ps1"
+              "$bundleDir/uninstall.ps1",
+              "$bundleDir/nastavit-windows.ps1"
             )
             foreach ($f in $toSign) {
               & $signtool sign /f $pfxPath /p $env:WINDOWS_CODESIGN_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $f

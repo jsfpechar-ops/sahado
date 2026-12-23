@@ -24,3 +24,34 @@ jako samostatné okno bez adresního řádku (Edge/Chrome `--app`).
    (Na dříve nainstalovaném PC je kvůli tomu potřeba jednou znovu spustit `install.ps1`.)
 9. **CZ:** Stav kdykoli na `http://pokladna.local/admin` (zelená karta = vše v pořádku).
 10. **CZ:** Odinstalace: `uninstall.ps1` jako Administrátor.
+
+## Windows setup from the USB stick / Nastavení Windows z USB
+
+Copy `NASTAVIT-WINDOWS.cmd` and `nastavit-windows.ps1` next to `audit.ps1` on the USB
+stick. On the shop PC double-click **NASTAVIT-WINDOWS.cmd** and pick:
+
+- **1 – new PC:** creates the account `Pokladna` without a password; it signs in by itself.
+- **2 – PC in use:** the account and the way of signing in stay as they are.
+
+It stops sleep, pop-ups and restarts while selling. It sets no PIN or password and does not
+touch BitLocker, the BIOS or `C:\POS`. It writes every change with the old value to a text
+file on the stick. `NASTAVIT-WINDOWS.cmd -Zkouska` only shows the changes. The register
+itself is still installed by `install.ps1`.
+
+### Remote help / Vzdálená pomoc
+
+The script asks whether to set up **Tailscale** (private network) and **RustDesk** (you see
+and control the same screen as the shop). It needs the internet and your own private
+Tailscale login, not a company one. RustDesk accepts only devices in your Tailscale network.
+Its address and password are shown once and never saved to the stick. Afterwards:
+
+1. In the Tailscale console choose **Disable key expiry** for this PC (else it drops off after 180 days).
+2. Restart the PC and connect with RustDesk from your own computer before you leave.
+
+Where to look when something breaks:
+
+- **Cloud dashboard** (`cloud-helper/README.md`): health, backups, unsent EET receipts and
+  recent errors, also when the PC is off. `DASHBOARD_KEY` turns it on, `ALERT_WEBHOOK_URL`
+  sends alerts to your phone.
+- **RustDesk**, then `/admin`: live state and "Stáhnout diagnostiku".
+- `C:\POS\logs`: `pos.log` (register) and `watchdog.log` (crashes, updates, rollbacks).

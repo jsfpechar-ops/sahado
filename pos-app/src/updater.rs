@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn windows_scripts_start_with_utf8_byte_order_mark() {
         let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy");
-        for name in ["install.ps1", "uninstall.ps1", "watchdog.ps1", "audit.ps1"] {
+        for name in ["install.ps1", "uninstall.ps1", "watchdog.ps1", "audit.ps1", "nastavit-windows.ps1"] {
             let bytes = std::fs::read(deploy.join(name)).unwrap();
             assert!(
                 bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
