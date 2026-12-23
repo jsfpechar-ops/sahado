@@ -142,8 +142,15 @@ async function togglePrinter() {
 
 function showBanner() {
   $("banner").classList.remove("hidden");
-  document.body.classList.add("has-banner"); // windows then open below it
+  syncHeaderStack();
 }
+
+// Every window opens below the visible warnings (see --banner-stack-h in style.css).
+function syncHeaderStack() {
+  document.documentElement.style.setProperty("--banner-stack-h", $("header-stack").offsetHeight + "px");
+}
+new ResizeObserver(syncHeaderStack).observe($("header-stack"));
+window.addEventListener("resize", syncHeaderStack);
 
 async function loadConfig() {
   state.config = await (await fetch("/api/config")).json();
@@ -329,9 +336,11 @@ function renderCart() {
       const del = document.createElement("button");
       del.className = "row-del";
       del.textContent = "✕";
+      del.setAttribute("aria-label", "Odebrat položku");
       del.onclick = () => {
-        state.cart.splice(i, 1);
+        const [removed] = state.cart.splice(i, 1);
         forgetPendingCart();
+        showUndo(removed, i);
         renderCart();
         updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
       };
@@ -351,6 +360,35 @@ function renderCart() {
   $("btn-pay").disabled = state.cart.length === 0;
   if (total <= FULL_DOCUMENT_LIMIT_HALE) setBuyer(null);
 }
+
+// One accidental ✕ can be taken back for a few seconds.
+let undoLine = null;
+let undoTimer = 0;
+
+function showUndo(item, index) {
+  undoLine = { item, index };
+  $("undo-text").textContent = `Smazáno: ${item.label}`;
+  $("undo-row").classList.remove("hidden");
+  clearTimeout(undoTimer);
+  undoTimer = setTimeout(dismissUndo, 8000);
+}
+
+function dismissUndo() {
+  undoLine = null;
+  clearTimeout(undoTimer);
+  $("undo-row").classList.add("hidden");
+}
+
+$("undo-btn").onclick = () => {
+  if (!undoLine) return;
+  const { item, index } = undoLine;
+  dismissUndo();
+  state.cart.splice(Math.min(index, state.cart.length), 0, item);
+  const pending = loadPendingCheckout();
+  if (pending && pending.cart === null) savePendingCheckout({ ...pending, cart: state.cart.slice() });
+  renderCart();
+  updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
+};
 
 /* --- Buyer details + the "over 10 000 Kč" question --- */
 // Over this amount a tax document needs the buyer's name and address.
@@ -416,8 +454,10 @@ async function loadFromAres() {
   if (!ico) { $("buyer-ico").focus(); return; }
   $("btn-ares").disabled = true;
   $("btn-ares").textContent = "Hledám…";
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
   try {
-    const r = await fetch(`/api/ares/${encodeURIComponent(ico)}`);
+    const r = await fetch(`/api/ares/${encodeURIComponent(ico)}`, { signal: ctrl.signal });
     const d = await r.json();
     if (!r.ok) { toast(d.error || "Seznam firem teď neodpovídá. Vyplňte název a sídlo ručně.", true); return; }
     const c = d.company;
@@ -425,8 +465,9 @@ async function loadFromAres() {
     if (c.ended) toast("POZOR: tato firma už podle úřadů neexistuje.", true);
     $("buyer-ico").blur();
   } catch (e) {
-    toast("Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
+    toast(e.name === "AbortError" ? "Seznam firem neodpověděl včas. Vyplňte název a sídlo ručně." : "Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
   } finally {
+    clearTimeout(timer);
     $("btn-ares").disabled = false;
     $("btn-ares").textContent = "Najít firmu";
   }
@@ -446,6 +487,7 @@ function emptyCart() {
   // answer got lost, the reconnect check still has to find it.
   state.cart = [];
   forgetPendingCart();
+  dismissUndo();
   setBuyer(null);
   renderCart();
   updatePoleDisplay("Celkem", "0,00 Kč");
@@ -533,6 +575,7 @@ function openParked(ts) {
   const order = loadParked().find((o) => o.ts === ts);
   $("parked-modal").classList.add("hidden");
   if (!order || state.cart.length) return;
+  dismissUndo();
   saveParked(loadParked().filter((o) => o.ts !== ts));
   if (order.pending) savePendingCheckout(order.pending);
   state.cart = order.cart;
@@ -1021,9 +1064,11 @@ function updatePayModal() {
   if (!p.tapped) p.received = total;
   $("pay-total").textContent = fmtCzk(total);
   $("cash-pad").classList.toggle("hidden", p.method !== "cash");
-  $("pm-cash").classList.toggle("selected", p.method === "cash");
-  $("pm-card").classList.toggle("selected", p.method === "card");
-  $("pm-qr").classList.toggle("selected", p.method === "qr");
+  for (const m of ["cash", "card", "qr"]) {
+    const pill = $("pm-" + m);
+    pill.classList.toggle("selected", p.method === m);
+    pill.setAttribute("aria-pressed", String(p.method === m));
+  }
   $("qr-pad").classList.toggle("hidden", p.method !== "qr");
   const code = p.method === "qr" && p.qrNo ? `/api/qr-payment?amount_hale=${total}&vs=${p.qrNo}` : "";
   $("qr-code").style.visibility = code ? "visible" : "hidden";
@@ -1255,6 +1300,7 @@ async function commitSale() {
   if (!p || !state.cart.length) return;
   if (saleInFlight) return;
   saleInFlight = true;
+  dismissUndo();
   $("pay-confirm").disabled = true;
   $("btn-pay").disabled = true;
   $("pay-modal").classList.add("hidden");
@@ -1311,24 +1357,45 @@ async function commitSale() {
   }
 }
 
+let printInFlight = false;
+
 async function printReceipt(receiptNo) {
   const target = receiptNo || lastReceiptNo;
-  if (!target) return false;
+  if (!target || printInFlight) return false;
+  printInFlight = true;
+  const buttons = [$("print-fail-retry"), $("done-print")];
+  for (const b of buttons) b.disabled = true;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
     const r = await fetch(`/api/print/${target}`, {
       method: "POST",
       headers: { "X-Requested-With": "pos-ui" },
+      signal: ctrl.signal,
     });
     const d = await r.json().catch(() => ({}));
-    toast(r.ok ? `Účtenka ${target} odeslána na tiskárnu` : (d.error || "Tisk selhal"), !r.ok);
-    if (r.ok && failedPrintReceiptNo === target) {
-      setFailedPrintBanner(null);
-      $("done-print-warn").classList.add("hidden");
+    if (r.ok) {
+      toast(`Účtenka ${target} odeslána na tiskárnu`);
+      if (failedPrintReceiptNo === target) {
+        setFailedPrintBanner(null);
+        $("done-print-warn").classList.add("hidden");
+      }
+      return true;
     }
-    return r.ok;
-  } catch (e) {
-    toast("Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
+    setFailedPrintBanner(target);
+    toast(d.error || "Účtenku se nepodařilo vytisknout. Zkontrolujte tiskárnu a zkuste to znovu.", true);
     return false;
+  } catch (e) {
+    setFailedPrintBanner(target);
+    const msg = e.name === "AbortError"
+      ? "Tiskárna neodpověděla. Zkontrolujte, že je zapnutá, a zkuste to znovu."
+      : "Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.";
+    toast(msg, true);
+    return false;
+  } finally {
+    clearTimeout(timer);
+    printInFlight = false;
+    for (const b of buttons) b.disabled = false;
   }
 }
 
@@ -1351,6 +1418,85 @@ function isAnyOverlayOpen() {
   );
 }
 
+// Dialogs: focus moves in on open, Tab stays inside, the page behind is inert,
+// and focus returns to the control that opened the dialog.
+const DIALOG_SEL = '[role="dialog"]';
+const FOCUSABLE_SEL = "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])";
+let lastPageFocus = null;
+let lastPrintableTs = 0;
+let shownDialogs = [];
+const dialogReturn = new Map();
+
+function openDialogs() {
+  return [...document.querySelectorAll(DIALOG_SEL)].filter((d) => !d.classList.contains("hidden"));
+}
+
+function focusablesIn(dialog) {
+  return [...dialog.querySelectorAll(FOCUSABLE_SEL)].filter((el) => el.getClientRects().length > 0);
+}
+
+function focusDialog(dialog) {
+  if (dialog.contains(document.activeElement)) return;
+  const preferred = dialog.dataset.initial && document.getElementById(dialog.dataset.initial);
+  const usable = preferred && !preferred.disabled && preferred.getClientRects().length > 0 ? preferred : null;
+  const target = usable || focusablesIn(dialog)[0];
+  if (target) target.focus();
+}
+
+function syncDialogs() {
+  const open = openDialogs();
+  const top = open.at(-1) || null;
+  // The warning stack stays live so a printer or test-mode warning can still be acted on.
+  for (const el of document.body.children) {
+    if (el.tagName === "SCRIPT" || el.id === "header-stack") continue;
+    if (el.matches(DIALOG_SEL)) el.inert = Boolean(top) && el !== top;
+    else el.inert = Boolean(top);
+  }
+
+  const closed = shownDialogs.filter((d) => !open.includes(d));
+  const opened = open.filter((d) => !shownDialogs.includes(d));
+  shownDialogs = open;
+
+  for (const d of closed) {
+    const back = dialogReturn.get(d);
+    dialogReturn.delete(d);
+    if (top) focusDialog(top);
+    else if (back && back.isConnected && !back.disabled && back.getClientRects().length > 0) back.focus();
+  }
+  for (const d of opened) {
+    dialogReturn.set(d, lastPageFocus);
+    focusDialog(d);
+  }
+}
+
+document.addEventListener("focusin", (e) => {
+  if (e.target instanceof Element && !e.target.closest(DIALOG_SEL)) lastPageFocus = e.target;
+}, true);
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") return;
+  const dialog = openDialogs().at(-1);
+  if (!dialog) return;
+  const items = focusablesIn(dialog);
+  if (!items.length) { e.preventDefault(); return; }
+  const first = items[0];
+  const last = items[items.length - 1];
+  const inside = dialog.contains(document.activeElement);
+  if (e.shiftKey && (!inside || document.activeElement === first)) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && (!inside || document.activeElement === last)) {
+    e.preventDefault();
+    first.focus();
+  }
+}, true);
+
+new MutationObserver(syncDialogs).observe(document.body, {
+  subtree: true,
+  attributes: true,
+  attributeFilter: ["class"],
+});
+
 // Rapid-burst HID barcode scanner detector + desktop numpad & checkout shortcuts.
 let scanBuf = "";
 let scanFirstTs = 0;
@@ -1361,8 +1507,23 @@ let payMethodBeforeScan = null;
 document.addEventListener("keydown", (e) => {
   // A held-down Enter must never walk through cart -> payment -> confirmed sale.
   if (e.key === "Enter" && e.repeat) { e.preventDefault(); return; }
-  if (e.key === "F8") { e.preventDefault(); openCashDrawer(); return; }
-  if (e.key === "F9") { e.preventDefault(); printLast(); return; }
+
+  const printable = e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey;
+  const msSincePrintable = performance.now() - lastPrintableTs;
+  if (printable) lastPrintableTs = performance.now();
+
+  const topDialog = openDialogs().at(-1) || null;
+  if (e.key === "F8") {
+    e.preventDefault();
+    if (!topDialog) openCashDrawer();
+    return;
+  }
+  if (e.key === "F9") {
+    e.preventDefault();
+    if (!topDialog) printLast();
+    else if (topDialog.id === "done-modal") $("done-print").click();
+    return;
+  }
 
   const payOpen = !$("pay-modal").classList.contains("hidden");
   const doneOpen = !$("done-modal").classList.contains("hidden");
@@ -1373,6 +1534,10 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       const back = [...document.querySelectorAll("[data-back]")].find((b) => b.offsetParent);
       if (back) { back.click(); e.preventDefault(); }
+    }
+    // A scanner's Enter, or Enter on the question window, must not press a focused button.
+    if (e.key === "Enter" && (topDialog?.id === "modal" || (!inField && msSincePrintable < 150))) {
+      e.preventDefault();
     }
     scanBuf = "";
     return;
@@ -1417,7 +1582,12 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
     else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); e.preventDefault(); }
     else if (e.key === "k" || e.key === "K") { $("pm-card").click(); e.preventDefault(); }
-    else if (e.key === "Enter" && !$("pay-confirm").disabled) { $("pay-confirm").click(); e.preventDefault(); }
+    else if (e.key === "Enter" && ae && ae.tagName === "BUTTON" && ae.id !== "pay-confirm") {
+      // Enter on a focused payment button or Zavřít keeps its normal meaning.
+    } else if (e.key === "Enter") {
+      if (!$("pay-confirm").disabled) $("pay-confirm").click();
+      e.preventDefault();
+    }
     return;
   }
   if (doneOpen) {

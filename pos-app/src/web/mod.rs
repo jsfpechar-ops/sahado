@@ -7,6 +7,7 @@ pub mod static_assets {
     pub const I18N_VI_JS: &str = include_str!("static/i18n-vi.js");
     pub const APP_JS: &str = include_str!("static/app.js");
     pub const HW_WIZARD_JS: &str = include_str!("static/hw-wizard.js");
+    pub const UI_ASYNC_JS: &str = include_str!("static/ui-async.js");
     pub const STYLE_CSS: &str = include_str!("static/style.css");
     pub const ADMIN_HTML: &str = include_str!("static/admin.html");
     pub const SETUP_HTML: &str = include_str!("static/setup.html");
@@ -38,6 +39,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/i18n.js", get(i18n_js))
         .route("/i18n-vi.js", get(i18n_vi_js))
         .route("/hw-wizard.js", get(hw_wizard_js))
+        .route("/ui-async.js", get(ui_async_js))
         .route("/style.css", get(style_css))
         .route("/favicon.ico", get(logo_mark))
         .route("/logo-mark.png", get(logo_mark))
@@ -302,6 +304,13 @@ async fn app_js() -> Response {
     (
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
         static_assets::APP_JS,
+    )
+        .into_response()
+}
+async fn ui_async_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        static_assets::UI_ASYNC_JS,
     )
         .into_response()
 }
@@ -1773,7 +1782,11 @@ async fn back_up_everywhere(s: &Arc<AppState>) -> Result<Value, (StatusCode, Str
 async fn api_backup_now(State(s): State<Arc<AppState>>) -> Response {
     match back_up_everywhere(&s).await {
         Ok(uploaded) => Json(json!({"ok": true, "uploaded": uploaded})).into_response(),
-        Err((code, e)) => (code, Json(json!({"error": e}))).into_response(),
+        Err((code, e)) => {
+            crate::ops::record(&s, "error", crate::ops::Code::CloudBackupFail.as_str(), "cloud", &format!("manual backup failed: {e}"));
+            let shown = crate::cloud::operator_message(&e, "Zálohu na internet se nepodařilo odeslat. Zkontrolujte připojení k internetu a zkuste to znovu.");
+            (code, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -1798,8 +1811,18 @@ async fn api_backups_list(State(s): State<Arc<AppState>>) -> Response {
             let v: Value = r.json().await.unwrap_or(json!({"backups": []}));
             Json(v).into_response()
         }
-        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("worker {}", r.status())}))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Ok(r) => {
+            let raw = format!("worker {}", r.status());
+            crate::ops::record(&s, "error", crate::ops::Code::CloudBackupFail.as_str(), "cloud", &format!("backup list failed: {raw}"));
+            let shown = crate::cloud::operator_message(&raw, "Seznam záloh na internetu se nepodařilo načíst.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
+        }
+        Err(e) => {
+            let raw = e.to_string();
+            crate::ops::record(&s, "error", crate::ops::Code::CloudBackupFail.as_str(), "cloud", &format!("backup list failed: {raw}"));
+            let shown = crate::cloud::operator_message(&raw, "Seznam záloh na internetu se nepodařilo načíst.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -1825,15 +1848,26 @@ async fn api_restore_preview(
     if let Some(name) = req.local.as_deref() {
         return match crate::cloud::preview_local_restore(&s, name).await {
             Ok(v) => Json(v).into_response(),
-            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+            Err(e) => {
+                let shown = crate::cloud::operator_message(&e, "Zálohu v počítači se nepodařilo zkontrolovat.");
+                (StatusCode::BAD_REQUEST, Json(json!({"error": shown}))).into_response()
+            }
         };
     }
     if !s.cfg().cloud.enabled {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "cloud.enabled=false"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Zálohy na internet nejsou zapnuté. Zapněte je v části Zálohy."})),
+        )
+            .into_response();
     }
     match crate::cloud::preview_latest_restore(&s).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        Err(e) => {
+            crate::ops::record(&s, "error", crate::ops::Code::CloudRestoreFail.as_str(), "cloud", &format!("restore preview failed: {e}"));
+            let shown = crate::cloud::operator_message(&e, "Zálohu na internetu se nepodařilo najít nebo ověřit. Zkuste to znovu.");
+            (StatusCode::BAD_REQUEST, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -1880,7 +1914,8 @@ async fn api_restore_latest(State(s): State<Arc<AppState>>, Json(req): Json<Rest
                 "cloud",
                 &format!("restore failed: {e}"),
             );
-            (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response()
+            let shown = crate::cloud::operator_message(&e, "Obnovení ze zálohy se nepodařilo. Zkuste to znovu.");
+            (StatusCode::BAD_REQUEST, Json(json!({"error": shown}))).into_response()
         }
     }
 }
@@ -2159,7 +2194,8 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
                 Some(crate::ops::Code::HwPrintFail.as_str()),
                 &format!("tiskárna selhala: {e}"),
             );
-            (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
+            let shown = crate::cloud::operator_message(&e.to_string(), "Účtenku se nepodařilo vytisknout. Zkontrolujte tiskárnu a zkuste to znovu.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
         }
     }
 }
@@ -2752,7 +2788,11 @@ async fn api_hw_test_printer(
     .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
     match res {
         Ok(()) => Json(json!({"ok": true, "msg": "Zkušební účtenka odeslána na tiskárnu."})).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("zkušební účtenka: {e}"));
+            let shown = crate::cloud::operator_message(&e.to_string(), "Tiskárna neodpověděla. Zkontrolujte kabel a zapnutí.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -2781,7 +2821,11 @@ async fn api_hw_test_drawer(
             "msg": format!("Impulz pro otevření zásuvky odeslán (Pin {}).", if pin == 1 { 5 } else { 2 }),
         }))
         .into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("zásuvka (test): {e}"));
+            let shown = crate::cloud::operator_message(&e.to_string(), "Zásuvku se nepodařilo otevřít. Zkuste jiný pin nebo zkontrolujte kabel.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -2823,7 +2867,11 @@ async fn api_hw_test_pole(
             "msg": format!("Test odeslán na displej ({port}, protokol {proto}, kódování {cp})."),
         }))
         .into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej (test): {e}"));
+            let shown = crate::cloud::operator_message(&e.to_string(), "Displej neodpověděl. Zkontrolujte kabel, port a zapnutí.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 

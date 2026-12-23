@@ -6,12 +6,15 @@ body { font-family: "Segoe UI", Arial, sans-serif; background: #eef0f3; color: #
   background: #b00020; color: #fff; text-align: center;
   font-weight: 700; padding: 6px; font-size: .88rem; letter-spacing: .4px;
 }
-/* The test / NEPRODÁVEJTE bar stays visible above every window and message. */
-#banner { position: relative; z-index: 60; height: 29px; flex: none; white-space: nowrap; overflow: hidden; }
-body.has-banner .modal, body.has-banner .checkout-overlay { top: 29px; }
-body.has-banner .toast { top: 36px; }
+/* Persistent warnings (test bar, print failure, hardware) form one measured stack at the top.
+   app.js writes its height to --banner-stack-h; every window starts under it, so no window covers a warning or its button. */
+.header-stack { position: sticky; top: 0; z-index: 60; flex: none; }
+#banner { position: relative; height: 29px; flex: none; white-space: nowrap; overflow: hidden; }
 .ops-banner { background: #f9a825; color: #1c1c1c; }
 .ops-banner a { color: #1c1c1c; }
+#print-fail-bar { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px 10px; }
+#print-fail-retry { min-height: 44px; padding: 8px 14px; font-size: .92rem; background: #1c1c1c; color: #fff; border-color: #1c1c1c; }
+#print-fail-retry:hover:not(:disabled) { background: #333; }
 
 /* --- GoKasa-inspired POS main screen (fits 100vh cleanly) --- */
 body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
@@ -30,7 +33,7 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 
 /* Live EET / internet / RAM / system traffic-light badge in the top bar */
 /* A missing device: a strip in the page flow, so it never covers buttons. */
-.hw-alert { flex: none; background: #d97706; color: #fff; padding: 7px 14px; text-align: center; font-weight: 700; }
+.hw-alert { flex: none; background: #b45309; color: #fff; padding: 7px 14px; text-align: center; font-weight: 700; }
 .hw-alert a { color: #fff; margin-left: 10px; }
 .signal-pill {
   display: inline-flex; align-items: center; gap: 7px;
@@ -40,7 +43,7 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 .signal-pill .sig-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
 .signal-pill.ok { background: rgba(46,184,92,.2); border-color: rgba(74,222,128,.45); color: #bbf7d0; }
 .signal-pill.ok .sig-dot { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
-.signal-pill.warn { background: #d97706; border-color: #fbbf24; color: #fff; }
+.signal-pill.warn { background: #b45309; border-color: #fbbf24; color: #fff; }
 .signal-pill.warn .sig-dot { background: #fef08a; }
 .signal-pill.err { background: #c62828; border-color: #ff8a80; color: #fff; }
 .signal-pill.err .sig-dot { background: #ffcdd2; }
@@ -110,30 +113,37 @@ a.topbar-icon-btn { text-decoration: none; }
 /* Right column: cart + GoKasa 4-col calculator + Pay bar */
 .pos-right { display: flex; flex-direction: column; min-height: 0; background: #fff; }
 .cart-header {
-  background: #c85a5a; color: #fff; padding: 10px 12px;
+  background: #b04848; color: #fff; padding: 10px 12px;
   display: flex; justify-content: space-between; align-items: center; flex: none;
 }
 .cart-header-total { white-space: nowrap; font-size: 1.15rem; font-weight: 600; }
-.cart-header-right { display: flex; align-items: center; gap: 8px; font-size: .9rem; }
+.cart-count { display: block; font-size: .8rem; font-weight: 400; }
+.cart-header-right { display: flex; align-items: center; gap: 12px; font-size: .9rem; }
 .cart-clear-btn {
   background: rgba(255,255,255,.15); color: #fff; border: none; border-radius: 5px;
-  padding: 4px 6px; cursor: pointer; display: inline-flex; align-items: center;
+  padding: 4px 6px; min-width: 44px; min-height: 44px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
 }
 #parked-count { margin-left: 5px; }
 .cart-clear-btn:hover { background: rgba(255,255,255,.28); }
 
 .cart { flex: 1; min-height: 110px; overflow-y: auto; padding: 8px 12px; }
-.cart-empty { color: #999; font-size: .9rem; text-align: center; padding: 28px 10px; }
+.cart-empty { color: #595959; font-size: .9rem; text-align: center; padding: 28px 10px; }
 .cart .row {
   display: flex; justify-content: space-between; align-items: center; gap: 8px;
-  padding: 7px 0; border-bottom: 1px solid #f0f0f0; font-size: .95rem;
+  padding: 2px 0; border-bottom: 1px solid #f0f0f0; font-size: .95rem;
 }
+.undo-row {
+  flex: none; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 4px 12px; background: #fff7e0; border-top: 1px solid #ecd58c; font-size: .9rem; color: #1c1c1c;
+}
+.undo-row button { min-height: 44px; padding: 6px 14px; font-weight: 700; color: #1c1c1c; border-color: #8a6d1c; background: #fff; }
 .row-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .row-label { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.row-vat { font-size: .72rem; color: #777; background: #f2f4f7; padding: 1px 5px; border-radius: 4px; flex: none; }
+.row-vat { font-size: .72rem; color: #555; background: #f2f4f7; padding: 1px 5px; border-radius: 4px; flex: none; }
 .row-right { display: flex; align-items: center; gap: 8px; flex: none; }
 .row-price { font-weight: 600; font-variant-numeric: tabular-nums; }
-.row-del { border: none; background: none; color: #c85a5a; font-size: 1rem; cursor: pointer; padding: 2px 4px; }
+.row-del { border: none; background: none; color: #b04848; font-size: 1.05rem; cursor: pointer; padding: 2px 4px; min-width: 44px; min-height: 44px; }
 
 #b2b-fields { display: flex; flex-wrap: wrap; gap: 6px; }
 #b2b-fields .ghost { flex: none; }
@@ -145,7 +155,7 @@ a.topbar-icon-btn { text-decoration: none; }
   background: #e1e4e8; border-top: 1px solid #d5d9df; flex: none;
 }
 .gk-keypad button {
-  background: #fff; border: none; padding: 15px 6px;
+  background: #fff; border: none; padding: 15px 6px; min-height: 44px;
   font-size: 1.25rem; font-weight: 500; color: #222; cursor: pointer;
 }
 .gk-keypad button:hover { background: #f5f7fa; }
@@ -156,15 +166,15 @@ a.topbar-icon-btn { text-decoration: none; }
 
 .gk-pay-bar {
   display: flex; justify-content: space-between; align-items: center;
-  background: #5ea897; color: #fff; border: none; padding: 16px 18px;
+  background: #1f6b57; color: #fff; border: none; padding: 16px 18px; min-height: 44px;
   font-size: 1.25rem; font-weight: 700; cursor: pointer; flex: none;
 }
-.gk-pay-bar:hover:not(:disabled) { background: #519686; }
+.gk-pay-bar:hover:not(:disabled) { background: #185a49; }
 .gk-pay-bar:disabled { background: #a8cbc3; cursor: not-allowed; }
 
 /* --- Full-screen GoKasa Checkout / Payment screen --- */
 .checkout-overlay {
-  position: fixed; inset: 0; background: #fff; z-index: 30;
+  position: fixed; inset: var(--banner-stack-h, 0px) 0 0; background: #fff; z-index: 30;
   display: flex; flex-direction: column;
 }
 .checkout-topbar {
@@ -174,6 +184,7 @@ a.topbar-icon-btn { text-decoration: none; }
 .checkout-close {
   position: absolute; right: 16px; top: 50%; transform: translateY(-50%);
   background: none; border: none; font-size: 1.4rem; color: #444; cursor: pointer; padding: 4px 10px;
+  min-width: 44px; min-height: 44px;
 }
 .checkout-body {
   flex: 1; min-height: 0; display: grid; grid-template-columns: 360px 1fr; gap: 36px;
@@ -211,11 +222,13 @@ a.topbar-icon-btn { text-decoration: none; }
 
 .checkout-methods { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .pm-pill {
-  padding: 13px 16px; border: none; border-radius: 5px;
+  padding: 13px 16px; min-height: 48px; border: 2px solid #9aa3b2; border-radius: 5px;
   font-size: 1rem; font-weight: 600; cursor: pointer;
-  background: #a5abb3; color: #fff;
+  background: #eef0f3; color: #1f2937;
 }
-.pm-pill.selected { background: #5ea897; }
+/* Selected: dark fill, white text and a check mark, so the choice does not depend on colour alone. */
+.pm-pill.selected { background: #1f6b57; border-color: #0f3d33; color: #fff; box-shadow: inset 0 0 0 2px #fff; }
+.pm-pill.selected::before { content: "✓ "; }
 .pm-pill:disabled { background: #d0d4da; color: #6b7280; cursor: not-allowed; }
 .pm-cash-limit { margin: 0; color: #b00020; font-weight: 600; }
 .price-error { color: #b00020 !important; font-weight: 700; }
@@ -262,7 +275,7 @@ a.topbar-icon-btn { text-decoration: none; }
 }
 .rcv-tool {
   background: #f2f4f7; border: 1px solid #d5d9df; border-radius: 6px;
-  padding: 7px 12px; font-size: .9rem; font-weight: 600; color: #444; cursor: pointer;
+  padding: 7px 12px; min-height: 44px; font-size: .9rem; font-weight: 600; color: #444; cursor: pointer;
 }
 .rcv-tool:hover { background: #e6eaef; }
 .rcv-amount { font-size: 2rem; font-weight: 500; font-variant-numeric: tabular-nums; color: #222; }
@@ -273,10 +286,10 @@ a.topbar-icon-btn { text-decoration: none; }
 .change-val.err { color: #b00020; }
 
 .checkout-confirm {
-  width: 100%; background: #5ea897; color: #fff; border: none; border-radius: 5px;
+  width: 100%; background: #1f6b57; color: #fff; border: none; border-radius: 5px;
   padding: 18px; font-size: 1.15rem; font-weight: 700; letter-spacing: .5px; cursor: pointer;
 }
-.checkout-confirm:hover:not(:disabled) { background: #509686; }
+.checkout-confirm:hover:not(:disabled) { background: #185a49; }
 .checkout-confirm:disabled { background: #b5cfc9; cursor: not-allowed; }
 
 /* --- Shared buttons, modals, toast, and /admin + /setup styles --- */
@@ -286,7 +299,7 @@ button.ghost, a.ghost { background: none; border: 1px solid #c9ced6; border-radi
 /* Destructive action (restore, overwrite): same red everywhere, white text on it passes 4.5:1. */
 button.danger { background: #b91c1c; border: 1px solid #b91c1c; color: #fff; border-radius: 8px; cursor: pointer; }
 
-.modal { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; z-index: 40; }
+.modal { position: fixed; inset: var(--banner-stack-h, 0px) 0 0; background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; z-index: 40; }
 .modal-box { background: #fff; border-radius: 12px; padding: 20px; width: min(440px, 92vw); max-height: 96vh; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
 /* The confirm button stays visible even when a long receipt is shown above it. */
 .modal-box > .modal-actions { position: sticky; bottom: -20px; margin: 0 -20px -20px; padding: 12px 20px 20px; background: #fff; }
@@ -295,22 +308,23 @@ button.danger { background: #b91c1c; border: 1px solid #b91c1c; color: #fff; bor
 .refund-row span { flex: 1; }
 .refund-row summary, #storno-part summary { cursor: pointer; }
 .refund-row input { width: 90px; text-align: right; }
-.modal-box input, .modal-box select { padding: 10px; font-size: 1rem; border: 1px solid #c9ced6; border-radius: 8px; }
+.modal-box input, .modal-box select { padding: 10px; min-height: 44px; font-size: 1rem; border: 1px solid #c9ced6; border-radius: 8px; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.modal-actions button, .modal-actions a { min-height: 44px; }
 .done-box { max-width: 500px; }
 .receipt-preview {
   background: #fff; border: 1px solid #ccc; max-height: 55vh; overflow: auto;
   font-family: monospace; font-size: 12px; padding: 10px; white-space: pre-wrap; text-align: left;
 }
 
-.toast { position: fixed; top: 16px; pointer-events: none; left: 50%; transform: translateX(-50%); background: #222; color: #fff; padding: 12px 20px; border-radius: 10px; z-index: 50; }
+.toast { position: fixed; top: calc(var(--banner-stack-h, 0px) + 16px); pointer-events: none; left: 50%; transform: translateX(-50%); background: #222; color: #fff; padding: 12px 20px; border-radius: 10px; z-index: 50; }
 .toast.err { background: #b00020; color: #fff; }
 
 .admin { max-width: 860px; margin: 16px auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
 .card { background: #fff; border: 1px solid #ddd; border-radius: 12px; padding: 16px; }
 .card h2 { font-size: 1.05rem; margin-bottom: 10px; }
 .card h3 { font-size: .95rem; margin: 12px 0 4px; }
-.muted { color: #777; font-size: .85rem; }
+.muted { color: #595959; font-size: .85rem; }
 .card label { display: block; font-size: .85rem; margin: 8px 0 2px; }
 .card input { width: 100%; padding: 8px; border: 1px solid #c9ced6; border-radius: 8px; }
 .card select { width: 100%; padding: 8px; border: 1px solid #c9ced6; border-radius: 8px; background: #fff; }
@@ -321,7 +335,7 @@ button.danger { background: #b91c1c; border: 1px solid #b91c1c; color: #fff; bor
 pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8px; max-height: 300px; overflow: auto; font-size: .8rem; white-space: pre-wrap; }
 
 .ok { color: #2e7d32; }
-.warn { color: #b26a00; }
+.warn { color: #8a4f00; }
 .err { color: #b00020; }
 .ops-health { font-size: 1.15rem; font-weight: 600; display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .ops-dot { display: inline-block; width: 16px; height: 16px; border-radius: 50%; flex: none; }
@@ -355,7 +369,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .parked-row { display: flex; align-items: center; gap: 6px; }
 .parked-row .storno-row { flex: 1; min-width: 0; }
 .storno-recent { max-height: 150px; flex: none; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
-.storno-row { text-align: left; padding: 8px 10px; border: 1px solid #c9ced6; border-radius: 8px; background: #fafafa; cursor: pointer; font-size: .9rem; }
+.storno-row { text-align: left; padding: 8px 10px; min-height: 44px; border: 1px solid #c9ced6; border-radius: 8px; background: #fafafa; cursor: pointer; font-size: .9rem; }
 .storno-row:hover { background: #eef3ff; border-color: #4a7dff; }
 
 /* Settings: a plain list of parts, then one part at a time */
@@ -385,13 +399,14 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .pos-topbar h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .signal-pill, .topbar-icon-btn, .topbar-clock { white-space: nowrap; }
 .topbar-right { flex: none; }
-.topbar-btn, .topbar-icon-btn, .signal-pill { min-height: 40px; }
+.topbar-btn, .topbar-icon-btn, .signal-pill { min-height: 44px; }
+.topbar-icon-btn { min-width: 44px; justify-content: center; }
 .topbar-btn { display: inline-flex; align-items: center; }
 .hw-alert a { display: inline-block; padding: 6px 10px; }
 #pay-confirm { position: sticky; bottom: 0; z-index: 2; flex: none; }
 @media (pointer: coarse) {
-  .admin button, .admin select, .admin input:not([type=checkbox]):not([type=radio]) { min-height: 40px; }
-  .cart-clear-btn, .row-del { min-width: 40px; min-height: 40px; justify-content: center; }
+  .admin button, .admin select, .admin input:not([type=checkbox]):not([type=radio]) { min-height: 44px; }
+  .cart-clear-btn, .row-del { min-width: 44px; min-height: 44px; justify-content: center; }
 }
 /* Narrower screens keep goods and Pay side by side; only the column shrinks. */
 @media (max-width: 1100px) {
@@ -440,7 +455,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 }
 @media (max-width: 1100px) {
   .cart-header { padding-left: 8px; padding-right: 6px; }
-  .cart-header-right { gap: 4px; }
+  .cart-header-right { gap: 8px; }
   .cart-header-total { font-size: 1.05rem; }
 }
 @media (max-width: 700px) {
@@ -526,7 +541,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .page-logo { width: 40px; height: 40px; vertical-align: middle; margin-right: 10px; }
 /* The last animation frame hides it even if the script never runs. */
 #splash {
-  position: fixed; inset: 0; z-index: 55; background: #fff;
+  position: fixed; inset: var(--banner-stack-h, 0px) 0 0; z-index: 55; background: #fff;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
   animation: splash-give-up 0s linear 20s forwards; cursor: pointer; text-align: center;
 }
@@ -538,9 +553,8 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 }
 @keyframes splash-spin { to { transform: rotate(360deg); } }
 @keyframes splash-give-up { to { visibility: hidden; } }
-body.has-banner #splash { top: 29px; }
 #splash p { font-size: 1.25rem; font-weight: 600; min-height: 1.6em; padding: 0 16px; }
-#splash small { color: #999; }
+#splash small { color: #595959; }
 .lang-switch { display: inline-flex; gap: 4px; vertical-align: middle; }
 .lang-switch button {
   width: 36px; height: 28px; padding: 3px; border-radius: 5px; cursor: pointer;

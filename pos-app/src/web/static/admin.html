@@ -53,7 +53,7 @@
   <div class="card" id="z-card" data-view="dnes">
     <h2>Denní uzávěrka a účtenky</h2>
     <div class="hw-toolbar">
-      <input type="date" id="z-date" style="width:auto">
+      <input type="date" id="z-date" style="width:auto" aria-label="Den pro denní uzávěrku">
       <button type="button" id="btn-z-load" class="ghost">Načíst den</button>
       <button type="button" id="btn-z-print" class="primary">🖨 Vytisknout uzávěrku</button>
       <span id="z-result" class="muted"></span>
@@ -92,7 +92,7 @@
     <h2>2. Certifikát EET</h2>
     <p id="cert-state"></p>
     <label for="cert-file">Soubor certifikátu (stáhnete ho na webu MOJE daně, končí na .p12)</label><input type="file" id="cert-file" accept=".p12">
-    <label>Heslo k certifikátu</label><input id="cert-pw" type="password">
+    <label for="cert-pw">Heslo k certifikátu</label><input id="cert-pw" type="password">
     <button id="btn-upload-cert" class="primary">Nahrát certifikát</button>
     <button id="btn-rollback-cert" class="ghost hidden">Vrátit předchozí certifikát</button>
     <div id="cert-result"></div>
@@ -154,7 +154,7 @@
     <h2>Zboží s čárovým kódem</h2>
     <p>Když tohle zboží pípnete čtečkou, samo se přidá do nákupu. Nové zboží jde uložit i rovnou při prodeji: stačí ho pípnout.</p>
     <div class="hw-actions" style="margin-top:8px">
-      <input id="adm-bc-search" type="search" placeholder="Hledat kód nebo název" style="width:auto">
+      <input id="adm-bc-search" type="search" placeholder="Hledat kód nebo název" aria-label="Hledat kód nebo název" style="width:auto">
       <span id="adm-bc-count" class="muted"></span>
     </div>
     <div id="adm-bc-list" class="muted" style="margin-top:8px"></div>
@@ -176,7 +176,7 @@
       <summary>Pro technika: seznam z Excelu</summary>
       <p class="muted">Formát řádku: <code>kod;nazev;dph;cena_kc;tlacitko</code> (např. <code>8594001234567;Mýdlo;21;35,00;8</code>). Cena a tlačítko nemusí být.</p>
       <div class="hw-actions">
-        <input type="file" id="adm-bc-csv" accept=".csv,.txt" style="width:auto">
+        <input type="file" id="adm-bc-csv" accept=".csv,.txt" aria-label="Soubor CSV se zbožím" style="width:auto">
         <button type="button" id="btn-bc-import" class="ghost">Nahrát seznam</button>
         <a href="/api/admin/barcodes/export.csv" class="ghost">Uložit seznam</a>
         <span id="adm-bc-csv-res" class="muted"></span>
@@ -217,13 +217,14 @@
     <h2>Zálohy</h2>
     <div id="cloud-status">načítám…</div>
     <button id="btn-backup" class="ghost">Zálohovat teď</button>
+    <div id="backup-result" role="status"></div>
     <p>Pokladna se zálohuje sama: každou hodinu, když prodáváte, a po vytištění uzávěrky.</p>
     <details id="backup-tech">
       <summary>Pro technika: připojení záloh</summary>
     <label><input type="checkbox" id="c-enabled"> Zapnout zálohy na internet</label>
-    <label>Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
-    <label>Název této pokladny</label><input id="c-devid">
-    <label>Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
+    <label for="c-url">Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
+    <label for="c-devid">Název této pokladny</label><input id="c-devid">
+    <label for="c-key">Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
     <label><input type="checkbox" id="c-sales"> Ukládat i denní součty tržeb</label>
     <label><input type="checkbox" id="c-autoupdate"> Automatické aktualizace</label>
     <label>Odkud se stahují aktualizace</label><code id="c-repo"></code>
@@ -288,7 +289,7 @@
     <input id="g-label" maxlength="40">
     <label for="g-group">Skupina</label>
     <select id="g-group"></select>
-    <input id="g-group-new" class="hidden" maxlength="16" placeholder="název nové skupiny, např. Oblečení">
+    <input id="g-group-new" class="hidden" maxlength="16" placeholder="název nové skupiny, např. Oblečení" aria-label="Název nové skupiny">
     <label>DPH</label>
     <div id="g-vat" class="vat-choice"></div>
     <p class="muted">Sazbu DPH určujete vy. Když si nejste jistí, zeptejte se své účetní.</p>
@@ -313,7 +314,7 @@
   </div>
 </div>
 
-<div id="adm-receipt-modal" class="modal hidden">
+<div id="adm-receipt-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="adm-rcpt-title">
   <div class="modal-box done-box">
     <h2 id="adm-rcpt-title">Účtenka</h2>
     <pre id="adm-rcpt-text" class="receipt-preview"></pre>
@@ -321,8 +322,10 @@
       <button type="button" id="adm-rcpt-print" class="ghost">🖨 Tisknout</button>
       <button type="button" id="adm-rcpt-close" class="primary">Zavřít</button>
     </div>
+    <p id="adm-rcpt-result" role="status"></p>
   </div>
 </div>
+<script src="/ui-async.js"></script>
 <script src="/hw-wizard.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -595,33 +598,39 @@ $("btn-shop-find").onclick = async () => {
   const say = (text, cls) => { $("shop-result").className = cls; $("shop-result").textContent = text; };
   const ico = $("sh-ico").value.replace(/\s/g, "");
   if (!/^\d{8}$/.test(ico)) return say("IČO má 8 číslic.", "err");
-  say("Hledám…", "muted");
-  try {
-    const r = await fetch(`/api/ares/${ico}`);
-    const d = await r.json();
-    if (!r.ok) return say(d.error, "err");
-    const c = d.company;
-    $("sh-ico").value = c.ico;
-    $("sh-name").value = c.name;
-    $("sh-dic").value = c.dic || "";
-    // The shop may be elsewhere than the registered seat: keep a real shop address.
-    const shop = $("sh-addr").value.trim();
-    if (!shop || shop.startsWith("Testovaci")) $("sh-addr").value = c.address;
-    $("sh-sidlo").value = $("sh-addr").value === c.address ? "" : c.address;
-    say("Našel jsem to. Zkontrolujte údaje a uložte je.", "ok");
-  } catch (e) {
-    say("Nepovedlo se to. Vyplňte údaje ručně.", "err");
-  }
+  const out = await posAction($("btn-shop-find"), { busy: "Hledám…", fallback: "Firmu teď nejde najít. Vyplňte údaje ručně." }, async (signal) => {
+    const { ok, data } = await posJson(`/api/ares/${ico}`, {}, signal);
+    return ok ? { ok: true, company: data.company } : { ok: false, message: data.error || "Firmu teď nejde najít. Vyplňte údaje ručně." };
+  });
+  if (!out) return;
+  if (!out.ok) return say(out.message, "err");
+  const c = out.company;
+  $("sh-ico").value = c.ico;
+  $("sh-name").value = c.name;
+  $("sh-dic").value = c.dic || "";
+  // The shop may be elsewhere than the registered seat: keep a real shop address.
+  const shop = $("sh-addr").value.trim();
+  if (!shop || shop.startsWith("Testovaci")) $("sh-addr").value = c.address;
+  $("sh-sidlo").value = $("sh-addr").value === c.address ? "" : c.address;
+  say("Našel jsem to. Zkontrolujte údaje a uložte je.", "ok");
 };
+const setResult = (id, ok, text) => {
+  const node = $(id);
+  node.className = ok ? "ok" : "err";
+  node.textContent = text;
+};
+const SAVE_FAIL = "Uložení se nepovedlo. Zkuste to znovu.";
 $("btn-shop-save").onclick = async () => {
-  const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
-    body: JSON.stringify({ name: $("sh-name").value.trim(), address: $("sh-addr").value.trim(),
-      sidlo: $("sh-sidlo").value.trim(), zapis_rejstrik: $("sh-zapis").value.trim(),
-      ico: $("sh-ico").value.trim(), dic: $("sh-dic").value.trim(),
-      provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) });
-  const d = await r.json();
-  $("shop-result").className = r.ok ? "ok" : "err";
-  $("shop-result").textContent = r.ok ? "✓ Uloženo." : `Neuloženo: ${d.error}`;
+  setResult("shop-result", true, "Ukládám…");
+  const out = await posAction($("btn-shop-save"), { busy: "Ukládám…", fallback: SAVE_FAIL }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
+      body: JSON.stringify({ name: $("sh-name").value.trim(), address: $("sh-addr").value.trim(),
+        sidlo: $("sh-sidlo").value.trim(), zapis_rejstrik: $("sh-zapis").value.trim(),
+        ico: $("sh-ico").value.trim(), dic: $("sh-dic").value.trim(),
+        provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) }, signal);
+    return { ok, message: ok ? "✓ Uloženo." : `Neuloženo: ${data.error || SAVE_FAIL}` };
+  });
+  if (out) setResult("shop-result", out.ok, out.message);
 };
 const downloadUcetni = (query) => {
   const ym = $("resend-ym").value.trim();
@@ -632,38 +641,45 @@ $("btn-ucetni").onclick = () => downloadUcetni("");
 $("btn-ucetni-detail").onclick = () => downloadUcetni("?detail=1");
 async function saveMail() {
   const own = $("mail-user").value.trim();
-  const r = await fetch("/api/admin/mailset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
-    body: JSON.stringify({ enabled: $("mail-enabled").checked, smtp_user: own,
-      smtp_password: $("mail-pass").value, accountant_email: $("mail-accountant").value.trim(),
-      owner_email: $("mail-owner").value.trim(),
-      test_recipient_email: $("mail-testrcpt").value.trim() || own }) });
-  const d = await r.json();
-  $("mail-result").className = r.ok ? "ok" : "err";
-  $("mail-result").textContent = r.ok ? "✓ Uloženo." : `Neuloženo: ${d.error}`;
-  return r.ok;
+  const out = await posAction($("btn-mail-save"), { busy: "Ukládám…", fallback: SAVE_FAIL }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/mailset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
+      body: JSON.stringify({ enabled: $("mail-enabled").checked, smtp_user: own,
+        smtp_password: $("mail-pass").value, accountant_email: $("mail-accountant").value.trim(),
+        owner_email: $("mail-owner").value.trim(),
+        test_recipient_email: $("mail-testrcpt").value.trim() || own }) }, signal);
+    return { ok, message: ok ? "✓ Uloženo." : `Neuloženo: ${data.error || SAVE_FAIL}` };
+  });
+  if (!out) return false;
+  setResult("mail-result", out.ok, out.message);
+  return out.ok;
 }
 $("btn-mail-save").onclick = saveMail;
 $("btn-mail-test").onclick = async () => {
   if (!(await saveMail())) return;
-  $("mail-result").textContent = "Posílám…";
-  const r = await fetch("/api/admin/mail/test", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
-  const d = await r.json();
-  $("mail-result").className = r.ok ? "ok" : "err";
-  $("mail-result").textContent = r.ok ? `✓ Odesláno na ${d.recipient}. Podívejte se, jestli přišel.` : d.error;
+  const out = await posAction($("btn-mail-test"), { busy: "Posílám…", timeoutMs: 60000, fallback: "Zkušební e-mail se nepodařilo odeslat. Zkuste to znovu." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/mail/test", { method: "POST", headers: {"X-Requested-With":"pos-ui"} }, signal);
+    return { ok, message: ok ? `✓ Odesláno na ${data.recipient}. Podívejte se, jestli přišel.` : (data.error || "Zkušební e-mail se nepodařilo odeslat. Zkuste to znovu.") };
+  });
+  if (out) setResult("mail-result", out.ok, out.message);
 };
 $("btn-cloud-save").onclick = async () => {
-  const r = await fetch("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
-    body: JSON.stringify({ enabled: $("c-enabled").checked, worker_url: $("c-url").value.trim(),
-      device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
-      push_sales: $("c-sales").checked,
-      auto_update: $("c-autoupdate").checked }) });
-  const d = await r.json();
-  $("cloudset-result").textContent = r.ok ? "Uloženo." : `Chyba: ${d.error}`;
+  const out = await posAction($("btn-cloud-save"), { busy: "Ukládám…", fallback: SAVE_FAIL }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
+      body: JSON.stringify({ enabled: $("c-enabled").checked, worker_url: $("c-url").value.trim(),
+        device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
+        push_sales: $("c-sales").checked,
+        auto_update: $("c-autoupdate").checked }) }, signal);
+    return { ok, message: ok ? "Uloženo." : (data.error || SAVE_FAIL) };
+  });
+  if (out) $("cloudset-result").textContent = out.message;
 };
 $("btn-backup").onclick = async () => {
-  const r = await fetch("/api/admin/backup-now", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
-  const d = await r.json();
-  alert(!r.ok ? `Chyba: ${d.error}` : d.uploaded ? `Záloha odeslána: ${d.uploaded}` : "Záloha je uložená v počítači.");
+  const out = await posAction($("btn-backup"), { busy: "Zálohuji…", timeoutMs: 120000, fallback: "Zálohu se nepodařilo odeslat. Zkontrolujte připojení k internetu a zkuste to znovu." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/backup-now", { method: "POST", headers: {"X-Requested-With":"pos-ui"} }, signal);
+    if (!ok) return { ok: false, message: data.error || "Zálohu se nepodařilo odeslat. Zkontrolujte připojení k internetu a zkuste to znovu." };
+    return { ok: true, message: data.uploaded ? `✓ Záloha odeslána: ${data.uploaded}` : "✓ Záloha je uložená v počítači." };
+  });
+  if (out) setResult("backup-result", out.ok, out.message);
   if ($("local-restore").open) loadLocalBackups();
   refreshLive();
 };
@@ -704,17 +720,20 @@ async function loadLocalBackups() {
 }
 async function previewLocal(b) {
   closeLocal();
-  $("local-result").textContent = "Kontroluji zálohu…";
-  const r = await fetch("/api/admin/restore-preview", {
-    method: "POST",
-    headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
-    body: JSON.stringify({ local: b.name }),
+  setResult("local-result", true, "Kontroluji zálohu…");
+  const out = await posAction(null, { fallback: PREVIEW_FAIL }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/restore-preview", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
+      body: JSON.stringify({ local: b.name }),
+    }, signal);
+    return ok ? { ok: true, data } : { ok: false, message: data.error || PREVIEW_FAIL };
   });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    $("local-result").textContent = `Chyba: ${d.error}`;
+  if (!out.ok) {
+    setResult("local-result", false, out.message);
     return;
   }
+  const d = out.data;
   pendingLocal = d;
   const lost = Math.max(0, d.live.sale_count - d.snapshot.sale_count);
   const lines = [
@@ -740,40 +759,49 @@ $("btn-local-restore").onclick = async () => {
     return;
   }
   if (!confirm("Opravdu vrátit tuto zálohu?")) return;
-  const r = await fetch("/api/admin/restore-latest", {
-    method: "POST",
-    headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
-    body: JSON.stringify({
-      restore_token: pendingLocal.restore_token,
-      confirm: true,
-      allow_data_loss: $("local-allow-loss").checked,
-      restore_config: false,
-    }),
+  const out = await posAction($("btn-local-restore"), { busy: "Vracím…", timeoutMs: 120000, fallback: RESTORE_FAIL }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/restore-latest", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
+      body: JSON.stringify({
+        restore_token: pendingLocal.restore_token,
+        confirm: true,
+        allow_data_loss: $("local-allow-loss").checked,
+        restore_config: false,
+      }),
+    }, signal);
+    return { ok, message: ok ? "Hotovo. Záloha je vrácená." : (data.error || RESTORE_FAIL) };
   });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    $("local-result").textContent = `Chyba: ${d.error}`;
+  if (!out) return;
+  if (!out.ok) {
+    setResult("local-result", false, out.message);
     return;
   }
   await loadLocalBackups();
-  $("local-result").textContent = "Hotovo. Záloha je vrácená.";
+  setResult("local-result", true, out.message);
   refreshLive();
 };
 let pendingRestore = null;
+const RESTORE_FAIL = "Obnovení se nepovedlo. Zkuste to znovu.";
+const PREVIEW_FAIL = "Zálohu se nepodařilo zkontrolovat. Zkuste to znovu, nebo zavolejte podporu.";
 $("btn-restore-preview").onclick = async () => {
   $("restore-result").textContent = "Stahuji a kontroluji poslední zálohu…";
   $("restore-preview-box").classList.add("hidden");
   pendingRestore = null;
-  const r = await fetch("/api/admin/restore-preview", {
-    method: "POST",
-    headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
-    body: "{}",
+  const out = await posAction($("btn-restore-preview"), { busy: "Kontroluji…", timeoutMs: 120000, fallback: PREVIEW_FAIL }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/restore-preview", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
+      body: "{}",
+    }, signal);
+    return ok ? { ok: true, data } : { ok: false, message: data.error || PREVIEW_FAIL };
   });
-  const d = await r.json();
-  if (!r.ok) {
-    $("restore-result").textContent = `Chyba: ${d.error}`;
+  if (!out) return;
+  if (!out.ok) {
+    $("restore-result").textContent = out.message;
     return;
   }
+  const d = out.data;
   pendingRestore = d;
   const snapDate = d.snapshot?.backup_created_at || d.snapshot?.last_sale_ts || "neznámé";
   const liveDate = d.live?.last_sale_ts || "žádné prodeje";
@@ -804,24 +832,27 @@ $("btn-restore").onclick = async () => {
     return;
   }
   if (!confirm(`Opravdu obnovit zálohu ${pendingRestore.backup_name}? Současná data se přepíšou (jejich kopie zůstane uložená).`)) return;
-  const r = await fetch("/api/admin/restore-latest", {
-    method: "POST",
-    headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
-    body: JSON.stringify({
-      restore_token: pendingRestore.restore_token,
-      confirm: true,
-      allow_data_loss: $("restore-allow-loss").checked,
-      restore_config: $("restore-cfg-check").checked,
-    }),
+  const out = await posAction($("btn-restore"), { busy: "Obnovuji…", timeoutMs: 120000, fallback: RESTORE_FAIL }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/restore-latest", {
+      method: "POST",
+      headers: {"Content-Type": "application/json", "X-Requested-With": "pos-ui"},
+      body: JSON.stringify({
+        restore_token: pendingRestore.restore_token,
+        confirm: true,
+        allow_data_loss: $("restore-allow-loss").checked,
+        restore_config: $("restore-cfg-check").checked,
+      }),
+    }, signal);
+    return { ok, message: ok ? (data.msg || "Hotovo.") : (data.error || RESTORE_FAIL), data };
   });
-  const d = await r.json();
-  if (r.ok) {
+  if (!out) return;
+  if (out.ok) {
     pendingRestore = null;
     $("restore-preview-box").classList.add("hidden");
-    $("restore-result").textContent = d.msg;
+    $("restore-result").textContent = out.message;
     refreshLive();
   } else {
-    $("restore-result").textContent = `Chyba: ${d.error}`;
+    $("restore-result").textContent = out.message;
   }
 };
 $("btn-update-check").onclick = async () => {
@@ -861,18 +892,21 @@ window.resolveOutbox = async (outboxId, action) => {
   refreshLive();
 };
 $("btn-test").onclick = async () => {
-  $("test-result").textContent = "odesílám…";
-  const r = await fetch("/api/admin/test-sale", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
-  const d = await r.json();
-  $("test-result").textContent = r.ok ? `V pořádku, úřad potvrdil účtenku č. ${d.receipt_no}.` : "Teď se to nepovedlo. Pokladna to zkusí znovu sama.";
+  setResult("test-result", true, "odesílám…");
+  const out = await posAction($("btn-test"), { busy: "Odesílám…", timeoutMs: 60000, fallback: "Teď se to nepovedlo. Pokladna to zkusí znovu sama." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/test-sale", { method: "POST", headers: {"X-Requested-With":"pos-ui"} }, signal);
+    return { ok, message: ok ? `V pořádku, úřad potvrdil účtenku č. ${data.receipt_no}.` : "Teď se to nepovedlo. Pokladna to zkusí znovu sama." };
+  });
+  if (out) setResult("test-result", out.ok, out.message);
   refreshLive();
 };
 $("btn-save-settings").onclick = async () => {
-  const r = await fetch("/api/admin/settings", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
-    body: JSON.stringify({ eic: $("s-eic").value, evidencni_jednotka: $("s-jednotka").value, pokladni_zarizeni: $("s-zarizeni").value }) });
-  const d = await r.json().catch(() => ({}));
-  $("settings-result").className = r.ok ? "ok" : "err";
-  $("settings-result").textContent = r.ok ? "✓ Uloženo." : `Neuloženo: ${d.error}`;
+  const out = await posAction($("btn-save-settings"), { busy: "Ukládám…", fallback: SAVE_FAIL }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/settings", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
+      body: JSON.stringify({ eic: $("s-eic").value, evidencni_jednotka: $("s-jednotka").value, pokladni_zarizeni: $("s-zarizeni").value }) }, signal);
+    return { ok, message: ok ? "✓ Uloženo." : `Neuloženo: ${data.error || SAVE_FAIL}` };
+  });
+  if (out) setResult("settings-result", out.ok, out.message);
 };
 $("btn-rollback-cert").onclick = async () => {
   if (!confirm("Vrátit předchozí funkční EET certifikát i jeho heslo?")) return;
@@ -883,23 +917,28 @@ $("btn-rollback-cert").onclick = async () => {
 };
 $("btn-upload-cert").onclick = async () => {
   const f = $("cert-file").files[0];
-  if (!f) return alert("Nejdřív vyberte soubor certifikátu.");
-  const fd = new FormData();
-  fd.append("cert", f);
-  fd.append("password", $("cert-pw").value);
-  const eic = $("s-eic").value.trim();
-  if (eic) fd.append("eic", eic);
-  // FormData: browser sets the multipart Content-Type itself — only the CSRF header here!
-  const r = await fetch("/api/admin/cert", { method: "POST", headers: {"X-Requested-With":"pos-ui"}, body: fd });
-  const d = await r.json();
-  $("cert-result").textContent = r.ok ? `Certifikát je v pořádku, platí do ${d.not_after}.` : `Certifikát nejde použít: ${d.error}`;
+  if (!f) return setResult("cert-result", false, "Nejdřív vyberte soubor certifikátu.");
+  const out = await posAction($("btn-upload-cert"), { busy: "Nahrávám…", timeoutMs: 60000, fallback: "Certifikát se nepodařilo nahrát. Zkuste to znovu." }, async (signal) => {
+    const fd = new FormData();
+    fd.append("cert", f);
+    fd.append("password", $("cert-pw").value);
+    const eic = $("s-eic").value.trim();
+    if (eic) fd.append("eic", eic);
+    // FormData: browser sets the multipart Content-Type itself — only the CSRF header here!
+    const { ok, data } = await posJson("/api/admin/cert", { method: "POST", headers: {"X-Requested-With":"pos-ui"}, body: fd }, signal);
+    return { ok, message: ok ? `Certifikát je v pořádku, platí do ${data.not_after}.` : `Certifikát nejde použít: ${data.error || "zkontrolujte soubor a heslo."}` };
+  });
+  if (!out) return;
+  setResult("cert-result", out.ok, out.message);
   refreshLive();
 };
 $("btn-resend").onclick = async () => {
   const ym = $("resend-ym").value.trim();
-  const r = await fetch(`/api/admin/resend-month/${ym}`, { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
-  const d = await r.json();
-  $("resend-result").textContent = r.ok ? "Odesláno účetní." : `Neodesláno: ${d.error}`;
+  const out = await posAction($("btn-resend"), { busy: "Odesílám…", timeoutMs: 60000, fallback: "Podklady se nepodařilo odeslat. Zkuste to znovu." }, async (signal) => {
+    const { ok, data } = await posJson(`/api/admin/resend-month/${ym}`, { method: "POST", headers: {"X-Requested-With":"pos-ui"} }, signal);
+    return { ok, message: ok ? "Odesláno účetní." : `Neodesláno: ${data.error || "Podklady se nepodařilo odeslat. Zkuste to znovu."}` };
+  });
+  if (out) setResult("resend-result", out.ok, out.message);
 };
 
 /* --- EAN barcode catalog management --- */
@@ -1271,18 +1310,25 @@ let previewReceiptNo = null;
 $("adm-rcpt-close").onclick = () => $("adm-receipt-modal").classList.add("hidden");
 $("adm-rcpt-print").onclick = async () => {
   if (!previewReceiptNo) return;
-  const r = await fetch(`/api/print/${previewReceiptNo}`, {
-    method: "POST",
-    headers: { "X-Requested-With": "pos-ui" },
+  const out = await posAction($("adm-rcpt-print"), { busy: "Tisknu…", fallback: "Účtenku se nepodařilo vytisknout. Zkontrolujte tiskárnu a papír." }, async (signal) => {
+    const { ok, data } = await posJson(`/api/print/${previewReceiptNo}`, { method: "POST", headers: { "X-Requested-With": "pos-ui" } }, signal);
+    return { ok, message: ok ? `Účtenka č. ${previewReceiptNo} odeslána na tiskárnu.` : (data.error || "Účtenku se nepodařilo vytisknout. Zkontrolujte tiskárnu a papír.") };
   });
-  const d = await r.json().catch(() => ({}));
-  alert(r.ok ? `Účtenka č. ${previewReceiptNo} odeslána na tiskárnu.` : `Nevytisklo se. Zkontrolujte tiskárnu a papír. (${d.error})`);
+  if (out) setResult("adm-rcpt-result", out.ok, out.message);
 };
 
 async function openReceiptPreview(no) {
   const r = await fetch(`/api/receipts/${no}`);
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) return alert(`Chyba: ${d.error}`);
+  if (!r.ok) {
+    previewReceiptNo = null;
+    $("adm-rcpt-title").textContent = "Účtenku se nepodařilo načíst";
+    $("adm-rcpt-text").textContent = "";
+    setResult("adm-rcpt-result", false, d.error || "Zkuste to znovu.");
+    $("adm-receipt-modal").classList.remove("hidden");
+    return;
+  }
+  $("adm-rcpt-result").textContent = "";
   previewReceiptNo = no;
   $("adm-rcpt-title").textContent = `Účtenka č. ${no}` + (d.is_storno ? " (STORNO)" : "");
   $("adm-rcpt-text").textContent = d.text || "";

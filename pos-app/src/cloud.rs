@@ -109,6 +109,22 @@ impl std::fmt::Display for RestoreError {
     }
 }
 
+/// Text for the operator. Raw Worker statuses, URLs and transport errors are replaced
+/// by a plain Czech instruction; the caller keeps the raw text in the ops log.
+pub fn operator_message(raw: &str, failed: &str) -> String {
+    if is_technical(raw) {
+        format!("{failed} Podrobnosti jsou pro technika v záznamu událostí.")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn is_technical(raw: &str) -> bool {
+    ["worker ", "://", "os error", "error sending", "timed out", "HTTP", "dns", "connect", "reqwest"]
+        .iter()
+        .any(|marker| raw.contains(marker))
+}
+
 pub fn inspect_db(conn: &Connection) -> Result<DbSummary, String> {
     let (sale_count, last_receipt_no, last_sale_ts): (i64, i64, Option<String>) = conn
         .query_row(
@@ -1065,7 +1081,7 @@ pub fn apply_staged_restore(
     let live_summary = inspect_db(live).map_err(RestoreError::Other)?;
     if would_lose_sales(&live_summary, &snapshot) && !allow_data_loss {
         return Err(RestoreError::DataLossBlocked(format!(
-            "Záloha je starší než živá databáze (záloha: {} účtenek / poslední č. {}; živá DB: {} účtenek / poslední č. {}). Pro přepsání novějších prodejů je nutné výslovně potvrdit allow_data_loss.",
+            "Záloha je starší než data v pokladně (záloha: {} účtenek, poslední č. {}; v pokladně: {} účtenek, poslední č. {}). Obnovením by zmizely novější účtenky. Potvrďte to zaškrtnutím políčka.",
             snapshot.sale_count,
             snapshot.last_receipt_no,
             live_summary.sale_count,
@@ -1384,7 +1400,8 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
                 }
                 Err(e) => {
                     tracing::warn!("health ping failed: {e}");
-                    record_status(&state, "last_health", json!({"ok": false, "error": e}));
+                    let shown = operator_message(&e, "Spojení se zálohovacím serverem se nepodařilo.");
+                    record_status(&state, "last_health", json!({"ok": false, "error": shown}));
                     crate::ops::record(&state, "error", crate::ops::Code::CloudHealthFail.as_str(), "cloud", &format!("health ping failed: {e}"));
                     crate::ops::set_status(&state, "last_health", "error", Some(crate::ops::Code::CloudHealthFail.as_str()), &format!("health ping selhal: {e}"));
                 }
@@ -1425,7 +1442,8 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
                 }
                 Err(e) => {
                     tracing::warn!("sales summary push failed: {e}");
-                    record_status(&state, "last_sales_push", json!({"ok": false, "error": e}));
+                    let shown = operator_message(&e, "Odeslání souhrnu tržeb se nepodařilo.");
+                    record_status(&state, "last_sales_push", json!({"ok": false, "error": shown}));
                     crate::ops::record(&state, "error", crate::ops::Code::CloudSalesFail.as_str(), "cloud", &format!("sales summary push failed: {e}"));
                     crate::ops::set_status(&state, "last_sales_push", "error", Some(crate::ops::Code::CloudSalesFail.as_str()), &format!("souhrn prodeje selhal: {e}"));
                 }
@@ -1469,7 +1487,8 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
                 }
                 Err(e) => {
                     tracing::warn!("backup upload failed: {e}");
-                    record_status(&state, "last_backup", json!({"ok": false, "error": e}));
+                    let shown = operator_message(&e, "Zálohu na internet se nepodařilo odeslat.");
+                    record_status(&state, "last_backup", json!({"ok": false, "error": shown}));
                     crate::ops::record(&state, "error", crate::ops::Code::CloudBackupFail.as_str(), "cloud", &format!("backup upload failed: {e}"));
                     crate::ops::set_status(&state, "last_backup", "error", Some(crate::ops::Code::CloudBackupFail.as_str()), &format!("záloha selhala: {e}"));
                 }
@@ -1484,6 +1503,26 @@ mod tests {
     use crate::config::VatRates;
     use crate::db::{SaleInput, SaleItemInput};
     use std::sync::{Mutex, RwLock};
+
+    #[test]
+    fn operator_messages_hide_worker_status_urls_and_transport_errors() {
+        let failed = "Zálohu na internet se nepodařilo odeslat.";
+        for raw in [
+            "worker 500 Internal Server Error: {\"error\":\"x\"}",
+            "error sending request for url (https://pos-helper.example.workers.dev/api/backup?name=a)",
+            "část 2 zálohy: worker 503 Service Unavailable",
+            "No such file or directory (os error 2)",
+            "operation timed out",
+        ] {
+            let shown = operator_message(raw, failed);
+            assert!(shown.starts_with(failed), "{shown}");
+            for leaked in ["worker", "http", "://", "os error", "500", "503", "reqwest", "timed out"] {
+                assert!(!shown.to_lowercase().contains(leaked), "{leaked} leaked in {shown}");
+            }
+        }
+        let plain = "Na internetu není žádná záloha pro režim production.";
+        assert_eq!(operator_message(plain, failed), plain);
+    }
 
     fn add_sale(conn: &mut Connection, total_hale: i64, storno_of: Option<i64>) {
         let rates = VatRates::default();
@@ -1628,6 +1667,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err_loss, RestoreError::DataLossBlocked(_)));
+        assert!(!err_loss.to_string().contains("allow_data_loss"), "{err_loss}");
 
         // 3. Explicit allow_data_loss succeeds, keeps pre-restore copy, and sets
         // receipt_no_floor = 3 so the next sale gets receipt #4 (no collision with #2/#3).

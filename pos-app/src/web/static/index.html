@@ -20,20 +20,22 @@
   // Only on the first load of the window, not on every return from settings.
   if (sessionStorage.getItem("splashSeen")) document.getElementById("splash").remove();
 </script>
-<div id="banner" class="banner hidden">ZKUŠEBNÍ REŽIM: účtenky nejsou platné</div>
-<div id="hw-alert" class="hw-alert hidden" role="alert"><span id="hw-alert-text"></span> <a href="/admin#tiskarna">Najít zařízení</a></div>
-<div id="print-fail-bar" class="banner ops-banner hidden">
-  <span id="print-fail-text">Prodej uložen. Vytisknout účtenku</span>
-  <button type="button" id="print-fail-retry" class="topbar-btn" style="margin-left:10px;background:#1c1c1c;color:#fff">Vytisknout účtenku</button>
+<div id="header-stack" class="header-stack">
+  <div id="banner" class="banner hidden">ZKUŠEBNÍ REŽIM: účtenky nejsou platné</div>
+  <div id="hw-alert" class="hw-alert hidden" role="alert"><span id="hw-alert-text"></span> <a href="/admin#tiskarna">Najít zařízení</a></div>
+  <div id="print-fail-bar" class="banner ops-banner hidden" role="alert">
+    <span id="print-fail-text">Prodej uložen. Vytisknout účtenku</span>
+    <button type="button" id="print-fail-retry" class="topbar-btn">Vytisknout účtenku</button>
+  </div>
 </div>
 
-<div id="setup-notice" class="modal hidden">
+<div id="setup-notice" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="setup-notice-title">
   <div class="modal-box">
-    <h2>Nastavení není dokončeno</h2>
+    <h2 id="setup-notice-title">Nastavení není dokončeno</h2>
     <p>Chybí povinné údaje (provozovatel, EET certifikát). Dokončete prosím prvotní nastavení.</p>
     <div class="modal-actions">
       <a href="/admin#nastaveni" class="primary">Přejít na nastavení</a>
-      <button id="setup-notice-dismiss" class="ghost">Pokračovat do pokladny</button>
+      <button id="setup-notice-dismiss" class="ghost" data-back>Pokračovat do pokladny</button>
     </div>
   </div>
 </div>
@@ -98,9 +100,8 @@
 
   <aside id="panel" class="pos-right">
     <div class="cart-header">
-      <div class="cart-header-total">Celkem: <b id="display-line2">0,00 Kč</b></div>
+      <div class="cart-header-total">Celkem: <b id="display-line2">0,00 Kč</b><span id="item-count" class="cart-count">0 položek</span></div>
       <div class="cart-header-right">
-        <span id="item-count">0 položek</span>
         <button id="btn-park" class="cart-clear-btn" title="Odložit nákup / ukázat odložené nákupy" aria-label="Odložit nákup nebo ukázat odložené nákupy">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="2" y="2" width="20" height="20" rx="2"/>
@@ -120,6 +121,10 @@
     </div>
 
     <div id="cart" class="cart"></div>
+    <div id="undo-row" class="undo-row hidden" role="status">
+      <span id="undo-text"></span>
+      <button type="button" id="undo-btn" class="ghost">Vrátit zpět</button>
+    </div>
 
     <div class="gk-keypad">
       <button data-k="×" class="gk-op" title="Množství × cena (např. 1,5 × 99)">×</button>
@@ -150,7 +155,7 @@
 </main>
 
 <!-- Fat-finger guardrail confirm -->
-<div id="modal" class="modal hidden">
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-text" data-initial="modal-no">
   <div class="modal-box">
     <p id="modal-text"></p>
     <div class="modal-actions">
@@ -161,9 +166,9 @@
 </div>
 
 <!-- Orders put aside for later -->
-<div id="parked-modal" class="modal hidden">
+<div id="parked-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="parked-title" data-initial="parked-close">
   <div class="modal-box">
-    <h2>Odložené nákupy</h2>
+    <h2 id="parked-title">Odložené nákupy</h2>
     <p class="muted">Klikněte na nákup, ke kterému se chcete vrátit:</p>
     <div id="parked-list" class="parked-list"></div>
     <div class="modal-actions">
@@ -173,9 +178,9 @@
 </div>
 
 <!-- Purchase over 10 000 Kč: the only place where a company is asked for -->
-<div id="firm-modal" class="modal hidden">
+<div id="firm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="firm-title">
   <div class="modal-box">
-    <h2>Nákup nad 10 000 Kč</h2>
+    <h2 id="firm-title">Nákup nad 10 000 Kč</h2>
     <div id="firm-ask">
       <p>Chce zákazník daňový doklad na firmu?</p>
       <div class="modal-actions">
@@ -184,12 +189,16 @@
       </div>
     </div>
     <div id="b2b-fields" class="hidden">
-      <p class="b2b-wide">Napište IČO, zbytek se doplní sám:</p>
-      <input id="buyer-ico" inputmode="numeric" placeholder="IČO">
+      <p class="b2b-wide" id="buyer-ico-help">Napište IČO a stiskněte Najít firmu. Zbytek se doplní sám, nebo ho vyplňte ručně.</p>
+      <label class="b2b-wide" for="buyer-ico">IČO</label>
+      <input id="buyer-ico" inputmode="numeric" placeholder="8 číslic" aria-describedby="buyer-ico-help">
       <button id="btn-ares" type="button" class="ghost">Najít firmu</button>
-      <input id="buyer-name" class="b2b-wide" placeholder="Název firmy">
-      <input id="buyer-address" class="b2b-wide" placeholder="Sídlo">
-      <input id="buyer-dic" class="b2b-wide" placeholder="DIČ (jen plátce DPH)">
+      <label class="b2b-wide" for="buyer-name">Název firmy</label>
+      <input id="buyer-name" class="b2b-wide">
+      <label class="b2b-wide" for="buyer-address">Sídlo firmy</label>
+      <input id="buyer-address" class="b2b-wide">
+      <label class="b2b-wide" for="buyer-dic">DIČ (jen plátce DPH)</label>
+      <input id="buyer-dic" class="b2b-wide">
     </div>
     <div class="modal-actions">
       <button id="firm-continue" class="primary hidden">Pokračovat k platbě</button>
@@ -199,12 +208,12 @@
 </div>
 
 <!-- Storno modal with clickable recent receipts -->
-<div id="storno-modal" class="modal hidden">
+<div id="storno-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="storno-title" data-initial="storno-input">
   <div class="modal-box">
-    <h2>Storno účtenky</h2>
+    <h2 id="storno-title">Storno účtenky</h2>
     <p class="muted">Vyberte účtenku, nebo napište její číslo:</p>
     <div id="storno-recent" class="storno-recent muted">načítám…</div>
-    <input id="storno-input" inputmode="numeric" placeholder="Číslo účtenky">
+    <input id="storno-input" inputmode="numeric" placeholder="Číslo účtenky" aria-label="Číslo účtenky">
     <button id="storno-show" type="button" class="ghost">Zobrazit účtenku</button>
     <pre id="storno-preview" class="receipt-preview hidden"></pre>
     <details id="storno-part" class="hidden">
@@ -225,9 +234,9 @@
 </div>
 
 <!-- After a refund of a QR payment: the money has to be sent from the bank -->
-<div id="refund-modal" class="modal hidden">
+<div id="refund-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="refund-title">
   <div class="modal-box">
-    <h2>Teď pošlete peníze z banky</h2>
+    <h2 id="refund-title">Teď pošlete peníze z banky</h2>
     <div class="pr-line"><span>Částka:</span><b id="refund-amount"></b></div>
     <div class="pr-line"><span>Na účet:</span><b id="refund-to"></b></div>
     <div class="pr-line"><span>Variabilní symbol:</span><b id="refund-vs"></b></div>
@@ -239,9 +248,9 @@
 </div>
 
 <!-- Full-screen GoKasa-style Checkout / Payment screen -->
-<div id="pay-modal" class="checkout-overlay hidden">
+<div id="pay-modal" class="checkout-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pay-title" data-initial="pm-cash">
   <div class="checkout-topbar">
-    <span>Platba</span>
+    <span id="pay-title">Platba</span>
     <button id="pay-cancel" class="checkout-close" title="Zavřít [Esc]" aria-label="Zavřít">✕</button>
   </div>
   <div class="checkout-body">
@@ -260,9 +269,9 @@
       </div>
 
       <div class="checkout-methods">
-        <button id="pm-cash" class="pm-pill selected">Hotově [C]</button>
-        <button id="pm-card" class="pm-pill">Karta [K]</button>
-        <button id="pm-qr" class="pm-pill hidden">QR kód</button>
+        <button id="pm-cash" class="pm-pill selected" aria-pressed="true">Hotově [C]</button>
+        <button id="pm-card" class="pm-pill" aria-pressed="false">Karta [K]</button>
+        <button id="pm-qr" class="pm-pill hidden" aria-pressed="false">QR kód</button>
       </div>
       <p id="pm-cash-limit" class="pm-cash-limit hidden">Nad 270 000 Kč nelze platit hotově (zákon č. 254/2004 Sb.). Zvolte platbu kartou.</p>
 
@@ -298,7 +307,7 @@
 </div>
 
 <!-- Done modal after committed sale -->
-<div id="done-modal" class="modal hidden">
+<div id="done-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="done-title" data-initial="done-ok">
   <div class="modal-box done-box">
     <h2 id="done-title">Prodej dokončen</h2>
     <p id="done-print-warn" class="hidden" style="background:#fff3cd;color:#664d03;border:1px solid #ffecb5;border-radius:6px;padding:8px 10px;margin:8px 0;font-weight:600">Prodej uložen. Vytisknout účtenku</p>
@@ -312,9 +321,9 @@
 </div>
 
 <!-- Unknown barcode quick-register modal -->
-<div id="barcode-modal" class="modal hidden">
+<div id="barcode-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="bc-title" data-initial="bc-label">
   <div class="modal-box">
-    <h2>Neznámý čárový kód</h2>
+    <h2 id="bc-title">Neznámý čárový kód</h2>
     <p>Kód: <code id="bc-code"></code></p>
     <label for="bc-label">Název zboží</label>
     <input id="bc-label" placeholder="např. Coca-Cola 0,5l">
