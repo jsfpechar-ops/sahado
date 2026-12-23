@@ -443,3 +443,25 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   .set-title { min-width: 0; }
   .set-state { white-space: normal; }
 }
+
+/* Goods groups along the bottom, one colour each; goods buttons use the free room. */
+#grid { grid-auto-rows: minmax(min-content, 150px); }
+#grid .sku-lbl { font-size: 1.05rem; padding: 9px 8px; }
+.groups { flex-wrap: wrap; gap: 0; padding: 0; }
+#groups button {
+  flex: 1 1 120px; min-height: 64px; border: 0; border-radius: 0; color: #fff; font-size: 1.1rem;
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: block; opacity: .72;
+}
+#groups button:nth-child(6n+1) { background: #2f7d40; }
+#groups button:nth-child(6n+2) { background: #a81f45; }
+#groups button:nth-child(6n+3) { background: #3f6079; }
+#groups button:nth-child(6n+4) { background: #8a5a12; }
+#groups button:nth-child(6n+5) { background: #5b3a6e; }
+#groups button:nth-child(6n) { background: #1f6f73; }
+#groups button.on { opacity: 1; box-shadow: inset 0 6px 0 #fff; }
+@media (max-height: 700px) {
+  #groups button { min-height: 44px; font-size: .95rem; }
+  #grid .sku-lbl { font-size: .92rem; padding: 6px 8px; }
+}
+/* On a phone the page scrolls, so the groups stay above the goods. */
+@media (max-width: 700px) { .groups { order: -1; } }
