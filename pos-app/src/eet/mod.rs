@@ -11,10 +11,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum EetError {
-    #[error("certificate: {0}")]
+    #[error("certifikát: {0}")]
     Cert(String),
-    #[error("p12 parse: {0}")]
-    P12(String),
     #[error("signing: {0}")]
     Sign(String),
     #[error("http: {0}")]
