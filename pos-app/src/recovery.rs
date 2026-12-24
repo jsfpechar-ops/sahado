@@ -207,10 +207,14 @@ async fn page(State(r): State<Arc<Recovery>>) -> Html<String> {
     };
     Html(format!(
         r#"<!DOCTYPE html><html lang="cs"><head><meta charset="utf-8"><title>Pokladna — porucha</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:640px;margin:8vh auto;padding:0 20px;font-size:20px}}
-button{{font-size:24px;padding:16px 24px}}small{{color:#666}}</style></head>
-<body><h1>Pokladnu se nepodařilo spustit</h1>{}
-<p><small>Pro podporu: {}</small></p></body></html>"#,
+<style>body{{font-family:"Segoe UI",system-ui,sans-serif;background:#d5dce6;color:#0f172a;margin:0;padding:8vh 20px;font-size:20px}}
+main{{max-width:640px;margin:0 auto;background:#fff;border:2px solid #94a3b8;border-radius:12px;padding:24px;box-shadow:0 4px 14px rgba(15,23,42,.12)}}
+h1{{margin-top:0;color:#b91c1c}}
+button{{font-size:22px;font-weight:700;padding:16px 24px;background:#b91c1c;color:#fff;border:2px solid #991b1b;border-radius:8px;cursor:pointer}}
+button:disabled{{background:#cbd5e1;color:#334155;border-color:#94a3b8;cursor:not-allowed}}
+small{{color:#475569;font-weight:600}}</style></head>
+<body><main><h1>Pokladnu se nepodařilo spustit</h1>{}
+<p><small>Pro podporu: {}</small></p></main></body></html>"#,
         action,
         html_escape(&r.reason)
     ))
