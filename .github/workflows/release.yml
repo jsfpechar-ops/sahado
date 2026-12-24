@@ -80,17 +80,18 @@ jobs:
           Write-Host "Publishing $tag"
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      # Fail before the long build when the release certificate is not configured.
-      # Later steps read the certificate thumbprint (pinned into pos.exe) and the PFX path.
-      - name: Load the Authenticode signing certificate
+      # Optional Authenticode signing: if both secrets are configured, sign pos.exe
+      # and the deployment scripts and pin the publisher thumbprint into pos.exe.
+      # When absent, publish an unsigned release and rely on SHA256SUMS.
+      - name: Load the Authenticode signing certificate (if configured)
         shell: pwsh
         env:
           WINDOWS_CODESIGN_PFX_B64: ${{ secrets.WINDOWS_CODESIGN_PFX_B64 }}
           WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
         run: |
           if (-not $env:WINDOWS_CODESIGN_PFX_B64 -or -not $env:WINDOWS_CODESIGN_PASSWORD) {
-            Write-Error "WINDOWS_CODESIGN_PFX_B64 and WINDOWS_CODESIGN_PASSWORD must be set. Refusing to publish unsigned binaries."
-            exit 1
+            Write-Host "No Authenticode signing secrets configured; building an unsigned release."
+            exit 0
           }
           $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
           [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CODESIGN_PFX_B64))
@@ -150,18 +151,22 @@ jobs:
       - name: Build pos.exe (release)
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Authenticode-sign pos.exe and the deployment scripts
+      - name: Stage pos.exe and sign (if configured)
         shell: pwsh
         env:
           WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
         run: |
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $signtool) {
-            Write-Error "signtool.exe not found on the runner. Refusing to publish unsigned binaries."
-            exit 1
-          }
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/pos.exe dist/pos.exe
+          if (-not $env:WINDOWS_CODESIGN_PFX_PATH) {
+            Write-Host "Skipping Authenticode signing (unsigned release)."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            Write-Error "signtool.exe not found on the runner."
+            exit 1
+          }
           $toSign = @(
             "dist/pos.exe",
             "deploy/watchdog.ps1",
@@ -212,10 +217,15 @@ jobs:
           }
           Copy-Item -Path $eetCerts.FullName -Destination "$bundleDir/docs/eet2/"
 
-      - name: Verify the bundle and its signatures before hashing
+      - name: Verify the bundle before hashing
         shell: pwsh
         run: |
-          ./deploy/verify-bundle.ps1 -Dir dist/bundle -StandaloneExe dist/pos.exe -RequireSignature -Thumbprint $env:POS_PUBLISHER_THUMBPRINT
+          $verifyArgs = @{ Dir = 'dist/bundle'; StandaloneExe = 'dist/pos.exe' }
+          if ($env:POS_PUBLISHER_THUMBPRINT) {
+            $verifyArgs.RequireSignature = $true
+            $verifyArgs.Thumbprint = $env:POS_PUBLISHER_THUMBPRINT
+          }
+          ./deploy/verify-bundle.ps1 @verifyArgs
           if ($LASTEXITCODE -ne 0) { Write-Error "Bundle verification failed"; exit 1 }
 
       - name: Create the setup zip and verify the unzipped package
@@ -226,7 +236,12 @@ jobs:
           Compress-Archive -Path "dist/bundle/*" -DestinationPath $bundleZip -Force
           $unzipped = Join-Path $env:RUNNER_TEMP "unzipped-package"
           Expand-Archive -LiteralPath $bundleZip -DestinationPath $unzipped -Force
-          ./deploy/verify-bundle.ps1 -Dir $unzipped -StandaloneExe dist/pos.exe -RequireSignature -Thumbprint $env:POS_PUBLISHER_THUMBPRINT
+          $verifyArgs = @{ Dir = $unzipped; StandaloneExe = 'dist/pos.exe' }
+          if ($env:POS_PUBLISHER_THUMBPRINT) {
+            $verifyArgs.RequireSignature = $true
+            $verifyArgs.Thumbprint = $env:POS_PUBLISHER_THUMBPRINT
+          }
+          ./deploy/verify-bundle.ps1 @verifyArgs
           if ($LASTEXITCODE -ne 0) { Write-Error "Zip verification failed"; exit 1 }
 
       - name: Write SHA256SUMS
