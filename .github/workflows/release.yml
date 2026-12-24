@@ -104,6 +104,14 @@ jobs:
             Write-Error "The signing certificate is not a code-signing certificate."
             exit 1
           }
+          if ($cert.Subject -eq $cert.Issuer) {
+            $cerPath = Join-Path $env:RUNNER_TEMP "codesign.cer"
+            [IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            Import-Certificate -FilePath $cerPath -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+            Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue
+            "WINDOWS_CODESIGN_SELF_SIGNED=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Self-signed private publisher certificate imported to runner Root store for verification."
+          }
           Write-Host "Signing certificate: $($cert.Subject), thumbprint $($cert.Thumbprint)"
           "POS_PUBLISHER_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "WINDOWS_CODESIGN_PFX_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -260,4 +268,7 @@ jobs:
         run: |
           if ($env:WINDOWS_CODESIGN_PFX_PATH) {
             Remove-Item -LiteralPath $env:WINDOWS_CODESIGN_PFX_PATH -Force -ErrorAction SilentlyContinue
+          }
+          if ($env:WINDOWS_CODESIGN_SELF_SIGNED -eq '1' -and $env:POS_PUBLISHER_THUMBPRINT) {
+            Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$($env:POS_PUBLISHER_THUMBPRINT)" -Force -ErrorAction SilentlyContinue
           }
