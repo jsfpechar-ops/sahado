@@ -8,6 +8,7 @@ mod config;
 mod db;
 mod eet;
 mod hardware;
+mod local_trust;
 mod logfile;
 mod mailer;
 mod ops;
@@ -37,6 +38,9 @@ pub struct AppState {
     pub cloud_status: RwLock<serde_json::Value>,
     /// Short-lived staged restore session created by POST /api/admin/restore-preview.
     pub pending_restore: Mutex<Option<cloud::PendingRestore>>,
+    /// Serializes cloud backup uploads and restore downloads/commits, so two jobs
+    /// never write the same restore point or staging file.
+    pub cloud_jobs: tokio::sync::Mutex<()>,
     http: reqwest::Client,
 }
 
@@ -196,11 +200,11 @@ fn main() {
             };
             exit_if_update_pending(&reason);
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            rt.block_on(recovery::serve(recovery::Recovery {
+            rt.block_on(recovery::serve(recovery::Recovery::new(
                 reason,
-                port: guess_port(),
-                db: None,
-            }));
+                recovery::emergency_port(&exe_dir()),
+                None,
+            )));
             std::process::exit(1);
         }
     };
@@ -233,21 +237,6 @@ fn exit_if_update_pending(reason: &str) {
         tracing::error!("startup failed with an unconfirmed update: {reason}; exiting for rollback");
         std::process::exit(1);
     }
-}
-
-/// Port for the emergency page when config.toml itself cannot be parsed.
-fn guess_port() -> u16 {
-    std::fs::read_to_string(exe_dir().join("config.toml"))
-        .unwrap_or_default()
-        .lines()
-        .find_map(|l| {
-            let (key, value) = l.split_once('=')?;
-            if key.trim() != "port" {
-                return None;
-            }
-            value.split('#').next()?.trim().parse().ok()
-        })
-        .unwrap_or(80)
 }
 
 fn init_logging(service_mode: bool, log_dir: std::path::PathBuf) {
@@ -315,15 +304,15 @@ async fn async_main(lowspec: bool, config: Config) {
         Err(e) => {
             let reason = format!("databáze {}: {e}", db_path.display());
             exit_if_update_pending(&reason);
-            recovery::serve(recovery::Recovery {
+            recovery::serve(recovery::Recovery::new(
                 reason,
-                port: config.server.port,
-                db: Some(recovery::DbPaths {
+                config.server.port,
+                Some(recovery::DbPaths {
                     db_path,
                     backup_dir: config.backup_dir(),
                     mode: cloud::backup_mode_tag(&config).to_string(),
                 }),
-            })
+            ))
             .await;
             std::process::exit(1);
         }
@@ -349,6 +338,7 @@ async fn async_main(lowspec: bool, config: Config) {
         signer: RwLock::new(None),
         cloud_status: RwLock::new(serde_json::json!({})),
         pending_restore: Mutex::new(None),
+        cloud_jobs: tokio::sync::Mutex::new(()),
     });
     reload_signer(&state);
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's
@@ -417,7 +407,11 @@ async fn async_main(lowspec: bool, config: Config) {
     // --- web server ---
     // Retry bind briefly in case the previous pos.exe is still releasing the port
     // during a fast watchdog restart (exit 42).
-    let addr = format!("{}:{}", state.config.read().unwrap().server.bind, state.config.read().unwrap().server.port);
+    let (bind, port) = {
+        let cfg = state.cfg();
+        (cfg.server.bind.clone(), cfg.server.port)
+    };
+    let addr = config::loopback_listen_addr(&bind, port).unwrap_or_else(|e| panic!("{e}"));
     let mut last_err = None;
     let mut listener = None;
     for attempt in 1..=10 {
@@ -436,6 +430,9 @@ async fn async_main(lowspec: bool, config: Config) {
     let listener = listener.unwrap_or_else(|| {
         panic!("bind {addr}: {}", last_err.unwrap());
     });
+    if port != 0 {
+        recovery::remember_listen_port(&exe_dir(), port);
+    }
     // Under --service (watchdog.ps1), the EXTERNAL watchdog confirms any pending
     // OTA update only AFTER verifying HTTP /api/ready (SQLite + matching version)
     // and / (cashier UI). For manual standalone runs without the watchdog, verify

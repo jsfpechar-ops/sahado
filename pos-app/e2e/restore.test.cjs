@@ -53,3 +53,39 @@ test("restore a local backup, then undo it", async (t) => {
   assert.strictEqual(bad.status, 400);
   assert.deepStrictEqual(c.errors, []);
 });
+
+test("cloud backup list and restore preview show server values as text, and restore is red", async (t) => {
+  const app = await startApp();
+  t.after(() => app.stop());
+  const c = await openCashier(app);
+  t.after(() => c.browser.close());
+  const { page } = c;
+  const hostile = '<img src="x" onerror="window.__hit = 1">';
+  await page.route("**/api/admin/backups", (r) =>
+    r.fulfill({ json: { backups: [{ name: `pos_playground_2026-12-23.db.zip ${hostile}`, size: 1234, uploaded_at: "2026-12-23 10:00" }] } }));
+  await page.route("**/api/admin/restore-preview", (r) =>
+    r.fulfill({ json: {
+      mode: "playground", backup_name: `pos_${hostile}`, restore_token: "t", would_lose_sales: false,
+      has_config_snapshot: false,
+      snapshot: { sale_count: 3, last_receipt_no: 3, backup_created_at: "2026-12-23T10:00:00+01:00" },
+      live: { sale_count: 3, last_receipt_no: 3, last_sale_ts: "2026-12-23T11:00:00+01:00" },
+    } }));
+
+  await page.goto(app.url + "/admin#zalohy");
+  await page.click("#backup-tech > summary");
+  await page.click("#btn-backups");
+  await page.waitForSelector("#backups-list:has-text('pos_playground_2026-12-23')");
+  await page.click("text=Nový počítač: obnovit data z internetu");
+  await page.click("#btn-restore-preview");
+  await page.waitForSelector("#restore-preview-box:not(.hidden)");
+
+  assert.strictEqual(await page.evaluate(() => document.querySelectorAll("#backups-list img, #restore-preview-text img").length), 0);
+  assert.strictEqual(await page.evaluate(() => window.__hit), undefined);
+  assert.ok((await page.textContent("#restore-preview-text")).includes('<img src="x"'));
+  assert.ok((await page.textContent("#backups-list")).includes('<img src="x"'));
+  assert.strictEqual(
+    await page.evaluate(() => getComputedStyle(document.getElementById("btn-restore")).backgroundColor),
+    "rgb(185, 28, 28)",
+  );
+  assert.deepStrictEqual(c.errors, []);
+});

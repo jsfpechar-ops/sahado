@@ -7,8 +7,9 @@
 #   3. zamkne C:\POS jen pro SYSTEM a správce (hesla, databáze, zálohy)
 #   4. zaregistruje naplánovanou úlohu POS (start při bootu + automatický
 #      restart při pádu) a uklidí případnou starou sc.exe službu
-#   5. vytvoří zástupce na ploše: "Pokladna" a "Pokladna – Admin"
-#      (Edge/Chrome v režimu --app = čisté okno bez adresního řádku)
+#   5. vytvoří jednoho zástupce na ploše: "Pokladna" s ikonou v Program Files
+#      (Edge/Chrome v režimu --app = čisté okno bez adresního řádku; starého
+#      zástupce "Pokladna – Admin" odstraní, nastavení je dostupné přímo z pokladny)
 #   6. po přihlášení do Windows se okno pokladny otevře samo
 $ErrorActionPreference = "Stop"
 
@@ -79,6 +80,8 @@ if (Test-Path $cfg) {
     }
 }
 if ($port -ne 80) { $url = "http://${hostname}:$port" }
+# Port for the emergency page when config.toml is damaged (pos.exe rewrites it on every healthy start).
+if (Test-Path $cfg) { [IO.File]::WriteAllText("C:\POS\last_listen_port", "$port", (New-Object System.Text.UTF8Encoding($false))) }
 
 # 3) Úloha běží jako SYSTEM, proto do C:\POS nesmí zapisovat běžný uživatel
 #    (jinak by mohl podstrčit vlastní pos.exe / watchdog.ps1) ani číst hesla
@@ -131,16 +134,32 @@ Register-ScheduledTask -TaskName "POS" -Action $action -Trigger $trigger -Princi
 Start-ScheduledTask -TaskName "POS"
 Get-ScheduledTask -TaskName "POS" | Select-Object TaskName, State
 
-# 5) Zástupci na ploše — rodiče kliknou na ikonu, žádné URL
+# Složka v Program Files je čitelná i pro běžného uživatele "Pokladna" (do C:\POS nevidí),
+# takže ikona zástupce i spouštěcí skript musí ležet tady, jinak Windows ukáže prázdnou bílou ikonu.
+$openDir = Join-Path $env:ProgramFiles "Pokladna"
+New-Item -ItemType Directory -Path $openDir -Force | Out-Null
+
+$publicIcon = Join-Path $openDir "pokladna.ico"
+$srcIcon = Join-Path $PSScriptRoot "pokladna.ico"
+if (-not (Test-Path $srcIcon)) { $srcIcon = Join-Path (Split-Path $exe) "pokladna.ico" }
+if (Test-Path $srcIcon) {
+    Copy-Item -LiteralPath $srcIcon -Destination $publicIcon -Force
+}
+
+# 5) Jediný zástupce na ploše — "Pokladna" (žádné URL ani matoucí druhý zástupce pro Admin)
+$desktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
+foreach ($old in @("Pokladna – Admin.lnk", "Pokladna – Admin.url", "Pokladna - Admin.lnk", "Pokladna - Admin.url", "Pokladna.lnk", "Pokladna.url")) {
+    $oldPath = Join-Path $desktop $old
+    if (Test-Path $oldPath) { Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue }
+}
+
 function New-AppShortcut([string]$Name, [string]$Link, [string]$Browser) {
-    $desktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
     $path = Join-Path $desktop "$Name.lnk"
     $ws = New-Object -ComObject WScript.Shell
     $sc = $ws.CreateShortcut($path)
     $sc.TargetPath = $Browser
     $sc.Arguments = "--app=$Link --window-size=1280,800"
-    $icon = Join-Path (Split-Path $exe) "pokladna.ico"
-    $sc.IconLocation = if (Test-Path $icon) { "$icon,0" } else { "$exe,0" }
+    $sc.IconLocation = if (Test-Path $publicIcon) { "$publicIcon,0" } else { "$Browser,0" }
     $sc.Description = "POS — místní pokladna"
     $sc.Save()
     Write-Host "Zástupce vytvořen: $path"
@@ -154,23 +173,21 @@ if (Test-Path $edge) { $browser = $edge }
 elseif (Test-Path $chrome) { $browser = $chrome }
 
 if ($browser) {
-    New-AppShortcut -Name "Pokladna"       -Link "$url/"      -Browser $browser
-    New-AppShortcut -Name "Pokladna – Admin" -Link "$url/admin" -Browser $browser
+    New-AppShortcut -Name "Pokladna" -Link "$url/" -Browser $browser
 } else {
-    $desktop = [Environment]::GetFolderPath("CommonDesktopDirectory")
-    $ws = New-Object -ComObject WScript.Shell
-    foreach ($pair in @(@("Pokladna", "$url/"), @("Pokladna – Admin", "$url/admin"))) {
-        $sc = $ws.CreateShortcut((Join-Path $desktop ("{0}.url" -f $pair[0])))
-        $sc.TargetPath = $pair[1]
-        $sc.Save()
+    $urlFile = Join-Path $desktop "Pokladna.url"
+    $urlLines = @("[InternetShortcut]", "URL=$url/")
+    if (Test-Path $publicIcon) {
+        $urlLines += "IconFile=$publicIcon"
+        $urlLines += "IconIndex=0"
     }
-    Write-Host "Edge/Chrome nenalezen — vytvořeny .url zástupce (výchozí prohlížeč)."
+    [IO.File]::WriteAllLines($urlFile, $urlLines, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Edge/Chrome nenalezen — vytvořen .url zástupce (výchozí prohlížeč)."
 }
 
 # 6) Okno pokladny se po zapnutí počítače otevře samo. Pokladna startuje na pozadí
 #    o chvíli déle než Windows, proto se na ni nejdřív počká. Skript leží v Program
 #    Files: běžný uživatel ho smí spustit, ale ne změnit (do C:\POS nevidí).
-$openDir    = Join-Path $env:ProgramFiles "Pokladna"
 $openScript = Join-Path $openDir "otevrit-pokladnu.ps1"
 $openCode = @'
 param([string]$Url, [int]$Port, [string]$Browser)
@@ -189,7 +206,6 @@ if ($Browser) {
     Start-Process "$Url/"
 }
 '@
-New-Item -ItemType Directory -Path $openDir -Force | Out-Null
 [IO.File]::WriteAllText($openScript, $openCode, (New-Object System.Text.UTF8Encoding($true)))
 
 $startup = [Environment]::GetFolderPath("CommonStartup")
@@ -198,7 +214,7 @@ $sc = $ws.CreateShortcut((Join-Path $startup "Pokladna.lnk"))
 $sc.TargetPath = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
 $sc.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$openScript`" -Url $url -Port $port -Browser `"$browser`""
 $sc.WindowStyle = 7
-$sc.IconLocation = "$exe,0"
+$sc.IconLocation = if (Test-Path $publicIcon) { "$publicIcon,0" } elseif ($browser) { "$browser,0" } else { "$env:WINDIR\System32\SHELL32.dll,14" }
 $sc.Description = "POS — otevřít pokladnu po zapnutí počítače"
 $sc.Save()
 Write-Host "Pokladna se po zapnutí počítače otevře sama."

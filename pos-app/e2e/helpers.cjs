@@ -45,7 +45,7 @@ function configFor({ port, eetUrl = NOWHERE, eetTimeoutMs = 2000, autoUpdate = f
   return set(cfg, "auto_update", String(autoUpdate));
 }
 
-async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000 } = {}) {
+async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000, aresUrl } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pos-e2e-"));
   const port = await freePort();
   fs.writeFileSync(path.join(dir, "config.toml"), configFor({ port, eetUrl, eetTimeoutMs }));
@@ -54,6 +54,7 @@ async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000 } = {}) {
   fs.copyFileSync(binary(), exe);
   fs.chmodSync(exe, 0o755);
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("POS_")));
+  if (aresUrl) env.POS_ARES_URL = aresUrl;
   const child = spawn(exe, [], { cwd: dir, stdio: "ignore", env });
   const url = `http://127.0.0.1:${port}`;
   const get = (u) => fetch(url + u).then((r) => r.json());
@@ -78,7 +79,7 @@ async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000 } = {}) {
   };
   const receipts = async () => (await get("/api/receipts?limit=100")).receipts;
   const lastText = async () => (await get(`/api/receipts/${(await receipts())[0].receipt_no}`)).text;
-  return { url, get, post, stop, receipts, lastText };
+  return { url, dir, get, post, stop, receipts, lastText };
 }
 
 // Stand-in for the EET server: "ok" confirms, "hang" never answers, stop() = offline.
@@ -113,9 +114,9 @@ async function fakeEet(mode = "ok") {
 }
 
 // A cashier in front of the screen. `errors` collects JavaScript errors.
-async function openCashier(app, { ares = true, lang = "cs" } = {}) {
+async function openCashier(app, { ares = true, lang = "cs", viewport = { width: 1280, height: 720 }, deviceScaleFactor = 1 } = {}) {
   const browser = await chromium.launch();
-  const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, acceptDownloads: true });
+  const context = await browser.newContext({ viewport, deviceScaleFactor, acceptDownloads: true });
   // The tests read the Czech texts and do not wait for the loading screen.
   await context.addInitScript((lang) => {
     if (location.protocol !== "http:") return; // blank pages have no storage
@@ -174,6 +175,7 @@ async function openCashier(app, { ares = true, lang = "cs" } = {}) {
       await page.click("#storno-show");
       await shown("storno-preview");
       await page.waitForFunction((n) => stornoReceiptNo === n, receiptNo);
+      await page.waitForFunction(() => stornoPreview !== null);
     },
     async confirmStorno() {
       await page.click("#storno-confirm");

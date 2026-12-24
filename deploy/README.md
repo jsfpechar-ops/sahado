@@ -1,13 +1,13 @@
 # Handoff / Předání — POS appliance
 
 Adresa pro rodiče je jen **pokladna.local** — žádné `127.0.0.1:8080`.
-Na ploše vzniknou zástupci „Pokladna“ a „Pokladna – Admin“, kteří se otevírají
-jako samostatné okno bez adresního řádku (Edge/Chrome `--app`).
+Na ploše vznikne jediný zástupce „Pokladna“ s ikonou pokladny, který se otevírá
+jako samostatné okno bez adresního řádku (Edge/Chrome `--app`); nastavení je dostupné přímo z horní lišty pokladny.
 
 1. **EN:** Copy this folder to `C:\POS` on the shop PC. No file needs editing.
 2. **EN:** Run `install.ps1` as Administrator. It adds `127.0.0.1 pokladna.local`
    to the hosts file, sets port 80, locks `C:\POS` to SYSTEM + admins, installs the
-   auto-restarting POS service, and creates the desktop shortcuts.
+   auto-restarting POS service, and creates the **Pokladna** desktop shortcut with its logo icon.
 3. **EN:** Double-click **Pokladna** and finish provisioning in
    `http://pokladna.local/setup` (EET cert, SMTP, shop identity).
    In the morning the shop only turns the PC on: the register window opens by itself.
@@ -17,9 +17,9 @@ jako samostatné okno bez adresního řádku (Edge/Chrome `--app`).
 6. **CZ:** Zkopírujte tuto složku do `C:\POS` na prodejním PC. Žádný soubor se neupravuje.
 7. **CZ:** Spusťte `install.ps1` jako Administrátor — přidá `pokladna.local` do hosts,
    nastaví port 80, zamkne `C:\POS` pro správce, nainstaluje službu s automatickým restartem
-   a vytvoří zástupce na ploše.
+   a vytvoří na ploše jednoho zástupce **Pokladna** s ikonou.
 8. **CZ:** Dvakrát klikněte na **Pokladna** a dokončete nastavení na
-   `http://pokladna.local/setup` (EET certifikát, SMTP, heslo záloh, údaje provozovny).
+   `http://pokladna.local/setup` (EET certifikát, SMTP, údaje provozovny).
    Ráno stačí zapnout počítač, okno pokladny se otevře samo.
    (Na dříve nainstalovaném PC je kvůli tomu potřeba jednou znovu spustit `install.ps1`.)
 9. **CZ:** Stav kdykoli na `http://pokladna.local/admin` (zelená karta = vše v pořádku).

@@ -393,20 +393,32 @@
     updateVisibility();
   }
 
-  async function postJson(url, body) {
-    const r = await fetch(url, {
+  const HW_FAIL = "Zařízení neodpovídá. Zkontrolujte kabel a zapnutí a zkuste to znovu.";
+  const SCAN_FAIL = "Hledání se nepovedlo. Zkuste to znovu.";
+
+  async function postJson(url, body, signal) {
+    return window.posJson(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
       body: JSON.stringify(body),
-    });
-    const d = await r.json().catch(() => ({}));
-    return { ok: r.ok, data: d };
+    }, signal);
   }
 
   function setStatus(id, ok, msg) {
     const node = el(id);
     node.className = ok ? "ok" : "err";
     node.textContent = msg;
+  }
+
+  // One hardware test: the button is busy until the answer (or a timeout) arrives.
+  async function runHwTest(buttonId, resId, url, busy, okMsg) {
+    el(resId).className = "muted";
+    el(resId).textContent = busy;
+    const out = await window.posAction(el(buttonId), { fallback: HW_FAIL }, async (signal) => {
+      const { ok, data } = await postJson(url, collectCandidate(), signal);
+      return { ok, message: ok ? `✓ ${data.msg || okMsg}` : (data.error || HW_FAIL) };
+    });
+    if (out) setStatus(resId, out.ok, out.message);
   }
 
   // --- Preset & picker wiring ---
@@ -447,10 +459,19 @@
 
   // --- Scan button ---
   async function runScan(autoFillEmpty) {
+    el("hw-scan-summary").className = "muted";
     el("hw-scan-summary").textContent = "Hledám připojená zařízení…";
+    const out = await window.posAction(autoFillEmpty ? el("hw-btn-scan") : null, { busy: "Hledám…", fallback: SCAN_FAIL }, async (signal) => {
+      const r = await window.posJson("/api/admin/hardware/scan", {}, signal);
+      return r.ok ? { ok: true, data: r.data } : { ok: false, message: SCAN_FAIL };
+    });
+    if (!out) return;
+    if (!out.ok) {
+      setStatus("hw-scan-summary", false, out.message);
+      return;
+    }
     try {
-      const r = await fetch("/api/admin/hardware/scan");
-      scanData = await r.json();
+      scanData = out.data;
       populatePresets(scanData.presets);
       populatePrinterPicker();
       populateSerialPickers();
@@ -489,18 +510,11 @@
   el("hw-btn-scan").onclick = () => runScan(true);
 
   // --- Test buttons ---
-  el("hw-btn-test-printer").onclick = async () => {
-    el("hw-pr-res").textContent = "odesílám test na tiskárnu…";
-    el("hw-pr-res").className = "muted";
-    const { ok, data } = await postJson("/api/admin/hardware/test-printer", collectCandidate());
-    setStatus("hw-pr-res", ok, ok ? `✓ ${data.msg}` : `Chyba: ${data.error}`);
-  };
+  el("hw-btn-test-printer").onclick = () =>
+    runHwTest("hw-btn-test-printer", "hw-pr-res", "/api/admin/hardware/test-printer", "odesílám test na tiskárnu…", "Zkušební účtenka odeslána.");
 
-  async function runDrawerTest() {
-    el("hw-dr-res").textContent = "otevírám zásuvku…";
-    el("hw-dr-res").className = "muted";
-    const { ok, data } = await postJson("/api/admin/hardware/test-drawer", collectCandidate());
-    setStatus("hw-dr-res", ok, ok ? `✓ ${data.msg}` : `Chyba: ${data.error}`);
+  function runDrawerTest() {
+    return runHwTest("hw-btn-test-drawer", "hw-dr-res", "/api/admin/hardware/test-drawer", "otevírám zásuvku…", "Zásuvka se otevřela.");
   }
   el("hw-btn-test-drawer").onclick = runDrawerTest;
   el("hw-btn-flip-drawer").onclick = () => {
@@ -508,38 +522,31 @@
     runDrawerTest();
   };
 
-  async function runPoleTest() {
-    el("hw-po-res").textContent = "odesílám text na displej…";
-    el("hw-po-res").className = "muted";
-    const { ok, data } = await postJson("/api/admin/hardware/test-pole", collectCandidate());
-    setStatus("hw-po-res", ok, ok ? `✓ ${data.msg}` : `Chyba: ${data.error}`);
+  function runPoleTest() {
+    return runHwTest("hw-btn-test-pole", "hw-po-res", "/api/admin/hardware/test-pole", "odesílám text na displej…", "Text je na displeji.");
   }
   el("hw-btn-test-pole").onclick = runPoleTest;
 
   el("hw-btn-probe-pole").onclick = async () => {
-    el("hw-po-res").textContent = "zkouším všechny COM porty…";
     el("hw-po-res").className = "muted";
+    el("hw-po-res").textContent = "zkouším všechny COM porty…";
     const exclude = el("hw-pr-transport").value === "serial" ? el("hw-pr-port").value.trim() : "";
-    const { ok, data } = await postJson("/api/admin/hardware/probe-pole", {
-      protocol: el("hw-po-proto").value,
-      baud: parseInt(el("hw-po-baud").value, 10) || 9600,
-      codepage: "ascii",
-      exclude_port: exclude,
+    const out = await window.posAction(el("hw-btn-probe-pole"), { fallback: HW_FAIL }, async (signal) => {
+      const { ok, data } = await postJson("/api/admin/hardware/probe-pole", {
+        protocol: el("hw-po-proto").value,
+        baud: parseInt(el("hw-po-baud").value, 10) || 9600,
+        codepage: "ascii",
+        exclude_port: exclude,
+      }, signal);
+      if (!ok) return { ok: false, message: data.error || HW_FAIL };
+      const hits = (data.results || []).filter((x) => x.ok).map((x) => x.port_name);
+      if (!hits.length) return { ok: false, message: "Žádný dostupný COM port k otestování nebyl nalezen." };
+      return {
+        ok: true,
+        message: `Odesláno na ${hits.join(", ")} — podívejte se na displej, který název portu zobrazil, a vyberte ho výše.`,
+      };
     });
-    if (!ok) {
-      setStatus("hw-po-res", false, `Chyba: ${data.error}`);
-      return;
-    }
-    const hits = (data.results || []).filter((x) => x.ok).map((x) => x.port_name);
-    if (!hits.length) {
-      setStatus("hw-po-res", false, "Žádný dostupný COM port k otestování nebyl nalezen.");
-    } else {
-      setStatus(
-        "hw-po-res",
-        true,
-        `Odesláno na ${hits.join(", ")} — podívejte se na displej, který název portu zobrazil, a vyberte ho výše.`
-      );
-    }
+    if (out) setStatus("hw-po-res", out.ok, out.message);
   };
 
   el("hw-btn-cycle-pole").onclick = () => {
@@ -598,15 +605,14 @@
 
   // --- Save hardware ---
   el("hw-btn-save").onclick = async () => {
-    el("hw-save-res").textContent = "ukládám…";
     el("hw-save-res").className = "muted";
-    const { ok, data } = await postJson("/api/admin/hardware", collectCandidate());
-    if (ok) {
-      savedHw = data.hardware || savedHw;
-      setStatus("hw-save-res", true, `✓ ${data.note || "Uloženo."}`);
-    } else {
-      setStatus("hw-save-res", false, `Chyba: ${data.error}`);
-    }
+    el("hw-save-res").textContent = "ukládám…";
+    const out = await window.posAction(el("hw-btn-save"), { fallback: "Uložení se nepovedlo. Zkuste to znovu." }, async (signal) => {
+      const { ok, data } = await postJson("/api/admin/hardware", collectCandidate(), signal);
+      if (ok) savedHw = data.hardware || savedHw;
+      return { ok, message: ok ? `✓ ${data.note || "Uloženo."}` : (data.error || "Uložení se nepovedlo. Zkuste to znovu.") };
+    });
+    if (out) setStatus("hw-save-res", out.ok, out.message);
   };
 
   // --- Initial load ---

@@ -13,18 +13,20 @@ entered by the user through the app's own UI.** Nobody should ever have to edit
    say so in Czech), and the accountant's email. Stored via `/api/admin/settings`
    into the app, never typed into a config file. Add a "send test email" button.
 2. **Cloud sidecar**: we (the developer) deploy the Worker, D1, R2 and set the
-   `DEVICE_KEY` secret. The user only pastes into `/admin`: worker URL, device id,
-   device key, and the **backup passphrase** (shown once, with a warning that
-   without it the R2 backups are unrecoverable — suggest a written copy in the
-   shop safe). UI must display cloud status in plain Czech ("Záloha: OK / Chyba …").
+   `DEVICE_KEY` secret. The user only pastes into `/admin` (or `/setup`): worker
+   URL, device id and device key. Backups are automatic ZIP restore points sent
+   over HTTPS with that shop key; there is **no recovery password** and no
+   encryption setting in the UI. A replacement PC needs only the same three
+   values. UI must display cloud status in plain Czech ("Záloha: OK / Chyba …").
 3. **EET production cert**: user uploads the `.p12` + password via `/admin`
    (already implemented — validation + `.p12.bak` rollback). No file copying.
 4. **Hardware / COM ports**: set by us in the backend (Phase B audit) or via
    dropdowns in `/admin`, never by editing files.
 5. **Updates & rollback**: one button each on `/admin` ("Stáhnout aktualizaci",
    "Rollback"), with plain-language result messages. No GitHub interaction by the user.
-6. **Restore**: `/admin` → "Obnovit poslední zálohu" with passphrase field;
-   requires explicit confirm because it overwrites the live DB.
+6. **Restore**: for the technician, `/admin` → Zálohy → "Pro technika": find the
+   latest backup, preview it, then confirm; it overwrites the live DB, so an
+   explicit confirm is required. No passphrase is asked for.
 7. **Language**: all user-facing UI and messages in Czech, no jargon, no English
    error dumps — map EET/SMTP/HTTP errors to short Czech explanations.
 8. **Safe defaults**: with `cloud.enabled=false` and `mail.enabled=false` the

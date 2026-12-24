@@ -7,6 +7,7 @@ pub mod static_assets {
     pub const I18N_VI_JS: &str = include_str!("static/i18n-vi.js");
     pub const APP_JS: &str = include_str!("static/app.js");
     pub const HW_WIZARD_JS: &str = include_str!("static/hw-wizard.js");
+    pub const UI_ASYNC_JS: &str = include_str!("static/ui-async.js");
     pub const STYLE_CSS: &str = include_str!("static/style.css");
     pub const ADMIN_HTML: &str = include_str!("static/admin.html");
     pub const SETUP_HTML: &str = include_str!("static/setup.html");
@@ -38,6 +39,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/i18n.js", get(i18n_js))
         .route("/i18n-vi.js", get(i18n_vi_js))
         .route("/hw-wizard.js", get(hw_wizard_js))
+        .route("/ui-async.js", get(ui_async_js))
         .route("/style.css", get(style_css))
         .route("/favicon.ico", get(logo_mark))
         .route("/logo-mark.png", get(logo_mark))
@@ -54,6 +56,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/sale", post(api_sale))
         .route("/api/sale/by-checkout/{checkout_id}", get(api_sale_by_checkout))
         .route("/api/storno", post(api_storno))
+        .route("/api/storno/preview", post(api_storno_preview))
         .route("/api/dev/hardware-preview", get(api_hw_preview))
         .route("/api/admin/outbox", get(api_outbox))
         .route("/api/admin/outbox/failed", get(api_outbox_failed))
@@ -64,6 +67,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/test-sale", post(api_test_sale))
         .route("/api/admin/resend-month/{ym}", post(api_resend_month))
         .route("/api/admin/ucetni-export/{ym}", get(api_ucetni_export))
+        .route("/api/admin/ucetni-periods", get(api_ucetni_periods))
         .route("/api/admin/cloud", get(api_cloud_status))
         .route("/api/admin/ops", get(api_ops))
         .route("/api/admin/ops/events", get(api_ops_events))
@@ -106,63 +110,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/printer/toggle", post(api_printer_toggle))
         .route("/api/display", post(api_pole_display))
         .route("/api/print/{receipt_no}", post(api_print_receipt))
-        .layer(axum::middleware::from_fn(csrf_guard))
+        // H-10/DNS-rebinding guard, shared with the emergency router (local_trust.rs).
+        // Deliberately NO admin PIN: localhost + the UI header keeps checkout zero-friction.
+        .layer(axum::middleware::from_fn(crate::local_trust::guard))
         .with_state(state)
-}
-
-/// Block DNS rebinding: a web page can point its own domain at 127.0.0.1 and then
-/// talk to the register as "same origin". It cannot fake the Host header, so only
-/// our own names and plain IP addresses are accepted.
-fn is_local_host_name(host_header: &str) -> bool {
-    let host = host_header.trim().to_ascii_lowercase();
-    if host.starts_with('[') {
-        return host.contains(']'); // [::1] or [::1]:8080
-    }
-    let name = host.split(':').next().unwrap_or("");
-    name == "localhost" || name == "pokladna.local" || name.parse::<std::net::Ipv4Addr>().is_ok()
-}
-
-/// H-10: CSRF guard on every `POST`/`DELETE /api/*`. The cashier/admin UI is served from
-/// this same origin and always sends `X-Requested-With: pos-ui`; a cross-site
-/// form/fetch cannot set that header without a CORS preflight, which we never
-/// grant. Deliberately NO admin PIN — localhost + this header keeps checkout
-/// zero-friction for non-technical shopkeepers.
-async fn csrf_guard(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !is_local_host_name(host) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": "pokladnu otevírejte jen na adrese http://pokladna.local"})),
-        )
-            .into_response();
-    }
-    let mutating = matches!(
-        *req.method(),
-        axum::http::Method::POST | axum::http::Method::DELETE | axum::http::Method::PUT
-    );
-    if mutating && req.uri().path().starts_with("/api/") {
-        let ok = req
-            .headers()
-            .get("x-requested-with")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.eq_ignore_ascii_case("pos-ui"))
-            .unwrap_or(false);
-        if !ok {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "chybí hlavička X-Requested-With: pos-ui"})),
-            )
-                .into_response();
-        }
-    }
-    next.run(req).await
 }
 
 /// M-7/N-9: trim + validate an optional buyer identifier (IČO/DIČ). Whitespace-
@@ -353,6 +304,13 @@ async fn app_js() -> Response {
     (
         [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
         static_assets::APP_JS,
+    )
+        .into_response()
+}
+async fn ui_async_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        static_assets::UI_ASYNC_JS,
     )
         .into_response()
 }
@@ -776,6 +734,9 @@ struct StornoRequest {
     refund_account: Option<String>,
     /// Same idempotency key as for sales: a retry never refunds twice.
     checkout_id: Option<String>,
+    /// The cash the cashier was shown in the preview (`received_hale`, negative).
+    /// If the receipt changed since, the refund is refused instead of paying a different amount.
+    expected_received_hale: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -784,11 +745,95 @@ struct RefundPart {
     amount_hale: i64,
 }
 
+/// Lines to return: the picked amounts, or everything still left on the receipt.
+/// Too much is refused later in the database transaction.
+fn refund_items(refundable: &[db::RefundableItem], parts: Option<&[RefundPart]>) -> Vec<SaleItemInput> {
+    let wanted = |id: i64| match parts {
+        None => i64::MAX,
+        Some(parts) => parts.iter().filter(|p| p.item_id == id).map(|p| p.amount_hale.max(0)).sum(),
+    };
+    refundable
+        .iter()
+        .filter_map(|i| {
+            let back = match wanted(i.item_id) {
+                i64::MAX => i.remaining_hale,
+                n => n,
+            };
+            (back > 0).then(|| SaleItemInput {
+                position: i.position,
+                label: if back < i.line_hale { format!("{} (část)", i.label) } else { i.label.clone() },
+                vat_rate: i.vat_rate,
+                qty: 1,
+                line_hale: -back,
+                orig_item_id: Some(i.item_id),
+            })
+        })
+        .collect()
+}
+
+const STALE_REFUND_MSG: &str =
+    "Účtenka se mezitím změnila. Vrácená částka je jiná, než jste viděli. Stornujte ji znovu z aktuálního náhledu.";
+
+#[derive(Deserialize)]
+struct StornoPreviewRequest {
+    receipt_no: i64,
+    items: Option<Vec<RefundPart>>,
+}
+
+/// POST /api/storno/preview — what the cashier will hand back for the picked lines.
+/// The same calculation as the refund itself, so the amount on the screen is the amount paid.
+async fn api_storno_preview(State(s): State<Arc<AppState>>, Json(req): Json<StornoPreviewRequest>) -> Response {
+    let db = s.db.lock().unwrap();
+    let original = match db::get_sale(&db, req.receipt_no) {
+        Ok(Some(sale)) if !sale.is_storno => sale,
+        Ok(Some(_)) => return (StatusCode::CONFLICT, Json(json!({"error": "Tohle už je storno."}))).into_response(),
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "Účtenka s tímto číslem není."}))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    };
+    let refundable = db::refundable_items(&db, req.receipt_no).unwrap_or_default();
+    let items = refund_items(&refundable, req.items.as_deref());
+    if items.is_empty() {
+        return (StatusCode::CONFLICT, Json(json!({"error": "vyberte, co se vrací"}))).into_response();
+    }
+    for it in &items {
+        let Some(orig_it) = refundable.iter().find(|r| Some(r.item_id) == it.orig_item_id) else {
+            return (StatusCode::CONFLICT, Json(json!({"error": "neplatná položka ke stornu"}))).into_response();
+        };
+        if -it.line_hale > orig_it.remaining_hale {
+            return (StatusCode::CONFLICT, Json(json!({"error": "Tolik u této položky vrátit nejde."}))).into_response();
+        }
+    }
+    let exact: i64 = items.iter().map(|i| i.line_hale).sum();
+    match db::refund_received_hale(&db, &original, exact) {
+        Ok(received) => Json(json!({
+            "total_hale": exact,
+            "received_hale": received,
+            "payment_method": original.payment_method,
+        }))
+        .into_response(),
+        Err(db::DbError::Invalid(msg)) => (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoRequest>) -> Response {
     if let Some(resp) = settings_lost_response(&s) {
         return resp;
     }
     let reason = clean_buyer_text(req.reason.as_deref()).unwrap_or_else(|| db::STORNO_REASONS[0].to_string());
+    let checkout = req.checkout_id.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    let already = checkout.and_then(|cid| {
+        let db = s.db.lock().unwrap();
+        db::get_sale_by_checkout_id(&db, cid).ok().flatten()
+    });
+    if let Some(sale) = already.filter(|sale| sale.is_storno && sale.storno_of == Some(req.receipt_no)) {
+        return Json(json!({
+            "ok": true, "duplicate": true, "storno_of": sale.storno_of, "receipt_no": sale.receipt_no,
+            "total_hale": sale.total_hale, "received_hale": sale.received_hale(),
+            "pok": sale.pok_code, "print_failed": false,
+        }))
+        .into_response();
+    }
     let original = {
         let db = s.db.lock().unwrap();
         match db::get_sale(&db, req.receipt_no) {
@@ -808,31 +853,14 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         let db = s.db.lock().unwrap();
         db::refundable_items(&db, req.receipt_no).unwrap_or_default()
     };
-    let wanted = |id: i64| match &req.items {
-        None => i64::MAX,
-        Some(parts) => parts.iter().filter(|p| p.item_id == id).map(|p| p.amount_hale.max(0)).sum(),
-    };
-    let items: Vec<SaleItemInput> = refundable
-        .iter()
-        .filter_map(|i| {
-            let back = match wanted(i.item_id) {
-                i64::MAX => i.remaining_hale,
-                n => n, // too much is refused in the database transaction
-            };
-            (back > 0).then(|| SaleItemInput {
-                position: i.position,
-                label: if back < i.line_hale { format!("{} (část)", i.label) } else { i.label.clone() },
-                vat_rate: i.vat_rate,
-                qty: 1,
-                line_hale: -back,
-                orig_item_id: Some(i.item_id),
-            })
-        })
-        .collect();
+    let items = refund_items(&refundable, req.items.as_deref());
     if items.is_empty() {
         let msg = if req.items.is_some() { "vyberte, co se vrací" } else { "tato účtenka již byla stornována" };
         return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response();
     }
+    let Some(expected) = req.expected_received_hale else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Účtenka se změnila. Stornujte ji znovu z aktuálního náhledu."}))).into_response();
+    };
     let input = SaleInput {
         items,
         payment_method: original.payment_method.clone(),
@@ -853,12 +881,27 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         let eet_id = db::EetIdentity::from_cfg(&cfg.eet);
         drop(cfg);
         let mut db = s.db.lock().unwrap();
+        let committed_before = checkout
+            .and_then(|cid| db::get_sale_by_checkout_id(&db, cid).ok().flatten())
+            .is_some();
+        if !committed_before {
+            let exact: i64 = input.items.iter().map(|i| i.line_hale).sum();
+            match db::refund_received_hale(&db, &original, exact) {
+                Ok(received) if received == expected => {}
+                Ok(_) => return (StatusCode::CONFLICT, Json(json!({"error": STALE_REFUND_MSG}))).into_response(),
+                Err(db::DbError::Invalid(msg)) => {
+                    return (StatusCode::CONFLICT, Json(json!({"error": msg}))).into_response()
+                }
+                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+            }
+        }
         match db::commit_sale_idempotent_with_identity(&mut db, &input, &rates, Some(&eet_id)) {
             Ok((sale, false)) => sale,
             Ok((sale, true)) => {
                 return Json(json!({
                     "ok": true, "duplicate": true, "storno_of": sale.storno_of, "receipt_no": sale.receipt_no,
-                    "total_hale": sale.total_hale, "pok": sale.pok_code, "print_failed": false,
+                    "total_hale": sale.total_hale, "received_hale": sale.received_hale(),
+                    "pok": sale.pok_code, "print_failed": false,
                 }))
                 .into_response()
             }
@@ -884,8 +927,9 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
         }
     }
     let receipt = render_receipt(&s.cfg(), &sale);
-    // A cash refund needs the drawer, exactly like a cash sale.
-    if sale.payment_method == "cash" {
+    // A cash refund needs the drawer, exactly like a cash sale. Nothing moves when
+    // the rounded share is zero (a small partial refund of a rounded receipt).
+    if sale.payment_method == "cash" && sale.received_hale() != 0 {
         if let Err(e) = s.hardware.kick_drawer() {
             crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("pokladní zásuvka storna {}: {e}", sale.receipt_no));
             crate::ops::set_status(&s, "hw_drawer", "warn", Some(crate::ops::Code::HwPrintFail.as_str()), &format!("zásuvka selhala: {e}"));
@@ -941,8 +985,8 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
     }
     Json(json!({
         "ok": true, "storno_of": req.receipt_no, "receipt_no": sale.receipt_no,
-        "total_hale": sale.total_hale, "kh_section": sale.kh_section,
-        "pok": sale.pok_code, "receipt": receipt,
+        "total_hale": sale.total_hale, "received_hale": sale.received_hale(),
+        "kh_section": sale.kh_section, "pok": sale.pok_code, "receipt": receipt,
         "print_failed": print_failed,
         "print_error": print_error,
     }))
@@ -1208,11 +1252,12 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
     // place, so the previous working file stays intact alongside its password).
     let (rel_cert, cert_path, prev_working) = {
         let cfg = s.cfg();
+        let stamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
         let rel = format!(
             "{}/eet_{}_{}.p12",
             cfg.paths.cert_dir.trim_end_matches(['/', '\\']),
             eic,
-            now
+            stamp
         );
         let abs = cfg.resolve_path(&rel);
         let had_working_signer = s.signer.read().unwrap().is_some();
@@ -1264,6 +1309,7 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
             return save_err_response(e);
         }
     }
+    prune_old_certs(&s);
 
     let na = time::OffsetDateTime::from_unix_timestamp(info.not_after_unix)
         .map(|d| d.format(&time::format_description::well_known::Rfc3339).unwrap())
@@ -1307,6 +1353,21 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
         );
     }
     Json(json!({"ok": true, "not_after": na, "cn": info.subject_cn})).into_response()
+}
+
+/// Deletes uploaded certificate files that are neither the active nor the rollback
+/// certificate. Called only after the new state has been saved.
+fn prune_old_certs(s: &AppState) {
+    let cfg = s.cfg();
+    let dir = cfg.resolve_path(&cfg.paths.cert_dir);
+    let keep: Vec<std::path::PathBuf> = [&cfg.eet.cert_path, &cfg.eet.prev_cert_path]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| cfg.resolve_path(p))
+        .collect();
+    if let Err(e) = crate::eet::certs::prune_unreferenced(&dir, &keep) {
+        tracing::warn!("úklid starých certifikátů selhal: {e}");
+    }
 }
 
 /// POST /api/admin/cert/rollback — restore the previously working EET
@@ -1372,6 +1433,7 @@ async fn api_rollback_cert(State(s): State<Arc<AppState>>) -> Response {
             return save_err_response(e);
         }
     }
+    prune_old_certs(&s);
     let na = info.and_then(|i| {
         time::OffsetDateTime::from_unix_timestamp(i.not_after_unix)
             .ok()
@@ -1466,31 +1528,46 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// "YYYY-MM" -> (year, month) in a sane range.
+/// "YYYY-MM" -> (year, month). Years 2000 to 9999 with the calendar check that
+/// `db::validate_ymd` applies to dates; there is no 2100 cap.
 fn parse_year_month(ym: &str) -> Option<(i32, u8)> {
     let (y, m) = ym.split_once('-')?;
+    if y.len() != 4 || m.len() != 2 {
+        return None;
+    }
     let (y, m) = (y.parse::<i32>().ok()?, m.parse::<u8>().ok()?);
-    ((2020..=2100).contains(&y) && (1..=12).contains(&m)).then_some((y, m))
+    let first_day = format!("{y:04}-{m:02}-01");
+    ((2000..=9999).contains(&y) && db::validate_ymd(&first_day).is_ok()).then_some((y, m))
 }
 
 /// GET /api/admin/ucetni-export/{ym} — one row per document for the accountant.
 /// `?detail=1` lists every A.5 receipt separately instead of daily totals.
+/// `?format=v1` keeps the original 21/12 layout and refuses months with other rates.
 async fn api_ucetni_export(
     State(s): State<Arc<AppState>>,
     Path(ym): Path<String>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let detail = q.get("detail").is_some_and(|v| v == "1");
+    let format = if q.get("format").is_some_and(|v| v == "v1") {
+        crate::mailer::AccountingFormat::Legacy
+    } else {
+        crate::mailer::AccountingFormat::Current
+    };
     let Some((y, m)) = parse_year_month(&ym) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
     let (archive_dir, mode) = archive_place(&s);
-    let csv = {
-        let db = s.db.lock().unwrap();
-        crate::archive::with_month(&db, &archive_dir, mode, y, m, |c| {
-            crate::mailer::build_ucetni_doklady_csv(c, y, m, detail)
+    let st = s.clone();
+    let csv = tokio::task::spawn_blocking(move || {
+        crate::ops::with_live_snapshot(&st, |db| {
+            crate::archive::with_month(db, &archive_dir, mode, y, m, |c| {
+                crate::mailer::build_ucetni_doklady_csv_in(c, y, m, detail, format)
+            })
         })
-    };
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
     match csv {
         Ok(csv) => (
             [
@@ -1500,8 +1577,45 @@ async fn api_ucetni_export(
             csv,
         )
             .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+        Err(e) => {
+            let status = if e.contains("starý formát ji nezobrazí") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({"error": e}))).into_response()
+        }
     }
+}
+
+/// GET /api/admin/ucetni-periods — months the accountant can export: the live
+/// database and every yearly archive, newest first. The current month is always
+/// listed. `archived` is true for months that only exist in an archive.
+async fn api_ucetni_periods(State(s): State<Arc<AppState>>) -> Response {
+    let (archive_dir, mode) = archive_place(&s);
+    let st = s.clone();
+    let live = tokio::task::spawn_blocking(move || {
+        crate::ops::with_live_snapshot(&st, |db| crate::archive::months_with_sales(db).map_err(|e| e.to_string()))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let live = match live {
+        Ok(months) => months,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+    };
+    let archived = tokio::task::spawn_blocking(move || crate::archive::archived_months(&archive_dir, mode))
+        .await
+        .unwrap_or_default();
+    let now = db::prague_now();
+    let mut months: std::collections::BTreeSet<String> = live.iter().chain(archived.iter()).cloned().collect();
+    months.insert(format!("{:04}-{:02}", now.year(), u8::from(now.month())));
+    let periods: Vec<Value> = months
+        .iter()
+        .rev()
+        .filter(|ym| parse_year_month(ym).is_some())
+        .map(|ym| json!({"ym": ym, "archived": archived.contains(ym) && !live.contains(ym)}))
+        .collect();
+    Json(json!({"periods": periods})).into_response()
 }
 
 /// Where this mode's yearly archives are.
@@ -1511,32 +1625,28 @@ fn archive_place(s: &AppState) -> (std::path::PathBuf, &'static str) {
 }
 
 async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>) -> Response {
-    // ym = "YYYY-MM"
-    let parts: Vec<&str> = ym.split('-').collect();
-    if parts.len() != 2 {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
-    }
-    let (Ok(y), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<u8>()) else {
+    // M-7: validate the range before touching the DB/mailer.
+    let Some((y, m)) = parse_year_month(&ym) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
-    // M-7: validate the range before touching the DB/mailer.
-    if !(2020..=2100).contains(&y) || !(1..=12).contains(&m) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
-    }
     let (archive_dir, mode) = archive_place(&s);
-    let (csv1, csv2, csv3) = {
-        let db = s.db.lock().unwrap();
-        let built = crate::archive::with_month(&db, &archive_dir, mode, y, m, |c| {
-            Ok((
-                crate::mailer::build_prehled_dph_csv(c, y, m)?,
-                crate::mailer::build_doklady_a4_csv(c, y, m)?,
-                crate::mailer::build_ucetni_doklady_csv(c, y, m, false)?,
-            ))
-        });
-        match built {
-            Ok(csvs) => csvs,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
-        }
+    let st = s.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        crate::ops::with_live_snapshot(&st, |db| {
+            crate::archive::with_month(db, &archive_dir, mode, y, m, |c| {
+                Ok((
+                    crate::mailer::build_prehled_dph_csv(c, y, m)?,
+                    crate::mailer::build_doklady_a4_csv(c, y, m)?,
+                    crate::mailer::build_ucetni_doklady_csv(c, y, m, false)?,
+                ))
+            })
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let (csv1, csv2, csv3) = match built {
+        Ok(csvs) => csvs,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     };
     let cfg = s.cfg().clone();
     match crate::mailer::send_report(
@@ -1672,7 +1782,11 @@ async fn back_up_everywhere(s: &Arc<AppState>) -> Result<Value, (StatusCode, Str
 async fn api_backup_now(State(s): State<Arc<AppState>>) -> Response {
     match back_up_everywhere(&s).await {
         Ok(uploaded) => Json(json!({"ok": true, "uploaded": uploaded})).into_response(),
-        Err((code, e)) => (code, Json(json!({"error": e}))).into_response(),
+        Err((code, e)) => {
+            crate::ops::record(&s, "error", crate::ops::Code::CloudBackupFail.as_str(), "cloud", &format!("manual backup failed: {e}"));
+            let shown = crate::cloud::operator_message(&e, "Zálohu na internet se nepodařilo odeslat. Zkontrolujte připojení k internetu a zkuste to znovu.");
+            (code, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -1697,8 +1811,18 @@ async fn api_backups_list(State(s): State<Arc<AppState>>) -> Response {
             let v: Value = r.json().await.unwrap_or(json!({"backups": []}));
             Json(v).into_response()
         }
-        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({"error": format!("worker {}", r.status())}))).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Ok(r) => {
+            let raw = format!("worker {}", r.status());
+            crate::ops::record(&s, "error", crate::ops::Code::CloudBackupFail.as_str(), "cloud", &format!("backup list failed: {raw}"));
+            let shown = crate::cloud::operator_message(&raw, "Seznam záloh na internetu se nepodařilo načíst.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
+        }
+        Err(e) => {
+            let raw = e.to_string();
+            crate::ops::record(&s, "error", crate::ops::Code::CloudBackupFail.as_str(), "cloud", &format!("backup list failed: {raw}"));
+            let shown = crate::cloud::operator_message(&raw, "Seznam záloh na internetu se nepodařilo načíst.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -1724,15 +1848,26 @@ async fn api_restore_preview(
     if let Some(name) = req.local.as_deref() {
         return match crate::cloud::preview_local_restore(&s, name).await {
             Ok(v) => Json(v).into_response(),
-            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+            Err(e) => {
+                let shown = crate::cloud::operator_message(&e, "Zálohu v počítači se nepodařilo zkontrolovat.");
+                (StatusCode::BAD_REQUEST, Json(json!({"error": shown}))).into_response()
+            }
         };
     }
     if !s.cfg().cloud.enabled {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "cloud.enabled=false"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Zálohy na internet nejsou zapnuté. Zapněte je v části Zálohy."})),
+        )
+            .into_response();
     }
     match crate::cloud::preview_latest_restore(&s).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        Err(e) => {
+            crate::ops::record(&s, "error", crate::ops::Code::CloudRestoreFail.as_str(), "cloud", &format!("restore preview failed: {e}"));
+            let shown = crate::cloud::operator_message(&e, "Zálohu na internetu se nepodařilo najít nebo ověřit. Zkuste to znovu.");
+            (StatusCode::BAD_REQUEST, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -1779,7 +1914,8 @@ async fn api_restore_latest(State(s): State<Arc<AppState>>, Json(req): Json<Rest
                 "cloud",
                 &format!("restore failed: {e}"),
             );
-            (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response()
+            let shown = crate::cloud::operator_message(&e, "Obnovení ze zálohy se nepodařilo. Zkuste to znovu.");
+            (StatusCode::BAD_REQUEST, Json(json!({"error": shown}))).into_response()
         }
     }
 }
@@ -2058,7 +2194,8 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
                 Some(crate::ops::Code::HwPrintFail.as_str()),
                 &format!("tiskárna selhala: {e}"),
             );
-            (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
+            let shown = crate::cloud::operator_message(&e.to_string(), "Účtenku se nepodařilo vytisknout. Zkontrolujte tiskárnu a zkuste to znovu.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
         }
     }
 }
@@ -2173,10 +2310,19 @@ async fn api_barcode_lookup(State(s): State<Arc<AppState>>, Path(code): Path<Str
     }
 }
 
-async fn api_barcodes_list(State(s): State<Arc<AppState>>) -> Response {
+/// GET /api/admin/barcodes?q=&limit=&offset= — one page of the catalog, filtered by
+/// code or name. Without parameters it returns the first 50 rows; `total` counts
+/// every match so the admin page can paginate.
+async fn api_barcodes_list(
+    State(s): State<Arc<AppState>>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let limit = q.get("limit").and_then(|v| v.parse::<i64>().ok()).unwrap_or(50).clamp(1, 200);
+    let offset = q.get("offset").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0);
+    let search = q.get("q").map(|v| v.trim().to_string()).unwrap_or_default();
     let db = s.db.lock().unwrap();
-    match db::list_barcodes(&db) {
-        Ok(items) => Json(json!({ "items": items })).into_response(),
+    match db::list_barcodes_page(&db, &search, limit, offset) {
+        Ok((items, total)) => Json(json!({ "items": items, "total": total, "offset": offset, "limit": limit })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
@@ -2642,7 +2788,11 @@ async fn api_hw_test_printer(
     .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
     match res {
         Ok(()) => Json(json!({"ok": true, "msg": "Zkušební účtenka odeslána na tiskárnu."})).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("zkušební účtenka: {e}"));
+            let shown = crate::cloud::operator_message(&e.to_string(), "Tiskárna neodpověděla. Zkontrolujte kabel a zapnutí.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -2671,7 +2821,11 @@ async fn api_hw_test_drawer(
             "msg": format!("Impulz pro otevření zásuvky odeslán (Pin {}).", if pin == 1 { 5 } else { 2 }),
         }))
         .into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("zásuvka (test): {e}"));
+            let shown = crate::cloud::operator_message(&e.to_string(), "Zásuvku se nepodařilo otevřít. Zkuste jiný pin nebo zkontrolujte kabel.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -2713,7 +2867,11 @@ async fn api_hw_test_pole(
             "msg": format!("Test odeslán na displej ({port}, protokol {proto}, kódování {cp})."),
         }))
         .into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => {
+            crate::ops::record(&s, "warn", crate::ops::Code::HwPrintFail.as_str(), "hardware", &format!("displej (test): {e}"));
+            let shown = crate::cloud::operator_message(&e.to_string(), "Displej neodpověděl. Zkontrolujte kabel, port a zapnutí.");
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
+        }
     }
 }
 
@@ -2757,6 +2915,7 @@ async fn api_hw_probe_pole(
 #[cfg(test)]
 mod tests {
     use super::{sanitize_alnum_opt, setup_completeness};
+    use std::collections::HashMap;
 
     #[test]
     fn buyer_text_is_single_line_without_csv_separators() {
@@ -2766,13 +2925,11 @@ mod tests {
     }
 
     #[test]
-    fn only_local_names_and_ip_addresses_are_accepted_as_host() {
-        for ok in ["localhost", "localhost:8080", "127.0.0.1:8080", "pokladna.local", "Pokladna.Local:80", "[::1]:80", "192.168.1.20"] {
-            assert!(super::is_local_host_name(ok), "{ok}");
-        }
-        for bad in ["", "evil.example", "evil.example:80", "pokladna.local.evil.example", "127.0.0.1.evil.example"] {
-            assert!(!super::is_local_host_name(bad), "{bad}");
-        }
+    fn cashier_router_enforces_local_trust_contract() {
+        run(crate::local_trust::test_support::assert_local_trust(
+            super::router(test_state()),
+            "/api/__contract_probe",
+        ));
     }
 
     #[test]
@@ -2822,6 +2979,129 @@ mod tests {
         let mut prod = dev_cfg();
         prod.server.mode = "production".into();
         assert_eq!(setup_completeness(&prod, true)["complete"], false);
+    }
+
+    fn test_state() -> std::sync::Arc<crate::AppState> {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        let cfg: crate::config::Config = toml::from_str(include_str!("../../config.toml")).unwrap();
+        let hw = crate::hardware::mock::MockHardware::new(&std::env::temp_dir().join("pos_storno_test_logs")).unwrap();
+        std::sync::Arc::new(crate::AppState {
+            config: std::sync::RwLock::new(cfg),
+            db: std::sync::Mutex::new(conn),
+            hardware: std::sync::Arc::new(hw),
+            scanner: crate::hardware::scanner::ScannerHub::new(),
+            signer: std::sync::RwLock::new(None),
+            cloud_status: std::sync::RwLock::new(serde_json::json!({})),
+            pending_restore: std::sync::Mutex::new(None),
+            cloud_jobs: tokio::sync::Mutex::new(()),
+            http: reqwest::Client::new(),
+        })
+    }
+
+    fn cash_sale_input(hale: i64) -> crate::db::SaleInput {
+        crate::db::SaleInput {
+            items: vec![crate::db::SaleItemInput {
+                position: 1,
+                label: "Zboží".into(),
+                vat_rate: 21,
+                qty: 1,
+                line_hale: hale,
+                orig_item_id: None,
+            }],
+            payment_method: "cash".into(),
+            buyer_ico: None,
+            buyer_dic: None,
+            buyer_name: None,
+            buyer_address: None,
+            storno_reason: None,
+            refund_account: None,
+            cash_given_hale: None,
+            is_storno: false,
+            storno_of: None,
+            checkout_id: None,
+        }
+    }
+
+    fn run<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(fut)
+    }
+
+    async fn reply(resp: axum::response::Response) -> (axum::http::StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn storno_count(s: &crate::AppState) -> i64 {
+        let db = s.db.lock().unwrap();
+        db.query_row("SELECT COUNT(*) FROM sales WHERE storno_of = 1", [], |r| r.get(0)).unwrap()
+    }
+
+    fn storno_body(item_id: i64, hale: i64, expected: Option<i64>, checkout: Option<&str>) -> super::StornoRequest {
+        serde_json::from_value(serde_json::json!({
+            "receipt_no": 1,
+            "items": [{"item_id": item_id, "amount_hale": hale}],
+            "checkout_id": checkout,
+            "expected_received_hale": expected,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn cash_storno_pays_only_the_amount_that_was_previewed() {
+        let s = test_state();
+        let item_id = {
+            let mut db = s.db.lock().unwrap();
+            crate::db::commit_sale(&mut db, &cash_sale_input(10_049), &crate::config::VatRates::default()).unwrap();
+            crate::db::refundable_items(&db, 1).unwrap()[0].item_id
+        };
+        let preview = |hale: i64| {
+            let req: super::StornoPreviewRequest = serde_json::from_value(serde_json::json!({
+                "receipt_no": 1, "items": [{"item_id": item_id, "amount_hale": hale}],
+            }))
+            .unwrap();
+            run(async { reply(super::api_storno_preview(axum::extract::State(s.clone()), axum::Json(req)).await).await })
+        };
+        let (status, shown) = preview(4_999);
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(shown["received_hale"], -5_000);
+
+        let storno = |hale: i64, expected: i64, checkout: Option<&str>| {
+            let req = storno_body(item_id, hale, Some(expected), checkout);
+            run(async { reply(super::api_storno(axum::extract::State(s.clone()), axum::Json(req)).await).await })
+        };
+        assert_eq!(storno(5_050, -5_100, Some("chk-other")).0, axum::http::StatusCode::OK);
+
+        let (status, body) = storno(4_999, -5_000, Some("chk-stale"));
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(body["error"], super::STALE_REFUND_MSG);
+        assert_eq!(storno_count(&s), 1, "the stale request added nothing");
+
+        let (status, fresh) = preview(4_999);
+        assert_eq!((status, fresh["received_hale"].clone()), (axum::http::StatusCode::OK, serde_json::json!(-4_900)));
+        let (status, paid) = storno(4_999, -4_900, Some("chk-fresh"));
+        assert_eq!((status, paid["received_hale"].clone()), (axum::http::StatusCode::OK, serde_json::json!(-4_900)));
+        assert_eq!(storno_count(&s), 2);
+
+        let (status, again) = storno(4_999, -4_900, Some("chk-fresh"));
+        assert_eq!(status, axum::http::StatusCode::OK, "a retry after a lost answer");
+        assert_eq!(again["duplicate"], true);
+        assert_eq!(storno_count(&s), 2, "the retry refunded nothing twice");
+    }
+
+    #[test]
+    fn storno_without_the_previewed_amount_is_refused() {
+        let s = test_state();
+        let item_id = {
+            let mut db = s.db.lock().unwrap();
+            crate::db::commit_sale(&mut db, &cash_sale_input(10_049), &crate::config::VatRates::default()).unwrap();
+            crate::db::refundable_items(&db, 1).unwrap()[0].item_id
+        };
+        let req = storno_body(item_id, 5_050, None, None);
+        let (status, _) = run(async { reply(super::api_storno(axum::extract::State(s.clone()), axum::Json(req)).await).await });
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(storno_count(&s), 0);
     }
 
     #[test]
@@ -2948,5 +3228,198 @@ mod tests {
         // Untouched fields keep base defaults.
         assert_eq!(merged.pole_port, "COM4");
         assert_eq!(merged.scanner_mode, "keyboard_wedge");
+    }
+
+    #[test]
+    fn year_month_has_no_2100_cap_and_rejects_impossible_months() {
+        for ym in ["2000-01", "2099-12", "2100-02", "2100-12", "2101-01", "2400-02", "9999-12"] {
+            assert!(super::parse_year_month(ym).is_some(), "{ym} must be accepted");
+        }
+        for ym in ["1999-12", "2024-00", "2024-13", "2024-1", "24-01", "2024-02-01", "10000-01", "abcd-01", ""] {
+            assert!(super::parse_year_month(ym).is_none(), "{ym} must be refused");
+        }
+    }
+
+    fn temp_data_dir(name: &str, s: &crate::AppState) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pos_web_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = s.config.write().unwrap();
+        cfg.paths.data_dir = dir.to_string_lossy().into_owned();
+        cfg.paths.cert_dir = dir.join("certs").to_string_lossy().into_owned();
+        dir
+    }
+
+    async fn body_text(resp: axum::response::Response) -> (axum::http::StatusCode, String) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn periods_list_archived_months_older_than_24_months_newest_first() {
+        let s = test_state();
+        let dir = temp_data_dir("periods", &s);
+        {
+            let mut db = s.db.lock().unwrap();
+            db.execute(
+                "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) VALUES (1,1,'2022-06-15T10:00:00+02:00','cash',1000)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) VALUES (2,2,'2026-11-03T10:00:00+01:00','card',1000)",
+                [],
+            )
+            .unwrap();
+            let (archive_dir, mode) = super::archive_place(&s);
+            crate::archive::archive_year(&mut db, &archive_dir, mode, 2022).unwrap();
+        }
+        let now = crate::db::prague_now();
+        let current = format!("{:04}-{:02}", now.year(), u8::from(now.month()));
+
+        let (status, body) = run(async { reply(super::api_ucetni_periods(axum::extract::State(s.clone())).await).await });
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let periods: Vec<(String, bool)> = body["periods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["ym"].as_str().unwrap().to_string(), p["archived"].as_bool().unwrap()))
+            .collect();
+        assert!(periods.contains(&("2022-06".to_string(), true)), "{periods:?}");
+        assert!(periods.contains(&("2026-11".to_string(), false)), "{periods:?}");
+        assert!(periods.contains(&(current.clone(), false)), "{periods:?}");
+        let order: Vec<&String> = periods.iter().map(|p| &p.0).collect();
+        let mut newest_first = order.clone();
+        newest_first.sort();
+        newest_first.reverse();
+        assert_eq!(order, newest_first);
+
+        for query in [HashMap::new(), HashMap::from([("detail".to_string(), "1".to_string())])] {
+            let (status, csv) = run(async {
+                body_text(
+                    super::api_ucetni_export(
+                        axum::extract::State(s.clone()),
+                        axum::extract::Path("2022-06".to_string()),
+                        axum::extract::Query(query),
+                    )
+                    .await,
+                )
+                .await
+            });
+            assert_eq!(status, axum::http::StatusCode::OK, "{csv}");
+            assert!(csv.trim_start_matches('\u{FEFF}').starts_with("Cislo_dokladu,"), "{csv}");
+        }
+        let (status, csv) = run(async {
+            body_text(
+                super::api_ucetni_export(
+                    axum::extract::State(s.clone()),
+                    axum::extract::Path("2022-06".to_string()),
+                    axum::extract::Query(HashMap::from([("format".to_string(), "v1".to_string())])),
+                )
+                .await,
+            )
+            .await
+        });
+        assert_eq!(status, axum::http::StatusCode::OK, "{csv}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn name_of(path: &str) -> String {
+        std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    fn eet_files(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("eet_") && n.ends_with(".p12"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn upload_form(p12: &[u8], password: &str, eic: &str) -> axum::extract::Multipart {
+        use axum::extract::FromRequest;
+        let boundary = "posTestBoundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"cert\"; filename=\"cert.p12\"\r\nContent-Type: application/x-pkcs12\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(p12);
+        body.extend_from_slice(b"\r\n");
+        for (name, value) in [("password", password), ("eic", eic)] {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
+            );
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/admin/cert")
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        axum::extract::Multipart::from_request(req, &()).await.unwrap()
+    }
+
+    fn upload_cert(s: &std::sync::Arc<crate::AppState>, p12: &[u8]) {
+        run(async {
+            let form = upload_form(p12, "aaaa1111", "CZ00000019").await;
+            let (status, body) = reply(super::api_upload_cert(axum::extract::State(s.clone()), form).await).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        });
+    }
+
+    fn rollback_cert(s: &std::sync::Arc<crate::AppState>) {
+        run(async {
+            let (status, body) = reply(super::api_rollback_cert(axum::extract::State(s.clone())).await).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        });
+    }
+
+    #[test]
+    fn certificate_uploads_keep_the_active_and_rollback_files_and_prune_the_rest() {
+        let s = test_state();
+        let dir = temp_data_dir("certs", &s);
+        let cert_dir = dir.join("certs");
+        let p12 = std::fs::read("docs/eet2/CA_EET-Playground-CZ00000019.p12").unwrap();
+        let active = || name_of(&s.cfg().eet.cert_path);
+        let rollback = || name_of(&s.cfg().eet.prev_cert_path);
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+
+        upload_cert(&s, &p12);
+        let first = active();
+        assert_eq!(rollback(), "", "a first install has nothing to roll back to");
+        assert_eq!(eet_files(&cert_dir), vec![first.clone()]);
+
+        upload_cert(&s, &p12);
+        let second = active();
+        assert_eq!(rollback(), first, "the first install is kept as the rollback");
+        assert_eq!(eet_files(&cert_dir), sorted(vec![first.clone(), second.clone()]));
+
+        // The playground certificate shipped next to the uploads is never pruned.
+        std::fs::copy("docs/eet2/CA_EET-Playground-CZ00000019.p12", cert_dir.join("CA_EET-Playground-CZ00000019.p12"))
+            .unwrap();
+        upload_cert(&s, &p12);
+        let third = active();
+        assert_eq!(rollback(), second);
+        assert_eq!(eet_files(&cert_dir), sorted(vec![second.clone(), third.clone()]), "the first install is pruned");
+        assert!(cert_dir.join("CA_EET-Playground-CZ00000019.p12").exists());
+
+        rollback_cert(&s);
+        assert_eq!(active(), second, "rollback restores the previous file");
+        assert_eq!(rollback(), third, "the file it replaced becomes the rollback");
+        assert_eq!(eet_files(&cert_dir), sorted(vec![second.clone(), third.clone()]));
+
+        upload_cert(&s, &p12);
+        let fourth = active();
+        assert_eq!(rollback(), second);
+        assert_eq!(eet_files(&cert_dir), sorted(vec![second.clone(), fourth.clone()]), "the replaced third is pruned");
+        assert!(cert_dir.join("CA_EET-Playground-CZ00000019.p12").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

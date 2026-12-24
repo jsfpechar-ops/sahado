@@ -1092,21 +1092,46 @@ pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
     out
 }
 
+/// Runs `f` on a read-only connection to the live database file. Long reads (exports,
+/// archive copies) go through their own connection, so checkout does not wait for
+/// them. An in-memory database has no file to open and is read under the lock.
+pub fn with_live_snapshot<T>(
+    state: &AppState,
+    f: impl FnOnce(&rusqlite::Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let path = state.cfg().db_path();
+    if path.exists() {
+        let conn = crate::db::open_read_only(&path).map_err(|e| e.to_string())?;
+        f(&conn)
+    } else {
+        let db = state.db.lock().unwrap();
+        f(&db)
+    }
+}
+
 /// Move years older than the live window into zip files. Takes a safety copy
-/// first; any failure leaves the live database as it was.
+/// first; any failure leaves the live database as it was. The copy, the zip and its
+/// read-back run on a snapshot. `state.db` is held only to pick the years and to
+/// remove each archived year, after the archive has been checked against the data.
 pub fn run_yearly_archive(state: &Arc<AppState>) {
     let (backup_dir, mode) = {
         let cfg = state.cfg();
         let mode = if cfg.is_playground() { "playground" } else { "production" };
         (cfg.backup_dir(), mode)
     };
+    let this_year = crate::db::prague_now().year();
     let result: Result<Vec<i32>, String> = (|| {
-        let mut db = state.db.lock().unwrap();
-        let years = crate::archive::years_to_archive(&db, crate::db::prague_now().year())
-            .map_err(|e| e.to_string())?;
+        let years = {
+            let db = state.db.lock().unwrap();
+            crate::archive::years_to_archive(&db, this_year).map_err(|e| e.to_string())?
+        };
         for &year in &years {
-            crate::db::verified_backup_to(&db, &backup_dir, &format!("pre_archive_{mode}_{year}"))?;
-            crate::archive::archive_year(&mut db, &backup_dir.join("archive"), mode, year)?;
+            let built = with_live_snapshot(state, |src| {
+                crate::db::verified_backup_to(src, &backup_dir, &format!("pre_archive_{mode}_{year}"))?;
+                crate::archive::build_archive(src, &backup_dir.join("archive"), mode, year)
+            })?;
+            let mut db = state.db.lock().unwrap();
+            crate::archive::remove_archived_year(&mut db, year, &built)?;
         }
         Ok(years)
     })();
@@ -1118,6 +1143,38 @@ pub fn run_yearly_archive(state: &Arc<AppState>) {
             set_status(state, "archive", "warn", None, &format!("roční archiv selhal: {e}"));
         }
     }
+    refresh_archive_blocker(state);
+}
+
+/// Update `ops_status("archive_blocker", ...)` for the technician view.
+pub fn refresh_archive_blocker(state: &Arc<AppState>) {
+    let blockers = {
+        let db = state.db.lock().unwrap();
+        crate::archive::archive_blockers(&db, crate::db::prague_now().year()).unwrap_or_default()
+    };
+    let (level, msg) = archive_blocker_message(&blockers, OffsetDateTime::now_utc());
+    set_status(state, "archive_blocker", level, None, &msg);
+}
+
+/// Why yearly archives are waiting, for the technician view: which year, how many
+/// receipts are unconfirmed, and how old the oldest of them is.
+pub fn archive_blocker_message(blockers: &[crate::archive::ArchiveBlocker], now: OffsetDateTime) -> (&'static str, String) {
+    if blockers.is_empty() {
+        return ("ok", "roční archiv nečeká na žádnou účtenku".to_string());
+    }
+    let parts: Vec<String> = blockers
+        .iter()
+        .map(|b| {
+            let age = b
+                .oldest_created_at
+                .as_deref()
+                .and_then(|s| OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok())
+                .map(|dt| format!("nejstarší {} dní", (now - dt).whole_days()))
+                .unwrap_or_else(|| "stáří neznámé".into());
+            format!("rok {}: {} účtenek bez potvrzení GFŘ ({})", b.year, b.unconfirmed, age)
+        })
+        .collect();
+    ("warn", format!("roční archiv čeká: {}", parts.join("; ")))
 }
 
 /// Run one integrity-verified local backup without holding `state.db` across
@@ -1266,6 +1323,7 @@ pub fn evaluate_backup_freshness(
 /// Refresh `ops_status("backup_age", ...)` and send a throttled owner email
 /// alert whenever verified restore points become stale (>36h warn / >72h error).
 pub async fn check_backup_freshness(state: &Arc<AppState>) {
+    refresh_archive_blocker(state);
     let cloud_enabled = {
         let cfg = state.cfg();
         cfg.cloud.enabled && !cfg.cloud.worker_url.is_empty() && !cfg.cloud.device_key.is_empty()
@@ -1757,6 +1815,7 @@ mod tests {
             signer: RwLock::new(None),
             cloud_status: RwLock::new(json!({})),
             pending_restore: Mutex::new(None),
+            cloud_jobs: tokio::sync::Mutex::new(()),
             http: reqwest::Client::new(),
         })
     }
@@ -1851,7 +1910,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 19);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(
@@ -2144,6 +2203,26 @@ mod tests {
 
         let evs = events(&state, 10, Some(Code::DbBackupFail.as_str()));
         assert_eq!(evs.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn archive_blocker_message_reports_year_count_and_oldest_age() {
+        use crate::archive::ArchiveBlocker;
+        use time::format_description::well_known::Rfc3339;
+        let now = OffsetDateTime::parse("2026-07-15T12:00:00Z", &Rfc3339).unwrap();
+
+        assert_eq!(archive_blocker_message(&[], now).0, "ok");
+
+        let blockers = [ArchiveBlocker {
+            year: 2025,
+            unconfirmed: 3,
+            oldest_created_at: Some("2026-07-05T12:00:00Z".into()),
+        }];
+        let (lvl, msg) = archive_blocker_message(&blockers, now);
+        assert_eq!(lvl, "warn");
+        assert!(msg.contains("rok 2025"), "{msg}");
+        assert!(msg.contains("3 účtenek"), "{msg}");
+        assert!(msg.contains("nejstarší 10 dní"), "{msg}");
     }
 
     #[test]

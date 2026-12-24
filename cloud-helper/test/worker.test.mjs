@@ -2,22 +2,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.js";
-
-function fakeEnv(extra = {}) {
-  const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
-  const stmt = (sql, args = []) => ({
-    bind: (...a) => stmt(sql, a),
-    run: async () => ({ meta: { changes: Number(db.prepare(sql).run(...args).changes) } }),
-    all: async () => ({ results: db.prepare(sql).all(...args) }),
-    first: async () => db.prepare(sql).get(...args) ?? null,
-  });
-  return { DB: { prepare: (sql) => stmt(sql) }, DEVICE_KEY: "master-secret", db, ...extra };
-}
+import { fakeBucket, fakeEnv } from "./fake-env.mjs";
 
 const post = (env, id, key, body) =>
   worker.fetch(
@@ -95,11 +82,6 @@ test("without a webhook nothing is sent and nothing breaks", async (t) => {
   assert.equal(sent.length, 0);
 });
 
-const fakeBucket = () => {
-  const m = new Map();
-  return { m, put: async (k, v) => void m.set(k, v), delete: async (k) => void m.delete(k),
-    get: async (k) => (m.has(k) ? { body: m.get(k) } : null) };
-};
 const backup = (env, id, key, method, path, body) =>
   worker.fetch(new Request("https://w.example" + path, { method, body, headers: { "X-Device-Id": id, "X-Device-Key": key } }), env, {});
 
@@ -107,24 +89,12 @@ test("each shop stores and reads backups only in its own bucket", async () => {
   const env = fakeEnv({ BACKUPS_SHOP_01: fakeBucket(), BACKUPS_SHOP_02: fakeBucket() });
   const [k1, k2, k9] = [await keyFor(env, "shop-01"), await keyFor(env, "shop-02"), await keyFor(env, "shop-09")];
   const name = "shop-01_production_2026-12-22_abc123.zip";
-  assert.equal((await backup(env, "shop-01", k1, "POST", `/api/backup?name=${name}`, "secret")).status, 200);
+  assert.equal((await backup(env, "shop-01", k1, "POST", `/api/backup?name=${name}&mode=production`, "secret")).status, 200);
   assert.deepEqual([env.BACKUPS_SHOP_01.m.size, env.BACKUPS_SHOP_02.m.size], [1, 0]);
   const back = await backup(env, "shop-01", k1, "GET", "/api/backup/latest?mode=production");
   assert.equal(await back.text(), "secret");
   assert.equal((await backup(env, "shop-02", k2, "GET", "/api/backup/latest?mode=production")).status, 404);
-  assert.equal((await backup(env, "shop-09", k9, "POST", `/api/backup?name=${name}`, "x")).status, 409);
-});
-
-test("a later upload of the same day replaces the earlier one", async () => {
-  const env = fakeEnv({ BACKUPS_SHOP_01: fakeBucket() });
-  const sql = [];
-  const prepare = env.DB.prepare.bind(env.DB);
-  env.DB.prepare = (q) => (sql.push(q), prepare(q));
-  const key = await keyFor(env, "shop-01");
-  await backup(env, "shop-01", key, "POST", "/api/backup?name=shop-01_production_2026-12-22_abc.zip", "x");
-  const del = sql.findIndex((q) => q.startsWith("DELETE FROM backups WHERE device_id = ? AND name = ?"));
-  const add = sql.findIndex((q) => q.startsWith("INSERT INTO backups"));
-  assert.ok(del >= 0 && del < add);
+  assert.equal((await backup(env, "shop-09", k9, "POST", `/api/backup?name=${name}&mode=production`, "x")).status, 409);
 });
 
 test("the web dashboard does not exist without DASHBOARD_KEY", async () => {
@@ -137,13 +107,12 @@ test("the web dashboard does not exist without DASHBOARD_KEY", async () => {
 
 test("a yearly archive is listed, never overwritten and never the latest backup", async () => {
   const bucket = fakeBucket();
-  bucket.list = async ({ prefix }) => ({ objects: [...bucket.m.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) });
   const env = fakeEnv({ BACKUPS_SHOP_01: bucket });
   const key = await keyFor(env, "shop-01");
   const call = (method, path, body) => backup(env, "shop-01", key, method, path, body);
   const name = "archive_production_2027.db.zip";
-  assert.equal((await call("POST", `/api/archive?name=${name}`, "first")).status, 200);
-  assert.equal((await call("POST", `/api/archive?name=${name}`, "second")).status, 200);
+  assert.equal((await call("POST", `/api/archive?name=${name}&mode=production`, "first")).status, 200);
+  assert.equal((await call("POST", `/api/archive?name=${name}&mode=production`, "second")).status, 200);
   assert.equal(await new Response((await call("GET", `/api/archive?name=${name}`)).body).arrayBuffer().then((b) => b.byteLength), 5);
   assert.deepEqual(await (await call("GET", "/api/archives")).json(), { archives: [name] });
   assert.equal((await call("GET", "/api/backup/latest?mode=production")).status, 404);

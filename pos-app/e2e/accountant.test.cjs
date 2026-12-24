@@ -96,6 +96,7 @@ test("a partial refund starts empty and counts only what is picked", async () =>
   await c.page.click("#storno-part summary");
   await c.page.waitForFunction(() => document.getElementById("storno-confirm").disabled);
   await c.page.click("#storno-items .refund-row:nth-child(2) button");
+  await c.page.waitForFunction(() => stornoPreview !== null);
   assert.equal(await c.page.textContent("#storno-confirm"), "Stornovat a vrátit 20,00 Kč v hotovosti");
   await c.page.keyboard.press("Escape");
   assert.equal(await c.visible("storno-modal"), false);

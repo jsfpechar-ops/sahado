@@ -7,7 +7,7 @@ It provides, for each registered POS device:
 
 - **Health pings** — version, mode, EET outbox counters, certificate days left. Recovered alerts (stale / outbox_stuck / cert_expiring) are auto-acknowledged on the next healthy ping.
 - **Totals-only sales summaries** — daily aggregates (receipts, gross/cash/card/storno/VAT in CZK), never line items or buyer data. Accepts exact `*_hale` fields (converted to CZK) or whole-koruna `*_czk` fields.
-- **Backups** — a zipped SQLite snapshot per day. Not encrypted by the register (no password to lose); only the shop's device key reads it. Uploads are capped at 50 MB and the newest 30 days per device are kept.
+- **Backups** — automatic zipped SQLite restore points, sent over HTTPS with the shop's device key and stored in that shop's R2 bucket. Restore points above 50 MB are uploaded in 16 MiB parts (see "Backup protocol"). The newest 30 restore points per device and mode are kept. No recovery password is involved.
 - **Watchdog cron + dashboard** — alerts for stale devices (default 18 h, see `STALE_HOURS`) / expiring EET certificates / stuck outboxes, plus a read-only HTML dashboard at `/` protected by HTTP Basic Auth.
 
 ## API contract (used by `pos-app/src/cloud.rs`)
@@ -24,9 +24,13 @@ Unknown device ids are registered in D1 on first sight.
 | `POST /api/health` | `{version, mode, outbox_pending, outbox_retry, outbox_waiting_for_cert, outbox_failed, last_pok, cert_days_left, ts}` | `{ok:true}` |
 | `POST /api/sales/summary` | `{date, receipts, gross_hale, cash_hale, card_hale, storno_hale, vat_hale, gross_czk, ...}` | `{ok:true}` |
 | `GET /api/sales?from=YYYY-MM-DD&to=YYYY-MM-DD` | — | `{rows:[...]}` |
-| `POST /api/backup?name=<object-name>` | raw ciphertext (`application/octet-stream`, max 50 MB) | `{ok:true, name, size}` |
-| `GET /api/backup/latest` | — | raw bytes + `X-Backup-Name` + `X-Backup-Sha256` headers (latest row from D1) |
-| `POST /api/archive?name=` | ciphertext | yearly archive; kept for good, never overwritten |
+| `POST /api/backup/part?upload=&index=&mode=&sha256=` | raw part bytes (max 50 MB, sha256 must match) | `{ok:true}`; part is staged, not yet visible |
+| `POST /api/backup/commit?upload=&mode=` | JSON manifest (see "Backup protocol") | `{ok:true, name, size, parts}`; atomic publish |
+| `GET /api/backup/manifest?mode=` | — | manifest of the latest restore point, or 404 |
+| `GET /api/backup/part?upload=&index=&mode=` | — | raw bytes of one part |
+| `GET /api/backup/latest?mode=` | — | whole ZIP (streamed) + `X-Backup-Name` + `X-Backup-Sha256` headers |
+| `POST /api/backup?name=&mode=` | raw ZIP (max 50 MB) | legacy single-object upload, stored as one part |
+| `POST /api/archive?name=&mode=` | raw ZIP named `archive_<mode>_<year>.db.zip` | yearly archive; kept for good, never overwritten |
 | `GET /api/archive?name=`, `GET /api/archives` | — | one archive / `{archives:[name]}` |
 | `GET /api/backups` | — | `{backups:[{name,size,uploaded_at}]}` |
 | `GET /` | `Authorization: Basic <b64(user:password)>` or `X-Device-Key` | read-only HTML dashboard (401 without valid credentials) |
@@ -36,6 +40,22 @@ Unknown device ids are registered in D1 on first sight.
 > **Removed:** `GET /api/update/manifest` no longer exists. OTA updates are
 > resolved by `pos-app/src/updater.rs` directly against GitHub Releases
 > (`jsfpechar-ops/sahado`); the Worker no longer serves release metadata.
+
+## Backup protocol
+
+- A restore point is a ZIP named `<device>_<mode>_<day>_<install>.zip`; `mode` is `production` or `playground` and is sent explicitly, never inferred from the name.
+- The register uploads 16 MiB parts to `/api/backup/part` under a random `upload` id. Each part carries its `sha256`; the Worker rejects a mismatch and stores nothing.
+- `/api/backup/commit` receives the manifest `{format_version:1, mode, name, total_size, sha256, parts:[{index,size,sha256}]}`. The Worker verifies every staged part and publishes the new row and deletes the previous same-name row in one D1 batch. Until then the previous restore point stays intact. Replaying the same commit is harmless.
+- Old parts and objects are removed only after the commit. Staging left behind by an interrupted upload is swept after 24 h.
+- Legacy single-object uploads (`POST /api/backup?name=&mode=`, the older register) are stored as one part; rows created before chunking are served as objects.
+
+## Upgrading an existing database
+
+`setup.sh` applies `schema.sql` and then `migrations/0002_chunked_backups.sql`. The migration adds the `mode`, `format`, `upload_id` and `manifest_json` columns to `backups`; it fails harmlessly with "duplicate column" once applied, which `setup.sh` tolerates. Manual upgrade:
+
+```sh
+wrangler d1 execute pos-helper-db --remote --file=migrations/0002_chunked_backups.sql
+```
 
 ## Deploy (1-command setup)
 
