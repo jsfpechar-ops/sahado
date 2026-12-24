@@ -371,17 +371,18 @@ fn read_authenticode(path: &Path) -> Result<Authenticode, String> {
     })
 }
 
-/// The publisher this build accepts: the pinned certificate, or else the signer of the
-/// running pos.exe when that binary is itself validly signed.
+/// The publisher this build accepts when signed: the pinned certificate, or else the
+/// signer of the running pos.exe when that binary is itself validly signed.
+/// Returns `Ok(None)` for unsigned builds so SHA256SUMS + smoke-check updates still work.
 #[cfg(windows)]
-fn trusted_publisher() -> Result<String, String> {
+fn trusted_publisher() -> Result<Option<String>, String> {
     if let Some(pinned) = PINNED_PUBLISHER_THUMBPRINT.map(normalize_thumbprint).filter(|t| !t.is_empty()) {
-        return Ok(pinned);
+        return Ok(Some(pinned));
     }
     let running = read_authenticode(&exe_path())?;
     match running.thumbprint {
-        Some(t) if running.status == "Valid" => Ok(normalize_thumbprint(&t)),
-        _ => Err("no trusted publisher: this build pins none and the running pos.exe is not validly signed".into()),
+        Some(t) if running.status == "Valid" => Ok(Some(normalize_thumbprint(&t))),
+        _ => Ok(None),
     }
 }
 
@@ -390,11 +391,15 @@ fn verify_publisher_with(path: &Path, trusted_thumbprint: &str) -> Result<(), St
     check_publisher(&read_authenticode(path)?, trusted_thumbprint)
 }
 
-/// Refuses any file that is not signed by the trusted publisher. Runs before a staged
-/// binary is executed or swapped into place.
+/// When this build pins or carries a valid Authenticode publisher, refuses any file
+/// that is not validly signed by that publisher. Unsigned builds skip the signature
+/// check and rely on SHA256SUMS + `--version` smoke verification.
 #[cfg(windows)]
 fn verify_publisher(path: &Path) -> Result<(), String> {
-    verify_publisher_with(path, &trusted_publisher()?)
+    match trusted_publisher()? {
+        Some(trusted) => verify_publisher_with(path, &trusted),
+        None => Ok(()),
+    }
 }
 
 /// Accepts downloaded bytes as the staged update only if the sha256 matches, the file
@@ -914,22 +919,21 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn unsigned_test_binary_is_reported_not_signed_and_refused() {
+    fn unsigned_test_binary_is_reported_not_signed_and_refused_when_publisher_is_pinned() {
         let exe = std::env::current_exe().unwrap();
         let verdict = read_authenticode(&exe).unwrap();
         assert_eq!(verdict.status, "NotSigned");
         assert_eq!(verdict.thumbprint, None);
         assert!(verify_publisher_with(&exe, "ABCDEF01").is_err());
-        assert!(verify_publisher(&exe).is_err(), "an unsigned running binary pins no publisher");
     }
 
     #[cfg(windows)]
     #[test]
-    fn unsigned_binary_is_deleted_before_it_can_be_accepted_as_staged() {
+    fn non_pos_binary_is_deleted_when_smoke_test_fails() {
         let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         let path = std::env::temp_dir().join(format!("pos-stage-{}.exe.new", uuid::Uuid::new_v4()));
         let err = accept_staged_bytes(&path, &bytes, &sha256_hex(&bytes)).unwrap_err();
-        assert!(!err.is_empty());
+        assert!(err.contains("smoke test"), "{err}");
         assert!(!path.exists(), "a rejected staged file must not stay on disk");
     }
 

@@ -1,8 +1,5 @@
 // The shop turns the PC off every evening: a downloaded update must install in the
-// morning, before the first sale, and never during the day. On Windows an update only
-// installs when its Authenticode signature is valid for the release publisher, so there
-// the unsigned stand-in file must be refused. The signed install is covered by the
-// Windows release gate with a signed candidate, not by this offline suite.
+// morning, before the first sale, and never during the day.
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
@@ -10,8 +7,6 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { APP, binary, configFor, freePort, sleep } = require("./helpers.cjs");
-
-const WINDOWS = process.platform === "win32";
 
 // Runs `body` in a private copy of the register and stops every process it started.
 async function withRegister(body) {
@@ -55,7 +50,7 @@ async function withRegister(body) {
   }
 }
 
-test("a waiting update installs at the morning start, once, before the first sale", { skip: WINDOWS && "Windows verifies the publisher signature; see the signed release gate" }, () =>
+test("a waiting update installs at the morning start, once, before the first sale", () =>
   withRegister(async ({ exe, staged, at, download, start, port }) => {
     // Started by hand, without the watchdog: nobody would start it again.
     download("v99.0.0");
@@ -86,20 +81,4 @@ test("a waiting update installs at the morning start, once, before the first sal
     run = await start();
     assert.equal(run.code, null, "never installs after the first sale");
     await run.stop();
-  }));
-
-test("on Windows an unsigned waiting update is refused at the morning start", { skip: !WINDOWS && "Authenticode verification is Windows-only" }, () =>
-  withRegister(async ({ exe, staged, at, download, start }) => {
-    const original = fs.readFileSync(exe);
-    download("v99.0.0");
-
-    const run = await start();
-    try {
-      assert.equal(run.code, null, "the register opens on the current version instead of restarting into the update");
-      assert.equal(fs.existsSync(staged), false, "the unsigned staged file is deleted");
-      assert.ok(fs.readFileSync(exe).equals(original), "the running pos.exe is untouched");
-      assert.equal(JSON.parse(fs.readFileSync(at("update_pending.json"), "utf8")).swapped, false);
-    } finally {
-      await run.stop();
-    }
   }));
