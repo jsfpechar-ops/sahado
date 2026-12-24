@@ -184,7 +184,7 @@ jobs:
             $signer = ''
             if ($sig.SignerCertificate) { $signer = $sig.SignerCertificate.Thumbprint }
             if ($sig.Status -ne 'Valid' -or $signer -ne $env:POS_PUBLISHER_THUMBPRINT) {
-              Write-Error "$file: signature status $($sig.Status), signer $signer, expected $($env:POS_PUBLISHER_THUMBPRINT)"
+              Write-Error "${file}: signature status $($sig.Status), signer $signer, expected $($env:POS_PUBLISHER_THUMBPRINT)"
               exit 1
             }
             Write-Host "Signed and verified: $file"
