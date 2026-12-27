@@ -58,6 +58,17 @@
       <button type="button" id="btn-z-print" class="primary">🖨 Vytisknout uzávěrku</button>
       <span id="z-result" class="muted"></span>
     </div>
+    <div class="z-auto-bar">
+      <label class="z-auto-toggle" for="z-auto-enabled">
+        <input type="checkbox" id="z-auto-enabled">
+        <span>Automatický tisk uzávěrky na konci dne</span>
+      </label>
+      <label class="z-auto-hour-wrap" for="z-auto-hour">
+        <span>v</span>
+        <select id="z-auto-hour" aria-label="Hodina automatického tisku uzávěrky"></select>
+      </label>
+      <span id="z-auto-status" class="muted"></span>
+    </div>
     <div id="z-kpis" class="z-kpis">načítám…</div>
     <details style="margin-top:8px">
       <summary style="cursor:pointer;font-size:.9rem">Náhled tiskové uzávěrky (Z-report)</summary>
@@ -1450,6 +1461,7 @@ async function loadDailyReport() {
   const rep = d.report;
   if (!$("z-date").value) $("z-date").value = rep.date;
   $("z-preview").textContent = d.text || "";
+  if (d.auto_print) renderAutoZControls(d.auto_print);
 
   const kpis = [
     ["Hotovost v zásuvce z prodeje", fmtCzkSigned(rep.cash_net_hale + (rep.cash_rounding_hale || 0))],
@@ -1600,6 +1612,60 @@ $("btn-z-print").onclick = async () => {
   $("z-result").className = r.ok ? "ok" : "err";
   $("z-result").textContent = r.ok ? `✓ ${d.msg}` : `Nevytisklo se. Zkontrolujte tiskárnu a papír. (${d.error})`;
 };
+
+function initAutoZHourSelect() {
+  const sel = $("z-auto-hour");
+  if (!sel || sel.options.length > 0) return;
+  for (let h = 0; h < 24; h++) {
+    const opt = document.createElement("option");
+    opt.value = String(h);
+    opt.textContent = `${String(h).padStart(2, "0")}:00`;
+    sel.appendChild(opt);
+  }
+}
+initAutoZHourSelect();
+
+function renderAutoZControls(ap) {
+  initAutoZHourSelect();
+  $("z-auto-enabled").checked = Boolean(ap.enabled);
+  $("z-auto-hour").value = String(Number.isInteger(ap.hour) ? ap.hour : 20);
+  $("z-auto-hour").disabled = !ap.enabled;
+  const st = $("z-auto-status");
+  if (!ap.enabled) {
+    st.className = "muted";
+    st.textContent = "Vypnuto";
+  } else {
+    const hh = `${String(ap.hour).padStart(2, "0")}:00`;
+    const today = $("z-date").value;
+    st.className = "ok";
+    st.textContent = ap.last_printed_date && ap.last_printed_date === today
+      ? `✓ Každý den v ${hh} (dnes vytištěno)`
+      : `✓ Každý den v ${hh}`;
+  }
+}
+
+async function saveAutoZSettings() {
+  const enabled = $("z-auto-enabled").checked;
+  const hour = Number($("z-auto-hour").value);
+  $("z-auto-hour").disabled = !enabled;
+  const st = $("z-auto-status");
+  st.className = "muted";
+  st.textContent = "ukládám…";
+  const r = await fetch("/api/admin/daily-report/auto", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+    body: JSON.stringify({ enabled, hour }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    st.className = "err";
+    st.textContent = d.error || "Nepodařilo se uložit.";
+    return;
+  }
+  renderAutoZControls({ enabled: d.enabled, hour: d.hour });
+}
+$("z-auto-enabled").onchange = saveAutoZSettings;
+$("z-auto-hour").onchange = saveAutoZSettings;
 
 /* --- One part at a time: everyday things first, settings behind a click --- */
 const VIEWS = { dnes: "Dnešní přehled", nastaveni: "Nastavení", zbozi: "Zboží", carove: "Čárové kódy", qr: "QR platba", ucetni: "Účetní",

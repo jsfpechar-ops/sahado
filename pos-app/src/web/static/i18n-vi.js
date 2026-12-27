@@ -942,5 +942,10 @@ window.POS_VI = {
 "Zadejte slevu mezi 0 a 100 %.": "Nhập mức giảm từ 0 đến 100 %.",
 "Sleva musí být menší než cena položky.": "Mức giảm phải nhỏ hơn giá món hàng.",
 "Sleva zrušena": "Đã hủy giảm giá",
-"Sleva použita: {0}": "Đã áp dụng giảm giá: {0}"
+"Sleva použita: {0}": "Đã áp dụng giảm giá: {0}",
+"Automatický tisk uzávěrky na konci dne": "Tự động in báo cáo cuối ngày",
+"Hodina automatického tisku uzávěrky": "Giờ tự động in báo cáo cuối ngày",
+"Vypnuto": "Đang tắt",
+"✓ Každý den v {0}": "✓ Mỗi ngày lúc {0}",
+"✓ Každý den v {0} (dnes vytištěno)": "✓ Mỗi ngày lúc {0} (hôm nay đã in)"
 };

@@ -1472,6 +1472,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     tracing::info!("ops loop started (check interval {interval_secs}s)");
     let mut last_update_check = 0i64;
     let mut last_local_backup_attempt = 0i64;
+    let mut last_auto_z_attempt = 0i64;
     let mut last_archive_day = String::new();
     // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
     probe_eet_connectivity(&state).await;
@@ -1520,6 +1521,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             let _ = tokio::task::spawn_blocking(move || run_yearly_archive(&s2)).await;
         }
         check_backup_freshness(&state).await;
+        maybe_print_auto_z_report(&state, now, &mut last_auto_z_attempt).await;
         let auto_update = state.cfg().cloud.auto_update;
 
         // 2. update check every 30 min: download + sha256-verify into <exe>.new
@@ -1623,6 +1625,102 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Pure decision helper for automatic end-of-day Z-report printing.
+/// Prints at most once per Prague calendar day when `enabled`, once the local
+/// hour reaches `target_hour`, and only if the shop had at least one sale or
+/// storno that day. On printer error, retries after a 10-minute cooldown.
+pub fn should_run_auto_z_report(
+    enabled: bool,
+    target_hour: u8,
+    now_hour: u8,
+    today: &str,
+    last_printed_date: Option<&str>,
+    has_activity: bool,
+    now_unix: i64,
+    last_attempt_unix: i64,
+) -> bool {
+    if !enabled || target_hour > 23 || now_hour < target_hour || !has_activity {
+        return false;
+    }
+    if last_printed_date == Some(today) {
+        return false;
+    }
+    if last_attempt_unix > 0 && now_unix.saturating_sub(last_attempt_unix) < 10 * 60 {
+        return false;
+    }
+    true
+}
+
+async fn maybe_print_auto_z_report(state: &Arc<AppState>, now_unix: i64, last_attempt: &mut i64) {
+    let (enabled, target_hour) = {
+        let cfg = state.cfg();
+        (cfg.ops.auto_z_report_enabled, cfg.ops.auto_z_report_hour)
+    };
+    if !enabled {
+        return;
+    }
+    let prague = crate::db::prague_now();
+    let today = format!("{:04}-{:02}-{:02}", prague.year(), prague.month() as u8, prague.day());
+    let now_hour = prague.hour();
+    let (last_printed, report) = {
+        let db = state.db.lock().unwrap();
+        let lp = crate::db::get_meta(&db, "last_auto_z_report_date").ok().flatten();
+        let rep = crate::db::daily_report(&db, &today).ok();
+        (lp, rep)
+    };
+    let Some(report) = report else { return };
+    let has_activity = report.sale_count > 0 || report.storno_count > 0;
+    if !should_run_auto_z_report(
+        enabled,
+        target_hour,
+        now_hour,
+        &today,
+        last_printed.as_deref(),
+        has_activity,
+        now_unix,
+        *last_attempt,
+    ) {
+        return;
+    }
+    *last_attempt = now_unix;
+    let text = {
+        let cfg = state.cfg();
+        crate::receipt::render_z_report(&cfg, &report)
+    };
+    let hw = state.hardware.clone();
+    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
+        .await
+        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    match res {
+        Ok(()) => {
+            {
+                let db = state.db.lock().unwrap();
+                let _ = crate::db::set_meta(&db, "last_auto_z_report_date", &today);
+            }
+            record(
+                state,
+                "info",
+                "AUTO_Z_PRINTED",
+                "ops",
+                &format!("automatická denní uzávěrka za {today} vytištěna ({:02}:00)", target_hour),
+            );
+            let s2 = state.clone();
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || run_local_daily_backup(&s2)).await;
+            });
+        }
+        Err(e) => {
+            record(
+                state,
+                "warn",
+                Code::HwPrintFail.as_str(),
+                "hardware",
+                &format!("automatický tisk denní uzávěrky {today}: {e}"),
+            );
         }
     }
 }
@@ -2333,5 +2431,29 @@ mod tests {
         assert!(find_replacement(&hw, &scan(vec![printer("EPSON ET-2850")])).is_none());
         assert!(find_replacement(&hw, &scan(vec![printer("XP-80C"), printer("XP-58")])).is_none());
         assert!(find_replacement(&hw, &scan(vec![printer("EPSON TM-T20"), printer("XP-80C")])).is_none());
+    }
+
+    #[test]
+    fn auto_z_report_schedule_respects_toggle_hour_activity_once_per_day_and_cooldown() {
+        let today = "2026-12-27";
+        // Disabled -> never prints.
+        assert!(!should_run_auto_z_report(false, 20, 20, today, None, true, 1000, 0));
+        // Before configured hour -> waits.
+        assert!(!should_run_auto_z_report(true, 20, 19, today, None, true, 1000, 0));
+        // Empty day (no sales or stornos) -> skips to avoid wasting paper.
+        assert!(!should_run_auto_z_report(true, 20, 20, today, None, false, 1000, 0));
+        // At exact hour with sales -> prints.
+        assert!(should_run_auto_z_report(true, 20, 20, today, None, true, 1000, 0));
+        // After hour if PC was off at 20:00 -> still prints once turned on at 21:00.
+        assert!(should_run_auto_z_report(true, 20, 21, today, None, true, 1000, 0));
+        // Already printed today -> never double-prints across restarts.
+        assert!(!should_run_auto_z_report(true, 20, 21, today, Some(today), true, 5000, 0));
+        // Printed yesterday -> prints today.
+        assert!(should_run_auto_z_report(true, 20, 20, today, Some("2026-12-26"), true, 5000, 0));
+        // Recent failed attempt -> waits 10-minute cooldown before retrying.
+        assert!(!should_run_auto_z_report(true, 20, 20, today, None, true, 1300, 1000));
+        assert!(should_run_auto_z_report(true, 20, 20, today, None, true, 1600, 1000));
+        // Invalid hour > 23 -> never prints.
+        assert!(!should_run_auto_z_report(true, 24, 23, today, None, true, 1000, 0));
     }
 }

@@ -101,6 +101,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
         .route("/api/admin/daily-report", get(api_daily_report))
         .route("/api/admin/daily-report/print", post(api_daily_report_print))
+        .route("/api/admin/daily-report/auto", post(api_daily_report_auto))
         .route("/api/admin/monthly-report/{ym}", get(api_monthly_report))
         .route("/api/admin/monthly-report/{ym}/print", post(api_monthly_report_print))
         .route("/api/ares/{ico}", get(api_ares))
@@ -2710,14 +2711,66 @@ async fn api_daily_report(State(s): State<Arc<AppState>>, Query(q): Query<DateQu
             }
         }
     };
+    let last_auto_z = {
+        let db = s.db.lock().unwrap();
+        db::get_meta(&db, "last_auto_z_report_date").ok().flatten()
+    };
     let cfg = s.cfg();
     let text = crate::receipt::render_z_report(&cfg, &report);
     Json(json!({
         "report": report,
         "text": text,
         "vat_rates": { "basic": cfg.vat.basic_rate, "reduced": cfg.vat.reduced_rate },
+        "auto_print": {
+            "enabled": cfg.ops.auto_z_report_enabled,
+            "hour": cfg.ops.auto_z_report_hour,
+            "last_printed_date": last_auto_z,
+        },
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct DailyAutoPrintReq {
+    enabled: bool,
+    hour: u8,
+}
+
+/// POST /api/admin/daily-report/auto — toggle automatic end-of-day Z-report printing and pick hour (0..=23).
+async fn api_daily_report_auto(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<DailyAutoPrintReq>,
+) -> Response {
+    if req.hour > 23 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Hodina musí být v rozsahu 0 až 23."})),
+        )
+            .into_response();
+    }
+    let patch = json!({
+        "ops": {
+            "auto_z_report_enabled": req.enabled,
+            "auto_z_report_hour": req.hour,
+        }
+    });
+    let save_res = {
+        let mut cfg = s.config.write().unwrap();
+        cfg.save_overrides(&patch)
+    };
+    match save_res {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "enabled": req.enabled,
+            "hour": req.hour,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Default, Deserialize)]

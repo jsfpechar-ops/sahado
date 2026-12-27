@@ -382,3 +382,41 @@ test("v0.4.4: per-item discount presets, clear, and custom Kč off on a scanned 
   assert.doesNotMatch(receipt, /Hrnek \(sleva/);
   assert.deepEqual(c.errors, [], "JavaScript errors");
 });
+
+test("automatic daily Z-report toggle and hour picker persist and validate", async () => {
+  const a = await c.context.newPage();
+  try {
+    await a.goto(`${app.url}/admin#dnes`);
+    await a.waitForSelector("#z-auto-enabled");
+    assert.equal(await a.isChecked("#z-auto-enabled"), false);
+    assert.equal(await a.isDisabled("#z-auto-hour"), true);
+
+    await a.check("#z-auto-enabled");
+    await a.waitForFunction(() => document.getElementById("z-auto-status").textContent.includes("20:00"));
+    assert.equal(await a.isDisabled("#z-auto-hour"), false);
+
+    await a.selectOption("#z-auto-hour", "21");
+    await a.waitForFunction(() => document.getElementById("z-auto-status").textContent.includes("21:00"));
+
+    // Reload and verify persisted in settings_overrides.json
+    await a.reload();
+    await a.waitForSelector("#z-auto-enabled");
+    assert.equal(await a.isChecked("#z-auto-enabled"), true);
+    assert.equal(await a.inputValue("#z-auto-hour"), "21");
+
+    // Invalid hour rejected by API
+    const bad = await fetch(`${app.url}/api/admin/daily-report/auto`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ enabled: true, hour: 24 }),
+    });
+    assert.equal(bad.status, 400);
+
+    // Disable again cleanly
+    await a.uncheck("#z-auto-enabled");
+    await a.waitForFunction(() => document.getElementById("z-auto-status").textContent.includes("Vypnuto"));
+    assert.equal(await a.isDisabled("#z-auto-hour"), true);
+  } finally {
+    await a.close();
+  }
+});

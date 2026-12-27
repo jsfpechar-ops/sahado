@@ -263,11 +263,18 @@ pub struct OpsCfg {
     /// How often the consolidated ops loop runs its checks, seconds.
     #[serde(default = "default_check_interval_secs")]
     pub check_interval_secs: u64,
+    /// Print the daily Z-report automatically once per day at `auto_z_report_hour` (Prague time).
+    #[serde(default)]
+    pub auto_z_report_enabled: bool,
+    /// Prague local hour (0..=23) when the daily Z-report prints automatically (default 20 = 20:00).
+    #[serde(default = "default_auto_z_report_hour")]
+    pub auto_z_report_hour: u8,
 }
 
 fn default_window_start() -> String { "03:00".into() }
 fn default_window_end() -> String { "05:00".into() }
 fn default_check_interval_secs() -> u64 { 60 }
+fn default_auto_z_report_hour() -> u8 { 20 }
 
 impl Default for OpsCfg {
     fn default() -> Self {
@@ -275,6 +282,8 @@ impl Default for OpsCfg {
             maintenance_window_start: default_window_start(),
             maintenance_window_end: default_window_end(),
             check_interval_secs: default_check_interval_secs(),
+            auto_z_report_enabled: false,
+            auto_z_report_hour: default_auto_z_report_hour(),
         }
     }
 }
@@ -568,6 +577,12 @@ impl Config {
         }
         VatRates::from_cfg(&self.vat).map_err(v)?;
         self.hardware.validate().map_err(v)?;
+        if self.ops.auto_z_report_hour > 23 {
+            return Err(v(format!(
+                "ops.auto_z_report_hour must be in 0..=23, got {}",
+                self.ops.auto_z_report_hour
+            )));
+        }
         validate_shop_identity(&self.shop.ico, &self.shop.dic).map_err(v)?;
         if !self.eet.eic.is_empty() {
             validate_eic(&self.eet.eic).map_err(v)?;
@@ -908,6 +923,8 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     if let Some(x) = get("cloud", "push_sales") { if let Some(b) = x.as_bool() { cfg.cloud.push_sales = b; } }
     if let Some(x) = get("cloud", "auto_update") { if let Some(b) = x.as_bool() { cfg.cloud.auto_update = b; } }
     if let Some(x) = get("cloud", "health_interval_secs") { if let Some(n) = x.as_u64() { cfg.cloud.health_interval_secs = n; } }
+    if let Some(x) = get("ops", "auto_z_report_enabled") { if let Some(b) = x.as_bool() { cfg.ops.auto_z_report_enabled = b; } }
+    if let Some(x) = get("ops", "auto_z_report_hour") { if let Some(n) = x.as_u64() { if n <= 23 { cfg.ops.auto_z_report_hour = n as u8; } } }
     if let Some(x) = get("vat", "basic_rate") { if let Some(n) = x.as_u64() { if n <= 99 { cfg.vat.basic_rate = n as u8; } } }
     if let Some(x) = get("vat", "reduced_rate") { if let Some(n) = x.as_u64() { if n <= 99 { cfg.vat.reduced_rate = n as u8; } } }
     if let Some(x) = get("ui", "button_label_prefix") { if let Some(s) = x.as_str() { cfg.ui.button_label_prefix = s.into(); } }
