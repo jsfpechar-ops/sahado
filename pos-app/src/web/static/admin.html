@@ -1495,8 +1495,8 @@ async function loadDailyReport() {
       : it.item_summary;
     const eetOk = Boolean(it.pok_code);
 
-    const head = document.createElement("div");
-    head.className = "z-rcpt-head";
+    const info = document.createElement("div");
+    info.className = "z-rcpt-info";
     const meta = document.createElement("div");
     meta.className = "z-rcpt-meta";
 
@@ -1514,17 +1514,20 @@ async function loadDailyReport() {
     eetEl.textContent = eetOk ? "odesláno" : "čeká";
     meta.append(noEl, timeEl, payEl, eetEl);
 
-    const totalEl = document.createElement("span");
-    totalEl.className = "z-rcpt-total";
-    totalEl.textContent = fmtCzkSigned(it.total_hale);
-
-    head.append(meta, totalEl);
-    card.appendChild(head);
-
     const itemsEl = document.createElement("div");
     itemsEl.className = "z-rcpt-items";
     itemsEl.textContent = label;
-    card.appendChild(itemsEl);
+    itemsEl.title = label;
+    info.append(meta, itemsEl);
+    card.appendChild(info);
+
+    const right = document.createElement("div");
+    right.className = "z-rcpt-right";
+
+    const totalEl = document.createElement("span");
+    totalEl.className = "z-rcpt-total";
+    totalEl.textContent = fmtCzkSigned(it.total_hale);
+    right.appendChild(totalEl);
 
     const actions = document.createElement("div");
     actions.className = "z-rcpt-actions";
@@ -1566,9 +1569,14 @@ async function loadDailyReport() {
       tag.className = "z-storno-tag";
       tag.textContent = "stornováno";
       actions.appendChild(tag);
+    } else {
+      const sp = document.createElement("span");
+      sp.className = "z-storno-spacer";
+      actions.appendChild(sp);
     }
 
-    card.appendChild(actions);
+    right.appendChild(actions);
+    card.appendChild(right);
     wrap.appendChild(card);
   }
   box.innerHTML = "";
