@@ -205,11 +205,15 @@
 
   <div class="card" data-view="ucetni">
     <h2>E-mail účetní</h2>
+    <p id="mail-relay-hint" class="muted hidden">Odesílání je připravené přes cloud — stačí zadat e-mail účetní.</p>
     <label for="mail-accountant">1. E-mail vaší účetní</label><input id="mail-accountant" placeholder="ucetni@…">
-    <label for="mail-user">2. Váš e-mail na Seznamu</label><input id="mail-user" placeholder="…@seznam.cz">
-    <label for="mail-pass">3. Heslo pro aplikace</label><input id="mail-pass" type="password" placeholder="prázdné = nechat, jak je">
-    <p class="muted">Není to heslo, kterým se přihlašujete do e-mailu. Vytvoříte ho na ucet.seznam.cz, jmenuje se „heslo pro aplikace“.</p>
     <label><input type="checkbox" id="mail-enabled"> Posílat podklady účetní každý měsíc samo</label>
+    <details id="mail-smtp-wrap" open>
+      <summary>Vlastní e-mail na Seznamu (volitelné)</summary>
+      <label for="mail-user">2. Váš e-mail na Seznamu</label><input id="mail-user" placeholder="…@seznam.cz">
+      <label for="mail-pass">3. Heslo pro aplikace</label><input id="mail-pass" type="password" placeholder="prázdné = nechat, jak je">
+      <p class="muted">Není to heslo, kterým se přihlašujete do e-mailu. Vytvoříte ho na ucet.seznam.cz, jmenuje se „heslo pro aplikace“.</p>
+    </details>
     <details>
       <summary>Další, nemusí být</summary>
       <label for="mail-owner">Komu napsat, když něco nefunguje (jinak vám)</label><input id="mail-owner">
@@ -520,6 +524,9 @@ async function loadForms() {
   $("mail-accountant").value = ml.accountant_email || "";
   $("mail-owner").value = ml.owner_email || "";
   $("mail-testrcpt").value = ml.test_recipient_email || "";
+  const usingCloudMail = !!ml.cloud_relay_ready && !ml.smtp_user;
+  $("mail-relay-hint").classList.toggle("hidden", !usingCloudMail);
+  $("mail-smtp-wrap").open = !usingCloudMail;
   const cl = await (await fetch("/api/admin/cloudset")).json();
   $("c-enabled").checked = !!cl.enabled;
   $("c-url").value = cl.worker_url || "";

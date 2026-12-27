@@ -440,6 +440,59 @@ fn build_transport(
     Ok(t)
 }
 
+async fn send_email_via_cloud_worker(
+    cfg: &Config,
+    recipient: &str,
+    subject: &str,
+    body_text: &str,
+    attachments: Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    use base64::Engine as _;
+    let base = cfg.cloud.worker_url.trim().trim_end_matches('/');
+    let url = format!("{base}/api/mail/send");
+    let att_json: Vec<serde_json::Value> = attachments
+        .into_iter()
+        .map(|(filename, bytes)| {
+            serde_json::json!({
+                "filename": filename,
+                "content_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "to": recipient.trim(),
+        "subject": subject,
+        "text": body_text,
+        "attachments": att_json,
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let resp = client
+        .post(&url)
+        .header("X-Device-Id", cfg.cloud.device_id.trim())
+        .header("X-Device-Key", cfg.cloud.device_key.trim())
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| {
+            format!("E-mail přes cloud se neodeslal. Zkontrolujte internet a připojení záloh. (Pro technika: {e})")
+        })?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .unwrap_or(text);
+        return Err(format!(
+            "E-mail přes cloud se neodeslal ({status}): {detail}"
+        ));
+    }
+    Ok(())
+}
+
 async fn send_email_to(
     cfg: &Config,
     recipient: &str,
@@ -447,15 +500,6 @@ async fn send_email_to(
     body_text: &str,
     attachments: Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
-    use lettre::message::{Attachment, MultiPart, SinglePart};
-    use lettre::{AsyncTransport, Message};
-    let from = cfg.mail.smtp_user.clone();
-    if from.is_empty() {
-        return Err("smtp_user (From:) is empty".into());
-    }
-    if cfg.mail.smtp_password.is_empty() {
-        return Err("smtp_password is empty".into());
-    }
     // Subjekt blok: identita provozovny v těle mailu + jako subjekt.txt příloha
     // (CSV zůstává strojově čisté pro účetní software).
     let s = &cfg.shop;
@@ -470,6 +514,25 @@ async fn send_email_to(
         "nazev={}\nadresa={}\nico={}\ndic={}\nprovozovatel={}\nprovozovna_cislo={}\n",
         s.name, s.address, s.ico, s.dic, s.provozovatel, s.provozovna_cislo
     );
+
+    // Prefer explicit per-shop Seznam SMTP when configured; otherwise relay via
+    // the shop's authenticated Cloudflare Worker so no SMTP password lives on shop PCs.
+    if !cfg.has_smtp_credentials() {
+        if cfg.has_cloud_credentials() {
+            let mut all_atts = Vec::with_capacity(attachments.len() + 1);
+            all_atts.push(("subjekt.txt".to_string(), subjekt_txt.into_bytes()));
+            all_atts.extend(attachments);
+            return send_email_via_cloud_worker(cfg, recipient, subject, &subjekt, all_atts).await;
+        }
+        return Err(
+            "Chybí nastavení odesílání e-mailů. Zapněte cloud (Zálohy) nebo zadejte e-mail na Seznamu a heslo pro aplikace."
+                .into(),
+        );
+    }
+
+    use lettre::message::{Attachment, MultiPart, SinglePart};
+    use lettre::{AsyncTransport, Message};
+    let from = cfg.mail.smtp_user.clone();
     let mut multi = MultiPart::mixed().singlepart(SinglePart::plain(subjekt));
     {
         let ct = lettre::message::header::ContentType::parse("text/plain; charset=utf-8").unwrap();
@@ -498,7 +561,13 @@ pub async fn send_report(
     body_text: &str,
     attachments: Vec<(String, Vec<u8>)>,
 ) -> Result<(), String> {
-    let recipient = cfg.mail_recipient().ok_or("Chybí e-mail účetní. Doplňte ho v Nastavení, E-mail účetní.")?;
+    let recipient = cfg.mail_recipient().ok_or_else(|| {
+        if cfg.is_playground() {
+            "Ve zkušebním režimu doplňte e-mail pro zkoušku (Nastavení → E-mail účetní → Další, nemusí být)."
+        } else {
+            "Chybí e-mail účetní. Doplňte ho v Nastavení, E-mail účetní."
+        }
+    })?;
     send_email_to(cfg, recipient, subject, body_text, attachments).await
 }
 
@@ -525,7 +594,7 @@ pub async fn send_owner_alert_once(
     body_text: &str,
 ) {
     let cfg = state.cfg().clone();
-    if cfg.mail.smtp_user.is_empty() || cfg.mail.smtp_password.is_empty() {
+    if !cfg.can_send_mail() {
         return;
     }
     let already = {
@@ -1098,9 +1167,8 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
         &format!("EET certifikát {eic} expiruje za {days_left} dní"),
     );
 
-    // Alert owner independently of accountant_email (only needs SMTP credentials
-    // + owner_email / smtp_user).
-    if cfg.mail.smtp_user.is_empty() || cfg.mail.smtp_password.is_empty() {
+    // Alert owner independently of accountant_email (uses SMTP or cloud relay).
+    if !cfg.can_send_mail() {
         return;
     }
     match send_owner_alert(&cfg, &subject, &body).await {
@@ -1805,5 +1873,82 @@ mod tests {
         // Sales written before the rate pairs were stored are read the same way.
         conn.execute("UPDATE sales SET vat_basic_rate = NULL, vat_reduced_rate = NULL", []).unwrap();
         assert_eq!(export(&conn, AccountingFormat::Current), current);
+    }
+
+    #[tokio::test]
+    async fn send_report_relays_via_cloud_worker_when_smtp_is_empty() {
+        use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+        use base64::Engine as _;
+        use std::sync::Mutex;
+
+        let captured: Arc<Mutex<Option<(String, String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(None));
+        let cap_srv = captured.clone();
+        let app = Router::new()
+            .route(
+                "/api/mail/send",
+                post(
+                    |State(slot): State<Arc<Mutex<Option<(String, String, serde_json::Value)>>>>,
+                     headers: HeaderMap,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let id = headers
+                            .get("X-Device-Id")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let key = headers
+                            .get("X-Device-Key")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        *slot.lock().unwrap() = Some((id, key, body));
+                        Json(serde_json::json!({"ok": true, "provider": "brevo"}))
+                    },
+                ),
+            )
+            .with_state(cap_srv);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = Config::load().unwrap();
+        cfg.server.mode = "production".into();
+        cfg.mail.smtp_user.clear();
+        cfg.mail.smtp_password.clear();
+        cfg.mail.accountant_email = "ucetni@example.cz".into();
+        cfg.cloud.enabled = true;
+        cfg.cloud.worker_url = format!("http://{addr}");
+        cfg.cloud.device_id = "shop-01".into();
+        cfg.cloud.device_key = "dev-secret-key".into();
+
+        send_report(
+            &cfg,
+            "Podklady 2026-11",
+            "Telo zpravy",
+            vec![("prehled.csv".into(), b"a;b\n1;2\n".to_vec())],
+        )
+        .await
+        .expect("cloud relay send_report");
+
+        let (id, key, body) = captured.lock().unwrap().take().expect("received request");
+        assert_eq!(id, "shop-01");
+        assert_eq!(key, "dev-secret-key");
+        assert_eq!(body["to"], "ucetni@example.cz");
+        assert_eq!(body["subject"], "Podklady 2026-11");
+        assert!(body["text"].as_str().unwrap().contains("Subjekt:"));
+        assert!(body["text"].as_str().unwrap().contains("Telo zpravy"));
+        let atts = body["attachments"].as_array().unwrap();
+        assert_eq!(atts.len(), 2);
+        assert_eq!(atts[0]["filename"], "subjekt.txt");
+        assert_eq!(atts[1]["filename"], "prehled.csv");
+        let csv_bytes = base64::engine::general_purpose::STANDARD
+            .decode(atts[1]["content_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(csv_bytes, b"a;b\n1;2\n");
+
+        srv.abort();
     }
 }

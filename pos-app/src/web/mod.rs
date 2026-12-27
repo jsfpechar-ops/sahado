@@ -192,13 +192,8 @@ pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> V
     // decrypted and loaded — never on mere file+password presence.
     let eet_cert_ok = signer_loaded;
     let recipient_ok = cfg.mail_recipient().map(|r| !r.is_empty()).unwrap_or(false);
-    let mail_ok = cfg.mail.enabled
-        && !cfg.mail.smtp_user.is_empty()
-        && !cfg.mail.smtp_password.is_empty()
-        && recipient_ok;
-    let cloud_ok = cfg.cloud.enabled
-        && !cfg.cloud.worker_url.is_empty()
-        && !cfg.cloud.device_key.is_empty();
+    let mail_ok = cfg.mail.enabled && cfg.can_send_mail() && recipient_ok;
+    let cloud_ok = cfg.has_cloud_credentials();
     let cloud_ever_configured = cfg.cloud.enabled
         || !cfg.cloud.worker_url.is_empty()
         || !cfg.cloud.device_key.is_empty();
@@ -2120,6 +2115,7 @@ async fn api_mail_get(State(s): State<Arc<AppState>>) -> Json<Value> {
         "test_recipient_email": c.mail.test_recipient_email,
         "owner_email": c.mail.owner_email,
         "report_period": c.mail.report_period,
+        "cloud_relay_ready": c.has_cloud_credentials(),
         "playground": c.is_playground(),
     }))
 }
@@ -3431,6 +3427,15 @@ mod tests {
         let v = setup_completeness(&cfg, true);
         assert_eq!(v["mail_ok"], true);
         assert_eq!(v["complete"], true);
+
+        // Cloud relay satisfies mail_ok with zero SMTP credentials on the shop PC.
+        cfg.mail.smtp_user.clear();
+        cfg.mail.smtp_password.clear();
+        assert_eq!(setup_completeness(&cfg, true)["mail_ok"], false);
+        cfg.cloud.enabled = true;
+        cfg.cloud.worker_url = "https://pos-helper.example.workers.dev".into();
+        cfg.cloud.device_key = "shop-key".into();
+        assert_eq!(setup_completeness(&cfg, true)["mail_ok"], true);
     }
 
     #[test]

@@ -191,6 +191,8 @@ window.POS_VI = {
 "Vyzkoušejte to: naskenujte kód svým telefonem a zkontrolujte, že je tam váš účet a 1 Kč.": "Thử xem: quét mã bằng điện thoại của bạn và kiểm tra đúng tài khoản và số tiền 1 Kč.",
 "Zkušební QR kód na 1 Kč": "Mã QR thử 1 Kč",
 "E-mail účetní": "Email kế toán",
+"Odesílání je připravené přes cloud — stačí zadat e-mail účetní.": "Gửi email qua cloud đã sẵn sàng — chỉ cần nhập email kế toán.",
+"Vlastní e-mail na Seznamu (volitelné)": "Email Seznam riêng (tùy chọn)",
 "1. E-mail vaší účetní": "1. Email của kế toán",
 "2. Váš e-mail na Seznamu": "2. Email Seznam của bạn",
 "3. Heslo pro aplikace": "3. Mật khẩu ứng dụng",
