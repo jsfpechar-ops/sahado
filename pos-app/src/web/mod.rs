@@ -23,7 +23,7 @@ use crate::AppState;
 use axum::{
     extract::{Multipart, Path, Query, State},
     http::{header, StatusCode},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     response::Redirect,
     routing::{delete, get, post},
     Json, Router,
