@@ -1259,13 +1259,31 @@ let goods = [];
 let vatRates = [21, 12, 0];
 let editedGoods = null;
 let spareGoods = [];
+let maxButtonPos = 30;
+const isLegacySpare = (b) => b.position > 30 && !b.active && !b.group && !b.image && /\s\d\d$/.test(b.label);
+
+function nextNewGoods(groupName) {
+  if (spareGoods.length) {
+    return { ...spareGoods[0], label: "", group: groupName, active: true };
+  }
+  return {
+    position: maxButtonPos + 1,
+    label: "",
+    group: groupName,
+    vat_rate: vatRates[0] ?? 21,
+    typical_max_czk: 5000,
+    recycling_fee_hale: 0,
+    active: true,
+    image: "",
+  };
+}
 
 async function loadGoods() {
   const d = await (await fetch("/api/admin/buttons")).json();
   const all = d.buttons || [];
-  const isSpare = (b) => b.position > 30 && !b.active && !b.group && !b.image && /\s\d\d$/.test(b.label);
-  spareGoods = all.filter(isSpare);
-  goods = all.filter((b) => !isSpare(b));
+  maxButtonPos = all.reduce((m, b) => Math.max(m, b.position), 0);
+  spareGoods = all.filter(isLegacySpare);
+  goods = all.filter((b) => !isLegacySpare(b));
   vatRates = d.vat_rates || vatRates;
   const box = $("goods-list");
   box.innerHTML = "";
@@ -1308,12 +1326,12 @@ async function loadGoods() {
       grid.appendChild(tile);
     }
     const inGroup = goods.filter((x) => x.group === name && x.active).length;
-    if (spareGoods.length && (!name || inGroup < 10)) {
+    if (!name || inGroup < 15) {
       const add = document.createElement("button");
       add.type = "button";
       add.className = "sku-tile add-goods";
       add.textContent = "+ Přidat zboží";
-      add.onclick = () => editGoods({ ...spareGoods[0], label: "", group: name, active: true });
+      add.onclick = () => editGoods(nextNewGoods(name));
       grid.appendChild(add);
     }
     box.append(head, grid);
@@ -1328,7 +1346,9 @@ function editGoods(b) {
   editedGoods = b;
   $("g-label").value = b.label;
   const names = [...new Set(goods.map((x) => x.group).filter(Boolean))];
-  $("g-group").replaceChildren(new Option("Bez skupiny", ""), ...names.map((n) => new Option(n, n)), new Option("+ Nová skupina", "+"));
+  const opts = [new Option("Bez skupiny", ""), ...names.map((n) => new Option(n, n))];
+  if (names.length < 8) opts.push(new Option("+ Nová skupina", "+"));
+  $("g-group").replaceChildren(...opts);
   $("g-group").value = b.group;
   $("g-group-new").value = "";
   $("g-group-new").classList.add("hidden");
@@ -1804,7 +1824,7 @@ function showView() {
 async function showSettingsList() {
   const get = (url) => fetch(url).then((r) => r.json());
   const [st, buttons] = await Promise.all([get("/api/setup/status"), get("/api/admin/buttons")]);
-  const list = buttons.buttons || [];
+  const list = (buttons.buttons || []).filter((b) => !isLegacySpare(b));
   const named = list.filter((b) => !/^Položka \d+$/.test(b.label)).length;
   const must = (ok) => (ok ? ["✓ Hotovo", "ok"] : ["Chybí", "err"]);
   const may = (ok) => (ok ? ["✓ Zapnuto", "ok"] : ["Nemusí být", "muted"]);
