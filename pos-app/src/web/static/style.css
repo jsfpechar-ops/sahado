@@ -404,7 +404,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   box-shadow: 0 1px 2px rgba(15,23,42,.08);
 }
-.z-receipt-card.is-storno { border-left: 6px solid #b91c1c; background: #fef2f2; }
+.z-receipt-card.is-storno { box-shadow: inset 6px 0 0 #b91c1c, 0 1px 2px rgba(15,23,42,.08); padding-left: 16px; background: #fef2f2; }
 .z-rcpt-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .z-rcpt-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .z-rcpt-no { font-size: 1rem; font-weight: 800; color: #0f172a; }
@@ -419,26 +419,28 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   font-size: .95rem; font-weight: 600; color: #1e293b; line-height: 1.25;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.z-rcpt-right { display: flex; align-items: center; gap: 12px; flex: none; }
-.z-rcpt-total { min-width: 96px; text-align: right; font-size: 1.12rem; font-weight: 800; color: #0f172a; font-variant-numeric: tabular-nums; }
-.z-rcpt-actions { display: flex; align-items: center; gap: 10px; flex: none; }
+.z-rcpt-right { display: flex; align-items: center; gap: 14px; flex: none; }
+.z-rcpt-total { min-width: 102px; text-align: right; font-size: 1.12rem; font-weight: 800; color: #0f172a; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.z-rcpt-actions { display: grid; grid-template-columns: 96px 90px 132px; align-items: center; gap: 10px; flex: none; }
 .admin .z-rcpt-actions button {
-  margin-top: 0; min-height: 48px; min-width: 86px; padding: 8px 15px;
-  font-size: .98rem; font-weight: 700; border-width: 2.5px;
+  margin-top: 0; width: 100%; min-height: 48px; padding: 8px 10px;
+  font-size: .96rem; font-weight: 700; border-width: 2.5px; white-space: nowrap;
 }
 .admin .z-rcpt-actions .z-act-storno {
-  margin-left: 6px; border-color: #b91c1c; color: #b91c1c; background: #fff;
+  border-color: #b91c1c; color: #b91c1c; background: #fff;
 }
 .admin .z-rcpt-actions .z-act-storno:hover { background: #fee2e2; border-color: #7f1d1d; color: #7f1d1d; }
 .z-storno-tag {
-  margin-left: 6px; min-width: 86px; text-align: center; font-size: .85rem; font-weight: 700;
-  color: #475569; padding: 6px 10px; border: 1.5px solid #94a3b8; border-radius: 6px; background: #f1f5f9;
+  width: 100%; text-align: center; font-size: .85rem; font-weight: 700; white-space: nowrap;
+  color: #475569; padding: 6px 8px; border: 1.5px solid #94a3b8; border-radius: 6px; background: #f1f5f9;
 }
-.z-storno-spacer { margin-left: 6px; min-width: 86px; }
+.z-storno-spacer { width: 100%; }
 @media (max-width: 740px) {
   .z-receipt-card { flex-direction: column; align-items: stretch; gap: 8px; }
   .z-rcpt-right { justify-content: space-between; flex-wrap: wrap; padding-top: 6px; border-top: 1.5px solid #cbd5e1; }
   .z-rcpt-total { min-width: 0; text-align: left; }
+  .z-rcpt-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+  .admin .z-rcpt-actions button, .z-storno-tag { width: auto; min-width: 90px; }
   .z-storno-spacer { display: none; }
 }
 .parked-list { max-height: 50vh; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
