@@ -34,6 +34,7 @@ pub const GITHUB_REPO: &str = "jsfpechar-ops/sahado";
 /// without it trusts only the signer of the running pos.exe, and only if that is valid.
 #[cfg_attr(not(windows), allow(dead_code))]
 const PINNED_PUBLISHER_THUMBPRINT: Option<&str> = option_env!("POS_PUBLISHER_THUMBPRINT");
+const PINNED_PUBLISHER_NEXT_THUMBPRINT: Option<&str> = option_env!("POS_PUBLISHER_NEXT_THUMBPRINT");
 
 fn apply_github_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     match std::env::var("POS_GITHUB_TOKEN")
@@ -342,11 +343,23 @@ fn normalize_thumbprint(raw: &str) -> String {
         .collect()
 }
 
-/// Trust rule on top of the OS verdict: Windows must report `Valid` (intact file, chain
-/// to a trusted root) AND the signer must be the expected publisher certificate.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn check_publisher(sig: &Authenticode, trusted_thumbprint: &str) -> Result<(), String> {
-    let trusted = normalize_thumbprint(trusted_thumbprint);
+fn parse_thumbprints(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(normalize_thumbprint)
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Trust rule on top of the OS verdict: Windows must report `Valid` (intact file, chain
+/// to a trusted root) AND the signer must match one of the expected publisher certificates
+/// (supports pinning current + next certificate for seamless renewal, P1-9).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check_publisher_any(sig: &Authenticode, trusted_thumbprints: &[String]) -> Result<(), String> {
+    let trusted: Vec<String> = trusted_thumbprints
+        .iter()
+        .flat_map(|t| parse_thumbprints(t))
+        .collect();
     if trusted.is_empty() {
         return Err("no trusted publisher configured".into());
     }
@@ -354,10 +367,18 @@ fn check_publisher(sig: &Authenticode, trusted_thumbprint: &str) -> Result<(), S
         return Err(format!("Authenticode signature is not valid (status {})", sig.status));
     }
     match sig.thumbprint.as_deref().map(normalize_thumbprint) {
-        Some(signer) if signer == trusted => Ok(()),
-        Some(signer) => Err(format!("signed by another publisher (certificate {signer}, expected {trusted})")),
+        Some(signer) if trusted.iter().any(|t| t == &signer) => Ok(()),
+        Some(signer) => Err(format!(
+            "signed by another publisher (certificate {signer}, expected one of {})",
+            trusted.join(", ")
+        )),
         None => Err("signature has no signer certificate".into()),
     }
+}
+
+#[cfg(test)]
+fn check_publisher(sig: &Authenticode, trusted_thumbprint: &str) -> Result<(), String> {
+    check_publisher_any(sig, &[trusted_thumbprint.to_string()])
 }
 
 #[cfg(windows)]
@@ -394,34 +415,44 @@ fn read_authenticode(path: &Path) -> Result<Authenticode, String> {
     })
 }
 
-/// The publisher this build accepts when signed: the pinned certificate, or else the
-/// signer of the running pos.exe when that binary is itself validly signed.
-/// Returns `Ok(None)` for unsigned builds so SHA256SUMS + smoke-check updates still work.
+/// The publisher certificates this build accepts when signed: the pinned current
+/// (and optional next) certificate(s), or else the signer of the running pos.exe
+/// when that binary is itself validly signed.
+/// Returns `Ok(vec![])` for unsigned builds so SHA256SUMS + smoke-check updates still work.
 #[cfg(windows)]
-fn trusted_publisher() -> Result<Option<String>, String> {
-    if let Some(pinned) = PINNED_PUBLISHER_THUMBPRINT.map(normalize_thumbprint).filter(|t| !t.is_empty()) {
-        return Ok(Some(pinned));
+fn trusted_publishers() -> Result<Vec<String>, String> {
+    let mut pins = Vec::new();
+    if let Some(raw) = PINNED_PUBLISHER_THUMBPRINT {
+        pins.extend(parse_thumbprints(raw));
+    }
+    if let Some(raw) = PINNED_PUBLISHER_NEXT_THUMBPRINT {
+        pins.extend(parse_thumbprints(raw));
+    }
+    if !pins.is_empty() {
+        return Ok(pins);
     }
     let running = read_authenticode(&exe_path())?;
     match running.thumbprint {
-        Some(t) if running.status == "Valid" => Ok(Some(normalize_thumbprint(&t))),
-        _ => Ok(None),
+        Some(t) if running.status == "Valid" => Ok(vec![normalize_thumbprint(&t)]),
+        _ => Ok(Vec::new()),
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn verify_publisher_with(path: &Path, trusted_thumbprint: &str) -> Result<(), String> {
     check_publisher(&read_authenticode(path)?, trusted_thumbprint)
 }
 
 /// When this build pins or carries a valid Authenticode publisher, refuses any file
-/// that is not validly signed by that publisher. Unsigned builds skip the signature
-/// check and rely on SHA256SUMS + `--version` smoke verification.
+/// that is not validly signed by one of the trusted publishers. Unsigned builds skip
+/// the signature check and rely on SHA256SUMS + `--version` smoke verification.
 #[cfg(windows)]
 fn verify_publisher(path: &Path) -> Result<(), String> {
-    match trusted_publisher()? {
-        Some(trusted) => verify_publisher_with(path, &trusted),
-        None => Ok(()),
+    let trusted = trusted_publishers()?;
+    if trusted.is_empty() {
+        Ok(())
+    } else {
+        check_publisher_any(&read_authenticode(path)?, &trusted)
     }
 }
 
@@ -891,6 +922,15 @@ mod tests {
 
     fn sig(status: &str, thumbprint: Option<&str>) -> Authenticode {
         Authenticode { status: status.into(), thumbprint: thumbprint.map(str::to_string) }
+    }
+
+    #[test]
+    fn publisher_check_accepts_current_or_next_pinned_certificate() {
+        let pins = vec!["AA:BB:CC:DD".to_string(), "11223344".to_string()];
+        assert!(check_publisher_any(&sig("Valid", Some("AABBCCDD")), &pins).is_ok());
+        assert!(check_publisher_any(&sig("Valid", Some("11223344")), &pins).is_ok());
+        assert!(check_publisher_any(&sig("Valid", Some("99999999")), &pins).is_err());
+        assert!(check_publisher_any(&sig("NotSigned", Some("11223344")), &pins).is_err());
     }
 
     #[test]

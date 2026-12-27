@@ -23,6 +23,12 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      allow_unsigned:
+        description: "Allow publishing an unsigned build (prerelease / lab only)"
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - "v*.*.*"
@@ -34,7 +40,41 @@ permissions:
   contents: write   # needed to create the release + upload assets
 
 jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Download source tarball
+        shell: pwsh
+        run: |
+          curl -sL "https://codeload.github.com/${{ github.repository }}/tar.gz/${{ github.sha }}" -o src.tgz
+          tar -xzf src.tgz
+          $src = (Get-ChildItem -Directory | Select-Object -First 1).Name
+          Get-ChildItem $src | Move-Item -Destination . -Force
+          Remove-Item $src -Recurse -Force
+
+      - name: Install Rust (stable, MSVC target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust tests and clippy
+        run: |
+          cargo test --locked -p pos
+          cargo clippy --locked --all-targets -p pos
+
+      - name: Run cloud-helper tests
+        shell: pwsh
+        run: |
+          Set-Location cloud-helper
+          npm test
+
   release:
+    needs: [test]
+    environment: release
     runs-on: windows-latest
     steps:
       # NOTE: actions/checkout cannot be used here — this repo uses the
@@ -51,7 +91,7 @@ jobs:
           Get-ChildItem $src | Move-Item -Destination . -Force
           Remove-Item $src -Recurse -Force
 
-      # A pushed tag names the version. With the button it comes from Cargo.toml.
+      # A pushed tag names the version and must be reachable from main. With the button it comes from Cargo.toml.
       - name: Decide the version tag
         shell: pwsh
         env:
@@ -59,6 +99,15 @@ jobs:
         run: |
           if ("${{ github.event_name }}" -eq "push") {
             $tag = "${{ github.ref_name }}"
+            $cmp = gh api "repos/${{ github.repository }}/compare/main...${{ github.sha }}" --jq '.status'
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Could not verify that tag $tag is on main."
+              exit 1
+            }
+            if ($cmp -notin @('identical', 'behind')) {
+              Write-Error "Tag $tag (${{ github.sha }}) is not on branch main (compare status: $cmp). Merge to main first."
+              exit 1
+            }
           } else {
             if ("${{ github.ref }}" -ne "refs/heads/main") {
               Write-Error "Publish from the branch main only."
@@ -80,18 +129,23 @@ jobs:
           Write-Host "Publishing $tag"
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      # Optional Authenticode signing: if both secrets are configured, sign pos.exe
-      # and the deployment scripts and pin the publisher thumbprint into pos.exe.
-      # When absent, publish an unsigned release and rely on SHA256SUMS.
-      - name: Load the Authenticode signing certificate (if configured)
+      # Mandatory Authenticode signing for full releases (P1-8). Unsigned builds are
+      # refused unless explicitly opted in via workflow_dispatch allow_unsigned=true.
+      - name: Load the Authenticode signing certificate
         shell: pwsh
         env:
           WINDOWS_CODESIGN_PFX_B64: ${{ secrets.WINDOWS_CODESIGN_PFX_B64 }}
           WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+          WINDOWS_CODESIGN_NEXT_THUMBPRINT: ${{ secrets.WINDOWS_CODESIGN_NEXT_THUMBPRINT }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
         run: |
           if (-not $env:WINDOWS_CODESIGN_PFX_B64 -or -not $env:WINDOWS_CODESIGN_PASSWORD) {
-            Write-Host "No Authenticode signing secrets configured; building an unsigned release."
-            exit 0
+            if ($env:ALLOW_UNSIGNED -eq 'true') {
+              Write-Warning "Publishing unsigned build because allow_unsigned=true was explicitly selected."
+              exit 0
+            }
+            Write-Error "WINDOWS_CODESIGN_PFX_B64 and WINDOWS_CODESIGN_PASSWORD secrets are required for release builds."
+            exit 1
           }
           $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
           [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CODESIGN_PFX_B64))
@@ -115,6 +169,9 @@ jobs:
           }
           Write-Host "Signing certificate: $($cert.Subject), thumbprint $($cert.Thumbprint)"
           "POS_PUBLISHER_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($env:WINDOWS_CODESIGN_NEXT_THUMBPRINT) {
+            "POS_PUBLISHER_NEXT_THUMBPRINT=$($env:WINDOWS_CODESIGN_NEXT_THUMBPRINT)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
           "WINDOWS_CODESIGN_PFX_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install Rust (stable, MSVC target)
@@ -147,9 +204,9 @@ jobs:
             }
           }
 
-      # POS_PUBLISHER_THUMBPRINT comes from the previous step and is compiled into pos.exe.
+      # POS_PUBLISHER_THUMBPRINT (and optional NEXT) come from the previous step and are compiled into pos.exe.
       - name: Build pos.exe (release)
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
       - name: Stage pos.exe and sign (if configured)
         shell: pwsh
