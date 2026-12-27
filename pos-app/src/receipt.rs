@@ -150,6 +150,14 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
                 pair(&mut lines, "  celkem s DPH", &kc(it.line_hale));
             }
         }
+        if it.recycling_fee_hale != 0 {
+            let rp_note = format!("(Cena včetně recykl. příspěvku {} s DPH)", kc(it.recycling_fee_hale));
+            if rp_note.chars().count() + 1 <= w {
+                lines.push(format!(" {rp_note}"));
+            } else {
+                wrapped(&mut lines, &rp_note);
+            }
+        }
     }
     lines.push(dash.clone());
 
@@ -227,6 +235,16 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     if !sale.is_storno {
         centered(&mut lines, "Děkujeme za Váš nákup!");
     }
+    if !shop.receipt_footer.trim().is_empty() {
+        lines.push(String::new());
+        for raw in shop.receipt_footer.trim().lines() {
+            if raw.trim().is_empty() {
+                lines.push(String::new());
+            } else {
+                centered(&mut lines, raw.trim());
+            }
+        }
+    }
 
     let mut out = lines.join("\n");
     out.push('\n');
@@ -253,6 +271,23 @@ pub fn render_payment_slip(cfg: &Config, amount_hale: i64, symbol: Option<i64>) 
 /// calendar day. Shows exact net cash expected in the cash drawer, net card
 /// sales, stornos, VAT breakdown by configured rates, and EET queue state.
 pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String {
+    render_period_report(cfg, report, "DENNÍ UZÁVĚRKA (Z-REPORT)", "Datum", "HOTOVOST V KASE:")
+}
+
+/// Plain-text thermal Monthly Summary ("Měsíční uzávěrka") for one calendar
+/// month (`YYYY-MM`). Prints one concise summary slip with monthly totals,
+/// payment breakdown, VAT breakdown, and EET counts for the accountant.
+pub fn render_monthly_report(cfg: &Config, report: &crate::db::DailyReport) -> String {
+    render_period_report(cfg, report, "MĚSÍČNÍ UZÁVĚRKA", "Období", "HOTOVOST CELKEM:")
+}
+
+fn render_period_report(
+    cfg: &Config,
+    report: &crate::db::DailyReport,
+    title: &str,
+    period_label: &str,
+    cash_total_label: &str,
+) -> String {
     let mut out = String::new();
     let w = cfg.hardware.printer_cols.clamp(28, 48);
     let line = "-".repeat(w);
@@ -261,10 +296,10 @@ pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String 
     if cfg.is_playground() {
         out.push_str("*** TEST REŽIM (PLAYGROUND) ***\n");
     }
-    out.push_str(&format!("{}\n", center("DENNÍ UZÁVĚRKA (Z-REPORT)", w)));
+    out.push_str(&format!("{}\n", center(title, w)));
     out.push_str(&format!("{}\n", center(&cfg.shop.name, w)));
     out.push_str(&format!("IČO: {}  DIČ: {}\n", cfg.shop.ico, cfg.shop.dic));
-    out.push_str(&format!("Datum: {}\n", report.date));
+    out.push_str(&format!("{period_label}: {}\n", report.date));
     out.push_str(&format!("Vytvořeno: {}\n", pretty_ts(&crate::db::now_rfc3339())));
     out.push_str(&eq);
     out.push('\n');
@@ -298,7 +333,7 @@ pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String 
         ));
     }
     out.push_str(&format!(
-        "HOTOVOST V KASE: {:>10} Kč\n",
+        "{cash_total_label:<16} {:>10} Kč\n",
         fmt_czk_comma(report.cash_net_hale + report.cash_rounding_hale)
     ));
     out.push_str(&line);
@@ -520,6 +555,7 @@ mod tests {
                 vat_rate: 21,
                 qty: 1,
                 line_hale: total_hale,
+                recycling_fee_hale: 0,
                 orig_item_id: None,
             }],
             stored_received_hale: None,
@@ -744,5 +780,105 @@ mod tests {
         assert!(txt.contains("CELKEM ČISTÁ:"));
         assert!(txt.contains("2250,00 Kč"));
         assert!(txt.contains("EET odesláno: 11"));
+    }
+
+    #[test]
+    fn custom_receipt_footer_renders_wrapped_lines_at_bottom() {
+        let mut cfg = test_cfg();
+        cfg.shop.receipt_footer = "Otevírací doba: Po - Ne 09:00 - 20:00\n\nCeny e-cigarety, elektrozařízení a příslušenství zahrnují příslušný recyklační příspěvek dle zákona č. 542/2020 Sb.".into();
+        let txt = render_receipt(&cfg, &test_sale(15_800));
+        assert!(txt.contains("Děkujeme za Váš nákup!"), "{txt}");
+        assert!(txt.contains("Otevírací doba:"), "{txt}");
+        assert!(txt.contains("542/2020 Sb."), "{txt}");
+        for line in txt.lines() {
+            assert!(line.chars().count() <= cfg.hardware.printer_cols, "line too wide: {line:?}");
+        }
+    }
+
+    #[test]
+    fn per_item_recycling_fee_renders_under_electronics_and_totals() {
+        let cfg = test_cfg();
+        let mut sale = test_sale(54_800);
+        sale.items = vec![
+            SaleItemInput {
+                position: 1,
+                label: "Žárovka 60w".into(),
+                vat_rate: 21,
+                qty: 2,
+                line_hale: 3_400,
+                recycling_fee_hale: 400,
+                orig_item_id: None,
+            },
+            SaleItemInput {
+                position: 2,
+                label: "Tričko".into(),
+                vat_rate: 21,
+                qty: 1,
+                line_hale: 15_000,
+                recycling_fee_hale: 0,
+                orig_item_id: None,
+            },
+        ];
+        let mut cfg80 = test_cfg();
+        cfg80.hardware.printer_cols = 48;
+        let txt80 = render_receipt(&cfg80, &sale);
+        assert!(
+            txt80.contains(" (Cena včetně recykl. příspěvku 4,00 Kč s DPH)"),
+            "{txt80}"
+        );
+        // Non-electronics item has no RP line.
+        assert_eq!(txt80.matches("recykl. příspěvku").count(), 1, "{txt80}");
+        for line in txt80.lines() {
+            assert!(line.chars().count() <= cfg80.hardware.printer_cols, "line too wide: {line:?}");
+        }
+
+        // 58 mm paper wraps cleanly within 32 columns.
+        let txt32 = render_receipt(&cfg, &sale);
+        assert!(txt32.contains("(Cena včetně recykl. příspěvku"), "{txt32}");
+        assert!(txt32.contains("4,00 Kč s DPH)"), "{txt32}");
+        for line in txt32.lines() {
+            assert!(line.chars().count() <= cfg.hardware.printer_cols, "line too wide: {line:?}");
+        }
+
+        // Sale without any electronics prints no RP lines at all.
+        let plain = render_receipt(&cfg80, &test_sale(10_000));
+        assert!(!plain.contains("recykl. příspěvku"), "{plain}");
+    }
+
+    #[test]
+    fn monthly_report_renders_month_summary_header_and_totals() {
+        let cfg = test_cfg();
+        let rep = crate::db::DailyReport {
+            date: "2026-12".into(),
+            sale_count: 120,
+            storno_count: 2,
+            first_receipt_no: Some(1),
+            last_receipt_no: Some(122),
+            cash_sales_hale: 8_000_000,
+            cash_storno_hale: -100_000,
+            cash_net_hale: 7_900_000,
+            cash_rounding_hale: 0,
+            card_sales_hale: 4_500_000,
+            card_storno_hale: 0,
+            card_net_hale: 4_500_000,
+            qr_net_hale: 0,
+            total_net_hale: 12_400_000,
+            vat: VatSummary {
+                zaklad_basic: 10_247_934,
+                dph_basic: 2_152_066,
+                zaklad_reduced: 0,
+                dph_reduced: 0,
+                osvobozeno: 0,
+                celkem: 12_400_000,
+            },
+            eet_sent_count: 122,
+            eet_pending_count: 0,
+        };
+        let txt = render_monthly_report(&cfg, &rep);
+        assert!(txt.contains("MĚSÍČNÍ UZÁVĚRKA"), "{txt}");
+        assert!(txt.contains("Období: 2026-12"), "{txt}");
+        assert!(txt.contains("HOTOVOST CELKEM:"), "{txt}");
+        assert!(txt.contains("CELKEM ČISTÁ:"), "{txt}");
+        assert!(txt.contains("124000,00 Kč"), "{txt}");
     }
 }

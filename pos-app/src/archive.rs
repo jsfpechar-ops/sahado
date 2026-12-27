@@ -762,6 +762,7 @@ mod tests {
                 vat_rate: 21,
                 qty: 1,
                 line_hale: 12_000,
+                recycling_fee_hale: 0,
                 orig_item_id: None,
             }],
             payment_method: (if n % 3 == 0 { "card" } else { "cash" }).into(),

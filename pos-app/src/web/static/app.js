@@ -635,7 +635,8 @@ function parsePriceInput(raw) {
     const hale = Number(haleBig);
     const qtyDisp = parts[0].replace(".", ",");
     const unitDisp = parts[1].replace(".", ",");
-    return { ok: true, hale, price_czk: fmtPriceInput(hale), suffix: `${qtyDisp} × ${unitDisp} Kč` };
+    const wholeQty = qtyRes.value % 1000n === 0n ? Math.min(9999, Number(qtyRes.value / 1000n)) : 1;
+    return { ok: true, hale, qty: wholeQty, price_czk: fmtPriceInput(hale), suffix: `${qtyDisp} × ${unitDisp} Kč` };
   }
   const plain = decimalToScaled(s, 2);
   if (!plain.ok) {
@@ -727,6 +728,7 @@ function addItemForButton(button) {
       position: button.position,
       label: displayLabel,
       vat_rate: button.vat_rate,
+      qty: parsed.qty || 1,
       price_czk: parsed.price_czk,
       label_suffix: parsed.suffix,
       barcode: button.barcode || null,
@@ -1326,6 +1328,7 @@ async function commitSale() {
       position: it.position,
       price_czk: it.price_czk,
       barcode: it.barcode || null,
+      qty: it.qty || 1,
       label_suffix: it.label_suffix || null,
       vat_rate: it.vat_rate,
     })),
@@ -1505,8 +1508,11 @@ let priceBeforeScan = "";
 let payMethodBeforeScan = null;
 
 document.addEventListener("keydown", (e) => {
-  // A held-down Enter must never walk through cart -> payment -> confirmed sale.
-  if (e.key === "Enter" && e.repeat) { e.preventDefault(); return; }
+  const ae = document.activeElement;
+  const inField = ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT");
+  const isContinue = (e.key === "Enter" || e.key === " ") && !e.ctrlKey && !e.altKey && !e.metaKey;
+  // A held-down Enter/Space must never walk through cart -> payment -> confirmed sale.
+  if (isContinue && !inField && e.repeat) { e.preventDefault(); return; }
 
   const printable = e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey;
   const msSincePrintable = performance.now() - lastPrintableTs;
@@ -1527,8 +1533,6 @@ document.addEventListener("keydown", (e) => {
 
   const payOpen = !$("pay-modal").classList.contains("hidden");
   const doneOpen = !$("done-modal").classList.contains("hidden");
-  const ae = document.activeElement;
-  const inField = ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT");
   if (!payOpen && !doneOpen && (isAnyOverlayOpen() || inField)) {
     // Esc = the safe answer of the open window (back, change nothing).
     if (e.key === "Escape") {
@@ -1565,7 +1569,7 @@ document.addEventListener("keydown", (e) => {
       return;
     }
     scanBuf = "";
-  } else if (scannerEnabled && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+  } else if (scannerEnabled && e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.altKey && !e.metaKey) {
     if (now - scanLastTs > 85) {
       scanBuf = e.key;
       scanFirstTs = now;
@@ -1577,21 +1581,21 @@ document.addEventListener("keydown", (e) => {
     scanLastTs = now;
   }
 
-  // Shortcuts inside the full-screen Payment overlay (C=Cash, K=Card, Enter=Confirm, Esc=Back)
+  // Shortcuts inside the full-screen Payment overlay (C=Cash, K=Card, Enter/Space=Confirm, Esc=Back)
   if (payOpen) {
     if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
     else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); e.preventDefault(); }
     else if (e.key === "k" || e.key === "K") { $("pm-card").click(); e.preventDefault(); }
-    else if (e.key === "Enter" && ae && ae.tagName === "BUTTON" && ae.id !== "pay-confirm") {
-      // Enter on a focused payment button or Zavřít keeps its normal meaning.
-    } else if (e.key === "Enter") {
+    else if (isContinue && ae && (ae.id === "pay-cancel" || ae.id === "qr-print" || ae.id === "btn-rcv-clear")) {
+      // Enter/Space on Zavřít / Vytisknout QR / Smazat keeps its own button action.
+    } else if (isContinue) {
       if (!$("pay-confirm").disabled) $("pay-confirm").click();
       e.preventDefault();
     }
     return;
   }
   if (doneOpen) {
-    if (e.key === "Enter" || e.key === "Escape") { $("done-ok").click(); e.preventDefault(); }
+    if (isContinue || e.key === "Escape") { $("done-ok").click(); e.preventDefault(); }
     return;
   }
 
@@ -1615,12 +1619,14 @@ document.addEventListener("keydown", (e) => {
     scanBuf = "";
     appendKeypadChar("clear");
     e.preventDefault();
-  } else if (e.key === "Enter") {
+  } else if (isContinue) {
     if (state.selected && state.price) {
       addItemForButton(state.selected);
       e.preventDefault();
     } else if (state.cart.length > 0) {
       openPayModal("cash");
+      e.preventDefault();
+    } else if (e.key === " " && ae && ae.tagName === "BUTTON") {
       e.preventDefault();
     }
   }

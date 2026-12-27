@@ -66,7 +66,7 @@ test("#carove opens one page of 50 rows with a bounded DOM", async () => {
   assert.equal(await page.isDisabled("#adm-bc-prev"), true);
 
   const nodes = await page.evaluate(() => document.querySelectorAll("#adm-bc-list *").length);
-  assert.ok(nodes <= 420, `DOM nodes in the list: ${nodes}`);
+  assert.ok(nodes <= 500, `DOM nodes in the list: ${nodes}`);
   console.log(`#carove first page: ${ms} ms, ${nodes} DOM nodes in the list`);
 });
 

@@ -101,6 +101,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
         .route("/api/admin/daily-report", get(api_daily_report))
         .route("/api/admin/daily-report/print", post(api_daily_report_print))
+        .route("/api/admin/monthly-report/{ym}", get(api_monthly_report))
+        .route("/api/admin/monthly-report/{ym}/print", post(api_monthly_report_print))
         .route("/api/ares/{ico}", get(api_ares))
         .route("/api/receipts", get(api_receipts_list))
         .route("/api/receipts/{receipt_no}", get(api_receipt_detail))
@@ -216,7 +218,7 @@ async fn api_setup_status(State(s): State<Arc<AppState>>) -> Json<Value> {
     let mut status = setup_completeness(&cfg, signer.is_some());
     // For the settings start page: what is really done and what is still missing.
     let mock = cfg.saved_server_flag("mock_hardware").unwrap_or(cfg.server.mock_hardware);
-    status["real_company"] = json!(status["shop_identity_ok"] == true && !cfg.has_test_identity());
+    status["real_company"] = json!(status["shop_identity_ok"] == true && !cfg.has_test_shop_identity());
     status["real_cert"] = json!(signer.as_ref().is_some_and(|c| !c.is_playground_cert()));
     status["real_printer"] = json!(!mock);
     status["qr_ok"] = json!(crate::qrpay::czech_iban(&cfg.shop.bank_account).is_ok());
@@ -414,6 +416,7 @@ async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
     Json(json!(buttons.iter().map(|b| json!({
         "position": b.position, "label": b.label,
         "vat_rate": b.vat_rate, "typical_max_czk": b.typical_max_czk,
+        "recycling_fee_hale": b.recycling_fee_hale,
         "group": b.group,
         "image": b.image,
     })).collect::<Vec<_>>()))
@@ -437,6 +440,8 @@ struct ItemReq {
     position: i64,
     price_czk: String, // user-entered Kč, comma or dot
     barcode: Option<String>,
+    /// Optional whole-piece quantity (e.g. from `2 × 199` on the numpad). Defaults to 1.
+    qty: Option<i64>,
     /// Optional multiplier note (e.g. "1,5 × 99 Kč") appended to the item label.
     label_suffix: Option<String>,
     /// VAT rate the cashier SAW on screen. When sent, it must match the rate the
@@ -500,21 +505,31 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         if hale <= 0 {
             return (StatusCode::BAD_REQUEST, Json(json!({"error": "částka musí být kladná" }))).into_response();
         }
-        let (position, label, vat_rate) = {
+        let (position, label, vat_rate, unit_rp_hale) = {
             let db = s.db.lock().unwrap();
             let from_barcode = it
                 .barcode
                 .as_deref()
                 .and_then(|c| db::lookup_barcode(&db, c).ok().flatten());
             if let Some(bp) = from_barcode {
-                (bp.button_position, bp.label, bp.vat_rate as i64)
+                let rp = if bp.recycling_fee_hale > 0 {
+                    bp.recycling_fee_hale
+                } else {
+                    db.query_row(
+                        "SELECT recycling_fee_hale FROM buttons WHERE position=?1",
+                        rusqlite::params![bp.button_position],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                };
+                (bp.button_position, bp.label, bp.vat_rate as i64, rp)
             } else {
                 match db.query_row(
-                    "SELECT label, vat_rate FROM buttons WHERE position=?1 AND active=1",
+                    "SELECT label, vat_rate, recycling_fee_hale FROM buttons WHERE position=?1 AND active=1",
                     rusqlite::params![it.position],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
                 ) {
-                    Ok((l, v)) => (it.position, l, v),
+                    Ok((l, v, rp)) => (it.position, l, v, rp),
                     Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("neznámá položka {}", it.position)}))).into_response(),
                 }
             }
@@ -542,12 +557,15 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             Some(sfx) => format!("{label} ({sfx})"),
             None => label,
         };
+        let qty = it.qty.unwrap_or(1).clamp(1, 9999);
+        let line_rp = unit_rp_hale.max(0).saturating_mul(qty).min(hale);
         items.push(SaleItemInput {
             position,
             label: final_label,
             vat_rate: vat_rate as u8,
-            qty: 1,
+            qty,
             line_hale: hale,
+            recycling_fee_hale: line_rp,
             orig_item_id: None,
         });
     }
@@ -759,13 +777,24 @@ fn refund_items(refundable: &[db::RefundableItem], parts: Option<&[RefundPart]>)
                 i64::MAX => i.remaining_hale,
                 n => n,
             };
-            (back > 0).then(|| SaleItemInput {
-                position: i.position,
-                label: if back < i.line_hale { format!("{} (část)", i.label) } else { i.label.clone() },
-                vat_rate: i.vat_rate,
-                qty: 1,
-                line_hale: -back,
-                orig_item_id: Some(i.item_id),
+            (back > 0).then(|| {
+                let rp_back = if i.recycling_fee_hale == 0 || i.line_hale <= 0 {
+                    0
+                } else if back >= i.line_hale {
+                    -i.recycling_fee_hale
+                } else {
+                    -((((i.recycling_fee_hale as i128) * (back as i128) + (i.line_hale as i128) / 2)
+                        / (i.line_hale as i128)) as i64)
+                };
+                SaleItemInput {
+                    position: i.position,
+                    label: if back < i.line_hale { format!("{} (část)", i.label) } else { i.label.clone() },
+                    vat_rate: i.vat_rate,
+                    qty: if back >= i.line_hale { i.qty.max(1) } else { 1 },
+                    line_hale: -back,
+                    recycling_fee_hale: rp_back,
+                    orig_item_id: Some(i.item_id),
+                }
             })
         })
         .collect()
@@ -1490,6 +1519,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
             vat_rate: s.cfg().vat.basic_rate,
             qty: 1,
             line_hale: 100,
+            recycling_fee_hale: 0,
             orig_item_id: None,
         }],
         payment_method: "cash".into(),
@@ -2117,7 +2147,7 @@ async fn api_shop_get(State(s): State<Arc<AppState>>) -> Json<Value> {
         "name": c.shop.name, "address": c.shop.address, "ico": c.shop.ico, "dic": c.shop.dic,
         "provozovatel": c.shop.provozovatel, "provozovna_cislo": c.shop.provozovna_cislo,
         "sidlo": c.shop.sidlo, "zapis_rejstrik": c.shop.zapis_rejstrik,
-        "bank_account": c.shop.bank_account,
+        "bank_account": c.shop.bank_account, "receipt_footer": c.shop.receipt_footer,
     }))
 }
 
@@ -2132,6 +2162,7 @@ struct ShopPost {
     sidlo: Option<String>,
     zapis_rejstrik: Option<String>,
     bank_account: Option<String>,
+    receipt_footer: Option<String>,
 }
 
 async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>) -> Response {
@@ -2158,6 +2189,7 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
     if let Some(v) = req.provozovna_cislo { patch["shop"]["provozovna_cislo"] = json!(v); }
     if let Some(v) = req.sidlo { patch["shop"]["sidlo"] = json!(v); }
     if let Some(v) = req.zapis_rejstrik { patch["shop"]["zapis_rejstrik"] = json!(v); }
+    if let Some(v) = req.receipt_footer { patch["shop"]["receipt_footer"] = json!(v); }
     let saved = s.config.write().unwrap().save_overrides(&patch);
     match saved {
         Ok(()) => {
@@ -2334,6 +2366,7 @@ struct BarcodeUpsertReq {
     vat_rate: u8,
     price_czk: Option<String>,
     button_position: Option<i64>,
+    recycling_fee_czk: Option<String>,
 }
 
 async fn api_barcodes_upsert(
@@ -2353,6 +2386,19 @@ async fn api_barcodes_upsert(
         },
         None => None,
     };
+    let recycling_fee_hale = match req.recycling_fee_czk.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => match parse_czk(p) {
+            Some(h) if h >= 0 => h,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("neplatný recyklační příspěvek: {p}")})),
+                )
+                    .into_response()
+            }
+        },
+        None => 0,
+    };
     let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
     let item = db::BarcodeProduct {
         code: req.code.trim().to_string(),
@@ -2360,6 +2406,7 @@ async fn api_barcodes_upsert(
         vat_rate: req.vat_rate,
         price_hale,
         button_position: req.button_position.unwrap_or(1),
+        recycling_fee_hale,
     };
     let db = s.db.lock().unwrap();
     match db::upsert_barcode(&db, &item, &rates) {
@@ -2564,6 +2611,73 @@ async fn api_daily_report_print(
                 crate::ops::Code::HwPrintFail.as_str(),
                 "hardware",
                 &format!("tisk denní uzávěrky {ymd}: {e}"),
+            );
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
+        }
+    }
+}
+
+async fn load_monthly_report_for_web(s: &Arc<AppState>, ym: &str) -> Result<db::DailyReport, (StatusCode, String)> {
+    let Some((y, m)) = parse_year_month(ym) else {
+        return Err((StatusCode::BAD_REQUEST, "Vyberte měsíc.".into()));
+    };
+    let (archive_dir, mode) = archive_place(s);
+    let st = s.clone();
+    let ym_owned = format!("{y:04}-{m:02}");
+    let res = tokio::task::spawn_blocking(move || {
+        crate::ops::with_live_snapshot(&st, |db| {
+            crate::archive::with_month(db, &archive_dir, mode, y, m, |c| {
+                db::monthly_report(c, &ym_owned)
+            })
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    res.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+/// GET /api/admin/monthly-report/{ym} — monthly summary metrics + formatted thermal slip.
+async fn api_monthly_report(
+    State(s): State<Arc<AppState>>,
+    Path(ym): Path<String>,
+) -> Response {
+    let report = match load_monthly_report_for_web(&s, &ym).await {
+        Ok(r) => r,
+        Err((code, msg)) => return (code, Json(json!({"error": msg}))).into_response(),
+    };
+    let cfg = s.cfg();
+    let text = crate::receipt::render_monthly_report(&cfg, &report);
+    Json(json!({
+        "report": report,
+        "text": text,
+        "vat_rates": { "basic": cfg.vat.basic_rate, "reduced": cfg.vat.reduced_rate },
+    }))
+    .into_response()
+}
+
+/// POST /api/admin/monthly-report/{ym}/print — print the monthly summary slip (never kicks drawer).
+async fn api_monthly_report_print(
+    State(s): State<Arc<AppState>>,
+    Path(ym): Path<String>,
+) -> Response {
+    let report = match load_monthly_report_for_web(&s, &ym).await {
+        Ok(r) => r,
+        Err((code, msg)) => return (code, Json(json!({"error": msg}))).into_response(),
+    };
+    let text = crate::receipt::render_monthly_report(&s.cfg(), &report);
+    let hw = s.hardware.clone();
+    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
+        .await
+        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    match res {
+        Ok(()) => Json(json!({ "ok": true, "ym": report.date, "msg": format!("Měsíční uzávěrka za {} odeslána na tiskárnu.", report.date) })).into_response(),
+        Err(e) => {
+            crate::ops::record(
+                &s,
+                "warn",
+                crate::ops::Code::HwPrintFail.as_str(),
+                "hardware",
+                &format!("tisk měsíční uzávěrky {}: {e}", report.date),
             );
             (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
         }
@@ -3007,6 +3121,7 @@ mod tests {
                 vat_rate: 21,
                 qty: 1,
                 line_hale: hale,
+                recycling_fee_hale: 0,
                 orig_item_id: None,
             }],
             payment_method: "cash".into(),

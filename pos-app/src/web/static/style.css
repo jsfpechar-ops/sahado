@@ -101,7 +101,6 @@ a.topbar-icon-btn { text-decoration: none; }
 }
 .sku-tile:hover { border-color: #1d4ed8; box-shadow: 0 3px 8px rgba(15,23,42,.18); }
 .sku-tile:active { transform: scale(.98); background: #f1f5f9; }
-.sku-tile.selected { outline: 3px solid #15803d; border-color: #15803d; }
 .sku-vat { align-self: flex-end; font-size: .78rem; font-weight: 700; color: #1e293b; background: #e2e8f0; border: 1px solid #cbd5e1; padding: 2px 7px; border-radius: 5px; }
 .sku-lbl {
   margin: 6px -8px 0; padding: 6px 8px; font-size: .95rem; font-weight: 700;
@@ -332,7 +331,7 @@ button.danger { background: #b91c1c; border: 2px solid #991b1b; color: #fff; bor
 .card h3 { font-size: 1rem; font-weight: 700; color: #0f172a; margin: 12px 0 4px; }
 .muted { color: #475569; font-size: .9rem; font-weight: 500; }
 .card label { display: block; font-size: .92rem; font-weight: 700; color: #0f172a; margin: 10px 0 3px; }
-.card input { width: 100%; padding: 9px 10px; border: 2px solid #94a3b8; border-radius: 8px; font-size: .98rem; color: #0f172a; }
+.card input, .card textarea { width: 100%; padding: 9px 10px; border: 2px solid #94a3b8; border-radius: 8px; font-size: .98rem; color: #0f172a; font-family: inherit; }
 .card select { width: 100%; padding: 9px 10px; border: 2px solid #94a3b8; border-radius: 8px; background: #fff; font-size: .98rem; color: #0f172a; }
 .card input[type="checkbox"] { width: auto; }
 .card button { margin-top: 10px; }

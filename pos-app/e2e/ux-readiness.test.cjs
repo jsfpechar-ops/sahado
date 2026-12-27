@@ -252,7 +252,12 @@ test("U02: F8 and F9 do nothing while Pay is open, and a held Enter cannot confi
     await page.waitForTimeout(400);
     assert.deepEqual(hits, [], "no drawer kick or reprint through a background shortcut");
 
+    // Holding Enter from the main screen opens Pay on the initial keydown,
+    // and the repeated keydowns must never confirm the sale.
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#pay-modal", { state: "hidden" });
     await page.keyboard.down("Enter");
+    await c.shown("pay-modal");
     await page.keyboard.down("Enter");
     await page.keyboard.down("Enter");
     await page.keyboard.up("Enter");

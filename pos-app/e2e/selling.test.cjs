@@ -277,3 +277,45 @@ test("settings protect the shop from mistakes", async () => {
   }
   assert.deepEqual(c.errors, [], "JavaScript errors");
 });
+
+test("v0.4.2: Card + Enter, Space through checkout, per-item RP, and monthly summary", async () => {
+  // Set a 2,00 Kč recycling fee on button 1 (Trička)
+  const btns = (await app.get("/api/admin/buttons")).buttons;
+  const b1 = btns.find((b) => b.position === 1);
+  assert.equal(
+    (await app.post("/api/admin/buttons", { buttons: [{ ...b1, recycling_fee_hale: 200 }] })).status,
+    200
+  );
+  await c.page.reload();
+  await c.page.waitForSelector("#grid .sku-tile");
+
+  // 1) Add item -> Space opens Pay -> click Card -> Enter confirms -> Space closes Done
+  await c.add("17", 1);
+  await c.page.keyboard.press(" ");
+  await c.shown("pay-modal");
+  await c.page.click("#pm-card");
+  await c.page.keyboard.press("Enter");
+  await c.shown("done-modal");
+  const cardReceipt = await c.page.textContent("#done-receipt");
+  assert.match(cardReceipt, /Cena včetně recykl\. příspěvku\s+2,00 Kč s DPH/);
+  assert.match(cardReceipt, /Kartou/);
+  await c.page.keyboard.press(" ");
+  await c.page.waitForSelector("#done-modal", { state: "hidden" });
+
+  // 2) Add item -> Space opens Pay -> Space confirms Cash -> Enter closes Done
+  await c.add("20", 1);
+  await c.page.keyboard.press(" ");
+  await c.shown("pay-modal");
+  await c.page.keyboard.press(" ");
+  await c.shown("done-modal");
+  await c.page.keyboard.press("Enter");
+  await c.page.waitForSelector("#done-modal", { state: "hidden" });
+
+  // 3) Monthly summary endpoint returns MĚSÍČNÍ UZÁVĚRKA for this month
+  const ym = (await app.receipts())[0].ts.slice(0, 7);
+  const monthly = await app.get(`/api/admin/monthly-report/${ym}`);
+  assert.match(monthly.text, /MĚSÍČNÍ UZÁVĚRKA/);
+  assert.match(monthly.text, new RegExp(`Období: ${ym}`));
+  assert.ok(monthly.report.sale_count >= 2);
+  assert.deepEqual(c.errors, [], "JavaScript errors");
+});
