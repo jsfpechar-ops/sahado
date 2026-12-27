@@ -640,19 +640,31 @@ pub fn replace_goods(conn: &Connection, source: &Path) -> DbResult<()> {
     conn.execute("ATTACH DATABASE ?1 AS source_db", params![source.to_string_lossy()])?;
     let copied = (|| -> DbResult<()> {
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(
+        let has_btn_rp: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM source_db.pragma_table_info('buttons') WHERE name='recycling_fee_hale'",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_bc_rp: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM source_db.pragma_table_info('barcodes') WHERE name='recycling_fee_hale'",
+            [],
+            |r| r.get(0),
+        )?;
+        let btn_rp_expr = if has_btn_rp > 0 { "recycling_fee_hale" } else { "0" };
+        let bc_rp_expr = if has_bc_rp > 0 { "recycling_fee_hale" } else { "0" };
+        tx.execute_batch(&format!(
             "DELETE FROM main.buttons;
              INSERT INTO main.buttons (position, label, vat_rate, typical_max_czk, active, recycling_fee_hale)
-                 SELECT position, label, vat_rate, typical_max_czk, active, recycling_fee_hale FROM source_db.buttons;
+                 SELECT position, label, vat_rate, typical_max_czk, active, {btn_rp_expr} FROM source_db.buttons;
              DELETE FROM main.barcodes;
              INSERT INTO main.barcodes (code, label, vat_rate, price_hale, button_position, recycling_fee_hale)
-                 SELECT code, label, vat_rate, price_hale, button_position, recycling_fee_hale FROM source_db.barcodes;
+                 SELECT code, label, vat_rate, price_hale, button_position, {bc_rp_expr} FROM source_db.barcodes;
              DELETE FROM main.app_meta WHERE key = 'button_groups' OR key LIKE 'button_image_%';
              INSERT OR REPLACE INTO main.app_meta (key, value)
                  SELECT key, value FROM source_db.app_meta
                  WHERE key IN ('button_groups', 'vat_basic_rate', 'vat_reduced_rate', 'basic_rate_placeholders')
-                    OR key LIKE 'button_image_%';",
-        )?;
+                    OR key LIKE 'button_image_%';"
+        ))?;
         tx.commit()?;
         Ok(())
     })();

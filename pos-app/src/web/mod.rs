@@ -783,7 +783,8 @@ fn refund_items(refundable: &[db::RefundableItem], parts: Option<&[RefundPart]>)
                 } else if back >= i.line_hale {
                     -i.recycling_fee_hale
                 } else {
-                    -((i.recycling_fee_hale * back + i.line_hale / 2) / i.line_hale)
+                    -((((i.recycling_fee_hale as i128) * (back as i128) + (i.line_hale as i128) / 2)
+                        / (i.line_hale as i128)) as i64)
                 };
                 SaleItemInput {
                     position: i.position,
