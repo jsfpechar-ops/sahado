@@ -163,10 +163,10 @@ fn free_space_bytes(path: &std::path::Path) -> Option<u64> {
     Some(avail_kb * 1024)
 }
 
-/// Boot self-checks (brief 03): DB integrity, EET cert present + expiry, free
-/// disk space. Every failure becomes an ops_status row + ops_events record —
-/// never a crash of the web server.
-pub fn boot_self_check(state: &Arc<AppState>) {
+/// Fast local boot self-checks (DB quick_check, EET cert, free disk, free RAM)
+/// that complete in a few milliseconds without blocking HTTP startup on slow
+/// hardware / network-printer timeouts.
+pub fn boot_self_check_fast(state: &Arc<AppState>) {
     // 1. DB integrity: PRAGMA quick_check must return exactly "ok".
     //    (guard dropped before set_status/record — they lock the same mutex)
     {
@@ -245,9 +245,14 @@ pub fn boot_self_check(state: &Arc<AppState>) {
 
     // 4. Available RAM check: warn < 350 MB, error < 150 MB (critical on 4 GB shop PCs).
     check_memory_health(state);
+}
 
-    // 5. Configured POS hardware presence (non-blocking: warns if a USB printer
-    //    or COM pole display is unplugged so /admin spots loose cables right away).
+/// Full self-check (brief 03): local checks plus live hardware presence probe.
+/// Every failure becomes an ops_status row + ops_events record — never a crash.
+pub fn boot_self_check(state: &Arc<AppState>) {
+    boot_self_check_fast(state);
+    // 5. Configured POS hardware presence (warns if a USB/TCP printer
+    //    or COM pole display is unplugged so /admin spots loose cables).
     check_hardware_health(state);
 }
 
@@ -939,7 +944,11 @@ fn adopt_replacement(state: &Arc<AppState>, seen_before: &mut Option<String>) {
 }
 
 /// Notices a pulled cable or a switched-off printer during the day.
+/// Runs an initial hardware probe right away in the background so boot never
+/// stalls on an unplugged TCP printer or busy COM port.
 pub async fn watch_hardware(state: Arc<AppState>) {
+    let s0 = state.clone();
+    let _ = tokio::task::spawn_blocking(move || check_hardware_health(&s0)).await;
     let every = std::time::Duration::from_secs(if lowspec() { 60 } else { 20 });
     let mut seen_before = None;
     loop {
@@ -1472,6 +1481,9 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     tracing::info!("ops loop started (check interval {interval_secs}s)");
     let mut last_update_check = 0i64;
     let mut last_local_backup_attempt = 0i64;
+    let mut last_auto_z_attempt = 0i64;
+    let mut last_auto_email_attempt = 0i64;
+    let mut last_auto_monthly_attempt = 0i64;
     let mut last_archive_day = String::new();
     // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
     probe_eet_connectivity(&state).await;
@@ -1520,6 +1532,9 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             let _ = tokio::task::spawn_blocking(move || run_yearly_archive(&s2)).await;
         }
         check_backup_freshness(&state).await;
+        maybe_print_auto_z_report(&state, now, &mut last_auto_z_attempt).await;
+        maybe_send_auto_daily_summary_email(&state, now, &mut last_auto_email_attempt).await;
+        maybe_print_auto_monthly_z_report(&state, now, &mut last_auto_monthly_attempt).await;
         let auto_update = state.cfg().cloud.auto_update;
 
         // 2. update check every 30 min: download + sha256-verify into <exe>.new
@@ -1602,6 +1617,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             let restore_active = state.pending_restore.lock().unwrap().is_some();
             if should_apply_auto_update(now_local, &start, &end, last_sale_age_secs, restore_active) {
                 tracing::info!("ops loop: applying staged update");
+                let exe_before = std::env::current_exe().ok();
                 match crate::updater::apply_staged(&state).await {
                     Ok(msg) if msg.starts_with("up-to-date") => {
                         tracing::info!("ops loop: staged update skipped ({msg})");
@@ -1613,6 +1629,12 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                             let db = state.db.lock().unwrap();
                             let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                         }
+                        let under_watchdog = std::env::args().any(|a| a == "--service");
+                        if !under_watchdog {
+                            if let Some(exe) = exe_before.or_else(|| std::env::current_exe().ok()) {
+                                spawn_standalone_restart(&exe);
+                            }
+                        }
                         tracing::info!("staged update applied ({msg}); exiting (code 42) so watchdog restarts the new binary");
                         std::process::exit(42);
                     }
@@ -1623,6 +1645,376 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Spawn a detached hidden PowerShell helper to relaunch `exe` after exit(42)
+/// when running standalone (outside `watchdog.ps1 --service`).
+#[cfg(windows)]
+pub fn spawn_standalone_restart(exe: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let ps = std::path::PathBuf::from(root)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = concat!(
+        "Start-Sleep -Milliseconds 1500; ",
+        "$a = @(); ",
+        "if ($env:POS_RESTART_ARGS) { ",
+        "  $p = $env:POS_RESTART_ARGS | ConvertFrom-Json; ",
+        "  if ($p) { $a = @($p) | ForEach-Object { $s = [string]$_; if ($s -match '[\\s\"]') { '\"' + ($s -replace '\"','\\\"') + '\"' } else { $s } } } ",
+        "}; ",
+        "if ($a.Count -gt 0) { Start-Process -FilePath $env:POS_RESTART_EXE -ArgumentList $a -WorkingDirectory $env:POS_RESTART_DIR } ",
+        "else { Start-Process -FilePath $env:POS_RESTART_EXE -WorkingDirectory $env:POS_RESTART_DIR }"
+    );
+    let _ = std::process::Command::new(ps)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("POS_RESTART_EXE", exe)
+        .env("POS_RESTART_DIR", &dir)
+        .env(
+            "POS_RESTART_ARGS",
+            serde_json::to_string(&args).unwrap_or_default(),
+        )
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn spawn_standalone_restart(_exe: &std::path::Path) {}
+
+/// True when the register has a configured printer (or mock printer in dev/tests).
+pub fn has_configured_printer(cfg: &crate::config::Config) -> bool {
+    cfg.server.mock_hardware || cfg.hardware.printer_transport != "none"
+}
+
+/// Pure decision helper for automatic end-of-day Z-report printing.
+/// Prints at most once per Prague calendar day when `enabled`, once the local
+/// hour reaches `target_hour`, and only if the shop had at least one sale or
+/// storno that day. On printer error, retries after a 10-minute cooldown.
+pub fn should_run_auto_z_report(
+    enabled: bool,
+    target_hour: u8,
+    now_hour: u8,
+    today: &str,
+    last_printed_date: Option<&str>,
+    has_activity: bool,
+    now_unix: i64,
+    last_attempt_unix: i64,
+) -> bool {
+    if !enabled || target_hour > 23 || now_hour < target_hour || !has_activity {
+        return false;
+    }
+    if last_printed_date == Some(today) {
+        return false;
+    }
+    if last_attempt_unix > 0 && now_unix.saturating_sub(last_attempt_unix) < 10 * 60 {
+        return false;
+    }
+    true
+}
+
+async fn maybe_print_auto_z_report(state: &Arc<AppState>, now_unix: i64, last_attempt: &mut i64) {
+    let (enabled, target_hour, has_printer) = {
+        let cfg = state.cfg();
+        (
+            cfg.ops.auto_z_report_enabled,
+            cfg.ops.auto_z_report_hour,
+            has_configured_printer(&cfg),
+        )
+    };
+    if !enabled || !has_printer {
+        return;
+    }
+    let prague = crate::db::prague_now();
+    let today = format!("{:04}-{:02}-{:02}", prague.year(), prague.month() as u8, prague.day());
+    let now_hour = prague.hour();
+    let (last_printed, report) = {
+        let db = state.db.lock().unwrap();
+        let lp = crate::db::get_meta(&db, "last_auto_z_report_date").ok().flatten();
+        let rep = crate::db::daily_report(&db, &today).ok();
+        (lp, rep)
+    };
+    let Some(report) = report else { return };
+    let has_activity = report.sale_count > 0 || report.storno_count > 0;
+    if !should_run_auto_z_report(
+        enabled,
+        target_hour,
+        now_hour,
+        &today,
+        last_printed.as_deref(),
+        has_activity,
+        now_unix,
+        *last_attempt,
+    ) {
+        return;
+    }
+    *last_attempt = now_unix;
+    let text = {
+        let cfg = state.cfg();
+        crate::receipt::render_z_report(&cfg, &report)
+    };
+    let hw = state.hardware.clone();
+    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
+        .await
+        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    match res {
+        Ok(()) => {
+            {
+                let db = state.db.lock().unwrap();
+                let _ = crate::db::set_meta(&db, "last_auto_z_report_date", &today);
+            }
+            record(
+                state,
+                "info",
+                "AUTO_Z_PRINTED",
+                "ops",
+                &format!("automatická denní uzávěrka za {today} vytištěna ({:02}:00)", target_hour),
+            );
+            let s2 = state.clone();
+            tokio::spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || run_local_daily_backup(&s2)).await;
+            });
+        }
+        Err(e) => {
+            record(
+                state,
+                "warn",
+                Code::HwPrintFail.as_str(),
+                "hardware",
+                &format!("automatický tisk denní uzávěrky {today}: {e}"),
+            );
+        }
+    }
+}
+
+/// Format a concise end-of-day sales summary email for the shop owner.
+pub fn format_daily_owner_summary(shop_name: &str, report: &crate::db::DailyReport) -> String {
+    let fmt = |hale: i64| -> String {
+        let sign = if hale < 0 { "-" } else { "" };
+        let a = hale.abs();
+        format!("{sign}{},{:02} Kč", a / 100, a % 100)
+    };
+    let cash_drawer = report.cash_net_hale + report.cash_rounding_hale;
+    let mut body = format!(
+        "Denní přehled prodeje — {} ({})\n\n\
+         Celkem tržby (čisté): {}\n\
+         - Hotově (v zásuvce): {}\n\
+         - Kartou: {}\n",
+        shop_name,
+        report.date,
+        fmt(report.total_net_hale),
+        fmt(cash_drawer),
+        fmt(report.card_net_hale),
+    );
+    if report.qr_net_hale != 0 {
+        body.push_str(&format!("- QR platby: {}\n", fmt(report.qr_net_hale)));
+    }
+    body.push_str(&format!(
+        "\nÚčtenek: {} prodejů, {} storn\nEET 2.0: odesláno {}, ve frontě {}\n",
+        report.sale_count, report.storno_count, report.eet_sent_count, report.eet_pending_count
+    ));
+    body
+}
+
+async fn maybe_send_auto_daily_summary_email(
+    state: &Arc<AppState>,
+    now_unix: i64,
+    last_attempt: &mut i64,
+) {
+    let (enabled, target_hour, can_send) = {
+        let cfg = state.cfg();
+        (
+            cfg.ops.auto_daily_summary_email,
+            cfg.ops.auto_z_report_hour,
+            cfg.can_send_mail() && cfg.owner_alert_recipient().is_some(),
+        )
+    };
+    if !enabled || !can_send {
+        return;
+    }
+    let prague = crate::db::prague_now();
+    let today = format!("{:04}-{:02}-{:02}", prague.year(), prague.month() as u8, prague.day());
+    let now_hour = prague.hour();
+    let (last_sent, report) = {
+        let db = state.db.lock().unwrap();
+        let ls = crate::db::get_meta(&db, "last_auto_daily_email_date").ok().flatten();
+        let rep = crate::db::daily_report(&db, &today).ok();
+        (ls, rep)
+    };
+    let Some(report) = report else { return };
+    let has_activity = report.sale_count > 0 || report.storno_count > 0;
+    if !should_run_auto_z_report(
+        enabled,
+        target_hour,
+        now_hour,
+        &today,
+        last_sent.as_deref(),
+        has_activity,
+        now_unix,
+        *last_attempt,
+    ) {
+        return;
+    }
+    *last_attempt = now_unix;
+    let cfg = state.cfg().clone();
+    let subject = format!("Denní přehled {} — {}", today, cfg.shop.name);
+    let body = format_daily_owner_summary(&cfg.shop.name, &report);
+    match crate::mailer::send_owner_alert(&cfg, &subject, &body).await {
+        Ok(recip) => {
+            {
+                let db = state.db.lock().unwrap();
+                let _ = crate::db::set_meta(&db, "last_auto_daily_email_date", &today);
+            }
+            record(
+                state,
+                "info",
+                "AUTO_DAILY_EMAIL_SENT",
+                "mail",
+                &format!("denní přehled za {today} odeslán na {recip}"),
+            );
+        }
+        Err(e) => {
+            record(
+                state,
+                "warn",
+                Code::MailSendFail.as_str(),
+                "mail",
+                &format!("automatický denní přehled {today}: {e}"),
+            );
+        }
+    }
+}
+
+/// Previous completed calendar month as `"YYYY-MM"` (e.g. Jan 2027 -> `"2026-12"`).
+pub fn prev_calendar_ym(year: i32, month: u8) -> String {
+    let (py, pm) = if month <= 1 { (year - 1, 12) } else { (year, month - 1) };
+    format!("{py:04}-{pm:02}")
+}
+
+/// Pure decision helper for automatic monthly Z-report printing on the 1st of the new month
+/// (or the first opening day of the new month if the shop was closed on the 1st).
+pub fn should_run_auto_monthly_z_report(
+    enabled: bool,
+    prev_ym: &str,
+    last_printed_ym: Option<&str>,
+    has_activity: bool,
+    now_unix: i64,
+    last_attempt_unix: i64,
+) -> bool {
+    if !enabled || !has_activity || last_printed_ym == Some(prev_ym) {
+        return false;
+    }
+    if last_attempt_unix > 0 && now_unix.saturating_sub(last_attempt_unix) < 10 * 60 {
+        return false;
+    }
+    true
+}
+
+async fn maybe_print_auto_monthly_z_report(
+    state: &Arc<AppState>,
+    now_unix: i64,
+    last_attempt: &mut i64,
+) {
+    let (enabled, has_printer, backup_dir, mode) = {
+        let cfg = state.cfg();
+        let mode = if cfg.is_playground() { "playground" } else { "production" };
+        (
+            cfg.ops.auto_monthly_z_report_enabled,
+            has_configured_printer(&cfg),
+            cfg.backup_dir(),
+            mode,
+        )
+    };
+    if !enabled || !has_printer {
+        return;
+    }
+    let prague = crate::db::prague_now();
+    let prev_ym = prev_calendar_ym(prague.year(), prague.month() as u8);
+    let last_printed = {
+        let db = state.db.lock().unwrap();
+        crate::db::get_meta(&db, "last_auto_monthly_z_report_ym").ok().flatten()
+    };
+    if last_printed.as_deref() == Some(prev_ym.as_str()) {
+        return;
+    }
+    if *last_attempt > 0 && now_unix.saturating_sub(*last_attempt) < 10 * 60 {
+        return;
+    }
+    let (py, pm) = if (prague.month() as u8) <= 1 {
+        (prague.year() - 1, 12u8)
+    } else {
+        (prague.year(), prague.month() as u8 - 1)
+    };
+    let archive_dir = backup_dir.join("archive");
+    let st = state.clone();
+    let prev_ym_q = prev_ym.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        with_live_snapshot(&st, |db| {
+            crate::archive::with_month(db, &archive_dir, mode, py, pm, |c| {
+                crate::db::monthly_report(c, &prev_ym_q)
+            })
+        })
+    })
+    .await
+    .ok()
+    .and_then(Result::ok);
+    let Some(report) = report else { return };
+    let has_activity = report.sale_count > 0 || report.storno_count > 0;
+    if !should_run_auto_monthly_z_report(
+        enabled,
+        &prev_ym,
+        last_printed.as_deref(),
+        has_activity,
+        now_unix,
+        *last_attempt,
+    ) {
+        return;
+    }
+    *last_attempt = now_unix;
+    let text = {
+        let cfg = state.cfg();
+        crate::receipt::render_monthly_report(&cfg, &report)
+    };
+    let hw = state.hardware.clone();
+    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
+        .await
+        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    match res {
+        Ok(()) => {
+            {
+                let db = state.db.lock().unwrap();
+                let _ = crate::db::set_meta(&db, "last_auto_monthly_z_report_ym", &prev_ym);
+            }
+            record(
+                state,
+                "info",
+                "AUTO_MONTHLY_Z_PRINTED",
+                "ops",
+                &format!("automatická měsíční uzávěrka za {prev_ym} vytištěna"),
+            );
+        }
+        Err(e) => {
+            record(
+                state,
+                "warn",
+                Code::HwPrintFail.as_str(),
+                "hardware",
+                &format!("automatický tisk měsíční uzávěrky {prev_ym}: {e}"),
+            );
         }
     }
 }
@@ -2333,5 +2725,77 @@ mod tests {
         assert!(find_replacement(&hw, &scan(vec![printer("EPSON ET-2850")])).is_none());
         assert!(find_replacement(&hw, &scan(vec![printer("XP-80C"), printer("XP-58")])).is_none());
         assert!(find_replacement(&hw, &scan(vec![printer("EPSON TM-T20"), printer("XP-80C")])).is_none());
+    }
+
+    #[test]
+    fn auto_z_report_schedule_respects_toggle_hour_activity_once_per_day_and_cooldown() {
+        let today = "2026-12-27";
+        // Disabled -> never prints.
+        assert!(!should_run_auto_z_report(false, 20, 20, today, None, true, 1000, 0));
+        // Before configured hour -> waits.
+        assert!(!should_run_auto_z_report(true, 20, 19, today, None, true, 1000, 0));
+        // Empty day (no sales or stornos) -> skips to avoid wasting paper.
+        assert!(!should_run_auto_z_report(true, 20, 20, today, None, false, 1000, 0));
+        // At exact hour with sales -> prints.
+        assert!(should_run_auto_z_report(true, 20, 20, today, None, true, 1000, 0));
+        // After hour if PC was off at 20:00 -> still prints once turned on at 21:00.
+        assert!(should_run_auto_z_report(true, 20, 21, today, None, true, 1000, 0));
+        // Already printed today -> never double-prints across restarts.
+        assert!(!should_run_auto_z_report(true, 20, 21, today, Some(today), true, 5000, 0));
+        // Printed yesterday -> prints today.
+        assert!(should_run_auto_z_report(true, 20, 20, today, Some("2026-12-26"), true, 5000, 0));
+        // Recent failed attempt -> waits 10-minute cooldown before retrying.
+        assert!(!should_run_auto_z_report(true, 20, 20, today, None, true, 1300, 1000));
+        assert!(should_run_auto_z_report(true, 20, 20, today, None, true, 1600, 1000));
+        // Invalid hour > 23 -> never prints.
+        assert!(!should_run_auto_z_report(true, 24, 23, today, None, true, 1000, 0));
+    }
+
+    #[test]
+    fn auto_monthly_z_report_and_owner_summary_email_helpers() {
+        assert_eq!(prev_calendar_ym(2027, 1), "2026-12");
+        assert_eq!(prev_calendar_ym(2026, 7), "2026-06");
+        assert!(!should_run_auto_monthly_z_report(false, "2026-12", None, true, 1000, 0));
+        assert!(!should_run_auto_monthly_z_report(true, "2026-12", None, false, 1000, 0));
+        assert!(should_run_auto_monthly_z_report(true, "2026-12", None, true, 1000, 0));
+        assert!(!should_run_auto_monthly_z_report(true, "2026-12", Some("2026-12"), true, 5000, 0));
+        assert!(should_run_auto_monthly_z_report(true, "2027-01", Some("2026-12"), true, 5000, 0));
+        assert!(!should_run_auto_monthly_z_report(true, "2026-12", None, true, 1200, 1000));
+
+        let rep = crate::db::DailyReport {
+            date: "2026-12-27".into(),
+            sale_count: 12,
+            storno_count: 1,
+            first_receipt_no: Some(1),
+            last_receipt_no: Some(13),
+            cash_sales_hale: 100_000,
+            cash_storno_hale: -10_000,
+            cash_net_hale: 90_000,
+            cash_rounding_hale: 40,
+            card_sales_hale: 50_000,
+            card_storno_hale: 0,
+            card_net_hale: 50_000,
+            qr_net_hale: 0,
+            total_net_hale: 140_000,
+            vat: Default::default(),
+            eet_sent_count: 13,
+            eet_pending_count: 0,
+        };
+        let body = format_daily_owner_summary("Večerka U Mostu", &rep);
+        assert!(body.contains("Večerka U Mostu"), "{body}");
+        assert!(body.contains("1400,00 Kč"), "{body}");
+        assert!(body.contains("900,40 Kč"), "{body}");
+        assert!(body.contains("500,00 Kč"), "{body}");
+        assert!(body.contains("12 prodejů, 1 storn"), "{body}");
+
+        let mut cfg = crate::config::Config::load().unwrap();
+        cfg.server.mock_hardware = false;
+        cfg.hardware.printer_transport = "none".into();
+        assert!(!has_configured_printer(&cfg));
+        cfg.hardware.printer_transport = "windows_spooler".into();
+        assert!(has_configured_printer(&cfg));
+        cfg.hardware.printer_transport = "none".into();
+        cfg.server.mock_hardware = true;
+        assert!(has_configured_printer(&cfg));
     }
 }

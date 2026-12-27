@@ -382,3 +382,81 @@ test("v0.4.4: per-item discount presets, clear, and custom Kč off on a scanned 
   assert.doesNotMatch(receipt, /Hrnek \(sleva/);
   assert.deepEqual(c.errors, [], "JavaScript errors");
 });
+
+test("automatic daily Z-report toggle, inline owner email, and hour picker persist and validate", async () => {
+  const a = await c.context.newPage();
+  try {
+    await a.goto(`${app.url}/admin#dnes`);
+    await a.waitForSelector("#z-auto-card #z-auto-enabled");
+    assert.equal(await a.isChecked("#z-auto-enabled"), false);
+    assert.equal(await a.isDisabled("#z-auto-hour"), true);
+    assert.equal(await a.isVisible("#z-auto-owner-wrap"), false);
+
+    // Automation card sits at the bottom of /admin#dnes (below receipts & monthly card)
+    const order = await a.evaluate(() => {
+      const z = document.getElementById("z-card").getBoundingClientRect().top;
+      const auto = document.getElementById("z-auto-card").getBoundingClientRect().top;
+      return { z, auto };
+    });
+    assert.ok(order.auto > order.z, `expected #z-auto-card below #z-card (${order.auto} <= ${order.z})`);
+
+    await a.check("#z-auto-enabled");
+    await a.waitForFunction(() => document.getElementById("z-auto-status").textContent.includes("20:00"));
+    assert.equal(await a.isDisabled("#z-auto-hour"), false);
+
+    await a.selectOption("#z-auto-hour", "21");
+    await a.waitForFunction(() => document.getElementById("z-auto-status").textContent.includes("21:00"));
+
+    await a.check("#z-auto-monthly");
+    await a.check("#z-auto-email");
+    await a.waitForSelector("#z-auto-owner-email", { state: "visible" });
+    await a.fill("#z-auto-owner-email", "majitel@example.cz");
+    const [saveResp] = await Promise.all([
+      a.waitForResponse((r) => r.url().endsWith("/api/admin/daily-report/auto") && r.request().method() === "POST"),
+      a.click("#z-auto-owner-save"),
+    ]);
+    assert.equal(saveResp.status(), 200);
+
+    // Reload and verify all 3 toggles, hour, and inline owner email persisted
+    await a.reload();
+    await a.waitForSelector("#z-auto-enabled");
+    await a.waitForFunction(() => document.getElementById("z-auto-owner-email").value === "majitel@example.cz");
+    assert.equal(await a.isChecked("#z-auto-enabled"), true);
+    assert.equal(await a.isChecked("#z-auto-monthly"), true);
+    assert.equal(await a.isChecked("#z-auto-email"), true);
+    assert.equal(await a.inputValue("#z-auto-hour"), "21");
+    assert.equal(await a.inputValue("#z-auto-owner-email"), "majitel@example.cz");
+
+    // Invalid hour, invalid email, and overlong footer rejected by API
+    const badHour = await fetch(`${app.url}/api/admin/daily-report/auto`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ enabled: true, hour: 24 }),
+    });
+    assert.equal(badHour.status, 400);
+
+    const badMail = await fetch(`${app.url}/api/admin/daily-report/auto`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ enabled: true, hour: 21, daily_email: true, owner_email: "not-an-email" }),
+    });
+    assert.equal(badMail.status, 400);
+
+    const badFooter = await fetch(`${app.url}/api/admin/shop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ receipt_footer: "a".repeat(501) }),
+    });
+    assert.equal(badFooter.status, 400);
+
+    // Disable all cleanly
+    await a.uncheck("#z-auto-enabled");
+    await a.uncheck("#z-auto-email");
+    await a.uncheck("#z-auto-monthly");
+    await a.waitForFunction(() => document.getElementById("z-auto-status").textContent.includes("Vypnuto"));
+    assert.equal(await a.isDisabled("#z-auto-hour"), true);
+    assert.equal(await a.isVisible("#z-auto-owner-wrap"), false);
+  } finally {
+    await a.close();
+  }
+});

@@ -1595,6 +1595,11 @@ function isAnyOverlayOpen() {
     (m) => !m.classList.contains("hidden")
   );
 }
+window.posHasActiveSale = () =>
+  state.cart.length > 0 ||
+  !$("pay-modal").classList.contains("hidden") ||
+  !$("storno-modal").classList.contains("hidden");
+window.posToast = toast;
 
 // Dialogs: focus moves in on open, Tab stays inside, the page behind is inert,
 // and focus returns to the control that opened the dialog.
@@ -1758,11 +1763,21 @@ document.addEventListener("keydown", (e) => {
 
   // Shortcuts inside the full-screen Payment overlay (C=Cash, K=Card, Enter/Space=Confirm, Esc=Back)
   if (payOpen) {
+    const isUnselectedPayMethod = ae && ae.classList.contains("pm-pill") && !ae.classList.contains("selected");
+    const isOwnActionBtn = ae && (
+      ae.id === "pay-cancel" ||
+      ae.id === "qr-print" ||
+      ae.id === "btn-rcv-clear" ||
+      ae.id === "btn-exact" ||
+      ae.classList.contains("czk-coin") ||
+      ae.classList.contains("czk-note") ||
+      isUnselectedPayMethod
+    );
     if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
     else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); e.preventDefault(); }
     else if (e.key === "k" || e.key === "K") { $("pm-card").click(); e.preventDefault(); }
-    else if (isContinue && ae && (ae.id === "pay-cancel" || ae.id === "qr-print" || ae.id === "btn-rcv-clear")) {
-      // Enter/Space on Zavřít / Vytisknout QR / Smazat keeps its own button action.
+    else if (isContinue && isOwnActionBtn) {
+      // Enter/Space on Zavřít, QR print, cash tender keys, or an unselected payment tab keeps its own button action.
     } else if (isContinue) {
       if (!$("pay-confirm").disabled) $("pay-confirm").click();
       e.preventDefault();
@@ -2027,47 +2042,24 @@ $("storno-confirm").onclick = async () => {
 
 // Loading screen: what Havel is up to. It goes away after the last line, once the
 // register has loaded. A click or a key skips the rest.
-const HAVEL = {
-  cs: ["Havel zvedá těžké činky v gymu", "Havel dělá matchu", "Havel skládá nábytek",
-    "Havel jí McDonald's", "Havel jí KFC", "Havel má chuť na kebab", "Havel kupuje byt"],
-  vi: ["Havel đang nâng tạ nặng ở phòng gym", "Havel đang pha matcha", "Havel đang lắp ráp đồ nội thất",
-    "Havel đang ăn McDonald's", "Havel đang ăn KFC", "Havel đang thèm kebab", "Havel đang mua căn hộ"],
-};
-const SPLASH_STEP_MS = 900;
-
 function runSplash() {
   const splash = $("splash");
   if (!splash) return () => {};
-  const lines = HAVEL[window.posLang()];
-  let loaded = false, finished = false, i = 0;
-  $("splash-text").textContent = lines[0] + "…";
-  $("splash-skip").textContent = window.posLang() === "vi" ? "Bấm để bỏ qua" : "Klikněte pro přeskočení";
+  $("splash-text").textContent = window.posLang() === "vi" ? "Đang mở máy tính tiền…" : "Načítám pokladnu…";
+  $("splash-skip").textContent = "";
+  let closed = false;
   const close = () => {
-    if (!loaded || !finished) return;
+    if (closed) return;
+    closed = true;
     sessionStorage.setItem("splashSeen", "1");
-    window.removeEventListener("keydown", skip, true);
     splash.remove();
   };
-  const timer = setInterval(() => {
-    if (++i < lines.length) { $("splash-text").textContent = lines[i] + "…"; return; }
-    clearInterval(timer);
-    finished = true;
-    close();
-  }, SPLASH_STEP_MS);
-  const skip = (e) => {
-    e.preventDefault();
-    e.stopPropagation(); // the key must not reach the cashier behind
-    clearInterval(timer);
-    finished = true;
-    close();
-  };
-  splash.addEventListener("click", skip);
-  window.addEventListener("keydown", skip, true);
-  return () => { loaded = true; close(); };
+  splash.addEventListener("click", close);
+  return close;
 }
 const splashLoaded = runSplash();
 
-loadConfig().then(loadButtons).finally(splashLoaded).then(() => {
+Promise.all([loadConfig(), loadButtons()]).finally(splashLoaded).then(() => {
   renderCart();
   syncPriceInput();
   renderParkedButton();

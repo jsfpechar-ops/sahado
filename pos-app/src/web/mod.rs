@@ -94,6 +94,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/hardware/test-drawer", post(api_hw_test_drawer))
         .route("/api/admin/hardware/test-pole", post(api_hw_test_pole))
         .route("/api/admin/hardware/probe-pole", post(api_hw_probe_pole))
+        .route("/api/admin/hardware/setup-usb-printer", post(api_hw_setup_usb_printer))
         .route("/api/admin/buttons", get(api_admin_buttons_get).post(api_admin_buttons_post))
         .route("/api/admin/barcodes", get(api_barcodes_list).post(api_barcodes_upsert))
         .route("/api/admin/barcodes/import", post(api_barcodes_import))
@@ -101,6 +102,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
         .route("/api/admin/daily-report", get(api_daily_report))
         .route("/api/admin/daily-report/print", post(api_daily_report_print))
+        .route("/api/admin/daily-report/auto", post(api_daily_report_auto))
         .route("/api/admin/monthly-report/{ym}", get(api_monthly_report))
         .route("/api/admin/monthly-report/{ym}/print", post(api_monthly_report_print))
         .route("/api/ares/{ico}", get(api_ares))
@@ -1801,18 +1803,10 @@ async fn api_self_check(State(s): State<Arc<AppState>>) -> Json<Value> {
 }
 
 /// POST /api/admin/restart — cleanly checkpoint SQLite WAL and exit with code 42
-/// so the Windows Scheduled Task restarts pos.exe automatically.
+/// so the Windows Scheduled Task restarts pos.exe automatically (or relaunch
+/// standalone when started without `--service`).
 async fn api_restart(State(s): State<Arc<AppState>>) -> Json<Value> {
-    crate::ops::record(&s, "info", "RESTART_REQUESTED", "ops", "ruční restart z /admin");
-    {
-        let db = s.db.lock().unwrap();
-        let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    }
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        tracing::info!("exiting (code 42) for requested restart");
-        std::process::exit(42);
-    });
+    schedule_watchdog_restart(&s, "ruční restart z /admin", None);
     Json(json!({
         "ok": true,
         "msg": "Pokladna se restartuje, chvilku počkejte…",
@@ -2034,42 +2028,6 @@ async fn api_update_check(State(s): State<Arc<AppState>>) -> Response {
     }
 }
 
-#[cfg(windows)]
-fn spawn_standalone_restart(exe: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let dir = exe
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let ps = std::path::PathBuf::from(root)
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let script = "Start-Sleep -Milliseconds 1500; $a = @(); if ($env:POS_RESTART_ARGS) { $p = $env:POS_RESTART_ARGS | ConvertFrom-Json; if ($p) { $a = @($p) } }; if ($a.Count -gt 0) { Start-Process -FilePath $env:POS_RESTART_EXE -ArgumentList $a -WorkingDirectory $env:POS_RESTART_DIR } else { Start-Process -FilePath $env:POS_RESTART_EXE -WorkingDirectory $env:POS_RESTART_DIR }";
-    let _ = std::process::Command::new(ps)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-        ])
-        .env("POS_RESTART_EXE", exe)
-        .env("POS_RESTART_DIR", &dir)
-        .env(
-            "POS_RESTART_ARGS",
-            serde_json::to_string(&args).unwrap_or_default(),
-        )
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn();
-}
-
-#[cfg(not(windows))]
-fn spawn_standalone_restart(_exe: &std::path::Path) {}
-
 fn schedule_watchdog_restart(s: &AppState, reason: &str, exe_before_swap: Option<std::path::PathBuf>) {
     crate::ops::record(s, "info", "RESTART_REQUESTED", "ops", reason);
     {
@@ -2082,7 +2040,7 @@ fn schedule_watchdog_restart(s: &AppState, reason: &str, exe_before_swap: Option
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         if !under_watchdog {
             if let Some(exe) = exe_before_swap.or_else(|| std::env::current_exe().ok()) {
-                spawn_standalone_restart(&exe);
+                crate::ops::spawn_standalone_restart(&exe);
             }
         }
         tracing::info!("exiting (code 42) for {why}");
@@ -2093,7 +2051,13 @@ fn schedule_watchdog_restart(s: &AppState, reason: &str, exe_before_swap: Option
 async fn api_update_apply(State(s): State<Arc<AppState>>) -> Response {
     let exe_before = std::env::current_exe().ok();
     let result = if crate::updater::has_staged() {
-        crate::updater::apply_staged(&s).await
+        match crate::updater::apply_staged(&s).await {
+            Err(e) if e.starts_with("read marker:") || e.starts_with("parse marker:") || e.starts_with("marker tag") => {
+                tracing::warn!("staged update marker missing/corrupt ({e}); falling back to fresh apply_update");
+                crate::updater::apply_update(&s).await
+            }
+            other => other,
+        }
     } else {
         crate::updater::apply_update(&s).await
     };
@@ -2346,7 +2310,16 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
     if let Some(v) = req.provozovna_cislo { patch["shop"]["provozovna_cislo"] = json!(v); }
     if let Some(v) = req.sidlo { patch["shop"]["sidlo"] = json!(v); }
     if let Some(v) = req.zapis_rejstrik { patch["shop"]["zapis_rejstrik"] = json!(v); }
-    if let Some(v) = req.receipt_footer { patch["shop"]["receipt_footer"] = json!(v); }
+    if let Some(v) = req.receipt_footer {
+        if v.chars().count() > 500 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Patka účtenky může mít nejvýše 500 znaků."})),
+            )
+                .into_response();
+        }
+        patch["shop"]["receipt_footer"] = json!(v);
+    }
     let saved = s.config.write().unwrap().save_overrides(&patch);
     match saved {
         Ok(()) => {
@@ -2685,6 +2658,45 @@ struct DateQuery {
     date: Option<String>,
 }
 
+fn auto_print_json(s: &AppState) -> Value {
+    let (last_auto_z, last_auto_email, last_auto_monthly) = {
+        let db = s.db.lock().unwrap();
+        (
+            db::get_meta(&db, "last_auto_z_report_date").ok().flatten(),
+            db::get_meta(&db, "last_auto_daily_email_date").ok().flatten(),
+            db::get_meta(&db, "last_auto_monthly_z_report_ym").ok().flatten(),
+        )
+    };
+    let cfg = s.cfg();
+    json!({
+        "enabled": cfg.ops.auto_z_report_enabled,
+        "hour": cfg.ops.auto_z_report_hour,
+        "last_printed_date": last_auto_z,
+        "daily_email": cfg.ops.auto_daily_summary_email,
+        "last_email_date": last_auto_email,
+        "monthly_print": cfg.ops.auto_monthly_z_report_enabled,
+        "last_monthly_ym": last_auto_monthly,
+        "owner_email": cfg.mail.owner_email,
+        "owner_recipient": cfg.owner_alert_recipient(),
+        "can_send_mail": cfg.can_send_mail(),
+        "has_printer": crate::ops::has_configured_printer(&cfg),
+        "today": db::prague_today_ymd(),
+    })
+}
+
+fn is_valid_email_addr(s: &str) -> bool {
+    if s.is_empty() || s.len() > 254 || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else { return false };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
 /// GET /api/admin/daily-report?date=YYYY-MM-DD — Z-report metrics + formatted thermal text.
 async fn api_daily_report(State(s): State<Arc<AppState>>, Query(q): Query<DateQuery>) -> Response {
     let ymd = q
@@ -2712,12 +2724,116 @@ async fn api_daily_report(State(s): State<Arc<AppState>>, Query(q): Query<DateQu
     };
     let cfg = s.cfg();
     let text = crate::receipt::render_z_report(&cfg, &report);
+    let auto_print = auto_print_json(&s);
     Json(json!({
         "report": report,
         "text": text,
         "vat_rates": { "basic": cfg.vat.basic_rate, "reduced": cfg.vat.reduced_rate },
+        "auto_print": auto_print,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct DailyAutoPrintReq {
+    enabled: bool,
+    hour: u8,
+    #[serde(default)]
+    daily_email: Option<bool>,
+    #[serde(default)]
+    monthly_print: Option<bool>,
+    #[serde(default)]
+    owner_email: Option<String>,
+}
+
+/// POST /api/admin/daily-report/auto — toggle automatic end-of-day Z-report printing,
+/// daily owner summary email (+ inline owner_email), monthly Z-report print on the 1st,
+/// and pick hour (0..=23).
+async fn api_daily_report_auto(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<DailyAutoPrintReq>,
+) -> Response {
+    if req.hour > 23 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Hodina musí být v rozsahu 0 až 23."})),
+        )
+            .into_response();
+    }
+    let clean_owner = match req.owner_email {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() && !is_valid_email_addr(&trimmed) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "Zadejte platný e-mail (např. majitel@seznam.cz)."})),
+                )
+                    .into_response();
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let (daily_email, prev_monthly, monthly_print) = {
+        let cfg = s.cfg();
+        (
+            req.daily_email.unwrap_or(cfg.ops.auto_daily_summary_email),
+            cfg.ops.auto_monthly_z_report_enabled,
+            req.monthly_print.unwrap_or(cfg.ops.auto_monthly_z_report_enabled),
+        )
+    };
+    let mut patch = json!({
+        "ops": {
+            "auto_z_report_enabled": req.enabled,
+            "auto_z_report_hour": req.hour,
+            "auto_daily_summary_email": daily_email,
+            "auto_monthly_z_report_enabled": monthly_print,
+        }
+    });
+    if let Some(email) = clean_owner {
+        patch["mail"] = json!({ "owner_email": email });
+    }
+    let save_res = {
+        let mut cfg = s.config.write().unwrap();
+        cfg.save_overrides(&patch)
+    };
+    match save_res {
+        Ok(()) => {
+            if !prev_monthly && monthly_print {
+                let prague = db::prague_now();
+                if prague.day() > 1 {
+                    let prev_ym = crate::ops::prev_calendar_ym(prague.year(), prague.month() as u8);
+                    let db = s.db.lock().unwrap();
+                    let _ = db::set_meta(&db, "last_auto_monthly_z_report_ym", &prev_ym);
+                }
+            }
+            let mut ap = auto_print_json(&s);
+            ap["ok"] = json!(true);
+            Json(ap).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/admin/hardware/setup-usb-printer — 1-click setup binding a USB printer port
+/// (`USB001`..) to Windows' built-in `Generic / Text Only` driver (zero vendor download).
+async fn api_hw_setup_usb_printer() -> Response {
+    let res = tokio::task::spawn_blocking(crate::hardware::winspool::setup_generic_usb_printer)
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(name) => Json(json!({
+            "ok": true,
+            "printer_name": name,
+            "msg": format!("Tiskárna „{name}“ je připravená. Klikněte na Vytisknout zkušební účtenku a Uložit."),
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
 }
 
 #[derive(Default, Deserialize)]

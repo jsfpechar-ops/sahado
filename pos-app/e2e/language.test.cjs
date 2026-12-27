@@ -10,8 +10,7 @@ test("Vietnamese by default, Czech by flag, receipts stay Czech", async (t) => {
   t.after(() => c.browser.close());
   const { page } = c;
 
-  // The loading screen is up first and a click skips it.
-  await page.click("#splash");
+  // The loading screen clears automatically as soon as config & goods load (no artificial delay).
   await page.waitForSelector("#splash", { state: "detached" });
   assert.match(await page.textContent("#btn-pay"), /THANH TOÁN/);
 

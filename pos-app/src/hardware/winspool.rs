@@ -18,11 +18,12 @@ pub struct WindowsPrinterInfo {
     pub likely_pos: bool,
 }
 
-/// Heuristic: highlight thermal / receipt printers at the top of the UI dropdown
-/// (skipping virtual PDF/OneNote/Fax printers when sorting).
-#[allow(dead_code)]
-pub fn is_likely_pos_printer(name: &str, port_name: &str, driver_name: &str) -> bool {
-    let hay = format!("{name} {port_name} {driver_name}").to_ascii_lowercase();
+/// True when the printer name or driver explicitly indicates a thermal/POS
+/// receipt printer (or Windows' `Generic / Text Only` driver) — unlike
+/// `is_likely_pos_printer`, does NOT match arbitrary A4 printers just for
+/// being connected to `USB00x`.
+pub fn is_explicit_pos_printer(name: &str, driver_name: &str) -> bool {
+    let hay = format!("{name} {driver_name}").to_ascii_lowercase();
     let virtual_noise = ["pdf", "xps", "onenote", "fax", "microsoft print"];
     if virtual_noise.iter().any(|k| hay.contains(k)) {
         return false;
@@ -31,14 +32,29 @@ pub fn is_likely_pos_printer(name: &str, port_name: &str, driver_name: &str) -> 
         "epson", "tm-", "bixolon", "srp-", "xprinter", "xp-", "star ", "tsp",
         "posiflex", "virtuos", "birch", "rongta", "citizen", "ct-s", "custom",
         "sewoo", "gprinter", "pos-", "pos ", "receipt", "thermal", "80mm",
-        "58mm", "usb00", "pokladn", "uctenk",
+        "58mm", "pokladn", "uctenk", "generic / text only",
     ];
     pos_hints.iter().any(|k| hay.contains(k))
 }
 
+/// Heuristic: highlight thermal / receipt printers at the top of the UI dropdown
+/// (skipping virtual PDF/OneNote/Fax printers when sorting).
+#[allow(dead_code)]
+pub fn is_likely_pos_printer(name: &str, port_name: &str, driver_name: &str) -> bool {
+    if is_explicit_pos_printer(name, driver_name) {
+        return true;
+    }
+    let hay = format!("{name} {port_name} {driver_name}").to_ascii_lowercase();
+    let virtual_noise = ["pdf", "xps", "onenote", "fax", "microsoft print"];
+    if virtual_noise.iter().any(|k| hay.contains(k)) {
+        return false;
+    }
+    hay.contains("usb00")
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{is_likely_pos_printer, HardwareError, WindowsPrinterInfo};
+    use super::{is_explicit_pos_printer, is_likely_pos_printer, HardwareError, WindowsPrinterInfo};
     use std::ffi::{c_void, OsStr, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
@@ -305,6 +321,71 @@ mod imp {
         }
         Ok(())
     }
+    /// 1-click helper: binds the first unused (or first detected) Windows USB printer
+    /// port (`USB001`..) to Windows' built-in `Generic / Text Only` driver so ESC/POS
+    /// printers work with zero vendor driver downloads. Idempotent: reuses an existing
+    /// online POS/Generic USB printer if present (ignoring A4 printers and offline rows).
+    pub fn setup_generic_usb_printer() -> Result<String, String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        for p in list_windows_printers() {
+            if !p.is_offline
+                && p.port_name.to_ascii_uppercase().starts_with("USB")
+                && is_explicit_pos_printer(&p.name, &p.driver_name)
+            {
+                return Ok(p.name);
+            }
+        }
+        let ps = r#"
+$ErrorActionPreference = 'Stop'
+$ports = @(Get-PrinterPort | Where-Object { $_.Name -match '^USB\d+$' } | Sort-Object Name)
+if ($ports.Count -eq 0) {
+    Write-Output 'ERR:NO_USB_PORT'
+    exit 0
+}
+$used = @(Get-Printer -ErrorAction SilentlyContinue | ForEach-Object { $_.PortName })
+$port = $ports | Where-Object { $used -notcontains $_.Name } | Select-Object -First 1
+if (-not $port) {
+    $port = $ports | Select-Object -First 1
+}
+$driver = 'Generic / Text Only'
+if (-not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) {
+    Add-PrinterDriver -Name $driver
+}
+$name = 'POS Pokladní tiskárna'
+$existing = Get-Printer -Name $name -ErrorAction SilentlyContinue
+if ($existing) {
+    Set-Printer -Name $name -PortName $port.Name -DriverName $driver
+} else {
+    Add-Printer -Name $name -DriverName $driver -PortName $port.Name
+}
+Write-Output ("OK:" + $name + "|" + $port.Name)
+"#;
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let ps_exe = std::path::PathBuf::from(root)
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let out = std::process::Command::new(ps_exe)
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|_| "Nepodařilo se spustit nastavení USB tiskárny.".to_string())?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if let Some(rest) = stdout.lines().find_map(|l| l.trim().strip_prefix("OK:")) {
+            let name = rest.split('|').next().unwrap_or("POS Pokladní tiskárna");
+            return Ok(name.to_string());
+        }
+        if stdout.contains("ERR:NO_USB_PORT") {
+            return Err("Žádná USB tiskárna nebyla nalezena — zapojte ji do USB, zapněte a zkuste znovu.".into());
+        }
+        let low = format!("{stderr} {stdout}").to_ascii_lowercase();
+        if low.contains("access") || low.contains("denied") || low.contains("přístup") || low.contains("permission") || low.contains("privilege") {
+            return Err("Nepodařilo se přidat USB tiskárnu — pokladnu je potřeba spustit jako správce, nebo tiskárnu přidejte ve Windows.".into());
+        }
+        tracing::warn!("setup_generic_usb_printer failed: stdout={stdout:?} stderr={stderr:?}");
+        Err("Nepodařilo se přidat USB tiskárnu. Zkontrolujte kabel, zapněte tiskárnu a zkuste to znovu.".into())
+    }
 }
 
 #[cfg(not(windows))]
@@ -324,9 +405,13 @@ mod imp {
             "Windows tiskový spooler ('{printer_name}') je dostupný pouze na Windows"
         )))
     }
+
+    pub fn setup_generic_usb_printer() -> Result<String, String> {
+        Err("Automatické přidání USB tiskárny funguje jen na Windows.".into())
+    }
 }
 
-pub use imp::{list_windows_printers, write_raw_to_printer};
+pub use imp::{list_windows_printers, setup_generic_usb_printer, write_raw_to_printer};
 
 #[cfg(test)]
 mod tests {
@@ -341,5 +426,14 @@ mod tests {
         assert!(!is_likely_pos_printer("Microsoft Print to PDF", "PORTPROMPT:", "Microsoft Print To PDF"));
         assert!(!is_likely_pos_printer("Fax", "SHRFAX:", "Microsoft Shared Fax Driver"));
         assert!(!is_likely_pos_printer("OneNote (Desktop)", "nul:", "Send to OneNote"));
+    }
+
+    #[test]
+    fn explicit_pos_printer_ignores_generic_usb_office_printers() {
+        assert!(!is_explicit_pos_printer("HP LaserJet M110", "HP LaserJet PCLm"));
+        assert!(!is_explicit_pos_printer("Canon PIXMA TS3450", "Canon Inkjet"));
+        assert!(is_explicit_pos_printer("POS Pokladní tiskárna", "Generic / Text Only"));
+        assert!(is_explicit_pos_printer("EPSON TM-T20III Receipt", "EPSON Advanced Printer Driver"));
+        assert!(is_explicit_pos_printer("XP-80C", "XP-80"));
     }
 }

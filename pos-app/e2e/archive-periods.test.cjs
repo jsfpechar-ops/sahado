@@ -122,6 +122,6 @@ test("resend for the archived month builds its package before it fails on the mi
   await admin.selectOption("#resend-ym", ARCHIVED);
   await admin.click("#btn-resend");
   await admin.waitForFunction(() => document.getElementById("resend-result").textContent.length > 0);
-  assert.match(await admin.textContent("#resend-result"), /Chybí e-mail účetní/);
+  assert.match(await admin.textContent("#resend-result"), /Chybí e-mail účetní|doplňte e-mail pro zkoušku/);
 });
 

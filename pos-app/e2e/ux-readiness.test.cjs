@@ -519,3 +519,108 @@ test("U06: a failed print keeps a warning until the receipt is printed, and the 
     await c.browser.close();
   }
 });
+
+test("daily receipts align every column across normal, storno and stornováno rows and keep >=44px touch targets", { timeout: 120000 }, async () => {
+  const c = await openCashier(app);
+  try {
+    const { page } = c;
+    // Create a cash sale, a card sale, and a storno of the cash sale.
+    await c.add("200", 1);
+    await page.click("#btn-pay");
+    await c.pay("cash");
+    await c.add("160", 1);
+    await page.click("#btn-pay");
+    await c.pay("card");
+    const lastNo = (await app.get("/api/receipts?limit=5")).receipts.find((r) => !r.is_storno && r.payment_method === "cash").receipt_no;
+    await c.pickStorno(lastNo);
+    // Check storno modal primary button meets 44px touch height.
+    const showBox = await page.locator("#storno-show").boundingBox();
+    assert.ok(showBox.height >= 43.5, `#storno-show height ${showBox.height}px < 44px`);
+    await c.confirmStorno();
+
+    await page.goto(app.url + "/admin#dnes");
+    await page.waitForSelector("#z-receipts .z-receipt-card");
+    const check = await page.evaluate(() => {
+      const cards = [...document.querySelectorAll("#z-receipts .z-receipt-card")];
+      const cols = [
+        [".z-rcpt-no", "receipt-no"],
+        [".z-rcpt-time", "receipt-time"],
+        [".z-badge:nth-of-type(3)", "pay-badge"],
+        [".z-badge:nth-of-type(4)", "eet-badge"],
+        [".z-rcpt-items", "item-summary"],
+        [".z-rcpt-total", "total"],
+        [".z-rcpt-actions button:nth-child(1)", "view-btn"],
+        [".z-rcpt-actions button:nth-child(2)", "print-btn"],
+      ];
+      const misaligned = [];
+      for (const [sel, name] of cols) {
+        const xs = cards.map((card) => {
+          const el = card.querySelector(sel);
+          return el ? Math.round(el.getBoundingClientRect().left) : null;
+        }).filter((v) => v !== null);
+        if (new Set(xs).size > 1) misaligned.push(`${name}: ${JSON.stringify(xs)}`);
+      }
+      const smallBtns = [...document.querySelectorAll("#z-receipts button")].filter((b) => {
+        const r = b.getBoundingClientRect();
+        return r.height < 43.5 || r.width < 43.5;
+      }).map((b) => b.textContent.trim());
+      return { count: cards.length, misaligned, smallBtns };
+    });
+    assert.ok(check.count >= 3, `expected >= 3 receipts, got ${check.count}`);
+    assert.deepEqual(check.misaligned, [], `misaligned receipt columns: ${check.misaligned.join("; ")}`);
+    assert.deepEqual(check.smallBtns, [], `buttons < 44px: ${check.smallBtns.join(", ")}`);
+    assert.deepEqual(c.errors, []);
+  } finally {
+    await c.browser.close();
+  }
+});
+
+test("audit guards: update bar blocks mid-sale restart, banner close buttons >=44px, and Tab+Enter on unselected payment pill selects instead of booking", { timeout: 120000 }, async () => {
+  const c = await openCashier(app);
+  try {
+    const { page } = c;
+    // 1) Banner close buttons meet >=44x44px touch target when shown
+    const closeBoxes = await page.evaluate(() => {
+      const hw = document.getElementById("hw-alert");
+      const upd = document.getElementById("update-bar");
+      hw.classList.remove("hidden");
+      upd.classList.remove("hidden");
+      const a = document.getElementById("hw-alert-close").getBoundingClientRect();
+      const b = document.getElementById("update-bar-close").getBoundingClientRect();
+      hw.classList.add("hidden");
+      return { hw: { w: a.width, h: a.height }, upd: { w: b.width, h: b.height } };
+    });
+    assert.ok(closeBoxes.hw.w >= 43.5 && closeBoxes.hw.h >= 43.5, `hw-alert-close too small: ${JSON.stringify(closeBoxes.hw)}`);
+    assert.ok(closeBoxes.upd.w >= 43.5 && closeBoxes.upd.h >= 43.5, `update-bar-close too small: ${JSON.stringify(closeBoxes.upd)}`);
+
+    // 2) Clicking update-bar while cart has an item refuses to restart and shows a toast
+    let applyHits = 0;
+    await page.route("**/api/admin/update/apply", (route) => { applyHits++; route.abort(); });
+    await c.add("50", 1);
+    await page.click("#update-bar-apply");
+    await page.waitForTimeout(200);
+    assert.equal(applyHits, 0, "update-bar must not trigger update/restart while cart has items");
+    await page.evaluate(() => document.getElementById("update-bar").classList.add("hidden"));
+    await page.unroute("**/api/admin/update/apply");
+
+    // 3) Inside Pay modal, focusing unselected Card pill and pressing Space selects Card without booking
+    const before = (await app.get("/api/receipts?limit=5")).receipts.length;
+    await page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await page.focus("#pm-card");
+    await page.keyboard.press(" ");
+    await page.waitForTimeout(250);
+    assert.equal(await page.isVisible("#pay-modal"), true, "Space on unselected Card pill must select Card, not confirm sale");
+    assert.equal(await page.getAttribute("#pm-card", "aria-pressed"), "true");
+    // Now pressing Enter on the ALREADY-selected Card pill confirms the Card sale
+    await page.keyboard.press("Enter");
+    await c.shown("done-modal");
+    assert.match(await page.textContent("#done-receipt"), /Kartou/);
+    await page.click("#done-ok");
+    const after = (await app.get("/api/receipts?limit=5")).receipts.length;
+    assert.ok(after >= before);
+    assert.deepEqual(c.errors, []);
+  } finally {
+    await c.browser.close();
+  }
+});

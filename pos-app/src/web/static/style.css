@@ -33,17 +33,18 @@ body.pos-body { height: 100vh; display: flex; flex-direction: column; overflow: 
 
 /* Live EET / internet / RAM / system traffic-light badge in the top bar */
 /* A missing device: a strip in the page flow, so it never covers buttons. */
-.hw-alert { position: relative; flex: none; background: #b45309; color: #fff; padding: 7px 42px; text-align: center; font-weight: 700; }
+.hw-alert { position: relative; flex: none; background: #b45309; color: #fff; padding: 10px 52px; text-align: center; font-weight: 700; min-height: 44px; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; }
 .hw-alert a { color: #fff; margin-left: 10px; }
 .hw-alert-close {
-  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
   background: transparent; border: none; color: #fff; cursor: pointer;
-  font-size: 1.35rem; line-height: 1; padding: 4px 10px; border-radius: 4px; font-weight: 700;
+  min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 1.4rem; line-height: 1; padding: 0; border-radius: 6px; font-weight: 700;
 }
 .hw-alert-close:hover { background: rgba(255,255,255,.18); }
 .update-bar {
-  position: relative; flex: none; background: #1d4ed8; color: #fff;
-  padding: 6px 42px; display: flex; align-items: center; justify-content: center; gap: 10px; font-weight: 700;
+  position: relative; flex: none; background: #1d4ed8; color: #fff; min-height: 44px;
+  padding: 6px 52px; display: flex; align-items: center; justify-content: center; gap: 10px; font-weight: 700;
 }
 .signal-pill {
   display: inline-flex; align-items: center; gap: 7px;
@@ -342,6 +343,7 @@ button.danger { background: #b91c1c; border: 2px solid #991b1b; color: #fff; bor
 .refund-row summary, #storno-part summary { cursor: pointer; }
 .refund-row input { width: 90px; text-align: right; }
 .modal-box input, .modal-box select { padding: 10px; min-height: 44px; font-size: 1rem; font-weight: 600; color: #0f172a; border: 2px solid #94a3b8; border-radius: 8px; }
+.modal-box button, .modal-box a.primary, .modal-box a.ghost { min-height: 44px; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .modal-actions button, .modal-actions a { min-height: 44px; }
 .done-box { max-width: 500px; }
@@ -390,9 +392,10 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .hw-actions button { margin-top: 0; }
 .hw-scan-test-box { background: #f8fafc; border: 1px dashed #9db8e8; border-radius: 8px; padding: 10px; margin-top: 10px; }
 .hw-scan-test-box input { margin: 6px 0; }
-.bc-table { width: 100%; border-collapse: collapse; font-size: .9rem; margin-top: 8px; }
-.bc-table th, .bc-table td { border-bottom: 1px solid #eee; padding: 6px 8px; text-align: left; }
-.bc-table button { margin-top: 0; padding: 4px 8px; }
+.bc-table { width: 100%; border-collapse: collapse; font-size: .95rem; margin-top: 8px; }
+.bc-table th, .bc-table td { border-bottom: 1.5px solid #cbd5e1; padding: 8px 10px; text-align: left; }
+.bc-table button { margin-top: 0; padding: 8px 14px; }
+.bc-table button + button { margin-left: 8px; }
 
 .z-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-top: 12px; }
 .z-kpi { background: #f8fafc; border: 2px solid #334155; border-radius: 10px; padding: 12px 14px; }
@@ -400,18 +403,18 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .z-kpi .z-val { font-size: 1.35rem; font-weight: 800; color: #0f172a; margin-top: 3px; font-variant-numeric: tabular-nums; }
 .z-receipt-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .z-receipt-card {
-  background: #fff; border: 2px solid #334155; border-radius: 10px; padding: 8px 12px;
+  background: #fff; border: 2px solid #334155; border-radius: 10px; padding: 8px 12px 8px 16px;
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   box-shadow: 0 1px 2px rgba(15,23,42,.08);
 }
-.z-receipt-card.is-storno { box-shadow: inset 6px 0 0 #b91c1c, 0 1px 2px rgba(15,23,42,.08); padding-left: 16px; background: #fef2f2; }
+.z-receipt-card.is-storno { box-shadow: inset 6px 0 0 #b91c1c, 0 1px 2px rgba(15,23,42,.08); background: #fef2f2; }
 .z-rcpt-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.z-rcpt-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
-.z-rcpt-no { font-size: 1rem; font-weight: 800; color: #0f172a; }
-.z-rcpt-time { font-size: .92rem; font-weight: 700; color: #334155; font-variant-numeric: tabular-nums; }
+.z-rcpt-meta { display: grid; grid-template-columns: 82px 76px 96px 96px; align-items: center; gap: 8px; }
+.z-rcpt-no { font-size: 1rem; font-weight: 800; color: #0f172a; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.z-rcpt-time { font-size: .92rem; font-weight: 700; color: #334155; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .z-badge {
-  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 6px;
-  font-size: .82rem; font-weight: 700; border: 1.5px solid #64748b; background: #f1f5f9; color: #0f172a;
+  display: inline-flex; align-items: center; justify-content: center; width: 100%; padding: 2px 6px; border-radius: 6px;
+  font-size: .82rem; font-weight: 700; border: 1.5px solid #64748b; background: #f1f5f9; color: #0f172a; white-space: nowrap;
 }
 .z-badge.ok { background: #dcfce7; border-color: #15803d; color: #14532d; }
 .z-badge.warn { background: #fef3c7; border-color: #b45309; color: #78350f; }
@@ -437,6 +440,8 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .z-storno-spacer { width: 100%; }
 @media (max-width: 740px) {
   .z-receipt-card { flex-direction: column; align-items: stretch; gap: 8px; }
+  .z-rcpt-meta { display: flex; flex-wrap: wrap; gap: 6px 8px; }
+  .z-badge { width: auto; padding: 2px 8px; }
   .z-rcpt-right { justify-content: space-between; flex-wrap: wrap; padding-top: 6px; border-top: 1.5px solid #cbd5e1; }
   .z-rcpt-total { min-width: 0; text-align: left; }
   .z-rcpt-actions { display: flex; flex-wrap: wrap; gap: 10px; }
@@ -657,7 +662,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .admin .hw-actions, .admin .hw-toolbar { align-items: stretch; gap: 10px; }
 .admin .hw-actions > *, .admin .hw-toolbar > * { margin: 0; }
 .admin .hw-toolbar input[type=date] { min-height: 48px; font-size: 1rem; padding: 0 12px; }
-.admin .goods-head .ghost, .admin .bc-table button { min-height: 40px; padding: 6px 12px; font-size: .92rem; }
+.admin .goods-head .ghost, .admin .bc-table button { min-height: 44px; padding: 8px 14px; font-size: .95rem; }
 .admin h1 .ghost { vertical-align: middle; }
 /* The two main tabs share the width. */
 #views a { flex: 1 1 0; min-height: 56px; font-size: 1.1rem; }
@@ -677,3 +682,28 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .admin .local-box p { margin: 4px 0; font-size: 1.1em; }
 .admin #local-loss-wrap:not(.hidden) { display: block; margin: 10px 0; font-weight: 700; }
 .admin .local-pick b { margin-left: 8px; }
+
+/* Automatic end-of-day Z-report toggle + hour picker */
+.z-auto-bar {
+  display: flex; flex-direction: column; gap: 6px;
+  margin-top: 10px; padding: 10px 14px;
+  background: #f8fafc; border: 2px solid #475569; border-radius: 10px;
+}
+.z-auto-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.z-auto-extras { padding-top: 6px; border-top: 1.5px solid #cbd5e1; }
+.card .z-auto-toggle {
+  display: inline-flex; align-items: center; gap: 10px; margin: 0;
+  min-height: 44px; cursor: pointer; font-size: .98rem; font-weight: 700; color: #0f172a;
+}
+.card .z-auto-toggle input[type="checkbox"] { width: 22px; height: 22px; cursor: pointer; flex: none; }
+.card .z-auto-hour-wrap {
+  display: inline-flex; align-items: center; gap: 8px; margin: 0;
+  font-size: 1rem; font-weight: 700; color: #0f172a;
+}
+.card #z-auto-hour { width: auto; min-height: 44px; padding: 6px 12px; font-size: 1rem; font-weight: 700; }
+.z-auto-owner-row { padding: 4px 0 6px 32px; }
+.z-auto-owner-row label { margin: 0 0 4px; font-size: .92rem; }
+.z-auto-owner-row .field-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.z-auto-owner-row input { flex: 1 1 240px; max-width: 360px; min-height: 44px; }
+.z-auto-owner-row button { margin-top: 0; min-height: 44px; flex: none; }
+#z-auto-status { font-size: .95rem; font-weight: 700; padding-top: 4px; }
