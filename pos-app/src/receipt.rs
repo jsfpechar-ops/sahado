@@ -131,7 +131,6 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     lines.push(dash.clone());
 
     // --- Items ---
-    let mut total_rp_hale: i64 = 0;
     for it in &sale.items {
         let qty = it.qty.max(1);
         let unit_hale = it.line_hale / qty;
@@ -152,17 +151,13 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
             }
         }
         if it.recycling_fee_hale != 0 {
-            total_rp_hale += it.recycling_fee_hale;
-            let unit_rp = (it.recycling_fee_hale / qty).abs();
-            pair(
-                &mut lines,
-                &format!("  z toho RP ({qty} ks x {})", fmt_czk_comma(unit_rp)),
-                &kc(it.recycling_fee_hale),
-            );
+            let rp_note = format!("(Cena včetně recykl. příspěvku {} s DPH)", kc(it.recycling_fee_hale));
+            if rp_note.chars().count() + 1 <= w {
+                lines.push(format!(" {rp_note}"));
+            } else {
+                wrapped(&mut lines, &rp_note);
+            }
         }
-    }
-    if total_rp_hale != 0 {
-        pair(&mut lines, "Recyklační příspěvek celkem:", &kc(total_rp_hale));
     }
     lines.push(dash.clone());
 
@@ -790,11 +785,11 @@ mod tests {
         sale.items = vec![
             SaleItemInput {
                 position: 1,
-                label: "Sluchátka USB-C".into(),
+                label: "Žárovka 60w".into(),
                 vat_rate: 21,
                 qty: 2,
-                line_hale: 39_800,
-                recycling_fee_hale: 300,
+                line_hale: 3_400,
+                recycling_fee_hale: 400,
                 orig_item_id: None,
             },
             SaleItemInput {
@@ -807,19 +802,29 @@ mod tests {
                 orig_item_id: None,
             },
         ];
-        let txt = render_receipt(&cfg, &sale);
-        assert!(txt.contains("z toho RP (2 ks x 1,50)"), "{txt}");
-        assert!(txt.contains("3,00 Kč"), "{txt}");
-        assert!(txt.contains("Recyklační příspěvek celkem:"), "{txt}");
-        // Non-electronics item has no RP line; total appears once.
-        assert_eq!(txt.matches("z toho RP").count(), 1, "{txt}");
-        for line in txt.lines() {
+        let mut cfg80 = test_cfg();
+        cfg80.hardware.printer_cols = 48;
+        let txt80 = render_receipt(&cfg80, &sale);
+        assert!(
+            txt80.contains(" (Cena včetně recykl. příspěvku 4,00 Kč s DPH)"),
+            "{txt80}"
+        );
+        // Non-electronics item has no RP line.
+        assert_eq!(txt80.matches("recykl. příspěvku").count(), 1, "{txt80}");
+        for line in txt80.lines() {
+            assert!(line.chars().count() <= cfg80.hardware.printer_cols, "line too wide: {line:?}");
+        }
+
+        // 58 mm paper wraps cleanly within 32 columns.
+        let txt32 = render_receipt(&cfg, &sale);
+        assert!(txt32.contains("(Cena včetně recykl. příspěvku"), "{txt32}");
+        assert!(txt32.contains("4,00 Kč s DPH)"), "{txt32}");
+        for line in txt32.lines() {
             assert!(line.chars().count() <= cfg.hardware.printer_cols, "line too wide: {line:?}");
         }
 
         // Sale without any electronics prints no RP lines at all.
-        let plain = render_receipt(&cfg, &test_sale(10_000));
-        assert!(!plain.contains("z toho RP"), "{plain}");
-        assert!(!plain.contains("Recyklační příspěvek celkem:"), "{plain}");
+        let plain = render_receipt(&cfg80, &test_sale(10_000));
+        assert!(!plain.contains("recykl. příspěvku"), "{plain}");
     }
 }
