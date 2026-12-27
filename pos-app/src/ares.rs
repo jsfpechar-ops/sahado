@@ -28,16 +28,17 @@ pub fn normalize_ico(raw: &str) -> Option<String> {
 }
 
 fn parse_company(v: &Value) -> Option<Company> {
-    let text = |x: &Value| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let valid_dic = |x: &Value| text(x).filter(|d| crate::config::validate_eic(d).is_ok());
-    let vat_active = v["seznamRegistraci"]["stavZdrojeDph"] == "AKTIVNI"
-        || v["seznamRegistraci"]["stavZdrojeSkDph"] == "AKTIVNI";
+    let text = |x: Option<&Value>| x?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let valid_dic = |x: Option<&Value>| text(x).filter(|d| crate::config::validate_eic(d).is_ok());
+    let reg = v.get("seznamRegistraci");
+    let vat_active = reg.and_then(|r| r.get("stavZdrojeDph")).and_then(Value::as_str) == Some("AKTIVNI")
+        || reg.and_then(|r| r.get("stavZdrojeSkDph")).and_then(Value::as_str) == Some("AKTIVNI");
     Some(Company {
-        ico: text(&v["ico"])?,
-        name: text(&v["obchodniJmeno"])?,
-        address: text(&v["sidlo"]["textovaAdresa"])?,
-        dic: if vat_active { valid_dic(&v["dicSkDph"]).or_else(|| valid_dic(&v["dic"])) } else { None },
-        ended: v["datumZaniku"].is_string(),
+        ico: text(v.get("ico"))?,
+        name: text(v.get("obchodniJmeno"))?,
+        address: text(v.get("sidlo").and_then(|s| s.get("textovaAdresa")))?,
+        dic: if vat_active { valid_dic(v.get("dicSkDph")).or_else(|| valid_dic(v.get("dic"))) } else { None },
+        ended: v.get("datumZaniku").is_some_and(Value::is_string),
     })
 }
 

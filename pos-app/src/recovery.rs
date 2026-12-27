@@ -105,6 +105,51 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+const RESTORE_JOURNAL_SUFFIX: &str = ".restore-journal";
+
+/// Resume an emergency restore file swap that was interrupted by a power cut.
+/// Returns `Ok(true)` if an interrupted swap was completed.
+pub fn resume_interrupted_restore(db_path: &Path) -> Result<bool, String> {
+    let journal = with_suffix(db_path, RESTORE_JOURNAL_SUFFIX);
+    if !journal.exists() {
+        return Ok(false);
+    }
+    let staged = with_suffix(db_path, ".restore");
+    let stamp = std::fs::read_to_string(&journal)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or_else(|| time::OffsetDateTime::now_utc().unix_timestamp().to_string());
+
+    if staged.exists() {
+        for suffix in ["", "-wal", "-shm"] {
+            let from = with_suffix(db_path, suffix);
+            if from.exists() {
+                let to = with_suffix(db_path, &format!(".damaged-{stamp}{suffix}"));
+                if !to.exists() {
+                    std::fs::rename(&from, &to)
+                        .map_err(|e| format!("odložení poškozené databáze při dokončení obnovy selhalo: {e}"))?;
+                } else {
+                    let alt = with_suffix(db_path, &format!(".damaged-{stamp}-resumed{suffix}"));
+                    std::fs::rename(&from, &alt)
+                        .map_err(|e| format!("odložení poškozené databáze při dokončení obnovy selhalo: {e}"))?;
+                }
+            }
+        }
+        std::fs::rename(&staged, db_path)
+            .map_err(|e| format!("dokončení aktivace zálohy selhalo: {e}"))?;
+        let _ = std::fs::remove_file(&journal);
+        tracing::warn!("resumed interrupted emergency restore for {}", db_path.display());
+        return Ok(true);
+    }
+
+    // Staged file was already moved into place before the crash; clean up leftover journal.
+    if db_path.exists() {
+        let _ = std::fs::remove_file(&journal);
+    }
+    Ok(false)
+}
+
 /// Move the damaged DB aside, put the newest good backup in its place and make
 /// sure receipt numbers continue above anything the damaged DB may have used.
 pub fn restore_newest_backup(p: &DbPaths) -> Result<String, String> {
@@ -113,6 +158,7 @@ pub fn restore_newest_backup(p: &DbPaths) -> Result<String, String> {
 
     // 1. Prepare the replacement completely BEFORE touching the damaged files.
     let staged = with_suffix(&p.db_path, ".restore");
+    let journal = with_suffix(&p.db_path, RESTORE_JOURNAL_SUFFIX);
     let _ = std::fs::remove_file(&staged);
     let plain = backup_bytes(&backup).map_err(|e| format!("kopie zálohy selhala: {e}"))?;
     std::fs::write(&staged, &plain).map_err(|e| format!("kopie zálohy selhala: {e}"))?;
@@ -127,14 +173,27 @@ pub fn restore_newest_backup(p: &DbPaths) -> Result<String, String> {
             .flatten()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        let floor = max_no.max(old_floor) + RECEIPT_NO_GAP;
+        let floor = max_no
+            .max(old_floor)
+            .checked_add(RECEIPT_NO_GAP)
+            .ok_or_else(|| "přetečení číselné řady při nouzové obnově".to_string())?;
         crate::db::set_meta(&conn, "receipt_no_floor", &floor.to_string())
             .map_err(|e| e.to_string())?;
+        let verified_floor = crate::db::get_meta(&conn, "receipt_no_floor")
+            .map_err(|e| e.to_string())?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if verified_floor < floor {
+            return Err("nepodařilo se ověřit číselnou řadu v připravené záloze".into());
+        }
+        let next_no = floor
+            .checked_add(1)
+            .ok_or_else(|| "přetečení číselné řady při nouzové obnově".to_string())?;
         conn.execute(
             "INSERT INTO ops_events (ts, level, code, subsystem, message) VALUES (?1, 'error', 'DB_RESTORED', 'db', ?2)",
             rusqlite::params![
                 crate::db::now_rfc3339(),
-                format!("databáze obnovena ze zálohy {}; číslování pokračuje od {}", backup.display(), floor + 1)
+                format!("databáze obnovena ze zálohy {}; číslování pokračuje od {next_no}", backup.display())
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -146,7 +205,17 @@ pub fn restore_newest_backup(p: &DbPaths) -> Result<String, String> {
         .and_then(|f| f.sync_all())
         .map_err(|e| e.to_string())?;
 
-    // 2. Move the damaged files aside (never delete them).
+    // 2. Write and sync the swap journal so a power cut during file rename resumes on boot.
+    {
+        use std::io::Write;
+        let mut jf = std::fs::File::create(&journal)
+            .map_err(|e| format!("zápis žurnálu obnovy selhal: {e}"))?;
+        jf.write_all(stamp.to_string().as_bytes())
+            .and_then(|_| jf.sync_all())
+            .map_err(|e| format!("synchronizace žurnálu obnovy selhala: {e}"))?;
+    }
+
+    // 3. Move the damaged files aside (never delete them).
     for suffix in ["", "-wal", "-shm"] {
         let from = with_suffix(&p.db_path, suffix);
         if from.exists() {
@@ -155,8 +224,9 @@ pub fn restore_newest_backup(p: &DbPaths) -> Result<String, String> {
         }
     }
 
-    // 3. Activate the replacement.
+    // 4. Activate the replacement and clear the journal.
     std::fs::rename(&staged, &p.db_path).map_err(|e| format!("aktivace zálohy selhala: {e}"))?;
+    let _ = std::fs::remove_file(&journal);
     Ok(backup.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
 }
 
@@ -480,6 +550,33 @@ mod tests {
             let body = reqwest::get(format!("http://127.0.0.1:{chosen}/recovery")).await.unwrap();
             assert_eq!(body.status(), 200);
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_emergency_swap_resumes_cleanly_at_boot() {
+        let dir = fixture_dir("resume_swap");
+        let db_path = dir.join("pos.db");
+        let staged = with_suffix(&db_path, ".restore");
+        let journal = with_suffix(&db_path, RESTORE_JOURNAL_SUFFIX);
+
+        // Prepare a valid staged DB with receipt_no_floor=1050.
+        let c = Connection::open(&staged).unwrap();
+        crate::db::migrate(&c).unwrap();
+        crate::db::set_meta(&c, "receipt_no_floor", "1050").unwrap();
+        drop(c);
+
+        // Simulate power cut right after writing journal while damaged DB is still at pos.db.
+        std::fs::write(&db_path, b"corrupted db bytes").unwrap();
+        std::fs::write(&journal, "1700000000").unwrap();
+
+        assert!(resume_interrupted_restore(&db_path).unwrap());
+        assert!(!journal.exists(), "journal cleared after resume");
+        assert!(!staged.exists(), "staged file activated");
+        let restored = crate::db::open(&db_path).unwrap();
+        assert_eq!(crate::db::get_meta(&restored, "receipt_no_floor").unwrap().as_deref(), Some("1050"));
+        assert!(with_suffix(&db_path, ".damaged-1700000000").exists(), "damaged db preserved");
+        drop(restored);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

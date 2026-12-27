@@ -122,7 +122,7 @@ pub fn failed_newer_version() -> Option<String> {
 
 fn failed_newer_version_at(path: &Path, running: (u64, u64, u64)) -> Option<String> {
     let v = parse_json_file_text(&std::fs::read_to_string(path).ok()?).ok()?;
-    v["quarantined_tags"]
+    v.get("quarantined_tags")?
         .as_array()?
         .iter()
         .filter_map(|t| t.as_str())
@@ -146,8 +146,8 @@ fn is_quarantined_at(path: &Path, tag: &str) -> bool {
     if wanted.is_empty() {
         return false;
     }
-    v["quarantined_tags"]
-        .as_array()
+    v.get("quarantined_tags")
+        .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|x| x.as_str())
@@ -171,7 +171,7 @@ fn quarantine_tag_at(path: &Path, tag: &str, reason: &str) -> Result<(), String>
         .ok()
         .and_then(|t| parse_json_file_text(&t).ok())
         .and_then(|v| {
-            v["quarantined_tags"].as_array().map(|a| {
+            v.get("quarantined_tags").and_then(Value::as_array).map(|a| {
                 a.iter()
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
                     .collect()
@@ -241,38 +241,52 @@ pub async fn check_latest(state: &AppState) -> Result<Option<ReleaseInfo>, Strin
     }
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
     // Policy (CTO verdict): pre-releases are never offered to the shop.
-    if v["prerelease"].as_bool().unwrap_or(false) || v["draft"].as_bool().unwrap_or(false) {
+    if v.get("prerelease").and_then(Value::as_bool).unwrap_or(false)
+        || v.get("draft").and_then(Value::as_bool).unwrap_or(false)
+    {
         return Ok(None);
     }
-    let tag = v["tag_name"].as_str().unwrap_or("").to_string();
+    let tag = v.get("tag_name").and_then(Value::as_str).unwrap_or("").to_string();
     let version = match parse_version(&tag) {
         Some(v) => v,
         None => return Ok(None),
     };
-    let assets = v["assets"].as_array().cloned().unwrap_or_default();
+    let assets = v
+        .get("assets")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     if assets.is_empty() {
         return Ok(None);
     }
     let pick = |name: &str| name.contains("pos") && name.ends_with(".exe");
     let Some(asset) = assets
         .iter()
-        .find(|a| a["name"].as_str().map(pick).unwrap_or(false))
+        .find(|a| a.get("name").and_then(Value::as_str).is_some_and(pick))
         .cloned()
     else {
         return Ok(None);
     };
-    let asset_name = asset["name"].as_str().unwrap_or("").to_string();
-    let asset_url = asset["browser_download_url"].as_str().unwrap_or("").to_string();
-    let mut sha256 = asset["digest"]
-        .as_str()
+    let asset_name = asset.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    let asset_url = asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut sha256 = asset
+        .get("digest")
+        .and_then(Value::as_str)
         .and_then(|d| d.strip_prefix("sha256:"))
         .map(|s| s.to_string());
     // fallback: fetch checksums asset if present
     if sha256.is_none() {
         if let Some(cs) = assets.iter().find(|a| {
-            matches!(a["name"].as_str(), Some(n) if n == "SHA256SUMS" || n == "checksums.txt")
+            matches!(
+                a.get("name").and_then(Value::as_str),
+                Some(n) if n == "SHA256SUMS" || n == "checksums.txt"
+            )
         }) {
-            if let Some(url) = cs["browser_download_url"].as_str() {
+            if let Some(url) = cs.get("browser_download_url").and_then(Value::as_str) {
                 let req = state.http_client().get(url);
                 let txt = match apply_github_auth(req).send().await {
                     Ok(r) if r.status().is_success() => r.text().await.ok(),
@@ -281,9 +295,11 @@ pub async fn check_latest(state: &AppState) -> Result<Option<ReleaseInfo>, Strin
                 if let Some(txt) = txt {
                     for line in txt.lines() {
                         let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() == 2 && parts[1].trim_matches('*') == asset_name {
-                            sha256 = Some(parts[0].to_lowercase());
-                            break;
+                        if let [hash, fname] = parts.as_slice() {
+                            if fname.trim_matches('*') == asset_name {
+                                sha256 = Some(hash.to_lowercase());
+                                break;
+                            }
                         }
                     }
                 }
@@ -366,8 +382,15 @@ fn read_authenticode(path: &Path) -> Result<Authenticode, String> {
     let v: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("Authenticode check returned unreadable output: {e}"))?;
     Ok(Authenticode {
-        status: v["status"].as_str().unwrap_or("Unknown").to_string(),
-        thumbprint: v["thumbprint"].as_str().map(str::to_string),
+        status: v
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown")
+            .to_string(),
+        thumbprint: v
+            .get("thumbprint")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -488,8 +511,8 @@ fn write_marker_at(
         "old": old.display().to_string(),
         "swapped": swapped,
     });
-    std::fs::write(marker_file, serde_json::to_string_pretty(&marker).unwrap())
-        .map_err(|e| e.to_string())
+    let text = serde_json::to_string_pretty(&marker).map_err(|e| e.to_string())?;
+    std::fs::write(marker_file, text).map_err(|e| e.to_string())
 }
 
 /// Swap the staged `<exe>.new` over the running exe using the SAME marker +
@@ -545,12 +568,12 @@ fn marker_release() -> Result<ReleaseInfo, String> {
 fn marker_release_at(marker_file: &Path) -> Result<ReleaseInfo, String> {
     let text = std::fs::read_to_string(marker_file).map_err(|e| format!("read marker: {e}"))?;
     let m: Value = serde_json::from_str(&text).map_err(|e| format!("parse marker: {e}"))?;
-    let tag = m["tag"].as_str().unwrap_or("").to_string();
+    let tag = m.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
     let version = parse_version(&tag).ok_or("marker tag unparseable")?;
     Ok(ReleaseInfo {
         tag,
         version,
-        asset_name: m["asset"].as_str().unwrap_or("").to_string(),
+        asset_name: m.get("asset").and_then(Value::as_str).unwrap_or("").to_string(),
         asset_url: String::new(),
         sha256: None,
     })
@@ -621,10 +644,10 @@ pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
             }
         })
         .collect();
-    let backup_dir = state.cfg().backup_dir();
+    let backup_dir = state.read_cfg()?.backup_dir();
     let state_c = state.clone();
     tokio::task::spawn_blocking(move || {
-        let db = state_c.db.lock().unwrap();
+        let db = state_c.lock_db()?;
         create_verified_pre_update_backup(&db, &backup_dir, &safe_tag)
     })
     .await
@@ -658,7 +681,7 @@ pub fn finalize_pending_update() {
 fn finalize_pending_update_at(marker_file: &Path, running_version: &str) {
     let Ok(text) = std::fs::read_to_string(marker_file) else { return };
     let Ok(m) = serde_json::from_str::<Value>(&text) else { return };
-    let pending = m["version"].as_str().unwrap_or("");
+    let pending = m.get("version").and_then(Value::as_str).unwrap_or("");
     if pending == running_version {
         let _ = std::fs::remove_file(marker_file);
         tracing::info!("pending update to {pending} confirmed; keeping previous binary for one-click rollback");
@@ -666,7 +689,7 @@ fn finalize_pending_update_at(marker_file: &Path, running_version: &str) {
         tracing::warn!(
             "update marker says {pending} but running {}; keeping old binary at {:?} for rollback",
             running_version,
-            m["old"]
+            m.get("old")
         );
     }
 }

@@ -106,7 +106,9 @@ pub fn escpos_qr(text: &str) -> Option<Vec<u8>> {
         let mut row = vec![0u8; row_bytes];
         for x in 0..side {
             if code.get_module((x / DOTS) as i32, (y / DOTS) as i32) {
-                row[x / 8] |= 0x80 >> (x % 8);
+                if let Some(byte) = row.get_mut(x / 8) {
+                    *byte |= 0x80 >> (x % 8);
+                }
             }
         }
         out.extend(row);

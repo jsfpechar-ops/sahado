@@ -170,9 +170,11 @@ pub fn boot_self_check_fast(state: &Arc<AppState>) {
     // 1. DB integrity: PRAGMA quick_check must return exactly "ok".
     //    (guard dropped before set_status/record — they lock the same mutex)
     {
-        let res: rusqlite::Result<String> = {
-            let db = state.db.lock().unwrap();
-            db.query_row("PRAGMA quick_check", [], |r| r.get(0))
+        let res: Result<String, String> = match state.lock_db() {
+            Ok(db) => db
+                .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
         };
         match res {
             Ok(v) if v == "ok" => {
@@ -190,16 +192,16 @@ pub fn boot_self_check_fast(state: &Arc<AppState>) {
 
     // 2. EET cert: missing signer -> EET_CERT_MISSING; expiring < 30 days -> warn.
     {
-        let signer_present = state.signer.read().unwrap().is_some();
+        let signer_present = state.read_signer().is_ok_and(|g| g.is_some());
         if !signer_present {
             tracing::warn!("boot self-check: no EET signer loaded (EET_CERT_MISSING)");
             set_status(state, "eet_signer", "error", Some(Code::EetCertMissing.as_str()), "nebyl načten žádný platný EET certifikát");
             record(state, "error", Code::EetCertMissing.as_str(), "eet", "boot self-check: žádný platný EET certifikát není načten");
         } else {
-            let cert_not_after: Option<String> = {
-                let db = state.db.lock().unwrap();
-                db.query_row("SELECT cert_not_after FROM eet_config WHERE id=1", [], |r| r.get(0)).unwrap_or(None)
-            };
+            let cert_not_after: Option<String> = state.lock_db().ok().and_then(|db| {
+                db.query_row("SELECT cert_not_after FROM eet_config WHERE id=1", [], |r| r.get(0))
+                    .unwrap_or(None)
+            });
             if let Some(na) = cert_not_after {
                 if let Ok(d) = OffsetDateTime::parse(&na, &time::format_description::well_known::Rfc3339) {
                     let days_left = (d.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp()) / 86400;
@@ -218,11 +220,7 @@ pub fn boot_self_check_fast(state: &Arc<AppState>) {
     }
 
     // 3. Free disk space on the data_dir volume: warn below 500 MB.
-    {
-        let data_dir = {
-            let cfg = state.cfg();
-            cfg.resolve_path(&cfg.paths.data_dir)
-        };
+    if let Ok(data_dir) = state.read_cfg().map(|cfg| cfg.resolve_path(&cfg.paths.data_dir)) {
         match free_space_bytes(&data_dir) {
             Some(free) if free < 500 * 1024 * 1024 => {
                 let mb = free / (1024 * 1024);
@@ -300,7 +298,9 @@ pub fn parse_endpoint_host_port(url: &str) -> Option<String> {
 /// cashier traffic-light shows "Bez internetu (EET)" immediately if Ethernet
 /// drops even before the next sale.
 pub async fn probe_eet_connectivity(state: &Arc<AppState>) -> bool {
-    let endpoint = state.cfg().eet_endpoint().to_string();
+    let Ok(endpoint) = state.read_cfg().map(|c| c.eet_endpoint().to_string()) else {
+        return false;
+    };
     let Some(host_port) = parse_endpoint_host_port(&endpoint) else {
         return false;
     };
@@ -404,9 +404,18 @@ pub fn evaluate_traffic_light(
 
 /// Build the live traffic-light JSON object served to the cashier top bar.
 pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
-    let signer_loaded = state.signer.read().unwrap().is_some();
+    let signer_loaded = state.read_signer().is_ok_and(|g| g.is_some());
     let (unsent_count, failed_count, oldest_created, levels) = {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else {
+            return json!({
+                "level": "error",
+                "title": "Chyba databáze",
+                "detail": "Restartujte pokladnu nebo zavolejte podporu.",
+                "unsent_count": 0,
+                "failed_count": 0,
+                "hours_left_48h": null,
+            });
+        };
         let unsent: i64 = db
             .query_row(
                 "SELECT COUNT(*) FROM eet_outbox WHERE status IN ('pending','retry','waiting_for_cert')",
@@ -768,7 +777,7 @@ pub fn evaluate_hardware_health(
 
 pub fn check_hardware_health(state: &Arc<AppState>) {
     let (hw, mock) = {
-        let cfg = state.cfg();
+        let Ok(cfg) = state.read_cfg() else { return };
         (cfg.hardware.clone(), cfg.server.mock_hardware)
     };
     let scan = if mock {
@@ -806,10 +815,9 @@ pub fn check_hardware_health(state: &Arc<AppState>) {
         set_status(state, dev.key, dev.level, dev.code, &dev.message);
     }
     // Checked every few seconds: log a problem once, not on every pass.
-    let before: Option<String> = {
-        let db = state.db.lock().unwrap();
+    let before: Option<String> = state.lock_db().ok().and_then(|db| {
         db.query_row("SELECT message FROM ops_status WHERE key='hardware'", [], |r| r.get(0)).ok()
-    };
+    });
     set_status(state, "hardware", level, code, &msg);
     if level != "ok" && before.as_deref() != Some(msg.as_str()) {
         record(
@@ -915,7 +923,7 @@ fn find_replacement(
 /// Switch to a replacement device once it has been there on two checks in a row.
 fn adopt_replacement(state: &Arc<AppState>, seen_before: &mut Option<String>) {
     let (hw, mock) = {
-        let cfg = state.cfg();
+        let Ok(cfg) = state.read_cfg() else { return };
         (cfg.hardware.clone(), cfg.server.mock_hardware)
     };
     let missing = missing_device_label(state).is_some();
@@ -933,7 +941,13 @@ fn adopt_replacement(state: &Arc<AppState>, seen_before: &mut Option<String>) {
         return;
     }
     *seen_before = None;
-    if let Err(e) = state.config.write().unwrap().save_overrides(&serde_json::json!({ "hardware": value })) {
+    let saved = state
+        .write_cfg()
+        .and_then(|mut cfg| {
+            cfg.save_overrides(&serde_json::json!({ "hardware": value }))
+                .map_err(|e| e.to_string())
+        });
+    if let Err(e) = saved {
         tracing::warn!("replacement device not saved: {e}");
         return;
     }
@@ -970,7 +984,7 @@ pub async fn watch_hardware(state: Arc<AppState>) {
 
 /// Which configured device is missing, in the shopkeeper's words.
 fn missing_device_label(state: &AppState) -> Option<String> {
-    let db = state.db.lock().unwrap();
+    let db = state.lock_db().ok()?;
     let names: Vec<&str> = [("hw_printer", "tiskárna"), ("hw_drawer", "zásuvka"), ("hw_pole", "displej"), ("hw_scanner", "čtečka")]
         .into_iter()
         .filter(|(key, _)| {
@@ -986,7 +1000,9 @@ fn missing_device_label(state: &AppState) -> Option<String> {
 /// `/admin` (`GET /api/admin/diagnostics.txt`). Never outputs any password,
 /// or device key.
 pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
-    let cfg = state.cfg().clone();
+    let Ok(cfg) = state.read_cfg().map(|c| c.clone()) else {
+        return "interní chyba zámku konfigurace\n".into();
+    };
     let scan = crate::hardware::discovery::scan_hardware();
     let ram_mb = total_ram_bytes().map(|b| b / (1024 * 1024));
     let disk_mb = free_space_bytes(&cfg.resolve_path(&cfg.paths.data_dir)).map(|b| b / (1024 * 1024));
@@ -1024,7 +1040,7 @@ pub fn build_diagnostics_report(state: &Arc<AppState>) -> String {
         cfg.eet.eic,
         cfg.eet.evidencni_jednotka,
         cfg.eet.pokladni_zarizeni,
-        state.signer.read().unwrap().is_some(),
+        state.read_signer().is_ok_and(|g| g.is_some()),
         !cfg.eet.cert_password.is_empty()
     ));
 
@@ -1108,12 +1124,12 @@ pub fn with_live_snapshot<T>(
     state: &AppState,
     f: impl FnOnce(&rusqlite::Connection) -> Result<T, String>,
 ) -> Result<T, String> {
-    let path = state.cfg().db_path();
+    let path = state.read_cfg()?.db_path();
     if path.exists() {
         let conn = crate::db::open_read_only(&path).map_err(|e| e.to_string())?;
         f(&conn)
     } else {
-        let db = state.db.lock().unwrap();
+        let db = state.lock_db()?;
         f(&db)
     }
 }
@@ -1124,14 +1140,16 @@ pub fn with_live_snapshot<T>(
 /// remove each archived year, after the archive has been checked against the data.
 pub fn run_yearly_archive(state: &Arc<AppState>) {
     let (backup_dir, mode) = {
-        let cfg = state.cfg();
+        let Ok(cfg) = state.read_cfg() else {
+            return;
+        };
         let mode = if cfg.is_playground() { "playground" } else { "production" };
         (cfg.backup_dir(), mode)
     };
     let this_year = crate::db::prague_now().year();
     let result: Result<Vec<i32>, String> = (|| {
         let years = {
-            let db = state.db.lock().unwrap();
+            let db = state.lock_db()?;
             crate::archive::years_to_archive(&db, this_year).map_err(|e| e.to_string())?
         };
         for &year in &years {
@@ -1139,7 +1157,7 @@ pub fn run_yearly_archive(state: &Arc<AppState>) {
                 crate::db::verified_backup_to(src, &backup_dir, &format!("pre_archive_{mode}_{year}"))?;
                 crate::archive::build_archive(src, &backup_dir.join("archive"), mode, year)
             })?;
-            let mut db = state.db.lock().unwrap();
+            let mut db = state.lock_db()?;
             crate::archive::remove_archived_year(&mut db, year, &built)?;
         }
         Ok(years)
@@ -1157,10 +1175,11 @@ pub fn run_yearly_archive(state: &Arc<AppState>) {
 
 /// Update `ops_status("archive_blocker", ...)` for the technician view.
 pub fn refresh_archive_blocker(state: &Arc<AppState>) {
-    let blockers = {
-        let db = state.db.lock().unwrap();
-        crate::archive::archive_blockers(&db, crate::db::prague_now().year()).unwrap_or_default()
-    };
+    let blockers = state
+        .lock_db()
+        .ok()
+        .and_then(|db| crate::archive::archive_blockers(&db, crate::db::prague_now().year()).ok())
+        .unwrap_or_default();
     let (level, msg) = archive_blocker_message(&blockers, OffsetDateTime::now_utc());
     set_status(state, "archive_blocker", level, None, &msg);
 }
@@ -1190,23 +1209,22 @@ pub fn archive_blocker_message(blockers: &[crate::archive::ArchiveBlocker], now:
 /// error logging. A backup failure never blocks startup or checkout — it logs
 /// DB_BACKUP_FAIL and sets `local_backup` to warn so support is alerted.
 pub fn run_local_daily_backup(state: &Arc<AppState>) -> bool {
-    let (backup_dir, mode) = {
-        let cfg = state.cfg();
+    let (backup_dir, mode, db_path) = {
+        let Ok(cfg) = state.read_cfg() else { return false };
         let mode = if cfg.is_playground() { "playground" } else { "production" };
-        (cfg.backup_dir(), mode)
+        (cfg.backup_dir(), mode, cfg.db_path())
     };
     let today = crate::db::prague_today_ymd();
     let tag = format!("{mode}_{today}");
     // Scope the DB mutex guard strictly around the backup call so it is ALWAYS
     // dropped before ops::record / ops::set_status acquire the same mutex.
     // A connection of its own: copying and zipping must not hold up the till.
-    let db_path = state.cfg().db_path();
     let res = match db_path.exists().then(|| crate::db::open(&db_path)) {
         Some(Ok(own)) => crate::db::verified_backup_to(&own, &backup_dir, &tag),
-        _ => {
-            let db = state.db.lock().unwrap();
-            crate::db::verified_backup_to(&db, &backup_dir, &tag)
-        }
+        _ => match state.lock_db() {
+            Ok(db) => crate::db::verified_backup_to(&db, &backup_dir, &tag),
+            Err(e) => Err(e),
+        },
     };
     match res {
         Ok(path) => {
@@ -1214,8 +1232,7 @@ pub fn run_local_daily_backup(state: &Arc<AppState>) -> bool {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| format!("pos_{tag}.db"));
-            {
-                let db = state.db.lock().unwrap();
+            if let Ok(db) = state.lock_db() {
                 let _ = crate::db::set_meta(&db, "last_local_backup_ts", &now_rfc3339());
                 let _ = crate::db::set_meta(&db, "last_local_backup_name", &fname);
             }
@@ -1333,12 +1350,13 @@ pub fn evaluate_backup_freshness(
 /// alert whenever verified restore points become stale (>36h warn / >72h error).
 pub async fn check_backup_freshness(state: &Arc<AppState>) {
     refresh_archive_blocker(state);
-    let cloud_enabled = {
-        let cfg = state.cfg();
+    let cloud_enabled = state.read_cfg().is_ok_and(|cfg| {
         cfg.cloud.enabled && !cfg.cloud.worker_url.is_empty() && !cfg.cloud.device_key.is_empty()
-    };
+    });
     let (has_sales, last_local_ts, last_cloud_ts) = {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else {
+            return;
+        };
         let count: i64 = db
             .query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))
             .unwrap_or(0);
@@ -1410,16 +1428,21 @@ fn may_update_before_opening(today: &str, tag: &str, last_sale_day: Option<&str>
 /// version, and puts the old one back if the new one does not work.
 pub async fn update_before_opening(state: &Arc<AppState>) {
     // Without the watchdog nobody would start the program again.
-    if !std::env::args().any(|a| a == "--service") || !state.cfg().cloud.auto_update || state.cfg().settings_lost {
+    let may_run = state
+        .read_cfg()
+        .is_ok_and(|c| c.cloud.auto_update && !c.settings_lost);
+    if !std::env::args().any(|a| a == "--service") || !may_run {
         return;
     }
-    if state.pending_restore.lock().unwrap().is_some() {
+    if state.lock_pending_restore().is_ok_and(|g| g.is_some()) {
         return;
     }
     let Some(tag) = crate::updater::staged_tag() else { return };
     let today = crate::db::prague_today_ymd();
     {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else {
+            return;
+        };
         let last_sale_day: Option<String> = db
             .query_row("SELECT MAX(substr(ts, 1, 10)) FROM sales", [], |r| r.get(0))
             .unwrap_or(None);
@@ -1438,8 +1461,7 @@ pub async fn update_before_opening(state: &Arc<AppState>) {
         Ok(msg) => {
             record(state, "info", "UPDATE_APPLIED", "update", &msg);
             set_status(state, "update_staged", "ok", None, &format!("aktualizace {tag} nainstalována"));
-            {
-                let db = state.db.lock().unwrap();
+            if let Ok(db) = state.lock_db() {
                 let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             }
             std::process::exit(42);
@@ -1474,9 +1496,10 @@ pub async fn watch_for_morning_wake(state: Arc<AppState>) {
 /// updates in the background, but swaps the binary ONLY inside the maintenance
 /// window when the register is idle and a verified pre-update backup succeeds.
 pub async fn run_ops_loop(state: Arc<AppState>) {
-    let interval_secs = {
-        let cfg = state.cfg();
-        if lowspec() { 300 } else { cfg.ops.check_interval_secs.max(1) }
+    let interval_secs = if lowspec() {
+        300
+    } else {
+        state.read_cfg().map(|cfg| cfg.ops.check_interval_secs.max(1)).unwrap_or(60)
     };
     tracing::info!("ops loop started (check interval {interval_secs}s)");
     let mut last_update_check = 0i64;
@@ -1500,15 +1523,18 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
         let now_utc = OffsetDateTime::now_utc();
         let now = now_utc.unix_timestamp();
         let today = crate::db::prague_today_ymd();
-        let (last_local_ts, latest_sale_ts) = {
-            let db = state.db.lock().unwrap();
-            let llt = crate::db::get_meta(&db, "last_local_backup_ts").ok().flatten();
-            let lst: Option<String> = db
-                .query_row("SELECT MAX(ts) FROM sales", [], |r| r.get(0))
-                .ok()
-                .flatten();
-            (llt, lst)
-        };
+        let (last_local_ts, latest_sale_ts) = state
+            .lock_db()
+            .ok()
+            .map(|db| {
+                let llt = crate::db::get_meta(&db, "last_local_backup_ts").ok().flatten();
+                let lst: Option<String> = db
+                    .query_row("SELECT MAX(ts) FROM sales", [], |r| r.get(0))
+                    .ok()
+                    .flatten();
+                (llt, lst)
+            })
+            .unwrap_or((None, None));
         if crate::cloud::should_upload_cloud_backup(
             now_utc,
             &today,
@@ -1521,11 +1547,14 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             let _ = tokio::task::spawn_blocking(move || run_local_daily_backup(&s2)).await;
         }
         // Archiving only before the first sale of the day.
-        let sold_today: bool = {
-            let db = state.db.lock().unwrap();
-            db.query_row("SELECT COUNT(*) FROM sales WHERE substr(ts,1,10) = ?1", [&today], |r| r.get::<_, i64>(0))
-                .map_or(true, |n| n > 0)
-        };
+        let sold_today: bool = state
+            .lock_db()
+            .ok()
+            .map(|db| {
+                db.query_row("SELECT COUNT(*) FROM sales WHERE substr(ts,1,10) = ?1", [&today], |r| r.get::<_, i64>(0))
+                    .map_or(true, |n| n > 0)
+            })
+            .unwrap_or(true);
         if !sold_today && last_archive_day != today {
             last_archive_day = today.clone();
             let s2 = state.clone();
@@ -1535,7 +1564,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
         maybe_print_auto_z_report(&state, now, &mut last_auto_z_attempt).await;
         maybe_send_auto_daily_summary_email(&state, now, &mut last_auto_email_attempt).await;
         maybe_print_auto_monthly_z_report(&state, now, &mut last_auto_monthly_attempt).await;
-        let auto_update = state.cfg().cloud.auto_update;
+        let auto_update = state.read_cfg().is_ok_and(|c| c.cloud.auto_update);
 
         // 2. update check every 30 min: download + sha256-verify into <exe>.new
         //    so a 1-click update banner appears on the register (swaps automatically
@@ -1584,7 +1613,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                     "nová verze čeká už {days} dní. Vypněte počítač a znovu ho zapněte"
                 );
                 set_status(&state, "update_staged", "warn", None, &msg);
-                let dedup_key = format!("update_waiting_{}", &today[..7]);
+                let dedup_key = format!("update_waiting_{}", today.get(..7).unwrap_or(&today));
                 crate::mailer::send_owner_alert_once(
                     &state,
                     &dedup_key,
@@ -1598,13 +1627,15 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
         // 3. apply the staged, verified update ONLY inside the scheduled
         //    maintenance window when the register is idle (never during opening hours).
         if auto_update && crate::updater::has_staged() {
-            let (start, end) = {
-                let cfg = state.cfg();
-                (cfg.ops.maintenance_window_start.clone(), cfg.ops.maintenance_window_end.clone())
+            let (start, end) = match state.read_cfg() {
+                Ok(cfg) => (
+                    cfg.ops.maintenance_window_start.clone(),
+                    cfg.ops.maintenance_window_end.clone(),
+                ),
+                Err(_) => continue,
             };
             let now_local = crate::db::prague_now();
-            let last_sale_age_secs: Option<i64> = {
-                let db = state.db.lock().unwrap();
+            let last_sale_age_secs: Option<i64> = state.lock_db().ok().and_then(|db| {
                 let ts: Option<String> = db
                     .query_row("SELECT MAX(ts) FROM sales", [], |r| r.get(0))
                     .ok()
@@ -1613,8 +1644,8 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                     OffsetDateTime::parse(&s, &time::format_description::well_known::Rfc3339).ok()
                 })
                 .map(|dt| (OffsetDateTime::now_utc() - dt).whole_seconds().max(0))
-            };
-            let restore_active = state.pending_restore.lock().unwrap().is_some();
+            });
+            let restore_active = state.lock_pending_restore().is_ok_and(|g| g.is_some());
             if should_apply_auto_update(now_local, &start, &end, last_sale_age_secs, restore_active) {
                 tracing::info!("ops loop: applying staged update");
                 let exe_before = std::env::current_exe().ok();
@@ -1625,8 +1656,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                     Ok(msg) => {
                         record(&state, "info", "UPDATE_APPLIED", "update", &msg);
                         set_status(&state, "update_staged", "ok", None, &format!("{msg} — restartuji proces"));
-                        {
-                            let db = state.db.lock().unwrap();
+                        if let Ok(db) = state.lock_db() {
                             let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                         }
                         let under_watchdog = std::env::args().any(|a| a == "--service");
@@ -1729,7 +1759,7 @@ pub fn should_run_auto_z_report(
 
 async fn maybe_print_auto_z_report(state: &Arc<AppState>, now_unix: i64, last_attempt: &mut i64) {
     let (enabled, target_hour, has_printer) = {
-        let cfg = state.cfg();
+        let Ok(cfg) = state.read_cfg() else { return };
         (
             cfg.ops.auto_z_report_enabled,
             cfg.ops.auto_z_report_hour,
@@ -1743,7 +1773,7 @@ async fn maybe_print_auto_z_report(state: &Arc<AppState>, now_unix: i64, last_at
     let today = format!("{:04}-{:02}-{:02}", prague.year(), prague.month() as u8, prague.day());
     let now_hour = prague.hour();
     let (last_printed, report) = {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else { return };
         let lp = crate::db::get_meta(&db, "last_auto_z_report_date").ok().flatten();
         let rep = crate::db::daily_report(&db, &today).ok();
         (lp, rep)
@@ -1764,7 +1794,7 @@ async fn maybe_print_auto_z_report(state: &Arc<AppState>, now_unix: i64, last_at
     }
     *last_attempt = now_unix;
     let text = {
-        let cfg = state.cfg();
+        let Ok(cfg) = state.read_cfg() else { return };
         crate::receipt::render_z_report(&cfg, &report)
     };
     let hw = state.hardware.clone();
@@ -1773,8 +1803,7 @@ async fn maybe_print_auto_z_report(state: &Arc<AppState>, now_unix: i64, last_at
         .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
     match res {
         Ok(()) => {
-            {
-                let db = state.db.lock().unwrap();
+            if let Ok(db) = state.lock_db() {
                 let _ = crate::db::set_meta(&db, "last_auto_z_report_date", &today);
             }
             record(
@@ -1805,7 +1834,7 @@ async fn maybe_print_auto_z_report(state: &Arc<AppState>, now_unix: i64, last_at
 pub fn format_daily_owner_summary(shop_name: &str, report: &crate::db::DailyReport) -> String {
     let fmt = |hale: i64| -> String {
         let sign = if hale < 0 { "-" } else { "" };
-        let a = hale.abs();
+        let a = hale.unsigned_abs();
         format!("{sign}{},{:02} Kč", a / 100, a % 100)
     };
     let cash_drawer = report.cash_net_hale + report.cash_rounding_hale;
@@ -1836,7 +1865,7 @@ async fn maybe_send_auto_daily_summary_email(
     last_attempt: &mut i64,
 ) {
     let (enabled, target_hour, can_send) = {
-        let cfg = state.cfg();
+        let Ok(cfg) = state.read_cfg() else { return };
         (
             cfg.ops.auto_daily_summary_email,
             cfg.ops.auto_z_report_hour,
@@ -1850,7 +1879,7 @@ async fn maybe_send_auto_daily_summary_email(
     let today = format!("{:04}-{:02}-{:02}", prague.year(), prague.month() as u8, prague.day());
     let now_hour = prague.hour();
     let (last_sent, report) = {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else { return };
         let ls = crate::db::get_meta(&db, "last_auto_daily_email_date").ok().flatten();
         let rep = crate::db::daily_report(&db, &today).ok();
         (ls, rep)
@@ -1870,13 +1899,12 @@ async fn maybe_send_auto_daily_summary_email(
         return;
     }
     *last_attempt = now_unix;
-    let cfg = state.cfg().clone();
+    let Ok(cfg) = state.read_cfg().map(|c| c.clone()) else { return };
     let subject = format!("Denní přehled {} — {}", today, cfg.shop.name);
     let body = format_daily_owner_summary(&cfg.shop.name, &report);
     match crate::mailer::send_owner_alert(&cfg, &subject, &body).await {
         Ok(recip) => {
-            {
-                let db = state.db.lock().unwrap();
+            if let Ok(db) = state.lock_db() {
                 let _ = crate::db::set_meta(&db, "last_auto_daily_email_date", &today);
             }
             record(
@@ -1930,7 +1958,7 @@ async fn maybe_print_auto_monthly_z_report(
     last_attempt: &mut i64,
 ) {
     let (enabled, has_printer, backup_dir, mode) = {
-        let cfg = state.cfg();
+        let Ok(cfg) = state.read_cfg() else { return };
         let mode = if cfg.is_playground() { "playground" } else { "production" };
         (
             cfg.ops.auto_monthly_z_report_enabled,
@@ -1944,10 +1972,10 @@ async fn maybe_print_auto_monthly_z_report(
     }
     let prague = crate::db::prague_now();
     let prev_ym = prev_calendar_ym(prague.year(), prague.month() as u8);
-    let last_printed = {
-        let db = state.db.lock().unwrap();
-        crate::db::get_meta(&db, "last_auto_monthly_z_report_ym").ok().flatten()
-    };
+    let last_printed = state
+        .lock_db()
+        .ok()
+        .and_then(|db| crate::db::get_meta(&db, "last_auto_monthly_z_report_ym").ok().flatten());
     if last_printed.as_deref() == Some(prev_ym.as_str()) {
         return;
     }
@@ -1986,7 +2014,7 @@ async fn maybe_print_auto_monthly_z_report(
     }
     *last_attempt = now_unix;
     let text = {
-        let cfg = state.cfg();
+        let Ok(cfg) = state.read_cfg() else { return };
         crate::receipt::render_monthly_report(&cfg, &report)
     };
     let hw = state.hardware.clone();
@@ -1995,8 +2023,7 @@ async fn maybe_print_auto_monthly_z_report(
         .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
     match res {
         Ok(()) => {
-            {
-                let db = state.db.lock().unwrap();
+            if let Ok(db) = state.lock_db() {
                 let _ = crate::db::set_meta(&db, "last_auto_monthly_z_report_ym", &prev_ym);
             }
             record(
@@ -2085,7 +2112,9 @@ pub fn record(state: &AppState, level: &str, code: &str, subsystem: &str, messag
         "warn" => tracing::warn!("[{code}] {subsystem}: {message}"),
         _ => tracing::info!("[{code}] {subsystem}: {message}"),
     }
-    let db = state.db.lock().unwrap();
+    let Ok(db) = state.lock_db() else {
+        return;
+    };
     let now = now_rfc3339();
     let _ = db.execute(
         "INSERT INTO ops_events (ts, level, code, subsystem, message) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2100,7 +2129,9 @@ pub fn record(state: &AppState, level: &str, code: &str, subsystem: &str, messag
 
 /// Upsert the last-known state of one subsystem in ops_status.
 pub fn set_status(state: &AppState, key: &str, level: &str, code: Option<&str>, message: &str) {
-    let db = state.db.lock().unwrap();
+    let Ok(db) = state.lock_db() else {
+        return;
+    };
     let _ = db.execute(
         r#"INSERT INTO ops_status (key, level, code, message, updated_at)
            VALUES (?1, ?2, ?3, ?4, ?5)
@@ -2111,7 +2142,9 @@ pub fn set_status(state: &AppState, key: &str, level: &str, code: Option<&str>, 
 
 /// All ops_status rows as a JSON array, ordered by key.
 pub fn status_snapshot(state: &AppState) -> Value {
-    let db = state.db.lock().unwrap();
+    let Ok(db) = state.lock_db() else {
+        return json!([]);
+    };
     let mut stmt = match db.prepare(
         "SELECT key, level, code, message, updated_at FROM ops_status ORDER BY key",
     ) {
@@ -2136,7 +2169,9 @@ pub fn status_snapshot(state: &AppState) -> Value {
 /// Recent ops_events as a JSON array, newest first, optionally filtered by code.
 pub fn events(state: &AppState, limit: usize, code_filter: Option<&str>) -> Value {
     let limit = (limit.clamp(1, EVENTS_RETENTION as usize)) as i64;
-    let db = state.db.lock().unwrap();
+    let Ok(db) = state.lock_db() else {
+        return json!([]);
+    };
     let map_row = |r: &rusqlite::Row| -> rusqlite::Result<Value> {
         Ok(json!({
             "id": r.get::<_, i64>(0)?,
@@ -2168,7 +2203,9 @@ pub fn events(state: &AppState, limit: usize, code_filter: Option<&str>) -> Valu
 
 /// Worst level across all ops_status rows: "error" > "warn" > "ok".
 pub fn overall_health(state: &AppState) -> &'static str {
-    let db = state.db.lock().unwrap();
+    let Ok(db) = state.lock_db() else {
+        return "error";
+    };
     let mut stmt = match db.prepare("SELECT level FROM ops_status") {
         Ok(s) => s,
         Err(_) => return "ok",
@@ -2208,7 +2245,11 @@ mod tests {
             signer: RwLock::new(None),
             cloud_status: RwLock::new(json!({})),
             pending_restore: Mutex::new(None),
-            cloud_jobs: tokio::sync::Mutex::new(()),
+            cloud_jobs: Arc::new(tokio::sync::Mutex::new(())),
+            eet_notify: Arc::new(tokio::sync::Notify::new()),
+            print_notify: Arc::new(tokio::sync::Notify::new()),
+            pole_slot: Mutex::new(None),
+            pole_notify: Arc::new(tokio::sync::Notify::new()),
             http: reqwest::Client::new(),
         })
     }
@@ -2303,7 +2344,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 21);
+        assert_eq!(version, 22);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(
