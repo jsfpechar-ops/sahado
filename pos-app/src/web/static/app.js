@@ -333,7 +333,17 @@ function renderCart() {
       const price = document.createElement("span");
       price.className = "row-price";
       price.textContent = `${it.price_czk} Kč`;
+      price.title = "Sleva na položku";
+      price.onclick = () => openDiscountModal(i);
+      const disc = document.createElement("button");
+      disc.type = "button";
+      disc.className = "row-disc" + (it.discount ? " discounted" : "");
+      disc.textContent = "%";
+      disc.title = "Sleva na položku";
+      disc.setAttribute("aria-label", "Sleva na položku");
+      disc.onclick = () => openDiscountModal(i);
       const del = document.createElement("button");
+      del.type = "button";
       del.className = "row-del";
       del.textContent = "✕";
       del.setAttribute("aria-label", "Odebrat položku");
@@ -345,6 +355,7 @@ function renderCart() {
         updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
       };
       right.appendChild(price);
+      right.appendChild(disc);
       right.appendChild(del);
       row.appendChild(right);
       c.appendChild(row);
@@ -388,6 +399,156 @@ $("undo-btn").onclick = () => {
   if (pending && pending.cart === null) savePendingCheckout({ ...pending, cart: state.cart.slice() });
   renderCart();
   updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
+};
+
+/* --- Per-item discount modal (damaged goods / ad-hoc price reduction) --- */
+let discIndex = -1;
+let discMode = "pct";
+
+function fmtShortCzk(hale) {
+  const a = Math.abs(hale);
+  const whole = Math.floor(a / 100);
+  const rem = a % 100;
+  return rem === 0 ? String(whole) : `${whole},${String(rem).padStart(2, "0")}`;
+}
+
+function itemBaseLabel(it) {
+  const origLabel = it.orig_label ?? it.label;
+  const origSuffix = it.orig_suffix !== undefined ? it.orig_suffix : (it.label_suffix || null);
+  if (origSuffix && origLabel.endsWith(` (${origSuffix})`)) {
+    return origLabel.slice(0, -(` (${origSuffix})`.length));
+  }
+  return origLabel;
+}
+
+function computeItemDiscount(origHale, mode, raw) {
+  const s = String(raw || "").trim().replace(/\s+/g, "");
+  if (!s) return { ok: false, empty: true, msg: "" };
+  if (mode === "pct") {
+    const p = decimalToScaled(s, 2);
+    if (!p.ok || p.value <= 0n || p.value >= 10000n) {
+      return { ok: false, msg: "Zadejte slevu mezi 0 a 100 %." };
+    }
+    const discHale = Number((BigInt(origHale) * p.value + 5000n) / 10000n);
+    const newHale = origHale - discHale;
+    if (discHale <= 0 || newHale <= 0) {
+      return { ok: false, msg: "Sleva musí být menší než cena položky." };
+    }
+    const pctDisp = s.replace(".", ",");
+    return { ok: true, discHale, newHale, suffix: `sleva ${pctDisp} %` };
+  }
+  const discHale = czkToHale(s);
+  if (discHale === null || discHale <= 0 || discHale >= origHale) {
+    return { ok: false, msg: "Sleva musí být menší než cena položky." };
+  }
+  const newHale = origHale - discHale;
+  return { ok: true, discHale, newHale, suffix: `sleva -${fmtShortCzk(discHale)} Kč` };
+}
+
+function setDiscountMode(mode) {
+  discMode = mode === "czk" ? "czk" : "pct";
+  const isPct = discMode === "pct";
+  $("disc-mode-pct").classList.toggle("selected", isPct);
+  $("disc-mode-pct").setAttribute("aria-pressed", String(isPct));
+  $("disc-mode-czk").classList.toggle("selected", !isPct);
+  $("disc-mode-czk").setAttribute("aria-pressed", String(!isPct));
+  $("disc-unit").textContent = isPct ? "%" : "Kč";
+  $("disc-value").placeholder = isPct ? "např. 15" : "např. 50";
+  updateDiscountPreview();
+}
+
+function updateDiscountPreview() {
+  const it = state.cart[discIndex];
+  const prev = $("disc-preview");
+  const apply = $("disc-apply");
+  if (!it) { apply.disabled = true; return; }
+  const origHale = czkToHale(it.orig_price_czk || it.price_czk) || 0;
+  const res = computeItemDiscount(origHale, discMode, $("disc-value").value);
+  if (res.ok) {
+    prev.className = "disc-preview";
+    prev.textContent = `Nová cena: ${fmtCzk(res.newHale)} (-${fmtCzk(res.discHale)})`;
+    apply.disabled = false;
+  } else {
+    prev.className = res.empty ? "disc-preview" : "disc-preview err";
+    prev.textContent = res.msg || "";
+    apply.disabled = true;
+  }
+}
+
+function openDiscountModal(index) {
+  const it = state.cart[index];
+  if (!it) return;
+  discIndex = index;
+  const origPrice = it.orig_price_czk || it.price_czk;
+  const origLabel = it.orig_label ?? it.label;
+  $("disc-item").textContent = `${origLabel} — ${origPrice} Kč`;
+  $("disc-clear").classList.toggle("hidden", !it.discount);
+  $("disc-value").value = it.discount ? it.discount.raw : "";
+  setDiscountMode(it.discount ? it.discount.mode : "pct");
+  $("discount-modal").classList.remove("hidden");
+  $("disc-value").focus();
+  $("disc-value").select();
+}
+
+function closeDiscountModal() {
+  discIndex = -1;
+  $("discount-modal").classList.add("hidden");
+}
+
+$("disc-mode-pct").onclick = () => { setDiscountMode("pct"); $("disc-value").focus(); };
+$("disc-mode-czk").onclick = () => { setDiscountMode("czk"); $("disc-value").focus(); };
+$("disc-value").addEventListener("input", updateDiscountPreview);
+$("disc-value").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !$("disc-apply").disabled) {
+    e.preventDefault();
+    $("disc-apply").click();
+  }
+});
+$("disc-presets").addEventListener("click", (e) => {
+  const btn = e.target.closest(".disc-preset");
+  if (!btn) return;
+  $("disc-value").value = btn.dataset.pct;
+  setDiscountMode("pct");
+  $("disc-apply").focus();
+});
+$("disc-cancel").onclick = closeDiscountModal;
+$("disc-clear").onclick = () => {
+  const it = state.cart[discIndex];
+  if (!it) { closeDiscountModal(); return; }
+  if (it.orig_price_czk) it.price_czk = it.orig_price_czk;
+  if (it.orig_label !== undefined) it.label = it.orig_label;
+  if (it.orig_suffix !== undefined) it.label_suffix = it.orig_suffix;
+  delete it.discount;
+  forgetPendingCart();
+  closeDiscountModal();
+  renderCart();
+  updatePoleDisplay(it.label, fmtCzk(cartTotalHale()));
+  toast("Sleva zrušena");
+};
+$("disc-apply").onclick = () => {
+  const it = state.cart[discIndex];
+  if (!it) { closeDiscountModal(); return; }
+  if (!it.orig_price_czk) {
+    it.orig_price_czk = it.price_czk;
+    it.orig_label = it.label;
+    it.orig_suffix = it.label_suffix || null;
+  }
+  const origHale = czkToHale(it.orig_price_czk) || 0;
+  const raw = $("disc-value").value.trim();
+  const res = computeItemDiscount(origHale, discMode, raw);
+  if (!res.ok) return;
+  const combinedSuffix = it.orig_suffix && `${it.orig_suffix}, ${res.suffix}`.length <= 32
+    ? `${it.orig_suffix}, ${res.suffix}`
+    : res.suffix;
+  it.price_czk = fmtPriceInput(res.newHale);
+  it.label_suffix = combinedSuffix;
+  it.label = `${itemBaseLabel(it)} (${combinedSuffix})`;
+  it.discount = { mode: discMode, raw, suffix: res.suffix };
+  forgetPendingCart();
+  closeDiscountModal();
+  renderCart();
+  updatePoleDisplay(it.label, fmtCzk(cartTotalHale()));
+  toast(`Sleva použita: ${fmtCzk(res.newHale)}`);
 };
 
 /* --- Buyer details + the "over 10 000 Kč" question --- */

@@ -931,5 +931,16 @@ window.POS_VI = {
 "Soubor CSV se zbožím": "Tệp CSV hàng hóa",
 "Název nové skupiny": "Tên nhóm mới",
 "Hledat kód nebo název": "Tìm mã hoặc tên",
-"Zkontrolujte údaje výše a potvrďte obnovení (platnost náhledu 5 min).": "Kiểm tra thông tin ở trên và xác nhận khôi phục (bản xem trước có hiệu lực 5 phút)."
+"Zkontrolujte údaje výše a potvrďte obnovení (platnost náhledu 5 min).": "Kiểm tra thông tin ở trên và xác nhận khôi phục (bản xem trước có hiệu lực 5 phút).",
+"Sleva na položku": "Giảm giá món hàng",
+"Sleva v %": "Giảm theo %",
+"Sleva v Kč": "Giảm theo Kč",
+"Výše slevy": "Mức giảm giá",
+"Použít slevu": "Áp dụng giảm giá",
+"Zrušit slevu": "Hủy giảm giá",
+"Nová cena: {0} (-{1})": "Giá mới: {0} (-{1})",
+"Zadejte slevu mezi 0 a 100 %.": "Nhập mức giảm từ 0 đến 100 %.",
+"Sleva musí být menší než cena položky.": "Mức giảm phải nhỏ hơn giá món hàng.",
+"Sleva zrušena": "Đã hủy giảm giá",
+"Sleva použita: {0}": "Đã áp dụng giảm giá: {0}"
 };

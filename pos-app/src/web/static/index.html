@@ -251,6 +251,34 @@
   </div>
 </div>
 
+<!-- Per-item discount modal -->
+<div id="discount-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="discount-title" data-initial="disc-value">
+  <div class="modal-box">
+    <h2 id="discount-title">Sleva na položku</h2>
+    <div id="disc-item" class="disc-item"></div>
+    <div class="disc-presets" id="disc-presets">
+      <button type="button" class="ghost disc-preset" data-pct="10">-10 %</button>
+      <button type="button" class="ghost disc-preset" data-pct="20">-20 %</button>
+      <button type="button" class="ghost disc-preset" data-pct="30">-30 %</button>
+      <button type="button" class="ghost disc-preset" data-pct="50">-50 %</button>
+    </div>
+    <div class="disc-mode">
+      <button type="button" id="disc-mode-pct" class="pm-pill selected" aria-pressed="true">Sleva v %</button>
+      <button type="button" id="disc-mode-czk" class="pm-pill" aria-pressed="false">Sleva v Kč</button>
+    </div>
+    <div class="field-row">
+      <input id="disc-value" inputmode="decimal" placeholder="např. 15" aria-label="Výše slevy">
+      <span id="disc-unit" class="disc-unit">%</span>
+    </div>
+    <div id="disc-preview" class="disc-preview"></div>
+    <div class="modal-actions">
+      <button type="button" id="disc-clear" class="ghost hidden">Zrušit slevu</button>
+      <button type="button" id="disc-cancel" class="ghost" data-back>Zpět</button>
+      <button type="button" id="disc-apply" class="primary" disabled>Použít slevu</button>
+    </div>
+  </div>
+</div>
+
 <!-- Full-screen GoKasa-style Checkout / Payment screen -->
 <div id="pay-modal" class="checkout-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pay-title" data-initial="pm-cash">
   <div class="checkout-topbar">
