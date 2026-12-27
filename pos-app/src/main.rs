@@ -387,9 +387,10 @@ async fn async_main(lowspec: bool, config: Config) {
         }
     }
 
-    // Brief 03: boot self-checks (db / cert / disk) — failures become
-    // ops_status rows + error codes, never a crash of the web server.
-    ops::boot_self_check(&state);
+    // Brief 03: fast local boot self-checks (db / cert / disk / ram); live
+    // hardware probing runs immediately in background via watch_hardware so
+    // an unplugged TCP printer or COM port never delays HTTP startup.
+    ops::boot_self_check_fast(&state);
 
     // Before anything listens: the shopkeeper only sees a few seconds longer start.
     ops::update_before_opening(&state).await;

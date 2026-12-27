@@ -163,10 +163,10 @@ fn free_space_bytes(path: &std::path::Path) -> Option<u64> {
     Some(avail_kb * 1024)
 }
 
-/// Boot self-checks (brief 03): DB integrity, EET cert present + expiry, free
-/// disk space. Every failure becomes an ops_status row + ops_events record —
-/// never a crash of the web server.
-pub fn boot_self_check(state: &Arc<AppState>) {
+/// Fast local boot self-checks (DB quick_check, EET cert, free disk, free RAM)
+/// that complete in a few milliseconds without blocking HTTP startup on slow
+/// hardware / network-printer timeouts.
+pub fn boot_self_check_fast(state: &Arc<AppState>) {
     // 1. DB integrity: PRAGMA quick_check must return exactly "ok".
     //    (guard dropped before set_status/record — they lock the same mutex)
     {
@@ -245,9 +245,14 @@ pub fn boot_self_check(state: &Arc<AppState>) {
 
     // 4. Available RAM check: warn < 350 MB, error < 150 MB (critical on 4 GB shop PCs).
     check_memory_health(state);
+}
 
-    // 5. Configured POS hardware presence (non-blocking: warns if a USB printer
-    //    or COM pole display is unplugged so /admin spots loose cables right away).
+/// Full self-check (brief 03): local checks plus live hardware presence probe.
+/// Every failure becomes an ops_status row + ops_events record — never a crash.
+pub fn boot_self_check(state: &Arc<AppState>) {
+    boot_self_check_fast(state);
+    // 5. Configured POS hardware presence (warns if a USB/TCP printer
+    //    or COM pole display is unplugged so /admin spots loose cables).
     check_hardware_health(state);
 }
 
@@ -939,7 +944,11 @@ fn adopt_replacement(state: &Arc<AppState>, seen_before: &mut Option<String>) {
 }
 
 /// Notices a pulled cable or a switched-off printer during the day.
+/// Runs an initial hardware probe right away in the background so boot never
+/// stalls on an unplugged TCP printer or busy COM port.
 pub async fn watch_hardware(state: Arc<AppState>) {
+    let s0 = state.clone();
+    let _ = tokio::task::spawn_blocking(move || check_hardware_health(&s0)).await;
     let every = std::time::Duration::from_secs(if lowspec() { 60 } else { 20 });
     let mut seen_before = None;
     loop {
