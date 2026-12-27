@@ -163,59 +163,98 @@ fn free_space_bytes(path: &std::path::Path) -> Option<u64> {
     Some(avail_kb * 1024)
 }
 
-/// Fast local boot self-checks (DB quick_check, EET cert, free disk, free RAM)
-/// that complete in a few milliseconds without blocking HTTP startup on slow
-/// hardware / network-printer timeouts.
-pub fn boot_self_check_fast(state: &Arc<AppState>) {
-    // 1. DB integrity: PRAGMA quick_check must return exactly "ok".
-    //    (guard dropped before set_status/record — they lock the same mutex)
-    {
-        let res: Result<String, String> = match state.lock_db() {
+/// Run `PRAGMA quick_check` in a background blocking thread on its own read
+/// connection (when on disk) so a large database never holds up HTTP startup
+/// or checkout. Failures set `ops_status("db", "error", ...)` and turn the
+/// cashier traffic light red.
+pub fn spawn_boot_db_check(state: Arc<AppState>) {
+    tokio::task::spawn_blocking(move || {
+        run_boot_db_check_sync(&state);
+    });
+}
+
+pub fn run_boot_db_check_sync(state: &Arc<AppState>) {
+    let db_path = state.read_cfg().ok().map(|c| c.db_path());
+    let res: Result<String, String> = match db_path.filter(|p| p.is_file()).map(|p| crate::db::open(&p)) {
+        Some(Ok(own)) => own
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| e.to_string()),
+        _ => match state.lock_db() {
             Ok(db) => db
                 .query_row("PRAGMA quick_check", [], |r| r.get(0))
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
-        };
-        match res {
-            Ok(v) if v == "ok" => {
-                tracing::info!("boot self-check: db quick_check ok");
-                set_status(state, "db", "ok", None, "quick_check OK");
-            }
-            other => {
-                let msg = format!("quick_check: {:?}", other);
-                tracing::error!("boot self-check: db quick_check FAILED: {msg}");
-                set_status(state, "db", "error", Some(Code::OpsBootCheckFail.as_str()), &msg);
-                record(state, "error", Code::OpsBootCheckFail.as_str(), "db", &format!("boot self-check selhal: {msg}"));
-            }
+        },
+    };
+    match res {
+        Ok(v) if v == "ok" => {
+            tracing::info!("boot self-check: db quick_check ok");
+            set_status(state, "db", "ok", None, "quick_check OK");
+        }
+        other => {
+            let msg = format!("quick_check: {:?}", other);
+            tracing::error!("boot self-check: db quick_check FAILED: {msg}");
+            set_status(state, "db", "error", Some(Code::OpsBootCheckFail.as_str()), &msg);
+            record(
+                state,
+                "error",
+                Code::OpsBootCheckFail.as_str(),
+                "db",
+                &format!("boot self-check selhal: {msg}"),
+            );
         }
     }
+}
 
-    // 2. EET cert: missing signer -> EET_CERT_MISSING; expiring < 30 days -> warn.
+/// Fast local boot self-checks (EET cert, free disk, free RAM) that complete
+/// in a few milliseconds without blocking HTTP startup. The full SQLite
+/// `PRAGMA quick_check` runs in the background via `spawn_boot_db_check` so a
+/// multi-gigabyte database never delays startup past the watchdog timeout (P1-4).
+pub fn boot_self_check_fast(state: &Arc<AppState>) {
+    // 1. DB integrity: mark pending here; `spawn_boot_db_check` updates it.
+    set_status(state, "db", "ok", None, "kontrola databáze probíhá…");
+
+    // 2. EET cert: missing signer -> EET_CERT_MISSING; EIČ mismatch -> EET_CERT_INVALID;
+    //    expiring < 30 days -> warn.
     {
-        let signer_present = state.read_signer().is_ok_and(|g| g.is_some());
-        if !signer_present {
-            tracing::warn!("boot self-check: no EET signer loaded (EET_CERT_MISSING)");
-            set_status(state, "eet_signer", "error", Some(Code::EetCertMissing.as_str()), "nebyl načten žádný platný EET certifikát");
-            record(state, "error", Code::EetCertMissing.as_str(), "eet", "boot self-check: žádný platný EET certifikát není načten");
-        } else {
-            let cert_not_after: Option<String> = state.lock_db().ok().and_then(|db| {
-                db.query_row("SELECT cert_not_after FROM eet_config WHERE id=1", [], |r| r.get(0))
-                    .unwrap_or(None)
-            });
-            if let Some(na) = cert_not_after {
-                if let Ok(d) = OffsetDateTime::parse(&na, &time::format_description::well_known::Rfc3339) {
-                    let days_left = (d.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp()) / 86400;
-                    if days_left < 30 {
-                        let msg = format!("EET certifikát expiruje za {days_left} dní");
-                        tracing::warn!("boot self-check: {msg}");
-                        set_status(state, "eet_signer", "warn", Some(Code::EetCertExpiry.as_str()), &msg);
-                        record(state, "warn", Code::EetCertExpiry.as_str(), "eet", &format!("boot self-check: {msg}"));
-                    } else {
-                        tracing::info!("boot self-check: EET cert valid ({days_left} days left)");
-                        set_status(state, "eet_signer", "ok", None, &format!("certifikát platný ({days_left} dní do expirace)"));
+        let signer_opt = state.read_signer().ok().and_then(|g| g.clone());
+        let configured_eic = state
+            .read_cfg()
+            .map(|c| c.eet.eic.clone())
+            .unwrap_or_default();
+        if let Some(signer) = signer_opt {
+            if !signer.matches_eic(&configured_eic) {
+                let cn_desc = signer.subject_cn().unwrap_or_else(|| "neznámé".into());
+                let msg = format!(
+                    "EIČ v nastavení ({configured_eic}) neodpovídá certifikátu ({cn_desc})"
+                );
+                tracing::error!("boot self-check: {msg}");
+                set_status(state, "eet_signer", "error", Some(Code::EetCertInvalid.as_str()), &msg);
+                record(state, "error", Code::EetCertInvalid.as_str(), "eet", &format!("boot self-check: {msg}"));
+            } else {
+                let cert_not_after: Option<String> = state.lock_db().ok().and_then(|db| {
+                    db.query_row("SELECT cert_not_after FROM eet_config WHERE id=1", [], |r| r.get(0))
+                        .unwrap_or(None)
+                });
+                if let Some(na) = cert_not_after {
+                    if let Ok(d) = OffsetDateTime::parse(&na, &time::format_description::well_known::Rfc3339) {
+                        let days_left = (d.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp()) / 86400;
+                        if days_left < 30 {
+                            let msg = format!("EET certifikát expiruje za {days_left} dní");
+                            tracing::warn!("boot self-check: {msg}");
+                            set_status(state, "eet_signer", "warn", Some(Code::EetCertExpiry.as_str()), &msg);
+                            record(state, "warn", Code::EetCertExpiry.as_str(), "eet", &format!("boot self-check: {msg}"));
+                        } else {
+                            tracing::info!("boot self-check: EET cert valid ({days_left} days left)");
+                            set_status(state, "eet_signer", "ok", None, &format!("certifikát platný ({days_left} dní do expirace)"));
+                        }
                     }
                 }
             }
+        } else {
+            tracing::warn!("boot self-check: no EET signer loaded (EET_CERT_MISSING)");
+            set_status(state, "eet_signer", "error", Some(Code::EetCertMissing.as_str()), "nebyl načten žádný platný EET certifikát");
+            record(state, "error", Code::EetCertMissing.as_str(), "eet", "boot self-check: žádný platný EET certifikát není načten");
         }
     }
 
@@ -352,6 +391,13 @@ pub fn evaluate_traffic_light(
     if !signer_loaded {
         return ("error", "Chybí certifikát EET".into(), "Účtenky se teď neodesílají na finanční úřad. Zavolejte technika.".into());
     }
+    if cert_level == "error" {
+        return (
+            "error",
+            "Chyba certifikátu EET".into(),
+            "Certifikát EET neodpovídá nastavenému EIČ nebo je neplatný. Zkontrolujte nastavení EET nebo zavolejte technika.".into(),
+        );
+    }
     if failed_count > 0 {
         return (
             "error",
@@ -436,6 +482,13 @@ pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
         let get_lvl = |k: &str| -> Option<String> {
             db.query_row("SELECT level FROM ops_status WHERE key=?1", params![k], |r| r.get(0)).ok()
         };
+        let eet_warning: Option<(String, String)> = db
+            .query_row(
+                "SELECT level, message FROM ops_status WHERE key='eet_warning'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok();
         let lvls = (
             get_lvl("eet_online"),
             get_lvl("db").unwrap_or_else(|| "ok".into()),
@@ -443,6 +496,7 @@ pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
             get_lvl("disk").unwrap_or_else(|| "ok".into()),
             get_lvl("hardware").unwrap_or_else(|| "ok".into()),
             get_lvl("eet_signer").unwrap_or_else(|| "ok".into()),
+            eet_warning,
         );
         (unsent, failed, oldest, lvls)
     };
@@ -461,7 +515,7 @@ pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
     };
 
     let eet_online = levels.0.as_deref().map(|l| l == "ok");
-    let (level, label, detail) = evaluate_traffic_light(
+    let (mut level, mut label, mut detail) = evaluate_traffic_light(
         signer_loaded,
         unsent_count,
         failed_count,
@@ -473,6 +527,17 @@ pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
         &levels.4,
         &levels.5,
     );
+    if level != "error" {
+        if let Some((w_lvl, w_detail)) = levels.6.as_ref() {
+            if w_lvl == "error" {
+                level = "error";
+                label = "Varování EET od úřadu".into();
+                detail = format!(
+                    "Finanční správa hlásí varování u odeslané účtenky ({w_detail}). Zkontrolujte EIČ a nastavení EET nebo zavolejte technika."
+                );
+            }
+        }
+    }
     let ram_avail_mb = available_ram_bytes().map(|b| b / (1024 * 1024));
     // Shown on the selling screen even when a more urgent message holds the light.
     let hardware_alert = missing_device_label(state);
@@ -2056,6 +2121,7 @@ pub const EVENTS_RETENTION: i64 = 2000;
 #[allow(dead_code)]
 pub enum Code {
     EetSendFail,
+    EetWarning,
     EetCertMissing,
     EetCertExpiry,
     EetCertInvalid,
@@ -2078,6 +2144,7 @@ impl Code {
     pub fn as_str(&self) -> &'static str {
         match self {
             Code::EetSendFail => "EET_SEND_FAIL",
+            Code::EetWarning => "EET_WARNING",
             Code::EetCertMissing => "EET_CERT_MISSING",
             Code::EetCertExpiry => "EET_CERT_EXPIRY",
             Code::EetCertInvalid => "EET_CERT_INVALID",
@@ -2339,12 +2406,37 @@ mod tests {
     }
 
     #[test]
+    fn eet_warning_and_cert_error_turn_traffic_light_red() {
+        let state = test_state();
+        let p12 = std::fs::read("docs/eet2/CA_EET-Playground-CZ00000019.p12").unwrap();
+        let signer = crate::eet::signer::Signer::from_p12(&p12, "aaaa1111").unwrap();
+        *state.write_signer().unwrap() = Some(signer);
+
+        // Baseline green
+        assert_eq!(traffic_light_signal(&state)["level"], "ok");
+
+        // EET warning from GFŘ must turn traffic light red (P0-1)
+        set_status(&state, "eet_warning", "error", Some(Code::EetWarning.as_str()), "účtenka č. 1: varování 1");
+        let sig = traffic_light_signal(&state);
+        assert_eq!(sig["level"], "error");
+        assert!(sig["detail"].as_str().unwrap().contains("varování 1"));
+
+        // Clear warning -> back to green
+        set_status(&state, "eet_warning", "ok", None, "bez varování GFŘ");
+        assert_eq!(traffic_light_signal(&state)["level"], "ok");
+
+        // Cert CN mismatch (eet_signer = error) -> red
+        set_status(&state, "eet_signer", "error", Some(Code::EetCertInvalid.as_str()), "EIČ nesedí");
+        assert_eq!(traffic_light_signal(&state)["level"], "error");
+    }
+
+    #[test]
     fn migration_from_user_version_2_creates_ops_tables() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, 24);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(

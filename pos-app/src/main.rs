@@ -131,13 +131,14 @@ impl AppState {
 /// register stays reachable in a clearly marked degraded state (`eet_signer` =
 /// error) and the outbox queues receipts as `waiting_for_cert`.
 pub fn reload_signer(state: &AppState) {
-    let (path, password) = {
+    let (path, password, configured_eic) = {
         let Ok(cfg) = state.read_cfg() else {
             return;
         };
         (
             cfg.resolve_path(&cfg.eet.cert_path),
             cfg.eet.cert_password.clone(),
+            cfg.eet.eic.clone(),
         )
     };
     let result = if path.as_os_str().is_empty() || password.is_empty() {
@@ -152,10 +153,33 @@ pub fn reload_signer(state: &AppState) {
     match result {
         Ok(signer) => {
             tracing::info!("EET signer loaded from {}", path.display());
+            let eic_ok = signer.matches_eic(&configured_eic);
+            let cn_desc = signer.subject_cn().unwrap_or_else(|| "neznámé".into());
             if let Ok(mut w) = state.write_signer() {
                 *w = Some(signer);
             }
-            ops::set_status(state, "eet_signer", "ok", None, "EET certifikát načten");
+            if !eic_ok {
+                let msg = format!(
+                    "EIČ v nastavení ({configured_eic}) neodpovídá certifikátu ({cn_desc})"
+                );
+                tracing::error!("EET signer CN mismatch: {msg}");
+                ops::set_status(
+                    state,
+                    "eet_signer",
+                    "error",
+                    Some(ops::Code::EetCertInvalid.as_str()),
+                    &msg,
+                );
+                ops::record(
+                    state,
+                    "error",
+                    ops::Code::EetCertInvalid.as_str(),
+                    "eet",
+                    &msg,
+                );
+            } else {
+                ops::set_status(state, "eet_signer", "ok", None, "EET certifikát načten");
+            }
         }
         Err(e) => {
             tracing::warn!("EET signer NOT loaded ({e}); outbox will wait_for_cert");
@@ -374,36 +398,110 @@ async fn async_main(lowspec: bool, config: Config) {
     tracing::info!("starting POS in {mode} mode, mock_hardware={}", config.server.mock_hardware);
 
     // --- storage ---
+    // Bind HTTP early with a "starting" state so the watchdog and cashier see a
+    // live process during slow schema migrations on large databases (P1-4).
+    let startup_addr = config::loopback_listen_addr(&config.server.bind, config.server.port).ok();
+    let mut startup_server: Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)> = None;
+    if let Some(ref addr) = startup_addr {
+        for attempt in 1..=10 {
+            if let Ok(listener) = tokio::net::TcpListener::bind(addr).await {
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+                let starting_app = axum::Router::new()
+                    .route(
+                        "/api/ready",
+                        axum::routing::get(|| async {
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({
+                                    "ok": false,
+                                    "starting": true,
+                                    "db": "starting",
+                                    "version": env!("CARGO_PKG_VERSION"),
+                                })),
+                            )
+                        }),
+                    )
+                    .fallback(|req: axum::http::Request<axum::body::Body>| async move {
+                        use axum::response::IntoResponse;
+                        if req.uri().path().starts_with("/api/") {
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({
+                                    "error": "Pokladna se spouští a připravuje databázi, chvilku počkejte…",
+                                    "starting": true,
+                                })),
+                            )
+                                .into_response()
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                                "<!doctype html><html lang=\"cs\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"2\"><title>Pokladna se spouští…</title></head><body style=\"font-family:sans-serif;text-align:center;padding:60px\"><h1>Pokladna se spouští…</h1><p>Připravuje se databáze. Stránka se za chvilku sama načte.</p></body></html>",
+                            )
+                                .into_response()
+                        }
+                    });
+                let handle = tokio::spawn(async move {
+                    let _ = axum::serve(listener, starting_app)
+                        .with_graceful_shutdown(async move {
+                            let _ = stop_rx.await;
+                        })
+                        .await;
+                });
+                startup_server = Some((stop_tx, handle));
+                break;
+            }
+            if attempt < 10 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+
     let db_path = config.db_path();
     // Resume any emergency restore swap that was interrupted by a power cut.
     if let Err(e) = recovery::resume_interrupted_restore(&db_path) {
         tracing::error!("cannot resume interrupted emergency restore for {}: {e}", db_path.display());
     }
-    let opened = db::open(&db_path).and_then(|mut conn| {
-        db::migrate(&conn)?;
-        if !config.is_playground() {
-            // A problem with the test data must never stop the real register.
-            match db::take_goods_from_test_db(&conn, &config.resolve_path(&config.paths.data_dir).join(&config.paths.db_playground)) {
-                Ok(true) => tracing::info!("goods prepared in test mode were taken over"),
-                Ok(false) => {}
-                Err(e) => tracing::warn!("goods from test mode could not be taken over: {e}"),
+    let db_path_bg = db_path.clone();
+    let is_playground_bg = config.is_playground();
+    let playground_db_bg = config.resolve_path(&config.paths.data_dir).join(&config.paths.db_playground);
+    let prefix_bg = config.ui.button_label_prefix.clone();
+    let default_max_bg = config.shop.default_typical_max_czk;
+    let opened: Result<rusqlite::Connection, String> = tokio::task::spawn_blocking(move || {
+        db::open(&db_path_bg).and_then(|mut conn| {
+            db::migrate(&conn)?;
+            if !is_playground_bg {
+                // A problem with the test data must never stop the real register.
+                match db::take_goods_from_test_db(&conn, &playground_db_bg) {
+                    Ok(true) => tracing::info!("goods prepared in test mode were taken over"),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("goods from test mode could not be taken over: {e}"),
+                }
             }
-        }
-        db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk)?;
-        if db::apply_vat_rate_change(&conn, &rates)? {
-            tracing::warn!("VAT rates changed: buttons and barcodes moved to {} % / {} %", rates.basic, rates.reduced);
-        }
-        let (interrupted_prints, interrupted_drawers) = db::mark_interrupted_print_jobs_unknown(&mut conn)?;
-        if interrupted_prints > 0 || interrupted_drawers > 0 {
-            tracing::warn!(
-                "marked interrupted hardware jobs as unknown after restart (prints={interrupted_prints}, drawers={interrupted_drawers})"
-            );
-        }
-        Ok(conn)
-    });
+            db::seed_buttons(&conn, &rates, &prefix_bg, default_max_bg)?;
+            if db::apply_vat_rate_change(&conn, &rates)? {
+                tracing::warn!("VAT rates changed: buttons and barcodes moved to {} % / {} %", rates.basic, rates.reduced);
+            }
+            let (interrupted_prints, interrupted_drawers) = db::mark_interrupted_print_jobs_unknown(&mut conn)?;
+            if interrupted_prints > 0 || interrupted_drawers > 0 {
+                tracing::warn!(
+                    "marked interrupted hardware jobs as unknown after restart (prints={interrupted_prints}, drawers={interrupted_drawers})"
+                );
+            }
+            Ok(conn)
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("chyba spouštěcího vlákna databáze: {e}"))
+    .and_then(|r| r);
     let conn = match opened {
         Ok(c) => c,
         Err(e) => {
+            if let Some((tx, handle)) = startup_server.take() {
+                let _ = tx.send(());
+                let _ = handle.await;
+            }
             let reason = format!("databáze {}: {e}", db_path.display());
             exit_if_update_pending(&reason);
             recovery::serve(recovery::Recovery::new(
@@ -427,6 +525,10 @@ async fn async_main(lowspec: bool, config: Config) {
         match hardware::mock::MockHardware::new(&log_dir) {
             Ok(hw) => Arc::new(hw),
             Err(e) => {
+                if let Some((tx, handle)) = startup_server.take() {
+                    let _ = tx.send(());
+                    let _ = handle.await;
+                }
                 let reason = format!("nelze inicializovat zkušební hardware v {}: {e}", log_dir.display());
                 exit_if_update_pending(&reason);
                 recovery::serve(recovery::Recovery::new(reason, config.server.port, None)).await;
@@ -443,6 +545,10 @@ async fn async_main(lowspec: bool, config: Config) {
     let http = match build_http_client(&config) {
         Ok(c) => c,
         Err(reason) => {
+            if let Some((tx, handle)) = startup_server.take() {
+                let _ = tx.send(());
+                let _ = handle.await;
+            }
             exit_if_update_pending(&reason);
             recovery::serve(recovery::Recovery::new(reason, config.server.port, None)).await;
             std::process::exit(1);
@@ -516,10 +622,11 @@ async fn async_main(lowspec: bool, config: Config) {
         }
     }
 
-    // Brief 03: fast local boot self-checks (db / cert / disk / ram); live
-    // hardware probing runs immediately in background via watch_hardware so
-    // an unplugged TCP printer or COM port never delays HTTP startup.
+    // Brief 03: fast local boot self-checks (cert / disk / ram); full DB
+    // quick_check and hardware probing run in background so a large DB or
+    // unplugged printer never delays HTTP startup (P1-4).
     ops::boot_self_check_fast(&state);
+    ops::spawn_boot_db_check(state.clone());
 
     // Before anything listens: the shopkeeper only sees a few seconds longer start.
     ops::update_before_opening(&state).await;
@@ -537,6 +644,11 @@ async fn async_main(lowspec: bool, config: Config) {
     tokio::spawn(ops::watch_hardware(state.clone()));
 
     // --- web server ---
+    // Hand over the port from the temporary "starting" server to the full app.
+    if let Some((tx, handle)) = startup_server.take() {
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
     // Retry bind briefly in case the previous pos.exe is still releasing the port
     // during a fast watchdog restart (exit 42).
     let (bind, port) = match state.read_cfg() {
