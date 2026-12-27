@@ -169,6 +169,7 @@
       <label for="adm-bc-code">Čárový kód (klikněte sem a pípněte zboží)</label><input id="adm-bc-code" placeholder="např. 8594001234567">
       <label for="adm-bc-label">Název zboží</label><input id="adm-bc-label" placeholder="např. Mýdlo">
       <label for="adm-bc-price">Cena v Kč (prázdné = napíšete ji při prodeji)</label><input id="adm-bc-price" inputmode="decimal" placeholder="např. 35,00">
+      <label for="adm-bc-rp">Recyklační příspěvek v Kč za 1 ks (jen elektro, jinak prázdné)</label><input id="adm-bc-rp" inputmode="decimal" placeholder="např. 1,50">
       <label for="adm-bc-btn">Druh zboží</label><select id="adm-bc-btn"></select>
       <button id="btn-bc-save" class="primary">Uložit</button>
       <span id="adm-bc-res" class="muted"></span>
@@ -301,6 +302,8 @@
       <input type="file" id="g-image" accept="image/*" class="hidden">
       <button type="button" id="g-image-remove" class="ghost hidden">Odebrat</button>
     </div>
+    <label for="g-rp">Recyklační příspěvek v Kč za 1 ks (jen elektro, jinak prázdné)</label>
+    <input id="g-rp" inputmode="decimal" placeholder="např. 1,50">
     <label><input type="checkbox" id="g-active"> Ukazovat na pokladně</label>
     <details>
       <summary>Ochrana proti překlepu</summary>
@@ -1007,7 +1010,7 @@ function renderBarcodePage(d) {
   const tbl = document.createElement("table");
   tbl.className = "bc-table";
   const hdr = document.createElement("tr");
-  for (const h of ["Kód", "Název", "DPH", "Cena", ""]) {
+  for (const h of ["Kód", "Název", "DPH", "Cena", "RP", ""]) {
     const th = document.createElement("th");
     th.textContent = h;
     hdr.appendChild(th);
@@ -1015,7 +1018,7 @@ function renderBarcodePage(d) {
   tbl.appendChild(hdr);
   for (const it of items) {
     const tr = document.createElement("tr");
-    for (const val of [it.code, it.label, `${it.vat_rate} %`, fmtHale(it.price_hale)]) {
+    for (const val of [it.code, it.label, `${it.vat_rate} %`, fmtHale(it.price_hale), it.recycling_fee_hale ? fmtHale(it.recycling_fee_hale) : "—"]) {
       const td = document.createElement("td");
       td.textContent = val;
       tr.appendChild(td);
@@ -1028,6 +1031,7 @@ function renderBarcodePage(d) {
       $("adm-bc-code").value = it.code;
       $("adm-bc-label").value = it.label;
       $("adm-bc-price").value = it.price_hale ? fmtHale(it.price_hale).replace(" Kč", "") : "";
+      $("adm-bc-rp").value = it.recycling_fee_hale ? fmtHale(it.recycling_fee_hale).replace(" Kč", "") : "";
       $("adm-bc-btn").value = `${it.button_position}:${it.vat_rate}`;
       $("bc-form").open = true;
       $("adm-bc-price").focus();
@@ -1082,6 +1086,7 @@ $("btn-bc-save").onclick = async () => {
       code: $("adm-bc-code").value.trim(),
       label: $("adm-bc-label").value.trim(),
       price_czk: $("adm-bc-price").value.trim() || null,
+      recycling_fee_czk: $("adm-bc-rp").value.trim() || null,
       button_position: parseInt(posStr, 10) || 1,
       vat_rate: parseInt(vatStr, 10) || 0,
     }),
@@ -1093,6 +1098,7 @@ $("btn-bc-save").onclick = async () => {
     $("adm-bc-code").value = "";
     $("adm-bc-label").value = "";
     $("adm-bc-price").value = "";
+    $("adm-bc-rp").value = "";
     loadBarcodesAdmin();
   }
 };
@@ -1214,6 +1220,7 @@ function editGoods(b) {
   }));
   chooseVat(b.vat_rate);
   $("g-active").checked = b.active;
+  $("g-rp").value = b.recycling_fee_hale ? fmtHale(b.recycling_fee_hale).replace(" Kč", "") : "";
   $("g-max").value = b.typical_max_czk;
   $("g-image").value = "";
   showPicture(b.image || "");
@@ -1278,12 +1285,19 @@ $("g-save").onclick = async () => {
   const group = $("g-group").value === "+" ? $("g-group-new").value.trim() : $("g-group").value;
   if ($("g-group").value === "+" && !group) { $("g-result").textContent = "Napište název nové skupiny."; return; }
   if (!$("g-label").value.trim()) { $("g-result").textContent = "Napište název zboží."; return; }
+  const rpRaw = $("g-rp").value.trim().replace(",", ".");
+  let rpHale = 0;
+  if (rpRaw !== "") {
+    if (!/^\d+(\.\d{1,2})?$/.test(rpRaw)) { $("g-result").textContent = "Recyklační příspěvek napište jako částku v Kč (např. 1,50)."; return; }
+    rpHale = Math.round(Number(rpRaw) * 100);
+  }
   const error = await saveGoods([{
     position: editedGoods.position,
     label: $("g-label").value.trim(),
     group,
     vat_rate: Number(document.querySelector("#g-vat .on").dataset.rate),
     typical_max_czk: parseInt($("g-max").value.replace(/\s/g, ""), 10) || editedGoods.typical_max_czk,
+    recycling_fee_hale: rpHale,
     active: $("g-active").checked,
     image: picture,
   }]);

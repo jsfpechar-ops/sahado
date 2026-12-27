@@ -635,7 +635,8 @@ function parsePriceInput(raw) {
     const hale = Number(haleBig);
     const qtyDisp = parts[0].replace(".", ",");
     const unitDisp = parts[1].replace(".", ",");
-    return { ok: true, hale, price_czk: fmtPriceInput(hale), suffix: `${qtyDisp} × ${unitDisp} Kč` };
+    const wholeQty = qtyRes.value % 1000n === 0n ? Math.min(9999, Number(qtyRes.value / 1000n)) : 1;
+    return { ok: true, hale, qty: wholeQty, price_czk: fmtPriceInput(hale), suffix: `${qtyDisp} × ${unitDisp} Kč` };
   }
   const plain = decimalToScaled(s, 2);
   if (!plain.ok) {
@@ -727,6 +728,7 @@ function addItemForButton(button) {
       position: button.position,
       label: displayLabel,
       vat_rate: button.vat_rate,
+      qty: parsed.qty || 1,
       price_czk: parsed.price_czk,
       label_suffix: parsed.suffix,
       barcode: button.barcode || null,
@@ -1326,6 +1328,7 @@ async function commitSale() {
       position: it.position,
       price_czk: it.price_czk,
       barcode: it.barcode || null,
+      qty: it.qty || 1,
       label_suffix: it.label_suffix || null,
       vat_rate: it.vat_rate,
     })),

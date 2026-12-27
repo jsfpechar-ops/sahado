@@ -414,6 +414,7 @@ async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
     Json(json!(buttons.iter().map(|b| json!({
         "position": b.position, "label": b.label,
         "vat_rate": b.vat_rate, "typical_max_czk": b.typical_max_czk,
+        "recycling_fee_hale": b.recycling_fee_hale,
         "group": b.group,
         "image": b.image,
     })).collect::<Vec<_>>()))
@@ -437,6 +438,8 @@ struct ItemReq {
     position: i64,
     price_czk: String, // user-entered Kč, comma or dot
     barcode: Option<String>,
+    /// Optional whole-piece quantity (e.g. from `2 × 199` on the numpad). Defaults to 1.
+    qty: Option<i64>,
     /// Optional multiplier note (e.g. "1,5 × 99 Kč") appended to the item label.
     label_suffix: Option<String>,
     /// VAT rate the cashier SAW on screen. When sent, it must match the rate the
@@ -500,21 +503,31 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         if hale <= 0 {
             return (StatusCode::BAD_REQUEST, Json(json!({"error": "částka musí být kladná" }))).into_response();
         }
-        let (position, label, vat_rate) = {
+        let (position, label, vat_rate, unit_rp_hale) = {
             let db = s.db.lock().unwrap();
             let from_barcode = it
                 .barcode
                 .as_deref()
                 .and_then(|c| db::lookup_barcode(&db, c).ok().flatten());
             if let Some(bp) = from_barcode {
-                (bp.button_position, bp.label, bp.vat_rate as i64)
+                let rp = if bp.recycling_fee_hale > 0 {
+                    bp.recycling_fee_hale
+                } else {
+                    db.query_row(
+                        "SELECT recycling_fee_hale FROM buttons WHERE position=?1",
+                        rusqlite::params![bp.button_position],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                };
+                (bp.button_position, bp.label, bp.vat_rate as i64, rp)
             } else {
                 match db.query_row(
-                    "SELECT label, vat_rate FROM buttons WHERE position=?1 AND active=1",
+                    "SELECT label, vat_rate, recycling_fee_hale FROM buttons WHERE position=?1 AND active=1",
                     rusqlite::params![it.position],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
                 ) {
-                    Ok((l, v)) => (it.position, l, v),
+                    Ok((l, v, rp)) => (it.position, l, v, rp),
                     Err(_) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("neznámá položka {}", it.position)}))).into_response(),
                 }
             }
@@ -542,12 +555,15 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             Some(sfx) => format!("{label} ({sfx})"),
             None => label,
         };
+        let qty = it.qty.unwrap_or(1).clamp(1, 9999);
+        let line_rp = unit_rp_hale.max(0).saturating_mul(qty).min(hale);
         items.push(SaleItemInput {
             position,
             label: final_label,
             vat_rate: vat_rate as u8,
-            qty: 1,
+            qty,
             line_hale: hale,
+            recycling_fee_hale: line_rp,
             orig_item_id: None,
         });
     }
@@ -759,13 +775,23 @@ fn refund_items(refundable: &[db::RefundableItem], parts: Option<&[RefundPart]>)
                 i64::MAX => i.remaining_hale,
                 n => n,
             };
-            (back > 0).then(|| SaleItemInput {
-                position: i.position,
-                label: if back < i.line_hale { format!("{} (část)", i.label) } else { i.label.clone() },
-                vat_rate: i.vat_rate,
-                qty: 1,
-                line_hale: -back,
-                orig_item_id: Some(i.item_id),
+            (back > 0).then(|| {
+                let rp_back = if i.recycling_fee_hale == 0 || i.line_hale <= 0 {
+                    0
+                } else if back >= i.line_hale {
+                    -i.recycling_fee_hale
+                } else {
+                    -((i.recycling_fee_hale * back + i.line_hale / 2) / i.line_hale)
+                };
+                SaleItemInput {
+                    position: i.position,
+                    label: if back < i.line_hale { format!("{} (část)", i.label) } else { i.label.clone() },
+                    vat_rate: i.vat_rate,
+                    qty: if back >= i.line_hale { i.qty.max(1) } else { 1 },
+                    line_hale: -back,
+                    recycling_fee_hale: rp_back,
+                    orig_item_id: Some(i.item_id),
+                }
             })
         })
         .collect()
@@ -1490,6 +1516,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
             vat_rate: s.cfg().vat.basic_rate,
             qty: 1,
             line_hale: 100,
+            recycling_fee_hale: 0,
             orig_item_id: None,
         }],
         payment_method: "cash".into(),
@@ -2336,6 +2363,7 @@ struct BarcodeUpsertReq {
     vat_rate: u8,
     price_czk: Option<String>,
     button_position: Option<i64>,
+    recycling_fee_czk: Option<String>,
 }
 
 async fn api_barcodes_upsert(
@@ -2355,6 +2383,19 @@ async fn api_barcodes_upsert(
         },
         None => None,
     };
+    let recycling_fee_hale = match req.recycling_fee_czk.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => match parse_czk(p) {
+            Some(h) if h >= 0 => h,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("neplatný recyklační příspěvek: {p}")})),
+                )
+                    .into_response()
+            }
+        },
+        None => 0,
+    };
     let rates = crate::config::VatRates::from_cfg(&s.cfg().vat).unwrap_or_default();
     let item = db::BarcodeProduct {
         code: req.code.trim().to_string(),
@@ -2362,6 +2403,7 @@ async fn api_barcodes_upsert(
         vat_rate: req.vat_rate,
         price_hale,
         button_position: req.button_position.unwrap_or(1),
+        recycling_fee_hale,
     };
     let db = s.db.lock().unwrap();
     match db::upsert_barcode(&db, &item, &rates) {
@@ -3009,6 +3051,7 @@ mod tests {
                 vat_rate: 21,
                 qty: 1,
                 line_hale: hale,
+                recycling_fee_hale: 0,
                 orig_item_id: None,
             }],
             payment_method: "cash".into(),

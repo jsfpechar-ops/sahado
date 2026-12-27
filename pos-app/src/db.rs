@@ -513,6 +513,27 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             "#,
         )?;
     }
+
+    // Schema v20: optional per-unit recycling contribution (recyklační příspěvek,
+    // Act No. 542/2020 Coll. § 73) on buttons, barcodes, and booked sale lines.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 20 {
+        let mut sql = String::new();
+        for tbl in ["buttons", "barcodes", "sale_items"] {
+            let has_col: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM pragma_table_info('{tbl}') WHERE name='recycling_fee_hale'"),
+                [],
+                |r| r.get(0),
+            )?;
+            if has_col == 0 {
+                sql.push_str(&format!(
+                    "ALTER TABLE {tbl} ADD COLUMN recycling_fee_hale INTEGER NOT NULL DEFAULT 0;\n"
+                ));
+            }
+        }
+        sql.push_str("PRAGMA user_version = 20;\n");
+        run_migration(conn, &sql)?;
+    }
     Ok(())
 }
 
@@ -621,11 +642,11 @@ pub fn replace_goods(conn: &Connection, source: &Path) -> DbResult<()> {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(
             "DELETE FROM main.buttons;
-             INSERT INTO main.buttons (position, label, vat_rate, typical_max_czk, active)
-                 SELECT position, label, vat_rate, typical_max_czk, active FROM source_db.buttons;
+             INSERT INTO main.buttons (position, label, vat_rate, typical_max_czk, active, recycling_fee_hale)
+                 SELECT position, label, vat_rate, typical_max_czk, active, recycling_fee_hale FROM source_db.buttons;
              DELETE FROM main.barcodes;
-             INSERT INTO main.barcodes (code, label, vat_rate, price_hale, button_position)
-                 SELECT code, label, vat_rate, price_hale, button_position FROM source_db.barcodes;
+             INSERT INTO main.barcodes (code, label, vat_rate, price_hale, button_position, recycling_fee_hale)
+                 SELECT code, label, vat_rate, price_hale, button_position, recycling_fee_hale FROM source_db.barcodes;
              DELETE FROM main.app_meta WHERE key = 'button_groups' OR key LIKE 'button_image_%';
              INSERT OR REPLACE INTO main.app_meta (key, value)
                  SELECT key, value FROM source_db.app_meta
@@ -656,6 +677,7 @@ pub struct Button {
     pub label: String,
     pub vat_rate: i64,
     pub typical_max_czk: i64,
+    pub recycling_fee_hale: i64,
     pub group: String,
     /// Small JPEG as a data URL. In a save request: missing = keep, "" = remove.
     pub image: Option<String>,
@@ -664,7 +686,7 @@ pub struct Button {
 pub fn list_buttons(conn: &Connection) -> DbResult<Vec<Button>> {
     let groups = button_groups(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT position, label, vat_rate, typical_max_czk FROM buttons WHERE active=1 ORDER BY position",
+        "SELECT position, label, vat_rate, typical_max_czk, recycling_fee_hale FROM buttons WHERE active=1 ORDER BY position",
     )?;
     let rows = stmt.query_map([], |r| {
         let position = r.get(0)?;
@@ -675,6 +697,7 @@ pub fn list_buttons(conn: &Connection) -> DbResult<Vec<Button>> {
             label: r.get(1)?,
             vat_rate: r.get(2)?,
             typical_max_czk: r.get(3)?,
+            recycling_fee_hale: r.get(4)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -687,6 +710,9 @@ pub struct AdminButton {
     pub vat_rate: u8,
     pub typical_max_czk: i64,
     pub active: bool,
+    /// Optional per-unit recycling fee in haléře (missing = keep saved value).
+    #[serde(default)]
+    pub recycling_fee_hale: Option<i64>,
     /// Missing in the request = keep the saved group.
     #[serde(default)]
     pub group: Option<String>,
@@ -699,7 +725,7 @@ pub struct AdminButton {
 pub fn list_all_buttons(conn: &Connection) -> DbResult<Vec<AdminButton>> {
     let groups = button_groups(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT position, label, vat_rate, typical_max_czk, active FROM buttons ORDER BY position",
+        "SELECT position, label, vat_rate, typical_max_czk, active, recycling_fee_hale FROM buttons ORDER BY position",
     )?;
     let rows = stmt.query_map([], |r| {
         let position = r.get(0)?;
@@ -711,6 +737,7 @@ pub fn list_all_buttons(conn: &Connection) -> DbResult<Vec<AdminButton>> {
             vat_rate: r.get::<_, i64>(2)? as u8,
             typical_max_czk: r.get(3)?,
             active: r.get::<_, i64>(4)? != 0,
+            recycling_fee_hale: Some(r.get(5)?),
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -812,6 +839,14 @@ pub fn bulk_update_buttons(
                 b.position
             )));
         }
+        if let Some(rp) = b.recycling_fee_hale {
+            if !(0..=10_000_000).contains(&rp) {
+                return Err(DbError::Invalid(format!(
+                    "tlačítko {}: recyklační příspěvek musí být 0 až 100 000 Kč",
+                    b.position
+                )));
+            }
+        }
     }
     if let Some(b) = buttons.iter().find(|b| !b.image.as_deref().is_none_or(valid_image)) {
         return Err(DbError::Invalid(format!("tlačítko {}: obrázek se nepodařilo uložit, zkuste jiný", b.position)));
@@ -825,19 +860,21 @@ pub fn bulk_update_buttons(
             set_meta(&tx, &format!("button_image_{}", b.position), image)?;
         }
         tx.execute(
-            r#"INSERT INTO buttons (position, label, vat_rate, typical_max_czk, active)
-               VALUES (?1, ?2, ?3, ?4, ?5)
+            r#"INSERT INTO buttons (position, label, vat_rate, typical_max_czk, active, recycling_fee_hale)
+               VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, 0))
                ON CONFLICT(position) DO UPDATE SET
                    label = excluded.label,
                    vat_rate = excluded.vat_rate,
                    typical_max_czk = excluded.typical_max_czk,
-                   active = excluded.active"#,
+                   active = excluded.active,
+                   recycling_fee_hale = COALESCE(?6, buttons.recycling_fee_hale)"#,
             params![
                 b.position,
                 b.label.trim(),
                 b.vat_rate as i64,
                 b.typical_max_czk,
-                if b.active { 1i64 } else { 0i64 }
+                if b.active { 1i64 } else { 0i64 },
+                b.recycling_fee_hale,
             ],
         )?;
     }
@@ -852,6 +889,7 @@ pub struct BarcodeProduct {
     pub vat_rate: u8,
     pub price_hale: Option<i64>,
     pub button_position: i64,
+    pub recycling_fee_hale: i64,
 }
 
 pub fn lookup_barcode(conn: &Connection, code: &str) -> DbResult<Option<BarcodeProduct>> {
@@ -860,7 +898,7 @@ pub fn lookup_barcode(conn: &Connection, code: &str) -> DbResult<Option<BarcodeP
         return Ok(None);
     }
     match conn.query_row(
-        "SELECT code, label, vat_rate, price_hale, button_position FROM barcodes WHERE code=?1",
+        "SELECT code, label, vat_rate, price_hale, button_position, recycling_fee_hale FROM barcodes WHERE code=?1",
         params![clean],
         |r| {
             Ok(BarcodeProduct {
@@ -869,6 +907,7 @@ pub fn lookup_barcode(conn: &Connection, code: &str) -> DbResult<Option<BarcodeP
                 vat_rate: r.get::<_, i64>(2)? as u8,
                 price_hale: r.get(3)?,
                 button_position: r.get(4)?,
+                recycling_fee_hale: r.get(5)?,
             })
         },
     ) {
@@ -880,7 +919,7 @@ pub fn lookup_barcode(conn: &Connection, code: &str) -> DbResult<Option<BarcodeP
 
 pub fn list_barcodes(conn: &Connection) -> DbResult<Vec<BarcodeProduct>> {
     let mut stmt = conn.prepare(
-        "SELECT code, label, vat_rate, price_hale, button_position FROM barcodes ORDER BY label, code",
+        "SELECT code, label, vat_rate, price_hale, button_position, recycling_fee_hale FROM barcodes ORDER BY label, code",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(BarcodeProduct {
@@ -889,6 +928,7 @@ pub fn list_barcodes(conn: &Connection) -> DbResult<Vec<BarcodeProduct>> {
             vat_rate: r.get::<_, i64>(2)? as u8,
             price_hale: r.get(3)?,
             button_position: r.get(4)?,
+            recycling_fee_hale: r.get(5)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -901,7 +941,7 @@ pub fn list_barcodes_page(conn: &Connection, q: &str, limit: i64, offset: i64) -
     let filter = "(code LIKE ?1 ESCAPE '\\' OR label LIKE ?1 ESCAPE '\\')";
     let total: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM barcodes WHERE {filter}"), params![pattern], |r| r.get(0))?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT code, label, vat_rate, price_hale, button_position FROM barcodes WHERE {filter} \
+        "SELECT code, label, vat_rate, price_hale, button_position, recycling_fee_hale FROM barcodes WHERE {filter} \
          ORDER BY label, code LIMIT ?2 OFFSET ?3"
     ))?;
     let rows = stmt.query_map(params![pattern, limit, offset], |r| {
@@ -911,6 +951,7 @@ pub fn list_barcodes_page(conn: &Connection, q: &str, limit: i64, offset: i64) -
             vat_rate: r.get::<_, i64>(2)? as u8,
             price_hale: r.get(3)?,
             button_position: r.get(4)?,
+            recycling_fee_hale: r.get(5)?,
         })
     })?;
     Ok((rows.collect::<Result<_, _>>()?, total))
@@ -936,16 +977,20 @@ pub fn upsert_barcode(conn: &Connection, item: &BarcodeProduct, rates: &VatRates
             return Err(DbError::Invalid("cena musí být kladná".into()));
         }
     }
+    if !(0..=10_000_000).contains(&item.recycling_fee_hale) {
+        return Err(DbError::Invalid("recyklační příspěvek musí být 0 až 100 000 Kč".into()));
+    }
     let pos = item.button_position.clamp(1, MAX_BUTTONS);
     conn.execute(
-        r#"INSERT INTO barcodes (code, label, vat_rate, price_hale, button_position)
-           VALUES (?1, ?2, ?3, ?4, ?5)
+        r#"INSERT INTO barcodes (code, label, vat_rate, price_hale, button_position, recycling_fee_hale)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6)
            ON CONFLICT(code) DO UPDATE SET
                label = excluded.label,
                vat_rate = excluded.vat_rate,
                price_hale = excluded.price_hale,
-               button_position = excluded.button_position"#,
-        params![code, label, item.vat_rate as i64, item.price_hale, pos],
+               button_position = excluded.button_position,
+               recycling_fee_hale = excluded.recycling_fee_hale"#,
+        params![code, label, item.vat_rate as i64, item.price_hale, pos, item.recycling_fee_hale],
     )?;
     Ok(())
 }
@@ -1075,6 +1120,24 @@ pub fn import_barcodes_csv(
         } else {
             pos_raw.parse::<i64>().unwrap_or(1).clamp(1, MAX_BUTTONS)
         };
+        let rp_raw = cols
+            .get(5)
+            .map(|s| s.trim().trim_end_matches("Kč").trim_end_matches("Kc").trim())
+            .unwrap_or("");
+        let recycling_fee_hale = if rp_raw.is_empty() {
+            0
+        } else {
+            match crate::vat::parse_czk(rp_raw) {
+                Some(h) if h >= 0 => h,
+                _ => {
+                    skipped += 1;
+                    if errors.len() < 20 {
+                        errors.push(format!("řádek {line_no}: neplatný recyklační příspěvek '{rp_raw}'"));
+                    }
+                    continue;
+                }
+            }
+        };
 
         let item = BarcodeProduct {
             code: code.to_string(),
@@ -1082,6 +1145,7 @@ pub fn import_barcodes_csv(
             vat_rate,
             price_hale,
             button_position,
+            recycling_fee_hale,
         };
         if let Err(e) = upsert_barcode(&tx, &item, rates) {
             skipped += 1;
@@ -1111,19 +1175,25 @@ fn csv_escape_semi(s: &str) -> String {
 /// Export all saved EAN barcodes as Czech-Excel-friendly UTF-8 BOM semicolon CSV.
 pub fn export_barcodes_csv(conn: &Connection) -> DbResult<String> {
     let items = list_barcodes(conn)?;
-    let mut out = String::from("\u{FEFF}code;label;vat_rate;price_czk;button_position\r\n");
+    let mut out = String::from("\u{FEFF}code;label;vat_rate;price_czk;button_position;recycling_fee_czk\r\n");
     for it in items {
         let price = it
             .price_hale
             .map(crate::vat::fmt_czk_comma)
             .unwrap_or_default();
+        let rp = if it.recycling_fee_hale > 0 {
+            crate::vat::fmt_czk_comma(it.recycling_fee_hale)
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "{};{};{};{};{}\r\n",
+            "{};{};{};{};{};{}\r\n",
             csv_escape_semi(&it.code),
             csv_escape_semi(&it.label),
             it.vat_rate,
             price,
-            it.button_position
+            it.button_position,
+            rp
         ));
     }
     Ok(out)
@@ -1136,6 +1206,8 @@ pub struct SaleItemInput {
     pub vat_rate: u8,
     pub qty: i64,
     pub line_hale: i64, // VAT-inclusive, signed
+    /// Total visible recycling contribution for this line in haléře (signed; 0 for non-electronics).
+    pub recycling_fee_hale: i64,
     /// Refund lines only: `sale_items.id` of the original line being refunded.
     pub orig_item_id: Option<i64>,
 }
@@ -1302,13 +1374,15 @@ pub struct RefundableItem {
     pub position: i64,
     pub label: String,
     pub vat_rate: u8,
+    pub qty: i64,
     pub line_hale: i64,
+    pub recycling_fee_hale: i64,
     pub remaining_hale: i64,
 }
 
 pub fn refundable_items(conn: &Connection, receipt_no: i64) -> DbResult<Vec<RefundableItem>> {
     let mut stmt = conn.prepare(
-        r#"SELECT i.id, i.position, i.label, i.vat_rate, i.line_hale,
+        r#"SELECT i.id, i.position, i.label, i.vat_rate, i.qty, i.line_hale, i.recycling_fee_hale,
                   i.line_hale + COALESCE((SELECT SUM(r.line_hale) FROM sale_items r WHERE r.orig_item_id = i.id), 0)
            FROM sale_items i JOIN sales s ON s.id = i.sale_id
            WHERE s.receipt_no = ?1 ORDER BY i.id"#,
@@ -1319,8 +1393,10 @@ pub fn refundable_items(conn: &Connection, receipt_no: i64) -> DbResult<Vec<Refu
             position: r.get(1)?,
             label: r.get(2)?,
             vat_rate: r.get::<_, i64>(3)? as u8,
-            line_hale: r.get(4)?,
-            remaining_hale: r.get(5)?,
+            qty: r.get(4)?,
+            line_hale: r.get(5)?,
+            recycling_fee_hale: r.get(6)?,
+            remaining_hale: r.get(7)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -1708,8 +1784,8 @@ pub fn commit_sale_idempotent_with_identity(
 
     for item in &input.items {
         tx.execute(
-            "INSERT INTO sale_items (sale_id, position, label, vat_rate, qty, line_hale, orig_item_id) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![sale_id, item.position, item.label, item.vat_rate, item.qty, item.line_hale, item.orig_item_id],
+            "INSERT INTO sale_items (sale_id, position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![sale_id, item.position, item.label, item.vat_rate, item.qty, item.line_hale, item.orig_item_id, item.recycling_fee_hale],
         )?;
     }
 
@@ -1834,6 +1910,7 @@ fn sale_item_from_row(r: &rusqlite::Row) -> rusqlite::Result<SaleItemInput> {
         qty: r.get(3)?,
         line_hale: r.get(4)?,
         orig_item_id: r.get(5)?,
+        recycling_fee_hale: r.get(6)?,
     })
 }
 
@@ -1884,7 +1961,7 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
     let Some(row) = rows.next()? else { return Ok(None) };
     let id: i64 = row.get(0)?;
     let mut istmt = conn.prepare(
-        "SELECT position, label, vat_rate, qty, line_hale, orig_item_id FROM sale_items WHERE sale_id=?1 ORDER BY id",
+        "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale FROM sale_items WHERE sale_id=?1 ORDER BY id",
     )?;
     let items = istmt
         .query_map(params![id], sale_item_from_row)?
@@ -1900,12 +1977,12 @@ pub fn sales_in_month(conn: &Connection, ym: &str) -> DbResult<Vec<Sale>> {
     let mut items: std::collections::HashMap<i64, Vec<SaleItemInput>> = std::collections::HashMap::new();
     {
         let mut stmt = conn.prepare(&format!(
-            "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, sale_id FROM sale_items \
+            "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, sale_id FROM sale_items \
              WHERE sale_id IN (SELECT id FROM sales WHERE {IN_MONTH}) ORDER BY sale_id, id"
         ))?;
         let mut rows = stmt.query(params![ym])?;
         while let Some(row) = rows.next()? {
-            let sale_id: i64 = row.get(6)?;
+            let sale_id: i64 = row.get(7)?;
             items.entry(sale_id).or_default().push(sale_item_from_row(row)?);
         }
     }
@@ -2305,6 +2382,7 @@ mod tests {
                 vat_rate: 21,
                 qty: 1,
                 line_hale,
+                recycling_fee_hale: 0,
                 orig_item_id: None,
             }],
             payment_method: "cash".into(),
@@ -2701,7 +2779,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 19);
+        assert_eq!(version, 20);
         let stored: Option<i64> = conn
             .query_row("SELECT received_hale FROM sales WHERE receipt_no = 1", [], |r| r.get(0))
             .unwrap();
@@ -2775,7 +2853,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 19);
+        assert_eq!(version, 20);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -2844,7 +2922,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 19);
+        assert_eq!(version, 20);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -2873,6 +2951,7 @@ mod tests {
             vat_rate: 12,
             price_hale: Some(3500),
             button_position: 21,
+            recycling_fee_hale: 0,
         };
         upsert_barcode(&conn, &p, &rates).unwrap();
         assert_eq!(lookup_barcode(&conn, "8594001234567").unwrap(), Some(p.clone()));
@@ -2898,7 +2977,7 @@ mod tests {
         all[2] = AdminButton { label: "Kalhoty".into(), group: Some("Oblečení".into()), ..all[2].clone() };
         bulk_update_buttons(&mut test, &all, &rates).unwrap();
         test.execute_batch(
-            "INSERT INTO barcodes VALUES ('859', 'Mýdlo', 21, 2500, 3);
+            "INSERT INTO barcodes (code, label, vat_rate, price_hale, button_position) VALUES ('859', 'Mýdlo', 21, 2500, 3);
              INSERT INTO sales (receipt_no, ts, payment_method, total_hale) VALUES (1, '2026-07-15T10:00:00+02:00', 'cash', 100);",
         )
         .unwrap();
@@ -2945,6 +3024,7 @@ mod tests {
                 active: true,
                 group: None,
                 image: None,
+                recycling_fee_hale: None,
             },
             AdminButton {
                 position: 30,
@@ -2954,6 +3034,7 @@ mod tests {
                 active: false,
                 group: None,
                 image: None,
+                recycling_fee_hale: None,
             },
         ];
         assert_eq!(bulk_update_buttons(&mut conn, &edits, &rates).unwrap(), 2);
@@ -2974,6 +3055,7 @@ mod tests {
             active: true,
             group: None,
             image: None,
+            recycling_fee_hale: None,
         }];
         assert!(bulk_update_buttons(&mut conn, &bad, &rates).is_err());
         assert_eq!(list_all_buttons(&conn).unwrap()[0].label, "Pečivo");
@@ -3035,7 +3117,7 @@ mod tests {
         let s1 = commit_sale(
             &mut conn,
             &SaleInput {
-                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: 10_000, orig_item_id: None }],
+                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: 10_000, recycling_fee_hale: 0, orig_item_id: None }],
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,
@@ -3054,7 +3136,7 @@ mod tests {
         let _s2 = commit_sale(
             &mut conn,
             &SaleInput {
-                items: vec![SaleItemInput { position: 2, label: "Káva".into(), vat_rate: 21, qty: 1, line_hale: 5_000, orig_item_id: None }],
+                items: vec![SaleItemInput { position: 2, label: "Káva".into(), vat_rate: 21, qty: 1, line_hale: 5_000, recycling_fee_hale: 0, orig_item_id: None }],
                 payment_method: "card".into(),
                 buyer_ico: None,
                 buyer_dic: None,
@@ -3074,7 +3156,7 @@ mod tests {
         let _s3 = commit_sale(
             &mut conn,
             &SaleInput {
-                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: -10_000, orig_item_id: None }],
+                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: -10_000, recycling_fee_hale: 0, orig_item_id: None }],
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,
@@ -3219,6 +3301,7 @@ mod tests {
             active: true,
             group: Some("Hračky".into()),
             image: None,
+            recycling_fee_hale: None,
         };
         let ten: Vec<_> = (31..=40).map(button).collect();
         bulk_update_buttons(&mut real, &ten, &rates).unwrap();
@@ -3285,6 +3368,7 @@ mod tests {
                 vat_rate: rates.basic,
                 price_hale: Some(1000),
                 button_position: 1,
+                recycling_fee_hale: 0,
             };
             upsert_barcode(&conn, &item, &rates).unwrap();
         }

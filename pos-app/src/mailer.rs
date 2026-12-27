@@ -1217,6 +1217,7 @@ mod tests {
                     vat_rate: rates.basic,
                     qty: 1,
                     line_hale: if storno { -price_hale } else { price_hale },
+                    recycling_fee_hale: 0,
                     orig_item_id: None,
                 }],
                 payment_method: pay.into(),
@@ -1344,6 +1345,7 @@ mod tests {
                         vat_rate,
                         qty: 1,
                         line_hale,
+                        recycling_fee_hale: 0,
                         orig_item_id: storno_of.map(|no| db::refundable_items(&conn, no).unwrap()[0].item_id),
                     })
                     .collect(),
@@ -1626,6 +1628,7 @@ mod tests {
                     vat_rate,
                     qty: 1,
                     line_hale: if storno { -hale } else { hale },
+                    recycling_fee_hale: 0,
                     orig_item_id: None,
                 }],
                 payment_method: pay.into(),
