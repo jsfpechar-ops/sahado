@@ -120,6 +120,6 @@ pole_protocol     = "epson"      # "epson" | "cd5220" | "aedex" | "plain"
 pole_codepage     = ""           # "" = inherit codepage, or "cp852" | "win1250" | "ascii"
 
 # Laser barcode scanner: "keyboard_wedge" (USB HID) | "serial" (COMx) | "none"
-scanner_mode      = "keyboard_wedge"
+scanner_mode      = "none"
 scanner_port      = ""
 scanner_baud      = 9600

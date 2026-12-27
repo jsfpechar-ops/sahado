@@ -187,7 +187,7 @@
           <input id="hw-sc-port" placeholder="např. COM6">
         </div>
       </div>
-      <div class="hw-scan-test-box">
+      <div id="hw-sc-test-wrap" class="hw-scan-test-box">
         <label for="hw-sc-test"><b>Vyzkoušejte ji:</b> klikněte sem a pípněte nějaké zboží</label>
         <input id="hw-sc-test" placeholder="Naskenujte čárový kód…" autocomplete="off">
         <div id="hw-sc-res" class="muted">Čekám na pípnutí…</div>
@@ -243,6 +243,7 @@
     const sm = el("hw-sc-mode").value;
     el("hw-sc-pick-wrap").classList.toggle("hidden", sm !== "serial");
     el("hw-sc-port-wrap").classList.toggle("hidden", sm !== "serial");
+    el("hw-sc-test-wrap").classList.toggle("hidden", sm === "none");
   }
 
   function populatePresets(presets) {
@@ -389,7 +390,7 @@
     el("hw-po-baud").value = String(hw.pole_baud || 9600);
     el("hw-po-cp").value = hw.pole_codepage || hw.codepage || "cp852";
 
-    el("hw-sc-mode").value = hw.scanner_mode || "keyboard_wedge";
+    el("hw-sc-mode").value = hw.scanner_mode || "none";
     el("hw-sc-port").value = hw.scanner_port || "";
     updateVisibility();
   }

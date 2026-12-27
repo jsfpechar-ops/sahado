@@ -238,7 +238,7 @@ impl Default for HardwareCfg {
             pole_usb_serial: None,
             pole_usb_location: None,
 
-            scanner_mode: "keyboard_wedge".into(),
+            scanner_mode: "none".into(),
             scanner_port: String::new(),
             scanner_baud: 9600,
             scanner_usb_vid: None,

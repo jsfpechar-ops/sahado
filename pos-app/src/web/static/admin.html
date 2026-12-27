@@ -1823,14 +1823,16 @@ function showView() {
 // Start page of the settings: what is done, what is missing, one click to it.
 async function showSettingsList() {
   const get = (url) => fetch(url).then((r) => r.json());
-  const [st, buttons] = await Promise.all([get("/api/setup/status"), get("/api/admin/buttons")]);
+  const [st, buttons, hw] = await Promise.all([get("/api/setup/status"), get("/api/admin/buttons"), get("/api/admin/hardware")]);
   const list = (buttons.buttons || []).filter((b) => !isLegacySpare(b));
   const named = list.filter((b) => !/^Položka \d+$/.test(b.label)).length;
   const must = (ok) => (ok ? ["✓ Hotovo", "ok"] : ["Chybí", "err"]);
   const may = (ok) => (ok ? ["✓ Zapnuto", "ok"] : ["Nemusí být", "muted"]);
   const rows = [
     ["zbozi", "Zboží na pokladně", "Názvy, skupiny a DPH", named ? [`✓ Pojmenováno ${named} z ${list.length}`, "ok"] : ["Chybí názvy", "err"]],
-    ["carove", "Čárové kódy", "Zboží, které pípáte čtečkou", ["", ""]],
+    ...(hw && hw.scanner_mode && hw.scanner_mode !== "none"
+      ? [["carove", "Čárové kódy", "Zboží, které pípáte čtečkou", ["", ""]]]
+      : []),
     ["firma", "Údaje o firmě", "Tisknou se na účtenky", must(st.real_company)],
     ["eet", "EET", "Certifikát z finančního úřadu", must(st.real_cert)],
     ["tiskarna", "Tiskárna a zásuvka", "Najít a vyzkoušet", must(st.real_printer)],
