@@ -764,6 +764,7 @@ mod tests {
                 line_hale: 12_000,
                 recycling_fee_hale: 0,
                 orig_item_id: None,
+                ..Default::default()
             }],
             payment_method: (if n % 3 == 0 { "card" } else { "cash" }).into(),
             buyer_ico: None,

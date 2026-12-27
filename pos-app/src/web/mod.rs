@@ -480,12 +480,16 @@ struct SaleRequest {
 #[derive(Deserialize)]
 struct ItemReq {
     position: i64,
-    price_czk: String, // user-entered Kč, comma or dot
+    price_czk: String, // user-entered Kč, comma or dot (final post-discount price)
     barcode: Option<String>,
     /// Optional whole-piece quantity (e.g. from `2 × 199` on the numpad). Defaults to 1.
     qty: Option<i64>,
     /// Optional multiplier note (e.g. "1,5 × 99 Kč") appended to the item label.
     label_suffix: Option<String>,
+    /// Optional positive VAT-inclusive discount amount in haléře granted on this line.
+    discount_hale: Option<i64>,
+    /// Optional short discount label (e.g. "20 %") printed on the receipt discount line.
+    discount_label: Option<String>,
     /// VAT rate the cashier SAW on screen. When sent, it must match the rate the
     /// server is about to book, otherwise the sale is refused.
     vat_rate: Option<i64>,
@@ -600,6 +604,26 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             None => label,
         };
         let qty = it.qty.unwrap_or(1).clamp(1, 9999);
+        let discount_hale = it.discount_hale.unwrap_or(0);
+        if discount_hale < 0 || hale.saturating_add(discount_hale) > crate::vat::MAX_AMOUNT_HALE {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "neplatná výše slevy u položky"})),
+            )
+                .into_response();
+        }
+        let discount_label = if discount_hale > 0 {
+            it.discount_label
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .chars()
+                .filter(|&c| !c.is_control() && c != ';')
+                .take(20)
+                .collect::<String>()
+        } else {
+            String::new()
+        };
         let line_rp = unit_rp_hale.max(0).saturating_mul(qty).min(hale);
         items.push(SaleItemInput {
             position,
@@ -608,6 +632,8 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             qty,
             line_hale: hale,
             recycling_fee_hale: line_rp,
+            discount_hale,
+            discount_label,
             orig_item_id: None,
         });
     }
@@ -835,6 +861,8 @@ fn refund_items(refundable: &[db::RefundableItem], parts: Option<&[RefundPart]>)
                     qty: if back >= i.line_hale { i.qty.max(1) } else { 1 },
                     line_hale: -back,
                     recycling_fee_hale: rp_back,
+                    discount_hale: 0,
+                    discount_label: String::new(),
                     orig_item_id: Some(i.item_id),
                 }
             })
@@ -1562,6 +1590,8 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
             qty: 1,
             line_hale: 100,
             recycling_fee_hale: 0,
+            discount_hale: 0,
+            discount_label: String::new(),
             orig_item_id: None,
         }],
         payment_method: "cash".into(),
@@ -3249,6 +3279,8 @@ mod tests {
                 qty: 1,
                 line_hale: hale,
                 recycling_fee_hale: 0,
+                discount_hale: 0,
+                discount_label: String::new(),
                 orig_item_id: None,
             }],
             payment_method: "cash".into(),

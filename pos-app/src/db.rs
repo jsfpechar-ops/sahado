@@ -534,6 +534,29 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
         sql.push_str("PRAGMA user_version = 20;\n");
         run_migration(conn, &sql)?;
     }
+
+    // Schema v21: per-item discount amount and optional label on booked sale lines
+    // so receipts print original price, explicit discount line, and total discount
+    // in line with Czech § 29/1i & § 30a ZDPH while `line_hale` remains net of discount.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 21 {
+        let mut sql = String::new();
+        for (col, ddl) in [
+            ("discount_hale", "ALTER TABLE sale_items ADD COLUMN discount_hale INTEGER NOT NULL DEFAULT 0;\n"),
+            ("discount_label", "ALTER TABLE sale_items ADD COLUMN discount_label TEXT NOT NULL DEFAULT '';\n"),
+        ] {
+            let has_col: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM pragma_table_info('sale_items') WHERE name='{col}'"),
+                [],
+                |r| r.get(0),
+            )?;
+            if has_col == 0 {
+                sql.push_str(ddl);
+            }
+        }
+        sql.push_str("PRAGMA user_version = 21;\n");
+        run_migration(conn, &sql)?;
+    }
     Ok(())
 }
 
@@ -1211,15 +1234,19 @@ pub fn export_barcodes_csv(conn: &Connection) -> DbResult<String> {
     Ok(out)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SaleItemInput {
     pub position: i64,
     pub label: String,
     pub vat_rate: u8,
     pub qty: i64,
-    pub line_hale: i64, // VAT-inclusive, signed
+    pub line_hale: i64, // VAT-inclusive, signed (post-discount)
     /// Total visible recycling contribution for this line in haléře (signed; 0 for non-electronics).
     pub recycling_fee_hale: i64,
+    /// Positive VAT-inclusive discount amount granted on this line in haléře (0 when no discount).
+    pub discount_hale: i64,
+    /// Optional short discount label (e.g. "20 %") printed on the receipt discount line.
+    pub discount_label: String,
     /// Refund lines only: `sale_items.id` of the original line being refunded.
     pub orig_item_id: Option<i64>,
 }
@@ -1796,8 +1823,19 @@ pub fn commit_sale_idempotent_with_identity(
 
     for item in &input.items {
         tx.execute(
-            "INSERT INTO sale_items (sale_id, position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![sale_id, item.position, item.label, item.vat_rate, item.qty, item.line_hale, item.orig_item_id, item.recycling_fee_hale],
+            "INSERT INTO sale_items (sale_id, position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, discount_hale, discount_label) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                sale_id,
+                item.position,
+                item.label,
+                item.vat_rate,
+                item.qty,
+                item.line_hale,
+                item.orig_item_id,
+                item.recycling_fee_hale,
+                item.discount_hale.max(0),
+                item.discount_label.trim(),
+            ],
         )?;
     }
 
@@ -1923,6 +1961,8 @@ fn sale_item_from_row(r: &rusqlite::Row) -> rusqlite::Result<SaleItemInput> {
         line_hale: r.get(4)?,
         orig_item_id: r.get(5)?,
         recycling_fee_hale: r.get(6)?,
+        discount_hale: r.get(7)?,
+        discount_label: r.get(8)?,
     })
 }
 
@@ -1973,7 +2013,7 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
     let Some(row) = rows.next()? else { return Ok(None) };
     let id: i64 = row.get(0)?;
     let mut istmt = conn.prepare(
-        "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale FROM sale_items WHERE sale_id=?1 ORDER BY id",
+        "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, discount_hale, discount_label FROM sale_items WHERE sale_id=?1 ORDER BY id",
     )?;
     let items = istmt
         .query_map(params![id], sale_item_from_row)?
@@ -1989,12 +2029,12 @@ pub fn sales_in_month(conn: &Connection, ym: &str) -> DbResult<Vec<Sale>> {
     let mut items: std::collections::HashMap<i64, Vec<SaleItemInput>> = std::collections::HashMap::new();
     {
         let mut stmt = conn.prepare(&format!(
-            "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, sale_id FROM sale_items \
+            "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, discount_hale, discount_label, sale_id FROM sale_items \
              WHERE sale_id IN (SELECT id FROM sales WHERE {IN_MONTH}) ORDER BY sale_id, id"
         ))?;
         let mut rows = stmt.query(params![ym])?;
         while let Some(row) = rows.next()? {
-            let sale_id: i64 = row.get(7)?;
+            let sale_id: i64 = row.get(9)?;
             items.entry(sale_id).or_default().push(sale_item_from_row(row)?);
         }
     }
@@ -2415,6 +2455,7 @@ mod tests {
                 line_hale,
                 recycling_fee_hale: 0,
                 orig_item_id: None,
+                ..Default::default()
             }],
             payment_method: "cash".into(),
             buyer_ico: None,
@@ -2810,7 +2851,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 20);
+        assert_eq!(version, 21);
         let stored: Option<i64> = conn
             .query_row("SELECT received_hale FROM sales WHERE receipt_no = 1", [], |r| r.get(0))
             .unwrap();
@@ -2884,7 +2925,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 20);
+        assert_eq!(version, 21);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -2953,7 +2994,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 20);
+        assert_eq!(version, 21);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -3148,7 +3189,7 @@ mod tests {
         let s1 = commit_sale(
             &mut conn,
             &SaleInput {
-                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: 10_000, recycling_fee_hale: 0, orig_item_id: None }],
+                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: 10_000, ..Default::default() }],
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,
@@ -3167,7 +3208,7 @@ mod tests {
         let _s2 = commit_sale(
             &mut conn,
             &SaleInput {
-                items: vec![SaleItemInput { position: 2, label: "Káva".into(), vat_rate: 21, qty: 1, line_hale: 5_000, recycling_fee_hale: 0, orig_item_id: None }],
+                items: vec![SaleItemInput { position: 2, label: "Káva".into(), vat_rate: 21, qty: 1, line_hale: 5_000, ..Default::default() }],
                 payment_method: "card".into(),
                 buyer_ico: None,
                 buyer_dic: None,
@@ -3187,7 +3228,7 @@ mod tests {
         let _s3 = commit_sale(
             &mut conn,
             &SaleInput {
-                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: -10_000, recycling_fee_hale: 0, orig_item_id: None }],
+                items: vec![SaleItemInput { position: 1, label: "Pečivo".into(), vat_rate: 12, qty: 1, line_hale: -10_000, ..Default::default() }],
                 payment_method: "cash".into(),
                 buyer_ico: None,
                 buyer_dic: None,

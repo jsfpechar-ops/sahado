@@ -1537,6 +1537,7 @@ mod tests {
                     line_hale: total_hale,
                     recycling_fee_hale: 0,
                     orig_item_id: None,
+                    ..Default::default()
                 }],
                 payment_method: "cash".into(),
                 buyer_ico: None,
@@ -1698,6 +1699,7 @@ mod tests {
                     line_hale: 5_000,
                     recycling_fee_hale: 0,
                     orig_item_id: None,
+                    ..Default::default()
                 }],
                 payment_method: "cash".into(),
                 buyer_ico: None,

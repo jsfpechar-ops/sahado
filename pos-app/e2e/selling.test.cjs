@@ -319,3 +319,66 @@ test("v0.4.2: Card + Enter, Space through checkout, per-item RP, and monthly sum
   assert.ok(monthly.report.sale_count >= 2);
   assert.deepEqual(c.errors, [], "JavaScript errors");
 });
+
+test("v0.4.4: per-item discount presets, clear, and custom Kč off on a scanned item", async () => {
+  await app.post("/api/admin/barcodes", {
+    code: "8594000000444",
+    label: "Hrnek",
+    vat_rate: 21,
+    price_czk: "200",
+    button_position: 2,
+  });
+  await c.scan("8594000000444");
+  assert.deepEqual(await c.cart(), ["Hrnek"]);
+
+  // 1) Preset -20 % -> 160,00 Kč
+  await c.page.click(".row-disc");
+  await c.shown("discount-modal");
+  await c.page.click('.disc-preset[data-pct="20"]');
+  assert.match(await c.page.textContent("#disc-preview"), /160,00 Kč/);
+  await c.page.click("#disc-apply");
+  await c.page.waitForSelector("#discount-modal", { state: "hidden" });
+  assert.deepEqual(await c.cart(), ["Hrnek (sleva 20 %)"]);
+  assert.equal(await c.page.textContent("#display-line2"), "160,00 Kč");
+
+  // 2) Switching preset to -50 % computes off original 200 Kč (100,00 Kč), never compounding
+  await c.page.click(".row-disc");
+  await c.shown("discount-modal");
+  await c.page.click('.disc-preset[data-pct="50"]');
+  assert.match(await c.page.textContent("#disc-preview"), /100,00 Kč/);
+  await c.page.click("#disc-apply");
+  await c.page.waitForSelector("#discount-modal", { state: "hidden" });
+  assert.equal(await c.page.textContent("#display-line2"), "100,00 Kč");
+
+  // 3) Clear discount restores original 200,00 Kč and label
+  await c.page.click(".row-disc");
+  await c.shown("discount-modal");
+  await c.page.click("#disc-clear");
+  await c.page.waitForSelector("#discount-modal", { state: "hidden" });
+  assert.deepEqual(await c.cart(), ["Hrnek"]);
+  assert.equal(await c.page.textContent("#display-line2"), "200,00 Kč");
+
+  // 4) Custom -50 Kč off -> 150,00 Kč; rejecting >= 200 Kč off
+  await c.page.click(".row-disc");
+  await c.shown("discount-modal");
+  await c.page.click("#disc-mode-czk");
+  await c.page.fill("#disc-value", "200");
+  assert.equal(await c.page.isDisabled("#disc-apply"), true);
+  await c.page.fill("#disc-value", "50");
+  assert.match(await c.page.textContent("#disc-preview"), /150,00 Kč/);
+  await c.page.click("#disc-apply");
+  await c.page.waitForSelector("#discount-modal", { state: "hidden" });
+  assert.deepEqual(await c.cart(), ["Hrnek (sleva -50 Kč)"]);
+
+  // 5) Complete sale -> receipt shows original price, clean Sleva line, Celkem sleva, and post-discount total + VAT
+  await c.page.click("#btn-pay");
+  const receipt = await c.pay("cash");
+  assert.match(receipt, /Hrnek/);
+  assert.match(receipt, /200,00 Kč/);
+  assert.match(receipt, /Sleva\s+-50,00 Kč/);
+  assert.match(receipt, /Celkem sleva:\s+-50,00 Kč/);
+  assert.match(receipt, /Celkem za položky:\s+150,00 Kč/);
+  assert.match(receipt, /21 %\s+123,97\s+26,03\s+150,00/);
+  assert.doesNotMatch(receipt, /Hrnek \(sleva/);
+  assert.deepEqual(c.errors, [], "JavaScript errors");
+});
