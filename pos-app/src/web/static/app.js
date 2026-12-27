@@ -1585,8 +1585,8 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
     else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); e.preventDefault(); }
     else if (e.key === "k" || e.key === "K") { $("pm-card").click(); e.preventDefault(); }
-    else if (e.key === "Enter" && ae && ae.tagName === "BUTTON" && ae.id !== "pay-confirm") {
-      // Enter on a focused payment button or Zavřít keeps its normal meaning.
+    else if (e.key === "Enter" && ae && (ae.id === "pay-cancel" || ae.id === "qr-print" || ae.id === "btn-rcv-clear")) {
+      // Enter on Zavřít / Vytisknout QR / Smazat keeps its own button action.
     } else if (e.key === "Enter") {
       if (!$("pay-confirm").disabled) $("pay-confirm").click();
       e.preventDefault();
