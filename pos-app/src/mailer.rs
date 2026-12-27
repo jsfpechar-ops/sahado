@@ -1287,6 +1287,7 @@ mod tests {
                     line_hale: if storno { -price_hale } else { price_hale },
                     recycling_fee_hale: 0,
                     orig_item_id: None,
+                    ..Default::default()
                 }],
                 payment_method: pay.into(),
                 buyer_ico: None,
@@ -1415,6 +1416,7 @@ mod tests {
                         line_hale,
                         recycling_fee_hale: 0,
                         orig_item_id: storno_of.map(|no| db::refundable_items(&conn, no).unwrap()[0].item_id),
+                        ..Default::default()
                     })
                     .collect(),
                 payment_method: pay.into(),
@@ -1698,6 +1700,7 @@ mod tests {
                     line_hale: if storno { -hale } else { hale },
                     recycling_fee_hale: 0,
                     orig_item_id: None,
+                    ..Default::default()
                 }],
                 payment_method: pay.into(),
                 buyer_ico: None,

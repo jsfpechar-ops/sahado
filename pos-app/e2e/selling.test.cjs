@@ -370,10 +370,15 @@ test("v0.4.4: per-item discount presets, clear, and custom Kč off on a scanned 
   await c.page.waitForSelector("#discount-modal", { state: "hidden" });
   assert.deepEqual(await c.cart(), ["Hrnek (sleva -50 Kč)"]);
 
-  // 5) Complete sale -> receipt carries the discounted price and label
+  // 5) Complete sale -> receipt shows original price, clean Sleva line, Celkem sleva, and post-discount total + VAT
   await c.page.click("#btn-pay");
   const receipt = await c.pay("cash");
-  assert.match(receipt, /Hrnek \(sleva -50 Kč\)/);
-  assert.match(receipt, /150,00/);
+  assert.match(receipt, /Hrnek/);
+  assert.match(receipt, /200,00 Kč/);
+  assert.match(receipt, /Sleva\s+-50,00 Kč/);
+  assert.match(receipt, /Celkem sleva:\s+-50,00 Kč/);
+  assert.match(receipt, /Celkem za položky:\s+150,00 Kč/);
+  assert.match(receipt, /21 %\s+123,97\s+26,03\s+150,00/);
+  assert.doesNotMatch(receipt, /Hrnek \(sleva/);
   assert.deepEqual(c.errors, [], "JavaScript errors");
 });

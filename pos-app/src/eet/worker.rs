@@ -905,6 +905,7 @@ mod tests {
                     line_hale: 10_000,
                     recycling_fee_hale: 0,
                     orig_item_id: None,
+                    ..Default::default()
                 }],
                 payment_method: "cash".into(),
                 buyer_ico: None,

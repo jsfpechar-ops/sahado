@@ -131,21 +131,48 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     lines.push(dash.clone());
 
     // --- Items ---
+    let mut total_discount: i64 = 0;
     for it in &sale.items {
         let qty = it.qty.max(1);
-        let unit_hale = it.line_hale / qty;
+        let disc = if sale.is_storno { 0 } else { it.discount_hale.max(0) };
+        total_discount = total_discount.saturating_add(disc);
+        let orig_line_hale = it.line_hale.saturating_add(disc);
+        let orig_unit_hale = orig_line_hale / qty;
+        let disc_caption = if it.discount_label.trim().is_empty() {
+            "  Sleva".to_string()
+        } else {
+            format!("  Sleva ({})", it.discount_label.trim())
+        };
         wrapped(&mut lines, &it.label);
-        let qty_text = format!("  {qty} ks x {}", fmt_czk_comma(unit_hale));
+        let qty_text = format!("  {qty} ks x {}", fmt_czk_comma(orig_unit_hale));
         match kind {
             DocKind::Simplified => {
-                pair(&mut lines, &format!("  {qty} ks  {} %", it.vat_rate), &kc(it.line_hale));
+                pair(&mut lines, &format!("  {qty} ks  {} %", it.vat_rate), &kc(orig_line_hale));
+                if disc > 0 {
+                    pair(&mut lines, &disc_caption, &kc(-disc));
+                }
             }
-            DocKind::SaleReceipt => pair(&mut lines, &qty_text, &kc(it.line_hale)),
+            DocKind::SaleReceipt => {
+                pair(&mut lines, &qty_text, &kc(orig_line_hale));
+                if disc > 0 {
+                    pair(&mut lines, &disc_caption, &kc(-disc));
+                }
+            }
             DocKind::Full => {
-                // Unit price without VAT is mandatory (§ 29/1i ZDPH).
-                let (unit_net, _) = crate::vat::split_vat_inclusive(unit_hale, it.vat_rate);
+                // Unit price without VAT and discount without VAT (§ 29/1i ZDPH).
+                let (orig_net, _) = crate::vat::split_vat_inclusive(orig_line_hale, it.vat_rate);
+                let (unit_net, _) = crate::vat::split_vat_inclusive(orig_unit_hale, it.vat_rate);
                 let (net, _) = crate::vat::split_vat_inclusive(it.line_hale, it.vat_rate);
+                let disc_net = orig_net - net;
                 lines.push(format!("  {qty} ks x {} bez DPH", kc(unit_net)));
+                if disc > 0 {
+                    let full_disc_caption = if it.discount_label.trim().is_empty() {
+                        "  sleva bez DPH".to_string()
+                    } else {
+                        format!("  sleva ({}) bez DPH", it.discount_label.trim())
+                    };
+                    pair(&mut lines, &full_disc_caption, &kc(-disc_net));
+                }
                 pair(&mut lines, &format!("  základ {} %", it.vat_rate), &kc(net));
                 pair(&mut lines, "  celkem s DPH", &kc(it.line_hale));
             }
@@ -163,6 +190,13 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
 
     // --- Totals ---
     let rounding = sale.rounding_hale();
+    if total_discount > 0 {
+        pair(
+            &mut lines,
+            if kind == DocKind::Full { "Celkem sleva s DPH:" } else { "Celkem sleva:" },
+            &kc(-total_discount),
+        );
+    }
     pair(&mut lines, if kind == DocKind::Full { "Celkem s DPH:" } else { "Celkem za položky:" }, &kc(sale.total_hale));
     if rounding != 0 {
         pair(&mut lines, "Zaokrouhlení (hotovost):", &kc(rounding));
@@ -557,6 +591,7 @@ mod tests {
                 line_hale: total_hale,
                 recycling_fee_hale: 0,
                 orig_item_id: None,
+                ..Default::default()
             }],
             stored_received_hale: None,
             rate_pair: crate::db::RatePair { basic: Some(21), reduced: None },
@@ -808,6 +843,7 @@ mod tests {
                 line_hale: 3_400,
                 recycling_fee_hale: 400,
                 orig_item_id: None,
+                ..Default::default()
             },
             SaleItemInput {
                 position: 2,
@@ -817,6 +853,7 @@ mod tests {
                 line_hale: 15_000,
                 recycling_fee_hale: 0,
                 orig_item_id: None,
+                ..Default::default()
             },
         ];
         let mut cfg80 = test_cfg();
@@ -880,5 +917,56 @@ mod tests {
         assert!(txt.contains("HOTOVOST CELKEM:"), "{txt}");
         assert!(txt.contains("CELKEM ČISTÁ:"), "{txt}");
         assert!(txt.contains("124000,00 Kč"), "{txt}");
+    }
+
+    #[test]
+    fn discounted_item_renders_clean_lines_on_simplified_and_full_tax_documents() {
+        let cfg = test_cfg();
+        let (z, d) = crate::vat::split_vat_inclusive(16_000, 21);
+        let mut sale = test_sale(16_000);
+        sale.vat = VatSummary {
+            zaklad_basic: z,
+            dph_basic: d,
+            zaklad_reduced: 0,
+            dph_reduced: 0,
+            osvobozeno: 0,
+            celkem: 16_000,
+        };
+        sale.items = vec![SaleItemInput {
+            position: 2,
+            label: "Hrnek".into(),
+            vat_rate: 21,
+            qty: 1,
+            line_hale: 16_000,
+            recycling_fee_hale: 0,
+            discount_hale: 4_000,
+            discount_label: "20 %".into(),
+            orig_item_id: None,
+        }];
+
+        // Simplified tax document (§ 30a ZDPH)
+        let simplified = render_receipt(&cfg, &sale);
+        assert!(simplified.contains("Hrnek"), "{simplified}");
+        assert!(simplified.contains("200,00 Kč"), "{simplified}");
+        assert!(simplified.contains("Sleva (20 %)"), "{simplified}");
+        assert!(simplified.contains("-40,00 Kč"), "{simplified}");
+        assert!(simplified.contains("Celkem sleva:"), "{simplified}");
+        assert!(simplified.contains("160,00 Kč"), "{simplified}");
+        assert!(simplified.contains("132,23"), "VAT base must be post-discount: {simplified}");
+        assert!(simplified.contains("27,77"), "VAT amount must be post-discount: {simplified}");
+
+        // Full tax document (§ 29/1i ZDPH): unit net - discount net = základ (165,29 - 33,06 = 132,23).
+        sale.buyer_name = Some("Firma s.r.o.".into());
+        sale.buyer_address = Some("Hlavní 1, Praha".into());
+        let full = render_receipt(&cfg, &sale);
+        assert!(full.contains("DAŇOVÝ DOKLAD"), "{full}");
+        assert!(full.contains("165,29 Kč bez DPH"), "unit net price before discount: {full}");
+        assert!(full.contains("sleva (20 %) bez DPH"), "{full}");
+        assert!(full.contains("-33,06 Kč"), "discount without VAT must reconcile with net base: {full}");
+        assert!(full.contains("základ 21 %"), "{full}");
+        assert!(full.contains("132,23 Kč"), "{full}");
+        assert!(full.contains("Celkem sleva s DPH:"), "{full}");
+        assert!(full.contains("-40,00 Kč"), "{full}");
+        assert!(full.contains("160,00 Kč"), "{full}");
     }
 }
