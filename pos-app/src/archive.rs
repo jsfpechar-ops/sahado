@@ -96,30 +96,17 @@ fn fingerprint(conn: &Connection, year: i32) -> DbResult<Fingerprint> {
 
 /// Years old enough to move. Counted from the newest sale as well as from the
 /// clock, so a PC with a wrong date cannot archive recent sales. A year with a
-/// receipt still waiting for the tax office, or referenced by a refund in a
-/// newer live year (`storno_of`), stays.
+/// receipt still waiting for the tax office stays; cross-year refunds in newer
+/// live years have their `storno_of` preserved in `storno_of_archived` when the
+/// old year is removed (P1-3).
 pub fn years_to_archive(conn: &Connection, this_year: i32) -> DbResult<Vec<i32>> {
     let mut out = Vec::new();
     for year in candidate_years(conn, this_year)? {
-        if unconfirmed(conn, year)?.0 == 0 && referenced_by_newer_refunds(conn, year)? == 0 {
+        if unconfirmed(conn, year)?.0 == 0 {
             out.push(year);
         }
     }
     Ok(out)
-}
-
-/// Count of live-year stornos outside `year` whose `storno_of` still points to a
-/// receipt in `year` (deleting `year` would violate the `storno_of` foreign key).
-fn referenced_by_newer_refunds(conn: &Connection, year: i32) -> DbResult<i64> {
-    Ok(conn.query_row(
-        &format!(
-            "SELECT COUNT(*) FROM sales r \
-             WHERE r.storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR}) \
-               AND substr(r.ts, 1, 4) != ?1"
-        ),
-        [year.to_string()],
-        |r| r.get(0),
-    )?)
 }
 
 /// A year that is old enough but cannot move yet: receipts the tax office has not
@@ -417,13 +404,21 @@ pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchi
     if fingerprint(&tx, year).map_err(|e| e.to_string())? != *expected {
         return Err(format!("rok {year} se během archivace změnil — nic se nesmazalo"));
     }
-    if referenced_by_newer_refunds(&tx, year).map_err(|e| e.to_string())? > 0 {
-        return Err(format!(
-            "na účtenky z roku {year} navazuje novější storno — rok zůstává v živé databázi"
-        ));
-    }
     let ids = format!("SELECT id FROM sales WHERE {IN_YEAR}");
     let y = year.to_string();
+    // Detach any newer-year storno pointing to a receipt in `year` while preserving
+    // the original receipt number in `storno_of_archived` so the FK stays valid.
+    tx.execute(
+        &format!(
+            "UPDATE sales \
+                SET storno_of_archived = storno_of, \
+                    storno_of = NULL \
+              WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR}) \
+                AND NOT ({IN_YEAR})"
+        ),
+        [&y],
+    )
+    .map_err(err)?;
     for sql in [
         format!("DELETE FROM print_jobs WHERE sale_id IN ({ids})"),
         format!("DELETE FROM eet_outbox WHERE sale_id IN ({ids})"),
@@ -1002,17 +997,26 @@ mod tests {
     }
 
     #[test]
-    fn year_referenced_by_newer_year_storno_is_protected_from_archiving() {
-        let conn = shop(&[2027, 2028, 2029, 2030]);
+    fn year_referenced_by_newer_year_storno_archives_cleanly_and_preserves_reference() {
+        let mut conn = shop(&[2027, 2028, 2029, 2030]);
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         // Add a 2028 storno pointing to 2027 receipt #1 via storno_of.
         conn.execute(
             "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale,is_storno,storno_of) VALUES (10,10,'2028-02-01T12:00:00+01:00','cash',-1000,1,1)",
             [],
         )
         .unwrap();
-        assert!(
-            years_to_archive(&conn, 2030).unwrap().is_empty(),
-            "2027 must stay live while a 2028 refund references its receipt"
-        );
+        assert_eq!(years_to_archive(&conn, 2030).unwrap(), vec![2027]);
+        let d = dir("cross_year_storno");
+        let path = archive_year(&mut conn, &d, "production", 2027).unwrap();
+        assert_eq!(fingerprint(&conn, 2027).unwrap().sales, 0);
+        assert_eq!(with_archive(&path, |c| fingerprint(c, 2027)).unwrap().sales, 1);
+        let storno = db::get_sale(&conn, 10).unwrap().expect("2028 storno stays live");
+        assert_eq!(storno.storno_of, Some(1), "original receipt_no preserved via storno_of_archived");
+        let fk_errors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_errors, 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -665,6 +665,22 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             }
         }
     }
+    // v24: non-FK column preserving the original receipt number of a cross-year
+    // refund once the original sale's year moves into the yearly archive (P1-3).
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 24 {
+        let has_col: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name = 'storno_of_archived'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut sql = String::new();
+        if has_col == 0 {
+            sql.push_str("ALTER TABLE sales ADD COLUMN storno_of_archived INTEGER;\n");
+        }
+        sql.push_str("PRAGMA user_version = 24;\n");
+        run_migration(conn, &sql)?;
+    }
     Ok(())
 }
 
@@ -2732,7 +2748,8 @@ fn sale_select() -> String {
     format!(
         r#"SELECT id, receipt_no, ts, {METHOD_SQL}, total_hale,
                   zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
-                  buyer_ico, buyer_dic, is_storno, kh_section, pok_code, storno_of,
+                  buyer_ico, buyer_dic, is_storno, kh_section, pok_code,
+                  COALESCE(storno_of, storno_of_archived),
                   buyer_name, buyer_address, storno_reason, cash_given_hale,
                   (SELECT o.total_hale FROM sales o WHERE o.receipt_no = sales.storno_of),
                   refund_account, received_hale, vat_basic_rate, vat_reduced_rate, qr_vs
@@ -3020,7 +3037,8 @@ pub fn list_receipts(
     };
     if let Some(ymd) = date_filter {
         let mut stmt = conn.prepare(&format!(
-            r#"SELECT s.receipt_no, s.ts, {METHOD_SQL}, s.total_hale, s.is_storno, s.storno_of,
+            r#"SELECT s.receipt_no, s.ts, {METHOD_SQL}, s.total_hale, s.is_storno,
+                      COALESCE(s.storno_of, s.storno_of_archived),
                       (s.is_storno = 0 AND s.total_hale + COALESCE((SELECT SUM(s2.total_hale) FROM sales s2 WHERE s2.storno_of = s.receipt_no), 0) <= 0),
                       s.pok_code,
                       COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), '')
@@ -3033,7 +3051,8 @@ pub fn list_receipts(
         Ok(rows.collect::<Result<_, _>>()?)
     } else {
         let mut stmt = conn.prepare(&format!(
-            r#"SELECT s.receipt_no, s.ts, {METHOD_SQL}, s.total_hale, s.is_storno, s.storno_of,
+            r#"SELECT s.receipt_no, s.ts, {METHOD_SQL}, s.total_hale, s.is_storno,
+                      COALESCE(s.storno_of, s.storno_of_archived),
                       (s.is_storno = 0 AND s.total_hale + COALESCE((SELECT SUM(s2.total_hale) FROM sales s2 WHERE s2.storno_of = s.receipt_no), 0) <= 0),
                       s.pok_code,
                       COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), '')
@@ -3650,7 +3669,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, 24);
         let stored: Option<i64> = conn
             .query_row("SELECT received_hale FROM sales WHERE receipt_no = 1", [], |r| r.get(0))
             .unwrap();
@@ -3724,7 +3743,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, 24);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -3793,7 +3812,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 23);
+        assert_eq!(version, 24);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
