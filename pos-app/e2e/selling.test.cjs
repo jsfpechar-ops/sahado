@@ -27,7 +27,7 @@ test("scanned item without a price keeps its own name and VAT rate", async () =>
 });
 
 test("server refuses a sale when the screen showed another VAT rate", async () => {
-  const r = await app.post("/api/sale", { items: [{ position: 1, price_czk: "5", vat_rate: 12 }], payment_method: "cash" });
+  const r = await app.post("/api/sale", { checkout_id: "e2e-vat-mismatch", items: [{ position: 1, price_czk: "5", vat_rate: 12 }], payment_method: "cash" });
   assert.equal(r.status, 409);
 });
 
@@ -79,6 +79,10 @@ test("storno shows the receipt first, then opens the drawer", async () => {
   await c.page.selectOption("#storno-reason", "Reklamace");
   const kicks = (await app.get("/api/dev/hardware-preview")).drawer_kicks;
   await c.confirmStorno();
+  for (let i = 0; i < 30; i++) {
+    if ((await app.get("/api/dev/hardware-preview")).drawer_kicks === kicks + 1) break;
+    await sleep(50);
+  }
   assert.equal((await app.get("/api/dev/hardware-preview")).drawer_kicks, kicks + 1);
   assert.match(await app.lastText(), /STORNO - OPRAVNÝ[\s\S]*Důvod: Reklamace/);
 });
@@ -459,4 +463,47 @@ test("automatic daily Z-report toggle, inline owner email, and hour picker persi
   } finally {
     await a.close();
   }
+});
+
+test("P0: lost refund response locks edits and renders payout from saved server result", async () => {
+  await c.add("100");
+  await c.page.click("#btn-pay");
+  await c.pay("cash");
+  const receiptNo = (await app.receipts())[0].receipt_no;
+
+  await c.pickStorno(receiptNo);
+  await c.page.click("#storno-part summary");
+  await c.page.fill("#storno-items input", "40");
+  await c.page.waitForFunction(() => stornoPreview && stornoPreview.received_hale === -4000);
+
+  // Server commits the refund, but the HTTP reply is dropped before the browser receives it.
+  await c.page.route("**/api/storno", async (r) => { await r.fetch(); await r.abort(); });
+  await c.page.route("**/api/sale/by-checkout/*", (r) => r.abort());
+  await c.page.click("#storno-confirm");
+  await c.page.waitForFunction(() => !stornoInFlight);
+
+  // Refund inputs must now be locked so the cashier cannot mutate the submitted refund.
+  assert.equal(await c.page.isDisabled("#storno-items input"), true, "submitted refund amount must be locked");
+  assert.equal(await c.page.isDisabled("#storno-reason"), true, "submitted refund reason must be locked");
+
+  // Retry succeeds via idempotent replay and renders the server's saved payout (40,00 Kč).
+  await c.page.unroute("**/api/storno");
+  await c.page.unroute("**/api/sale/by-checkout/*");
+  await c.page.click("#storno-confirm");
+  await c.page.waitForSelector("#storno-modal", { state: "hidden" });
+  const toastText = await c.page.textContent("#toast");
+  assert.match(toastText, /40,00 Kč/);
+  const stornos = (await app.receipts()).filter((r) => r.storno_of === receiptNo);
+  assert.equal(stornos.length, 1, "refund must be recorded exactly once");
+});
+
+test("P0: concurrent QR reservations allocate distinct variable symbols", async () => {
+  const [r1, r2] = await Promise.all([
+    app.post("/api/qr-payment/reserve", { amount_hale: 2500 }),
+    app.post("/api/qr-payment/reserve", { amount_hale: 2500 }),
+  ]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.ok(Number.isInteger(r1.vs) && r1.vs > 0);
+  assert.notEqual(r1.vs, r2.vs, "two QR reservations must never collide");
 });

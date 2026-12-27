@@ -74,7 +74,7 @@ test("a waiting update installs at the morning start, once, before the first sal
     await fetch(`http://127.0.0.1:${port}/api/sale`, {
       method: "POST",
       headers: { "X-Requested-With": "pos-ui", "Content-Type": "application/json" },
-      body: JSON.stringify({ items: [{ position: 1, price_czk: "10" }], payment_method: "cash" }),
+      body: JSON.stringify({ checkout_id: "e2e-morning-sale", items: [{ position: 1, price_czk: "10" }], payment_method: "cash" }),
     });
     await run.stop();
     download("v99.1.0");

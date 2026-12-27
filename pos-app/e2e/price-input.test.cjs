@@ -3,7 +3,7 @@
 // cash is blocked above 270 000 Kč, and split cash refunds reconcile across UI, receipts, EET and Z-report.
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
-const { startApp, fakeEet, openCashier } = require("./helpers.cjs");
+const { startApp, fakeEet, openCashier, sleep } = require("./helpers.cjs");
 
 let app, eet, c;
 before(async () => {
@@ -105,6 +105,9 @@ test("F01: 100.49 Kč cash sale split refund returns 51 Kč + 49 Kč across UI, 
   assert.equal(rep.vat.dph_basic, 0);
   assert.equal(rep.vat.zaklad_basic, 0);
 
-  // EET received exact reconciled amounts: 100.00, -51.00, -49.00
+  // EET received exact reconciled amounts asynchronously: 100.00, -51.00, -49.00
+  for (let i = 0; i < 40 && eet.messages.length < 3; i++) {
+    await sleep(50);
+  }
   assert.deepEqual(eet.messages.map((m) => m.amount), ["100.00", "-51.00", "-49.00"]);
 });
