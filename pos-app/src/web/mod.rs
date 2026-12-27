@@ -216,7 +216,7 @@ async fn api_setup_status(State(s): State<Arc<AppState>>) -> Json<Value> {
     let mut status = setup_completeness(&cfg, signer.is_some());
     // For the settings start page: what is really done and what is still missing.
     let mock = cfg.saved_server_flag("mock_hardware").unwrap_or(cfg.server.mock_hardware);
-    status["real_company"] = json!(status["shop_identity_ok"] == true && !cfg.has_test_identity());
+    status["real_company"] = json!(status["shop_identity_ok"] == true && !cfg.has_test_shop_identity());
     status["real_cert"] = json!(signer.as_ref().is_some_and(|c| !c.is_playground_cert()));
     status["real_printer"] = json!(!mock);
     status["qr_ok"] = json!(crate::qrpay::czech_iban(&cfg.shop.bank_account).is_ok());
@@ -2117,7 +2117,7 @@ async fn api_shop_get(State(s): State<Arc<AppState>>) -> Json<Value> {
         "name": c.shop.name, "address": c.shop.address, "ico": c.shop.ico, "dic": c.shop.dic,
         "provozovatel": c.shop.provozovatel, "provozovna_cislo": c.shop.provozovna_cislo,
         "sidlo": c.shop.sidlo, "zapis_rejstrik": c.shop.zapis_rejstrik,
-        "bank_account": c.shop.bank_account,
+        "bank_account": c.shop.bank_account, "receipt_footer": c.shop.receipt_footer,
     }))
 }
 
@@ -2132,6 +2132,7 @@ struct ShopPost {
     sidlo: Option<String>,
     zapis_rejstrik: Option<String>,
     bank_account: Option<String>,
+    receipt_footer: Option<String>,
 }
 
 async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>) -> Response {
@@ -2158,6 +2159,7 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
     if let Some(v) = req.provozovna_cislo { patch["shop"]["provozovna_cislo"] = json!(v); }
     if let Some(v) = req.sidlo { patch["shop"]["sidlo"] = json!(v); }
     if let Some(v) = req.zapis_rejstrik { patch["shop"]["zapis_rejstrik"] = json!(v); }
+    if let Some(v) = req.receipt_footer { patch["shop"]["receipt_footer"] = json!(v); }
     let saved = s.config.write().unwrap().save_overrides(&patch);
     match saved {
         Ok(()) => {

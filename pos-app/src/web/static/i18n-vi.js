@@ -147,6 +147,8 @@ window.POS_VI = {
 "Sídlo firmy (jen když je jinde než obchod)": "Trụ sở công ty (chỉ khi khác địa chỉ cửa hàng)",
 "Zápis v rejstříku (najdete ho na faktuře nebo razítku)": "Ghi trong sổ đăng ký (xem trên hóa đơn hoặc con dấu)",
 "např. Zapsán v živnostenském rejstříku": "ví dụ Zapsán v živnostenském rejstříku",
+"Patka účtenky (např. otevírací doba, recyklační příspěvek)": "Chân trang hóa đơn (vd. giờ mở cửa, phí tái chế)",
+"např. Otevírací doba nebo poznámka k recyklačnímu příspěvku": "vd. Giờ mở cửa hoặc ghi chú phí tái chế",
 "Další údaje, nemusí být": "Thông tin thêm, không bắt buộc",
 "Jméno, které se tiskne na účtenku jako „Vystavil“": "Tên in trên hóa đơn ở dòng „Vystavil“ (người lập)",
 "Číslo provozovny": "Số địa điểm kinh doanh",

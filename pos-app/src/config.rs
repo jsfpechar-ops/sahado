@@ -442,6 +442,10 @@ pub struct ShopCfg {
     /// Account for QR payments, as typed. Empty = QR payment is not offered.
     #[serde(default)]
     pub bank_account: String,
+    /// Optional custom footer lines printed at the bottom of receipts
+    /// (e.g. opening hours, recycling contribution notice under Act 542/2020 Coll.).
+    #[serde(default)]
+    pub receipt_footer: String,
     pub default_typical_max_czk: i64,
 }
 
@@ -589,12 +593,16 @@ impl Config {
         Ok(())
     }
 
-    /// Shop identity still set to the test values shipped in config.toml?
-    pub fn has_test_identity(&self) -> bool {
+    /// Shop company identity (IČO / DIČ) still set to the test values shipped in config.toml?
+    pub fn has_test_shop_identity(&self) -> bool {
         self.shop.ico.trim() == TEST_ICO
-            || TEST_EICS.iter().any(|t| {
-                self.eet.eic.trim().eq_ignore_ascii_case(t) || self.shop.dic.trim().eq_ignore_ascii_case(t)
-            })
+            || TEST_EICS.iter().any(|t| self.shop.dic.trim().eq_ignore_ascii_case(t))
+    }
+
+    /// Shop or EET identity still set to the test values shipped in config.toml?
+    pub fn has_test_identity(&self) -> bool {
+        self.has_test_shop_identity()
+            || TEST_EICS.iter().any(|t| self.eet.eic.trim().eq_ignore_ascii_case(t))
     }
 
     pub fn is_playground(&self) -> bool {
@@ -899,6 +907,7 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
         (&mut cfg.shop.sidlo, "sidlo"),
         (&mut cfg.shop.zapis_rejstrik, "zapis_rejstrik"),
         (&mut cfg.shop.bank_account, "bank_account"),
+        (&mut cfg.shop.receipt_footer, "receipt_footer"),
     ] {
         if let Some(x) = get("shop", key) {
             if let Some(s) = x.as_str() { *dst = s.into(); }
@@ -1426,5 +1435,18 @@ mod tests {
         assert_eq!(cfg.owner_alert_recipient(), Some("obchod@seznam.cz"));
         cfg.mail.owner_email = "majitel@example.cz".into();
         assert_eq!(cfg.owner_alert_recipient(), Some("majitel@example.cz"));
+    }
+
+    #[test]
+    fn shop_identity_is_distinguished_from_test_eet_eic() {
+        let mut cfg = dev_cfg();
+        assert!(cfg.has_test_shop_identity());
+        assert!(cfg.has_test_identity());
+        cfg.shop.ico = "05819644".into();
+        cfg.shop.dic = "CZ05819644".into();
+        assert!(!cfg.has_test_shop_identity(), "real company ICO/DIC is complete");
+        assert!(cfg.has_test_identity(), "test EET EIC still blocks production");
+        cfg.eet.eic = "CZ05819644".into();
+        assert!(!cfg.has_test_identity());
     }
 }

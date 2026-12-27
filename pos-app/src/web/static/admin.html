@@ -120,6 +120,7 @@
     <label for="sh-addr">Adresa obchodu</label><input id="sh-addr">
     <label for="sh-sidlo">Sídlo firmy (jen když je jinde než obchod)</label><input id="sh-sidlo">
     <label for="sh-zapis">Zápis v rejstříku (najdete ho na faktuře nebo razítku)</label><input id="sh-zapis" placeholder="např. Zapsán v živnostenském rejstříku">
+    <label for="sh-footer">Patka účtenky (např. otevírací doba, recyklační příspěvek)</label><textarea id="sh-footer" rows="3" placeholder="např. Otevírací doba nebo poznámka k recyklačnímu příspěvku"></textarea>
     <details>
       <summary>Další údaje, nemusí být</summary>
       <label for="sh-prov">Jméno, které se tiskne na účtenku jako „Vystavil“</label><input id="sh-prov">
@@ -521,6 +522,7 @@ async function loadForms() {
   const sh = await (await fetch("/api/admin/shop")).json();
   $("sh-name").value = sh.name || ""; $("sh-addr").value = sh.address || "";
   $("sh-sidlo").value = sh.sidlo || ""; $("sh-zapis").value = sh.zapis_rejstrik || "";
+  $("sh-footer").value = sh.receipt_footer || "";
   $("sh-ico").value = sh.ico || ""; $("sh-dic").value = sh.dic || "";
   $("qr-account").value = sh.bank_account || ""; showQrTry(sh.bank_account);
   $("sh-prov").value = sh.provozovatel || ""; $("sh-pc").value = sh.provozovna_cislo || "";
@@ -626,6 +628,7 @@ $("btn-shop-save").onclick = async () => {
     const { ok, data } = await posJson("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
       body: JSON.stringify({ name: $("sh-name").value.trim(), address: $("sh-addr").value.trim(),
         sidlo: $("sh-sidlo").value.trim(), zapis_rejstrik: $("sh-zapis").value.trim(),
+        receipt_footer: $("sh-footer").value.trim(),
         ico: $("sh-ico").value.trim(), dic: $("sh-dic").value.trim(),
         provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) }, signal);
     return { ok, message: ok ? "✓ Uloženo." : `Neuloženo: ${data.error || SAVE_FAIL}` };

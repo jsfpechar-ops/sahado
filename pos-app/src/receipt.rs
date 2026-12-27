@@ -227,6 +227,16 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     if !sale.is_storno {
         centered(&mut lines, "Děkujeme za Váš nákup!");
     }
+    if !shop.receipt_footer.trim().is_empty() {
+        lines.push(String::new());
+        for raw in shop.receipt_footer.trim().lines() {
+            if raw.trim().is_empty() {
+                lines.push(String::new());
+            } else {
+                centered(&mut lines, raw.trim());
+            }
+        }
+    }
 
     let mut out = lines.join("\n");
     out.push('\n');
@@ -744,5 +754,18 @@ mod tests {
         assert!(txt.contains("CELKEM ČISTÁ:"));
         assert!(txt.contains("2250,00 Kč"));
         assert!(txt.contains("EET odesláno: 11"));
+    }
+
+    #[test]
+    fn custom_receipt_footer_renders_wrapped_lines_at_bottom() {
+        let mut cfg = test_cfg();
+        cfg.shop.receipt_footer = "Otevírací doba: Po - Ne 09:00 - 20:00\n\nCeny e-cigarety, elektrozařízení a příslušenství zahrnují příslušný recyklační příspěvek dle zákona č. 542/2020 Sb.".into();
+        let txt = render_receipt(&cfg, &test_sale(15_800));
+        assert!(txt.contains("Děkujeme za Váš nákup!"), "{txt}");
+        assert!(txt.contains("Otevírací doba:"), "{txt}");
+        assert!(txt.contains("542/2020 Sb."), "{txt}");
+        for line in txt.lines() {
+            assert!(line.chars().count() <= cfg.hardware.printer_cols, "line too wide: {line:?}");
+        }
     }
 }

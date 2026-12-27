@@ -28,6 +28,7 @@
     <label for="sh-addr">Adresa provozovny</label><input id="sh-addr">
     <label for="sh-sidlo">Sídlo firmy (jen když je jiné než provozovna)</label><input id="sh-sidlo">
     <label for="sh-zapis">Zápis v rejstříku (tiskne se na účtenku)</label><input id="sh-zapis" placeholder="např. Zapsána v OR u MS v Praze, odd. C, vl. 12345">
+    <label for="sh-footer">Patka účtenky (např. otevírací doba, recyklační příspěvek)</label><textarea id="sh-footer" rows="3" placeholder="např. Otevírací doba nebo poznámka k recyklačnímu příspěvku"></textarea>
     <label for="sh-prov">Provozovatel (jméno osoby u pokladny)</label><input id="sh-prov">
     <label for="sh-pc">Číslo provozovny</label><input id="sh-pc">
     <button id="btn-shop-save" class="primary">Uložit údaje o firmě</button>
@@ -136,6 +137,7 @@ async function loadCurrent() {
     $("sh-name").value = shop.name || "";
     $("sh-addr").value = shop.address || "";
     $("sh-sidlo").value = shop.sidlo || ""; $("sh-zapis").value = shop.zapis_rejstrik || "";
+    $("sh-footer").value = shop.receipt_footer || "";
     $("sh-ico").value = shop.ico || "";
     $("sh-dic").value = shop.dic || "";
     $("sh-prov").value = shop.provozovatel || "";
@@ -186,6 +188,7 @@ $("btn-shop-save").onclick = async () => {
     const { ok, data } = await posJson("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
       body: JSON.stringify({ name: $("sh-name").value.trim(), address: $("sh-addr").value.trim(),
         sidlo: $("sh-sidlo").value.trim(), zapis_rejstrik: $("sh-zapis").value.trim(),
+        receipt_footer: $("sh-footer").value.trim(),
         ico: $("sh-ico").value.trim(), dic: $("sh-dic").value.trim(),
         provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) }, signal);
     return { ok, message: ok ? "Uloženo." : (data.error || SAVE_FAIL) };
