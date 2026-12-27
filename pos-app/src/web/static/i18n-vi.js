@@ -989,5 +989,6 @@ window.POS_VI = {
 "Patka účtenky může mít nejvýše 500 znaků.": "Chân trang hóa đơn tối đa 500 ký tự.",
 "Měsíční uzávěrku se nepodařilo vytisknout. Zkontrolujte tiskárnu a papír.": "Không in được tổng kết tháng. Kiểm tra máy in và giấy.",
 "Měsíční uzávěrka za {0} odeslána na tiskárnu.": "Đã gửi tổng kết tháng {0} ra máy in.",
+"pozice tlačítka musí být kladné číslo (zadáno {0})": "vị trí nút phải là số dương (đã nhập {0})",
 "Chyba tisku: {0}": "Lỗi in: {0}"
 };

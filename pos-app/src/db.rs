@@ -560,13 +560,37 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
         run_migration(conn, &sql)?;
     }
 
-    // Schema v22:
+    // Schema v22: lift the 60-button ceiling on `buttons.position` so shops can
+    // create as many goods buttons (SKUs) as they need.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 22 {
+        run_migration(
+            conn,
+            r#"
+            CREATE TABLE buttons_v22 (
+                position           INTEGER PRIMARY KEY CHECK (position >= 1),
+                label              TEXT NOT NULL,
+                vat_rate           INTEGER NOT NULL,
+                typical_max_czk    INTEGER NOT NULL DEFAULT 5000,
+                active             INTEGER NOT NULL DEFAULT 1,
+                recycling_fee_hale INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO buttons_v22 (position, label, vat_rate, typical_max_czk, active, recycling_fee_hale)
+                SELECT position, label, vat_rate, typical_max_czk, active, recycling_fee_hale FROM buttons;
+            DROP TABLE buttons;
+            ALTER TABLE buttons_v22 RENAME TO buttons;
+            PRAGMA user_version = 22;
+            "#,
+        )?;
+    }
+
+    // Schema v23:
     // - immutable request fingerprint on sales (detect mismatched checkout_id replays)
     // - reserved QR variable symbol (sales.qr_vs + qr_reservations)
     // - per-line booked VAT split (sale_items.zaklad_hale / dph_hale) for exact cumulative refunds
     // - persistent print & drawer job queue (print_jobs) committed with every sale/storno
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < 22 {
+    if version < 23 {
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         let res = (|| -> DbResult<()> {
             for (tbl, col, ddl) in [
@@ -630,7 +654,7 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
                     params![zaklad, dph, item_id],
                 )?;
             }
-            conn.execute_batch("PRAGMA user_version = 22;")?;
+            conn.execute_batch("PRAGMA user_version = 23;")?;
             Ok(())
         })();
         match res {
@@ -691,13 +715,9 @@ pub fn apply_vat_rate_change(conn: &Connection, rates: &VatRates) -> DbResult<bo
     Ok(changed)
 }
 
-/// Goods buttons there is room for, and how many of them one group can show.
-pub const MAX_BUTTONS: i64 = 60;
-const MAX_PER_GROUP: usize = 10;
-
-/// Fill the 30-button grid with placeholder goods if the table is empty. All of
-/// them get the basic VAT rate: the shop renames them, and a forgotten rate must
-/// not mean too little VAT.
+/// Fill the initial 30-button grid with placeholder goods if the table is empty.
+/// All of them get the basic VAT rate: the shop renames them, and a forgotten
+/// rate must not mean too little VAT. Shops can add unlimited extra buttons later.
 pub fn seed_buttons(conn: &Connection, rates: &VatRates, label_prefix: &str, default_max_czk: i64) -> DbResult<()> {
     let count: i64 = conn.query_row("SELECT COUNT(*) FROM buttons", [], |r| r.get(0))?;
     let placeholder = |pos: i64| format!("{label_prefix} {pos:02}");
@@ -718,13 +738,6 @@ pub fn seed_buttons(conn: &Connection, rates: &VatRates, label_prefix: &str, def
                 params![rates.basic, pos, placeholder(pos), old_rate],
             )?;
         }
-    }
-    // Spare buttons stay hidden until the shop adds goods to them.
-    for pos in 31..=MAX_BUTTONS {
-        conn.execute(
-            "INSERT OR IGNORE INTO buttons (position, label, vat_rate, typical_max_czk, active) VALUES (?1,?2,?3,?4,0)",
-            params![pos, placeholder(pos), rates.basic, default_max_czk],
-        )?;
     }
     set_meta(conn, "basic_rate_placeholders", "1")
 }
@@ -779,8 +792,10 @@ pub fn replace_goods(conn: &Connection, source: &Path) -> DbResult<()> {
     copied
 }
 
-/// Most goods groups that fit above the buttons on the cashier screen.
-const MAX_GROUPS: usize = 6;
+/// Healthy touchscreen caps: up to 8 groups × 15 active goods per group (3 clean
+/// rows of 5 tiles without scrolling on 1280×800), with no hard 60-button DB ceiling.
+const MAX_GROUPS: usize = 8;
+const MAX_PER_GROUP: usize = 15;
 
 /// Group name for every button that has one. The shop makes its own groups; at
 /// first there are none. Kept in app_meta, not in the buttons table: an older
@@ -862,7 +877,7 @@ pub fn list_all_buttons(conn: &Connection) -> DbResult<Vec<AdminButton>> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Saved groups + the edited ones.
+/// Saved groups + the edited ones (at most `MAX_GROUPS` distinct named groups).
 fn merged_groups(conn: &Connection, edited: &[AdminButton]) -> DbResult<BTreeMap<i64, String>> {
     let mut groups = button_groups(conn)?;
     for b in edited {
@@ -882,8 +897,8 @@ fn merged_groups(conn: &Connection, edited: &[AdminButton]) -> DbResult<BTreeMap
     Ok(groups)
 }
 
-/// A group shows at most 10 goods. A group that is already bigger (from an older
-/// version) can still be edited, it just cannot grow.
+/// A named group shows at most `MAX_PER_GROUP` active goods (3 clean rows of 5).
+/// A group that is already bigger can still be edited or renamed, just not grown.
 fn check_group_sizes(conn: &Connection, edited: &[AdminButton], groups: &BTreeMap<i64, String>) -> DbResult<()> {
     let old_groups = button_groups(conn)?;
     let before_active: BTreeMap<i64, bool> =
@@ -895,7 +910,6 @@ fn check_group_sizes(conn: &Connection, edited: &[AdminButton], groups: &BTreeMa
     };
     for name in groups.values().collect::<std::collections::BTreeSet<_>>() {
         let after = count(groups, &after_active, name);
-        // Renaming keeps the size, so compare with the group each button came from.
         let came_from = groups.iter().find(|(_, n)| *n == name).and_then(|(pos, _)| old_groups.get(pos));
         let before = count(&old_groups, &before_active, name)
             .max(came_from.map_or(0, |o| count(&old_groups, &before_active, o)));
@@ -933,9 +947,9 @@ pub fn bulk_update_buttons(
         return Err(DbError::Invalid("seznam tlačítek je prázdný".into()));
     }
     for b in buttons {
-        if !(1..=MAX_BUTTONS).contains(&b.position) {
+        if b.position < 1 {
             return Err(DbError::Invalid(format!(
-                "pozice tlačítka musí být 1 až 60 (zadáno {})",
+                "pozice tlačítka musí být kladné číslo (zadáno {})",
                 b.position
             )));
         }
@@ -1099,7 +1113,7 @@ pub fn upsert_barcode(conn: &Connection, item: &BarcodeProduct, rates: &VatRates
     if !(0..=10_000_000).contains(&item.recycling_fee_hale) {
         return Err(DbError::Invalid("recyklační příspěvek musí být 0 až 100 000 Kč".into()));
     }
-    let pos = item.button_position.clamp(1, MAX_BUTTONS);
+    let pos = item.button_position.max(1);
     conn.execute(
         r#"INSERT INTO barcodes (code, label, vat_rate, price_hale, button_position, recycling_fee_hale)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1237,7 +1251,7 @@ pub fn import_barcodes_csv(
         let button_position = if pos_raw.is_empty() {
             1
         } else {
-            pos_raw.parse::<i64>().unwrap_or(1).clamp(1, MAX_BUTTONS)
+            pos_raw.parse::<i64>().unwrap_or(1).max(1)
         };
         let rp_raw = cols
             .get(5)
@@ -3636,7 +3650,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 22);
+        assert_eq!(version, 23);
         let stored: Option<i64> = conn
             .query_row("SELECT received_hale FROM sales WHERE receipt_no = 1", [], |r| r.get(0))
             .unwrap();
@@ -3710,7 +3724,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 22);
+        assert_eq!(version, 23);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -3779,7 +3793,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 22);
+        assert_eq!(version, 23);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -3896,7 +3910,7 @@ mod tests {
         ];
         assert_eq!(bulk_update_buttons(&mut conn, &edits, &rates).unwrap(), 2);
         let all = list_all_buttons(&conn).unwrap();
-        assert_eq!(all.len(), 60);
+        assert_eq!(all.len(), 30);
         assert_eq!(all[0].label, "Pečivo");
         assert_eq!(all[0].vat_rate, 12);
         assert!(!all[29].active);
@@ -3917,8 +3931,17 @@ mod tests {
         assert!(bulk_update_buttons(&mut conn, &bad, &rates).is_err());
         assert_eq!(list_all_buttons(&conn).unwrap()[0].label, "Pečivo");
 
-        // Goods groups: none at first, made by the shop, at most 6.
-        let of = |conn: &Connection, pos: usize| list_all_buttons(conn).unwrap()[pos - 1].group.clone().unwrap();
+        // Position <= 0 is rejected, while positions beyond 60 are freely allowed.
+        let bad_pos = vec![AdminButton { position: 0, label: "Nula".into(), vat_rate: 21, typical_max_czk: 500, active: true, group: None, image: None, recycling_fee_hale: None }];
+        assert!(bulk_update_buttons(&mut conn, &bad_pos, &rates).is_err());
+        let beyond60 = vec![AdminButton { position: 75, label: "Speciální zboží".into(), vat_rate: 21, typical_max_czk: 500, active: true, group: None, image: None, recycling_fee_hale: None }];
+        bulk_update_buttons(&mut conn, &beyond60, &rates).unwrap();
+        assert!(list_all_buttons(&conn).unwrap().iter().any(|b| b.position == 75 && b.label == "Speciální zboží"));
+
+        // Goods groups: none at first, made by the shop, up to 8 groups.
+        let of = |conn: &Connection, pos: i64| {
+            list_all_buttons(conn).unwrap().into_iter().find(|b| b.position == pos).unwrap().group.unwrap()
+        };
         assert_eq!(of(&conn, 8), "");
         let mut all = list_all_buttons(&conn).unwrap();
         all[8].group = Some(" Oblečení ".into());
@@ -3929,9 +3952,15 @@ mod tests {
         }
         bulk_update_buttons(&mut conn, &all, &rates).unwrap();
         assert_eq!(of(&conn, 9), "Oblečení");
-        for (i, b) in all.iter_mut().take(7).enumerate() {
+        // 8 distinct groups succeed (positions 1..=8, clearing 9's group).
+        for b in &mut all { b.group = Some(String::new()); }
+        for (i, b) in all.iter_mut().take(8).enumerate() {
             b.group = Some(format!("Skupina {i}"));
         }
+        bulk_update_buttons(&mut conn, &all, &rates).unwrap();
+        assert_eq!(of(&conn, 8), "Skupina 7");
+        // A 9th group is rejected.
+        all[8].group = Some("Skupina 8".into());
         assert!(bulk_update_buttons(&mut conn, &all, &rates).is_err(), "too many groups");
     }
 
@@ -4163,11 +4192,14 @@ mod tests {
             image: None,
             recycling_fee_hale: None,
         };
-        let ten: Vec<_> = (31..=40).map(button).collect();
-        bulk_update_buttons(&mut real, &ten, &rates).unwrap();
-        assert!(bulk_update_buttons(&mut real, &[button(41)], &rates).is_err());
-        // Renaming a full group is fine.
-        let renamed: Vec<_> = (31..=40).map(|p| AdminButton { group: Some("Dárky".into()), ..button(p) }).collect();
+        // Up to 15 active goods per group succeed; a 16th in the same group is rejected.
+        let fifteen: Vec<_> = (31..=45).map(button).collect();
+        bulk_update_buttons(&mut real, &fifteen, &rates).unwrap();
+        assert!(bulk_update_buttons(&mut real, &[button(46)], &rates).is_err());
+        // Adding a button beyond position 60 in another group works cleanly.
+        bulk_update_buttons(&mut real, &[AdminButton { group: Some("Ostatní 2".into()), ..button(65) }], &rates).unwrap();
+        // Renaming a full 15-item group is fine.
+        let renamed: Vec<_> = (31..=45).map(|p| AdminButton { group: Some("Dárky".into()), ..button(p) }).collect();
         bulk_update_buttons(&mut real, &renamed, &rates).unwrap();
 
         let practice = Connection::open_in_memory().unwrap();
