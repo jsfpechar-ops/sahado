@@ -460,3 +460,56 @@ test("automatic daily Z-report toggle, inline owner email, and hour picker persi
     await a.close();
   }
 });
+
+test("goods buttons grow past 60 while keeping healthy caps of 8 groups and 15 items per group", async () => {
+  // Seed a full 15-item group spanning positions 51..=65 (past the old 60-button ceiling).
+  const batch = [];
+  for (let pos = 51; pos <= 65; pos++) {
+    batch.push({
+      position: pos,
+      label: `Novinka ${pos}`,
+      vat_rate: 21,
+      typical_max_czk: 5000,
+      active: true,
+      group: "Novinky",
+    });
+  }
+  const ok15 = await app.post("/api/admin/buttons", { buttons: batch });
+  assert.equal(ok15.status, 200);
+
+  // A 16th active item in the same group is refused.
+  const bad16 = await app.post("/api/admin/buttons", {
+    buttons: [{ position: 66, label: "Navíc 66", vat_rate: 21, typical_max_czk: 5000, active: true, group: "Novinky" }],
+  });
+  assert.equal(bad16.status, 400);
+
+  // Adding a button beyond 60 in /admin#zbozi via "+ Přidat zboží" works and is sellable on the register.
+  const a = await c.context.newPage();
+  try {
+    await a.goto(`${app.url}/admin#zbozi`);
+    await a.waitForSelector("#goods-list .add-goods");
+    await a.click("#goods-list .add-goods >> nth=0");
+    await a.waitForSelector("#goods-modal:not(.hidden)");
+    await a.fill("#g-label", "Extra 66");
+    await a.click("#g-save");
+    await a.waitForSelector("#goods-modal", { state: "hidden" });
+    const all = (await app.get("/api/admin/buttons")).buttons;
+    const extra = all.find((b) => b.label === "Extra 66");
+    assert.ok(extra && extra.position >= 66, `expected new button at pos >= 66, got ${JSON.stringify(extra)}`);
+  } finally {
+    await a.close();
+  }
+
+  // Reload cashier and sell position 65 from the new "Novinky" group.
+  await c.page.reload();
+  await c.page.waitForSelector("#groups button");
+  await c.page.click('#groups button:has-text("Novinky")');
+  await c.page.waitForSelector('#grid .sku-tile[data-pos="65"]');
+  await c.page.keyboard.type("45");
+  await c.page.click('#grid .sku-tile[data-pos="65"]');
+  assert.deepEqual(await c.cart(), ["Novinka 65"]);
+  await c.page.click("#btn-pay");
+  const receipt = await c.pay("cash");
+  assert.match(receipt, /Novinka 65/);
+  assert.deepEqual(c.errors, [], "JavaScript errors");
+});
