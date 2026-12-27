@@ -1608,6 +1608,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             let restore_active = state.pending_restore.lock().unwrap().is_some();
             if should_apply_auto_update(now_local, &start, &end, last_sale_age_secs, restore_active) {
                 tracing::info!("ops loop: applying staged update");
+                let exe_before = std::env::current_exe().ok();
                 match crate::updater::apply_staged(&state).await {
                     Ok(msg) if msg.starts_with("up-to-date") => {
                         tracing::info!("ops loop: staged update skipped ({msg})");
@@ -1618,6 +1619,12 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                         {
                             let db = state.db.lock().unwrap();
                             let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                        }
+                        let under_watchdog = std::env::args().any(|a| a == "--service");
+                        if !under_watchdog {
+                            if let Some(exe) = exe_before.or_else(|| std::env::current_exe().ok()) {
+                                spawn_standalone_restart(&exe);
+                            }
                         }
                         tracing::info!("staged update applied ({msg}); exiting (code 42) so watchdog restarts the new binary");
                         std::process::exit(42);
@@ -1631,6 +1638,58 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             }
         }
     }
+}
+
+/// Spawn a detached hidden PowerShell helper to relaunch `exe` after exit(42)
+/// when running standalone (outside `watchdog.ps1 --service`).
+#[cfg(windows)]
+pub fn spawn_standalone_restart(exe: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let ps = std::path::PathBuf::from(root)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = concat!(
+        "Start-Sleep -Milliseconds 1500; ",
+        "$a = @(); ",
+        "if ($env:POS_RESTART_ARGS) { ",
+        "  $p = $env:POS_RESTART_ARGS | ConvertFrom-Json; ",
+        "  if ($p) { $a = @($p) | ForEach-Object { $s = [string]$_; if ($s -match '[\\s\"]') { '\"' + ($s -replace '\"','\\\"') + '\"' } else { $s } } } ",
+        "}; ",
+        "if ($a.Count -gt 0) { Start-Process -FilePath $env:POS_RESTART_EXE -ArgumentList $a -WorkingDirectory $env:POS_RESTART_DIR } ",
+        "else { Start-Process -FilePath $env:POS_RESTART_EXE -WorkingDirectory $env:POS_RESTART_DIR }"
+    );
+    let _ = std::process::Command::new(ps)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("POS_RESTART_EXE", exe)
+        .env("POS_RESTART_DIR", &dir)
+        .env(
+            "POS_RESTART_ARGS",
+            serde_json::to_string(&args).unwrap_or_default(),
+        )
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn spawn_standalone_restart(_exe: &std::path::Path) {}
+
+/// True when the register has a configured printer (or mock printer in dev/tests).
+pub fn has_configured_printer(cfg: &crate::config::Config) -> bool {
+    cfg.server.mock_hardware || cfg.hardware.printer_transport != "none"
 }
 
 /// Pure decision helper for automatic end-of-day Z-report printing.
@@ -1660,11 +1719,15 @@ pub fn should_run_auto_z_report(
 }
 
 async fn maybe_print_auto_z_report(state: &Arc<AppState>, now_unix: i64, last_attempt: &mut i64) {
-    let (enabled, target_hour) = {
+    let (enabled, target_hour, has_printer) = {
         let cfg = state.cfg();
-        (cfg.ops.auto_z_report_enabled, cfg.ops.auto_z_report_hour)
+        (
+            cfg.ops.auto_z_report_enabled,
+            cfg.ops.auto_z_report_hour,
+            has_configured_printer(&cfg),
+        )
     };
-    if !enabled {
+    if !enabled || !has_printer {
         return;
     }
     let prague = crate::db::prague_now();
@@ -1857,18 +1920,49 @@ async fn maybe_print_auto_monthly_z_report(
     now_unix: i64,
     last_attempt: &mut i64,
 ) {
-    let enabled = state.cfg().ops.auto_monthly_z_report_enabled;
-    if !enabled {
+    let (enabled, has_printer, backup_dir, mode) = {
+        let cfg = state.cfg();
+        let mode = if cfg.is_playground() { "playground" } else { "production" };
+        (
+            cfg.ops.auto_monthly_z_report_enabled,
+            has_configured_printer(&cfg),
+            cfg.backup_dir(),
+            mode,
+        )
+    };
+    if !enabled || !has_printer {
         return;
     }
     let prague = crate::db::prague_now();
     let prev_ym = prev_calendar_ym(prague.year(), prague.month() as u8);
-    let (last_printed, report) = {
+    let last_printed = {
         let db = state.db.lock().unwrap();
-        let lp = crate::db::get_meta(&db, "last_auto_monthly_z_report_ym").ok().flatten();
-        let rep = crate::db::monthly_report(&db, &prev_ym).ok();
-        (lp, rep)
+        crate::db::get_meta(&db, "last_auto_monthly_z_report_ym").ok().flatten()
     };
+    if last_printed.as_deref() == Some(prev_ym.as_str()) {
+        return;
+    }
+    if *last_attempt > 0 && now_unix.saturating_sub(*last_attempt) < 10 * 60 {
+        return;
+    }
+    let (py, pm) = if (prague.month() as u8) <= 1 {
+        (prague.year() - 1, 12u8)
+    } else {
+        (prague.year(), prague.month() as u8 - 1)
+    };
+    let archive_dir = backup_dir.join("archive");
+    let st = state.clone();
+    let prev_ym_q = prev_ym.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        with_live_snapshot(&st, |db| {
+            crate::archive::with_month(db, &archive_dir, mode, py, pm, |c| {
+                crate::db::monthly_report(c, &prev_ym_q)
+            })
+        })
+    })
+    .await
+    .ok()
+    .and_then(Result::ok);
     let Some(report) = report else { return };
     let has_activity = report.sale_count > 0 || report.storno_count > 0;
     if !should_run_auto_monthly_z_report(
@@ -2684,5 +2778,15 @@ mod tests {
         assert!(body.contains("900,40 Kč"), "{body}");
         assert!(body.contains("500,00 Kč"), "{body}");
         assert!(body.contains("12 prodejů, 1 storn"), "{body}");
+
+        let mut cfg = crate::config::Config::load().unwrap();
+        cfg.server.mock_hardware = false;
+        cfg.hardware.printer_transport = "none".into();
+        assert!(!has_configured_printer(&cfg));
+        cfg.hardware.printer_transport = "windows_spooler".into();
+        assert!(has_configured_printer(&cfg));
+        cfg.hardware.printer_transport = "none".into();
+        cfg.server.mock_hardware = true;
+        assert!(has_configured_printer(&cfg));
     }
 }

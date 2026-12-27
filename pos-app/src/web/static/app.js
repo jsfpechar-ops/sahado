@@ -1595,6 +1595,11 @@ function isAnyOverlayOpen() {
     (m) => !m.classList.contains("hidden")
   );
 }
+window.posHasActiveSale = () =>
+  state.cart.length > 0 ||
+  !$("pay-modal").classList.contains("hidden") ||
+  !$("storno-modal").classList.contains("hidden");
+window.posToast = toast;
 
 // Dialogs: focus moves in on open, Tab stays inside, the page behind is inert,
 // and focus returns to the control that opened the dialog.
@@ -1758,11 +1763,21 @@ document.addEventListener("keydown", (e) => {
 
   // Shortcuts inside the full-screen Payment overlay (C=Cash, K=Card, Enter/Space=Confirm, Esc=Back)
   if (payOpen) {
+    const isUnselectedPayMethod = ae && ae.classList.contains("pm-pill") && !ae.classList.contains("selected");
+    const isOwnActionBtn = ae && (
+      ae.id === "pay-cancel" ||
+      ae.id === "qr-print" ||
+      ae.id === "btn-rcv-clear" ||
+      ae.id === "btn-exact" ||
+      ae.classList.contains("czk-coin") ||
+      ae.classList.contains("czk-note") ||
+      isUnselectedPayMethod
+    );
     if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
     else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); e.preventDefault(); }
     else if (e.key === "k" || e.key === "K") { $("pm-card").click(); e.preventDefault(); }
-    else if (isContinue && ae && (ae.id === "pay-cancel" || ae.id === "qr-print" || ae.id === "btn-rcv-clear")) {
-      // Enter/Space on Zavřít / Vytisknout QR / Smazat keeps its own button action.
+    else if (isContinue && isOwnActionBtn) {
+      // Enter/Space on Zavřít, QR print, cash tender keys, or an unselected payment tab keeps its own button action.
     } else if (isContinue) {
       if (!$("pay-confirm").disabled) $("pay-confirm").click();
       e.preventDefault();

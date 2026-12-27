@@ -611,7 +611,9 @@
       if (ok && data.printer_name) {
         el("hw-pr-transport").value = "windows_spooler";
         el("hw-pr-port").value = data.printer_name;
-        if (el("hw-btn-scan")) el("hw-btn-scan").click();
+        updateVisibility();
+        await runScan(false);
+        populatePrinterPicker();
       }
       return { ok, message: ok ? `✓ ${data.msg}` : (data.error || "Nepodařilo se přidat USB tiskárnu.") };
     });

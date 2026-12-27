@@ -398,12 +398,17 @@ async function checkOpsHealth() {
     const updBtn = document.getElementById("update-bar-apply");
     const stagedVer = o.staged_version || "";
     if (!updBtn.disabled) {
+      const prevVer = upd.dataset.ver || "";
       upd.dataset.ver = stagedVer;
       if (!stagedVer) {
         sessionStorage.removeItem("updateBarDismissed");
+        upd.dataset.failed = "";
         upd.classList.add("hidden");
       } else {
-        document.getElementById("update-bar-text").textContent = `Je dostupná nová verze ${stagedVer}`;
+        if (prevVer !== stagedVer) upd.dataset.failed = "";
+        if (!upd.dataset.failed) {
+          document.getElementById("update-bar-text").textContent = `Je dostupná nová verze ${stagedVer}`;
+        }
         const dismissedUpd = sessionStorage.getItem("updateBarDismissed") === stagedVer;
         upd.classList.toggle("hidden", dismissedUpd);
       }
@@ -434,6 +439,7 @@ document.getElementById("hw-alert-close").onclick = () => {
 };
 document.getElementById("update-bar-close").onclick = () => {
   const upd = document.getElementById("update-bar");
+  upd.dataset.failed = "";
   if (upd.dataset.ver) sessionStorage.setItem("updateBarDismissed", upd.dataset.ver);
   upd.classList.add("hidden");
 };
@@ -460,8 +466,17 @@ async function waitForRestartAndReload(oldVersion) {
   location.reload();
 }
 document.getElementById("update-bar-apply").onclick = async () => {
+  if (typeof window.posHasActiveSale === "function" && window.posHasActiveSale()) {
+    if (typeof window.posToast === "function") {
+      window.posToast("Nejdřív dokončete rozdělaný nákup, pak spusťte aktualizaci.", true);
+    }
+    return;
+  }
+  if (!confirm("Nainstalovat novou verzi a restartovat pokladnu? Pokladna bude asi 10 sekund nedostupná.")) return;
+  const upd = document.getElementById("update-bar");
   const btn = document.getElementById("update-bar-apply");
   const txt = document.getElementById("update-bar-text");
+  upd.dataset.failed = "";
   btn.disabled = true;
   btn.textContent = "Aktualizuji…";
   try {
@@ -477,6 +492,7 @@ document.getElementById("update-bar-apply").onclick = async () => {
       btn.disabled = false;
       btn.textContent = "Aktualizovat teď";
     } else {
+      upd.dataset.failed = "1";
       txt.textContent = `Aktualizace selhala: ${d.error || "zkuste to znovu"}`;
       btn.disabled = false;
       btn.textContent = "Aktualizovat teď";

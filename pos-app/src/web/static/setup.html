@@ -51,12 +51,16 @@
   </div>
 
   <div class="card">
-    <h2>3. E-mail účetní (Seznam.cz) — volitelné</h2>
-    <p class="muted">Potřebujete e-mail na Seznamu a <b>heslo pro aplikace</b>. Vytvoříte ho na ucet.seznam.cz. Není to heslo, kterým se přihlašujete do e-mailu.</p>
+    <h2>3. E-mail účetní — volitelné</h2>
+    <p id="mail-relay-hint" class="muted hidden">Odesílání je připravené přes cloud — stačí zadat e-mail účetní.</p>
+    <label for="mail-accountant">E-mail účetní</label><input id="mail-accountant" placeholder="ucetni@…">
     <label><input type="checkbox" id="mail-enabled"> Posílat podklady účetní samo</label>
-    <label for="mail-user">Váš e-mail (@seznam.cz)</label><input id="mail-user">
-    <label for="mail-pass">Heslo pro aplikace</label><input id="mail-pass" type="password" placeholder="ponechte prázdné = beze změny">
-    <label for="mail-accountant">E-mail účetní</label><input id="mail-accountant">
+    <details id="mail-smtp-wrap" open>
+      <summary>Vlastní e-mail na Seznamu (volitelné)</summary>
+      <p class="muted">Potřebujete e-mail na Seznamu a <b>heslo pro aplikace</b>. Vytvoříte ho na ucet.seznam.cz. Není to heslo, kterým se přihlašujete do e-mailu.</p>
+      <label for="mail-user">Váš e-mail (@seznam.cz)</label><input id="mail-user">
+      <label for="mail-pass">Heslo pro aplikace</label><input id="mail-pass" type="password" placeholder="ponechte prázdné = beze změny">
+    </details>
     <label for="mail-testrcpt">E-mail pro zkoušku (ve zkušebním režimu)</label><input id="mail-testrcpt">
     <label for="mail-period">Jak často</label>
     <select id="mail-period"><option value="monthly">měsíční</option><option value="quarterly">čtvrtletní</option></select>
@@ -148,6 +152,9 @@ async function loadCurrent() {
     $("mail-accountant").value = mail.accountant_email || "";
     $("mail-testrcpt").value = mail.test_recipient_email || "";
     $("mail-period").value = mail.report_period === "quarterly" ? "quarterly" : "monthly";
+    const usingCloudMail = !!mail.cloud_relay_ready && !mail.smtp_user;
+    $("mail-relay-hint").classList.toggle("hidden", !usingCloudMail);
+    $("mail-smtp-wrap").open = !usingCloudMail;
     $("c-enabled").checked = !!cloud.enabled;
     $("c-url").value = cloud.worker_url || "";
     $("c-devid").value = cloud.device_id || "";

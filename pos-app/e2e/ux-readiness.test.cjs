@@ -574,3 +574,53 @@ test("daily receipts align every column across normal, storno and stornováno ro
     await c.browser.close();
   }
 });
+
+test("audit guards: update bar blocks mid-sale restart, banner close buttons >=44px, and Tab+Enter on unselected payment pill selects instead of booking", { timeout: 120000 }, async () => {
+  const c = await openCashier(app);
+  try {
+    const { page } = c;
+    // 1) Banner close buttons meet >=44x44px touch target when shown
+    const closeBoxes = await page.evaluate(() => {
+      const hw = document.getElementById("hw-alert");
+      const upd = document.getElementById("update-bar");
+      hw.classList.remove("hidden");
+      upd.classList.remove("hidden");
+      const a = document.getElementById("hw-alert-close").getBoundingClientRect();
+      const b = document.getElementById("update-bar-close").getBoundingClientRect();
+      hw.classList.add("hidden");
+      return { hw: { w: a.width, h: a.height }, upd: { w: b.width, h: b.height } };
+    });
+    assert.ok(closeBoxes.hw.w >= 43.5 && closeBoxes.hw.h >= 43.5, `hw-alert-close too small: ${JSON.stringify(closeBoxes.hw)}`);
+    assert.ok(closeBoxes.upd.w >= 43.5 && closeBoxes.upd.h >= 43.5, `update-bar-close too small: ${JSON.stringify(closeBoxes.upd)}`);
+
+    // 2) Clicking update-bar while cart has an item refuses to restart and shows a toast
+    let applyHits = 0;
+    await page.route("**/api/admin/update/apply", (route) => { applyHits++; route.abort(); });
+    await c.add("50", 1);
+    await page.click("#update-bar-apply");
+    await page.waitForTimeout(200);
+    assert.equal(applyHits, 0, "update-bar must not trigger update/restart while cart has items");
+    await page.evaluate(() => document.getElementById("update-bar").classList.add("hidden"));
+    await page.unroute("**/api/admin/update/apply");
+
+    // 3) Inside Pay modal, focusing unselected Card pill and pressing Space selects Card without booking
+    const before = (await app.get("/api/receipts?limit=5")).receipts.length;
+    await page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await page.focus("#pm-card");
+    await page.keyboard.press(" ");
+    await page.waitForTimeout(250);
+    assert.equal(await page.isVisible("#pay-modal"), true, "Space on unselected Card pill must select Card, not confirm sale");
+    assert.equal(await page.getAttribute("#pm-card", "aria-pressed"), "true");
+    // Now pressing Enter on the ALREADY-selected Card pill confirms the Card sale
+    await page.keyboard.press("Enter");
+    await c.shown("done-modal");
+    assert.match(await page.textContent("#done-receipt"), /Kartou/);
+    await page.click("#done-ok");
+    const after = (await app.get("/api/receipts?limit=5")).receipts.length;
+    assert.ok(after >= before);
+    assert.deepEqual(c.errors, []);
+  } finally {
+    await c.browser.close();
+  }
+});
