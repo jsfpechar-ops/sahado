@@ -531,8 +531,9 @@ async fn upload_backup_in_parts(state: &Arc<AppState>, part_bytes: usize) -> Res
     let job = JobDir::create(&backup_dir)?;
     let job_dir = job.path().to_path_buf();
     let mode_c = mode.clone();
+    let install_id_bg = install_id.clone();
     let (zip_path, name) = tokio::task::spawn_blocking(move || {
-        pack_db_snapshot(&db_path, &job_dir, &device_id, &install_id, &mode_c, &config_snapshot)
+        pack_db_snapshot(&db_path, &job_dir, &device_id, &install_id_bg, &mode_c, &config_snapshot)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -567,7 +568,7 @@ async fn upload_backup_in_parts(state: &Arc<AppState>, part_bytes: usize) -> Res
     let upload_id = random_token_hex();
     if upload_parts(state, &base, &mode, &upload_id, &zip_path, &plan).await? {
         let url = format!("{base}/api/backup/commit?upload={upload_id}&mode={mode}");
-        let manifest = manifest_json(&name, &mode, &plan);
+        let manifest = manifest_json(&name, &mode, &install_id, &plan);
         let (status, text) =
             send_backup_bytes(state, &url, "application/json", manifest.into_bytes()).await?;
         if !status.is_success() {
@@ -631,11 +632,12 @@ async fn upload_parts(
     Ok(true)
 }
 
-fn manifest_json(name: &str, mode: &str, plan: &UploadPlan) -> String {
+fn manifest_json(name: &str, mode: &str, install_id: &str, plan: &UploadPlan) -> String {
     json!({
         "format_version": 1,
         "mode": mode,
         "name": name,
+        "install_id": install_id,
         "total_size": plan.total_size,
         "sha256": plan.sha256,
         "parts": plan

@@ -178,3 +178,60 @@ test("mail relay returns 503 when unconfigured, validates input, and relays via 
   assert.deepEqual(calls[1].body.to, ["ucetni@example.cz"]);
   assert.equal(calls[1].body.attachments[0].filename, "report.csv");
 });
+
+test("failed webhook alert is retried until delivery succeeds (P1-11b)", async (t) => {
+  let attempts = 0;
+  let webhookUp = false;
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => {
+    attempts++;
+    return new Response(webhookUp ? "ok" : "err", { status: webhookUp ? 200 : 500 });
+  };
+  t.after(() => { globalThis.fetch = original; });
+
+  const env = fakeEnv({ ALERT_WEBHOOK_URL: "https://ntfy.example/pos" });
+  env.db.prepare("INSERT INTO devices (device_id, created_at, last_seen) VALUES ('shop-01', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run();
+
+  // First cron: webhook down (500) -> notified stays 0.
+  const jobs1 = [];
+  await worker.scheduled({}, env, { waitUntil: (p) => jobs1.push(p) });
+  await Promise.all(jobs1);
+  assert.ok(attempts >= 1);
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE notified = 0").get().n) > 0, true);
+
+  // Second cron: webhook back up (200) -> retried and marked notified = 1.
+  webhookUp = true;
+  const beforeSecond = attempts;
+  const jobs2 = [];
+  await worker.scheduled({}, env, { waitUntil: (p) => jobs2.push(p) });
+  await Promise.all(jobs2);
+  assert.ok(attempts > beforeSecond, "failed webhook must be retried on next cron");
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE notified = 0").get().n), 0);
+
+  // Third cron: already notified -> no further webhook calls.
+  const afterSecond = attempts;
+  const jobs3 = [];
+  await worker.scheduled({}, env, { waitUntil: (p) => jobs3.push(p) });
+  await Promise.all(jobs3);
+  assert.equal(attempts, afterSecond, "notified alert must not spam on later runs");
+});
+
+test("mail relay enforces recipient allowlist and per-device daily cap (P1-11c)", async (t) => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ id: "ok" }), { status: 201 });
+  t.after(() => { globalThis.fetch = original; });
+
+  const env = fakeEnv({
+    MAIL_FROM: "SAHADO POS <pokladna@seznam.cz>",
+    BREVO_API_KEY: "xkeysib-test",
+    MAIL_ALLOWLIST: "ucetni@example.cz,@trusted.cz",
+    MAIL_DAILY_LIMIT: "2",
+  });
+  const key = await keyFor(env, "shop-01");
+  const msg = (to) => ({ to, subject: "Test", text: "Hi" });
+
+  assert.equal((await postMail(env, "shop-01", key, msg("stranger@evil.com"))).status, 403);
+  assert.equal((await postMail(env, "shop-01", key, msg("ucetni@example.cz"))).status, 200);
+  assert.equal((await postMail(env, "shop-01", key, msg("boss@trusted.cz"))).status, 200);
+  assert.equal((await postMail(env, "shop-01", key, msg("ucetni@example.cz"))).status, 429);
+});
