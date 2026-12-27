@@ -519,3 +519,58 @@ test("U06: a failed print keeps a warning until the receipt is printed, and the 
     await c.browser.close();
   }
 });
+
+test("daily receipts align every column across normal, storno and stornováno rows and keep >=44px touch targets", { timeout: 120000 }, async () => {
+  const c = await openCashier(app);
+  try {
+    const { page } = c;
+    // Create a cash sale, a card sale, and a storno of the cash sale.
+    await c.add("200", 1);
+    await page.click("#btn-pay");
+    await c.pay("cash");
+    await c.add("160", 1);
+    await page.click("#btn-pay");
+    await c.pay("card");
+    const lastNo = (await app.get("/api/receipts?limit=5")).receipts.find((r) => !r.is_storno && r.payment_method === "cash").receipt_no;
+    await c.pickStorno(lastNo);
+    // Check storno modal primary button meets 44px touch height.
+    const showBox = await page.locator("#storno-show").boundingBox();
+    assert.ok(showBox.height >= 43.5, `#storno-show height ${showBox.height}px < 44px`);
+    await c.confirmStorno();
+
+    await page.goto(app.url + "/admin#dnes");
+    await page.waitForSelector("#z-receipts .z-receipt-card");
+    const check = await page.evaluate(() => {
+      const cards = [...document.querySelectorAll("#z-receipts .z-receipt-card")];
+      const cols = [
+        [".z-rcpt-no", "receipt-no"],
+        [".z-rcpt-time", "receipt-time"],
+        [".z-badge:nth-of-type(3)", "pay-badge"],
+        [".z-badge:nth-of-type(4)", "eet-badge"],
+        [".z-rcpt-items", "item-summary"],
+        [".z-rcpt-total", "total"],
+        [".z-rcpt-actions button:nth-child(1)", "view-btn"],
+        [".z-rcpt-actions button:nth-child(2)", "print-btn"],
+      ];
+      const misaligned = [];
+      for (const [sel, name] of cols) {
+        const xs = cards.map((card) => {
+          const el = card.querySelector(sel);
+          return el ? Math.round(el.getBoundingClientRect().left) : null;
+        }).filter((v) => v !== null);
+        if (new Set(xs).size > 1) misaligned.push(`${name}: ${JSON.stringify(xs)}`);
+      }
+      const smallBtns = [...document.querySelectorAll("#z-receipts button")].filter((b) => {
+        const r = b.getBoundingClientRect();
+        return r.height < 43.5 || r.width < 43.5;
+      }).map((b) => b.textContent.trim());
+      return { count: cards.length, misaligned, smallBtns };
+    });
+    assert.ok(check.count >= 3, `expected >= 3 receipts, got ${check.count}`);
+    assert.deepEqual(check.misaligned, [], `misaligned receipt columns: ${check.misaligned.join("; ")}`);
+    assert.deepEqual(check.smallBtns, [], `buttons < 44px: ${check.smallBtns.join(", ")}`);
+    assert.deepEqual(c.errors, []);
+  } finally {
+    await c.browser.close();
+  }
+});
