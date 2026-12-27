@@ -13,6 +13,8 @@
 //            POST /api/backup?name=&mode=                       (single object, legacy register)
 //            GET  /api/backups?mode=                            (list)
 //   sales  : POST/GET /api/saleslog         -> one copy per sale, for restore
+//   archive: POST/GET /api/archive, GET /api/archives -> yearly archives
+//   mail   : POST /api/mail/send            -> relay accountant emails via Brevo or Resend (secrets stay in Cloudflare)
 //   dash   : GET /                         -> read-only inline-HTML dashboard behind HTTP Basic Auth
 //   cron   : scheduled() watchdog           -> alerts for stale (STALE_HOURS, default 18h) / cert_expiring / outbox_stuck
 //
@@ -771,6 +773,119 @@ async function handleArchiveList(env, deviceId) {
   return json({ archives: listed.objects.map((o) => o.key.slice(prefix.length)) });
 }
 
+const EMAIL_RE = /^[^\s@,;<>"'\r\n]+@[^\s@,;<>"'\r\n]+\.[^\s@,;<>"'\r\n]+$/;
+const BASE64_RE = /^[A-Za-z0-9+/=\r\n]*$/;
+const MAX_MAIL_TEXT = 200_000;
+const MAX_MAIL_ATTACHMENTS = 10;
+const MAX_MAIL_ATTACHMENTS_B64 = 14 * 1024 * 1024;
+
+function parseMailFrom(raw) {
+  const s = String(raw || "").trim();
+  const m = s.match(/^(.+?)\s*<([^<>\s]+)>$/);
+  if (m) {
+    const email = m[2].trim();
+    const name = m[1].trim().replace(/^["']|["']$/g, "");
+    return EMAIL_RE.test(email) ? { name: name || undefined, email } : null;
+  }
+  return EMAIL_RE.test(s) ? { email: s } : null;
+}
+
+async function handleMailSend(request, env, deviceId) {
+  const mailFrom = String(env.MAIL_FROM || "").trim();
+  const sender = parseMailFrom(mailFrom);
+  const brevoKey = String(env.BREVO_API_KEY || "").trim();
+  const resendKey = String(env.RESEND_API_KEY || "").trim();
+  if (!sender || (!brevoKey && !resendKey)) {
+    return err(
+      503,
+      "cloud email relay is not configured (set MAIL_FROM and BREVO_API_KEY or RESEND_API_KEY)"
+    );
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return err(400, "invalid JSON");
+  }
+  const to = String(body?.to || "").trim();
+  if (!to || to.length > 254 || !EMAIL_RE.test(to)) {
+    return err(400, "invalid recipient email");
+  }
+  const subject = String(body?.subject || "").trim();
+  if (!subject || subject.length > 200 || /[\r\n]/.test(subject)) {
+    return err(400, "invalid email subject");
+  }
+  const text = typeof body?.text === "string" ? body.text : "";
+  if (text.length > MAX_MAIL_TEXT) {
+    return err(413, "email body too large");
+  }
+  const rawAtts = body?.attachments == null ? [] : body.attachments;
+  if (!Array.isArray(rawAtts) || rawAtts.length > MAX_MAIL_ATTACHMENTS) {
+    return err(400, "invalid attachments");
+  }
+  let totalB64 = 0;
+  const attachments = [];
+  for (const a of rawAtts) {
+    const filename = String(a?.filename || "").trim();
+    const content = typeof a?.content_base64 === "string" ? a.content_base64 : "";
+    if (!filename || filename.length > 120 || !SAFE_NAME_RE.test(filename)) {
+      return err(400, "invalid attachment filename");
+    }
+    if (!BASE64_RE.test(content)) {
+      return err(400, "invalid attachment base64");
+    }
+    totalB64 += content.length;
+    if (totalB64 > MAX_MAIL_ATTACHMENTS_B64) {
+      return err(413, "attachments exceed size limit");
+    }
+    attachments.push({ filename, content });
+  }
+
+  let provider;
+  let resp;
+  if (brevoKey) {
+    provider = "brevo";
+    const payload = {
+      sender: sender.name ? { name: sender.name, email: sender.email } : { email: sender.email },
+      to: [{ email: to }],
+      subject,
+      textContent: text,
+      headers: { "X-POS-Device-Id": deviceId },
+    };
+    if (attachments.length > 0) {
+      payload.attachment = attachments.map((a) => ({ name: a.filename, content: a.content }));
+    }
+    resp = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: { "Content-Type": JSON_CT, "api-key": brevoKey, Accept: "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } else {
+    provider = "resend";
+    const payload = {
+      from: mailFrom,
+      to: [to],
+      subject,
+      text,
+      headers: { "X-POS-Device-Id": deviceId },
+    };
+    if (attachments.length > 0) {
+      payload.attachments = attachments.map((a) => ({ filename: a.filename, content: a.content }));
+    }
+    resp = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: { "Content-Type": JSON_CT, Authorization: `Bearer ${resendKey}` },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  if (!resp.ok) {
+    const detail = (await resp.text().catch(() => "")).slice(0, 300);
+    return err(502, `${provider} rejected email (${resp.status}): ${detail}`);
+  }
+  return json({ ok: true, provider });
+}
+
 // ---------- dashboard (GET /) ----------
 
 function esc(s) {
@@ -947,6 +1062,8 @@ export default {
             return await handleArchiveGet(url, env, deviceId);
           case "GET /api/archives":
             return await handleArchiveList(env, deviceId);
+          case "POST /api/mail/send":
+            return await handleMailSend(request, env, deviceId);
           default:
             return err(404, "not found");
         }

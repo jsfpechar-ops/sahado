@@ -33,6 +33,7 @@ Unknown device ids are registered in D1 on first sight.
 | `POST /api/archive?name=&mode=` | raw ZIP named `archive_<mode>_<year>.db.zip` | yearly archive; kept for good, never overwritten |
 | `GET /api/archive?name=`, `GET /api/archives` | — | one archive / `{archives:[name]}` |
 | `GET /api/backups` | — | `{backups:[{name,size,uploaded_at}]}` |
+| `POST /api/mail/send` | `{to, subject, text, attachments:[{filename, content_base64}]}` | `{ok:true, provider}` (relays via Brevo or Resend; secrets stay in Cloudflare) |
 | `GET /` | `Authorization: Basic <b64(user:password)>` or `X-Device-Key` | read-only HTML dashboard (401 without valid credentials) |
 
 `OPTIONS` on any path returns `204`.
@@ -97,6 +98,20 @@ and run `./setup.sh --keep-secrets`. A device id without a bucket is refused.
 
 Without `DASHBOARD_KEY` the dashboard does not exist (`404`). Sign in with HTTP Basic Auth — any username, password
 = `DASHBOARD_KEY` — or send the `X-Device-Key` header.
+
+### Accountant email relay (`MAIL_FROM` + `BREVO_API_KEY` or `RESEND_API_KEY`)
+
+Let every connected shop send accountant emails with zero SMTP passwords on the shop PC — shopkeepers only enter their accountant's email address in `/admin`.
+
+1. Pick one free transactional email provider:
+   - **Brevo** (free 300 emails/day — supports verifying a single `@seznam.cz` address with no custom domain needed): verify your sender email in Brevo → Senders, and create an API key.
+   - **Resend** (free 3,000 emails/month — requires a verified domain): verify your domain and create an API key.
+2. Save the two secrets in Cloudflare once:
+
+```sh
+npx wrangler secret put MAIL_FROM       # e.g. SAHADO POS <pokladna@seznam.cz>
+npx wrangler secret put BREVO_API_KEY   # or: npx wrangler secret put RESEND_API_KEY
+```
 
 ### Alerts on your phone (`ALERT_WEBHOOK_URL`)
 

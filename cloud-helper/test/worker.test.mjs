@@ -117,3 +117,64 @@ test("a yearly archive is listed, never overwritten and never the latest backup"
   assert.deepEqual(await (await call("GET", "/api/archives")).json(), { archives: [name] });
   assert.equal((await call("GET", "/api/backup/latest?mode=production")).status, 404);
 });
+
+const postMail = (env, id, key, body) =>
+  worker.fetch(
+    new Request("https://w.example/api/mail/send", {
+      method: "POST",
+      headers: { "X-Device-Id": id, "X-Device-Key": key, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+    env,
+    {}
+  );
+
+test("mail relay returns 503 when unconfigured, validates input, and relays via Brevo or Resend", async (t) => {
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ id: "ok" }), { status: 201 });
+  };
+  t.after(() => { globalThis.fetch = original; });
+
+  const base = fakeEnv();
+  const key = await keyFor(base, "shop-01");
+  const sample = {
+    to: "ucetni@example.cz",
+    subject: "Podklady 2026-11",
+    text: "Subjekt: Obchod",
+    attachments: [{ filename: "report.csv", content_base64: Buffer.from("a;b\n").toString("base64") }],
+  };
+
+  // Unconfigured -> 503
+  assert.equal((await postMail(base, "shop-01", key, sample)).status, 503);
+
+  // Brevo relay (supports verified single sender like @seznam.cz)
+  const brevoEnv = fakeEnv({ MAIL_FROM: "SAHADO POS <pokladna@seznam.cz>", BREVO_API_KEY: "xkeysib-test" });
+  assert.equal((await postMail(brevoEnv, "shop-01", key, { ...sample, to: "not-an-email" })).status, 400);
+  assert.equal((await postMail(brevoEnv, "shop-01", key, { ...sample, subject: "bad\nheader" })).status, 400);
+  assert.equal((await postMail(brevoEnv, "shop-01", key, { ...sample, attachments: [{ filename: "../evil", content_base64: "" }] })).status, 400);
+
+  const r1 = await postMail(brevoEnv, "shop-01", key, sample);
+  assert.equal(r1.status, 200);
+  assert.deepEqual(await r1.json(), { ok: true, provider: "brevo" });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://api.brevo.com/v3/smtp/email");
+  assert.equal(calls[0].headers["api-key"], "xkeysib-test");
+  assert.deepEqual(calls[0].body.sender, { name: "SAHADO POS", email: "pokladna@seznam.cz" });
+  assert.deepEqual(calls[0].body.to, [{ email: "ucetni@example.cz" }]);
+  assert.equal(calls[0].body.attachment[0].name, "report.csv");
+
+  // Resend relay
+  const resendEnv = fakeEnv({ MAIL_FROM: "SAHADO POS <pokladna@sahado.cz>", RESEND_API_KEY: "re_test" });
+  const r2 = await postMail(resendEnv, "shop-01", key, sample);
+  assert.equal(r2.status, 200);
+  assert.deepEqual(await r2.json(), { ok: true, provider: "resend" });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, "https://api.resend.com/emails");
+  assert.equal(calls[1].headers.Authorization, "Bearer re_test");
+  assert.equal(calls[1].body.from, "SAHADO POS <pokladna@sahado.cz>");
+  assert.deepEqual(calls[1].body.to, ["ucetni@example.cz"]);
+  assert.equal(calls[1].body.attachments[0].filename, "report.csv");
+});

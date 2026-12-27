@@ -626,6 +626,20 @@ impl Config {
         }
     }
 
+    pub fn has_smtp_credentials(&self) -> bool {
+        !self.mail.smtp_user.trim().is_empty() && !self.mail.smtp_password.is_empty()
+    }
+
+    pub fn has_cloud_credentials(&self) -> bool {
+        self.cloud.enabled
+            && !self.cloud.worker_url.trim().is_empty()
+            && !self.cloud.device_key.trim().is_empty()
+    }
+
+    pub fn can_send_mail(&self) -> bool {
+        self.has_smtp_credentials() || self.has_cloud_credentials()
+    }
+
     /// Playground never mails the accountant; test recipient only.
     pub fn mail_recipient(&self) -> Option<&str> {
         if self.is_playground() {

@@ -1522,9 +1522,10 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
         check_backup_freshness(&state).await;
         let auto_update = state.cfg().cloud.auto_update;
 
-        // 2. update check every 6h: download + sha256-verify into <exe>.new
-        //    (staging only — no swap outside the maintenance window).
-        if auto_update && now - last_update_check >= 6 * 3600 {
+        // 2. update check every 30 min: download + sha256-verify into <exe>.new
+        //    so a 1-click update banner appears on the register (swaps automatically
+        //    in the maintenance window, or immediately when the user clicks Update).
+        if auto_update && now - last_update_check >= 30 * 60 {
             last_update_check = now;
             match crate::updater::download_staged(&state).await {
                 Ok(tag) => {
@@ -1534,13 +1535,13 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                             "update_staged",
                             "ok",
                             None,
-                            &format!("nová verze {tag} je připravená, nainstaluje se při příštím zapnutí počítače"),
+                            &format!("nová verze {tag} je připravená k instalaci"),
                         );
                     }
                 }
                 Err(e) => {
-                    // Retry in 1h instead of waiting a full 6h if network wasn't ready yet.
-                    last_update_check = now - 5 * 3600;
+                    // Retry in 10 min if network wasn't ready yet.
+                    last_update_check = now - 20 * 60;
                     tracing::warn!("ops loop: staged update download failed: {e}");
                     record(&state, "warn", Code::UpdateDownloadFail.as_str(), "update", &format!("stažení aktualizace selhalo: {e}"));
                 }

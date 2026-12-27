@@ -22,7 +22,12 @@
 </script>
 <div id="header-stack" class="header-stack">
   <div id="banner" class="banner hidden">ZKUŠEBNÍ REŽIM: účtenky nejsou platné</div>
-  <div id="hw-alert" class="hw-alert hidden" role="alert"><span id="hw-alert-text"></span> <a href="/admin#tiskarna">Najít zařízení</a></div>
+  <div id="hw-alert" class="hw-alert hidden" role="alert"><span id="hw-alert-text"></span> <a href="/admin#tiskarna">Najít zařízení</a><button type="button" id="hw-alert-close" class="hw-alert-close" aria-label="Zavřít upozornění">×</button></div>
+  <div id="update-bar" class="update-bar hidden" role="status">
+    <span id="update-bar-text"></span>
+    <button type="button" id="update-bar-apply" class="topbar-btn">Aktualizovat teď</button>
+    <button type="button" id="update-bar-close" class="hw-alert-close" aria-label="Zavřít upozornění">×</button>
+  </div>
   <div id="print-fail-bar" class="banner ops-banner hidden" role="alert">
     <span id="print-fail-text">Prodej uložen. Vytisknout účtenku</span>
     <button type="button" id="print-fail-retry" class="topbar-btn">Vytisknout účtenku</button>
@@ -67,7 +72,7 @@
         <line class="pr-slash" x1="3" y1="3" x2="21" y2="21"/>
       </svg>
     </button>
-    <a href="/admin#nastaveni" class="topbar-icon-btn" title="Nastavení" aria-label="Nastavení">
+    <a href="/admin" class="topbar-icon-btn" title="Nastavení" aria-label="Nastavení">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="3"/>
         <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-2.9-1.08l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.1 14H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.08-2.9l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 10 3.1V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.9 1.08l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.9 10H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
@@ -75,7 +80,6 @@
     </a>
     <button id="btn-storno" class="topbar-btn">Storno</button>
     <span id="pos-clock" class="topbar-clock">--:--</span>
-    <a href="/admin" class="topbar-btn">Admin</a>
   </div>
 </header>
 
@@ -346,13 +350,36 @@ async function checkOpsHealth() {
   const txt = document.getElementById("pos-signal-text");
   try {
     const o = await (await fetch("/api/admin/ops")).json();
+    window.__posVersion = o.version || window.__posVersion || "";
     const sig = o.signal || { level: o.health || "ok", label: "Vše v pořádku", detail: "" };
     pill.className = "signal-pill " + (sig.level === "error" ? "err" : sig.level === "warn" ? "warn" : "ok");
     txt.textContent = sig.label || "Vše v pořádku";
     pill.dataset.detail = sig.detail || "";
     const hw = document.getElementById("hw-alert");
-    hw.classList.toggle("hidden", !sig.hardware_alert);
-    if (sig.hardware_alert) document.getElementById("hw-alert-text").textContent = sig.hardware_alert + ". Zkontrolujte kabel a zapnutí.";
+    const alertMsg = sig.hardware_alert || "";
+    hw.dataset.alert = alertMsg;
+    if (!alertMsg) {
+      sessionStorage.removeItem("hwAlertDismissed");
+      hw.classList.add("hidden");
+    } else {
+      document.getElementById("hw-alert-text").textContent = alertMsg + ". Zkontrolujte kabel a zapnutí.";
+      const dismissed = sessionStorage.getItem("hwAlertDismissed") === alertMsg;
+      hw.classList.toggle("hidden", dismissed);
+    }
+    const upd = document.getElementById("update-bar");
+    const updBtn = document.getElementById("update-bar-apply");
+    const stagedVer = o.staged_version || "";
+    if (!updBtn.disabled) {
+      upd.dataset.ver = stagedVer;
+      if (!stagedVer) {
+        sessionStorage.removeItem("updateBarDismissed");
+        upd.classList.add("hidden");
+      } else {
+        document.getElementById("update-bar-text").textContent = `Je dostupná nová verze ${stagedVer}`;
+        const dismissedUpd = sessionStorage.getItem("updateBarDismissed") === stagedVer;
+        upd.classList.toggle("hidden", dismissedUpd);
+      }
+    }
     if (typeof window.reconcilePendingCheckout === "function") {
       window.reconcilePendingCheckout();
     }
@@ -372,6 +399,65 @@ setInterval(checkOpsHealth, 10000);
     document.getElementById("setup-notice").classList.remove("hidden");
   } catch (e) {}
 })();
+document.getElementById("hw-alert-close").onclick = () => {
+  const hw = document.getElementById("hw-alert");
+  if (hw.dataset.alert) sessionStorage.setItem("hwAlertDismissed", hw.dataset.alert);
+  hw.classList.add("hidden");
+};
+document.getElementById("update-bar-close").onclick = () => {
+  const upd = document.getElementById("update-bar");
+  if (upd.dataset.ver) sessionStorage.setItem("updateBarDismissed", upd.dataset.ver);
+  upd.classList.add("hidden");
+};
+async function waitForRestartAndReload(oldVersion) {
+  let sawDown = false;
+  const deadline = Date.now() + 90000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const resp = await fetch("/api/ready", { cache: "no-store" });
+      if (resp.ok) {
+        const j = await resp.json().catch(() => ({}));
+        if (j.ok && ((oldVersion && j.version && j.version !== oldVersion) || sawDown)) {
+          location.reload();
+          return;
+        }
+      } else {
+        sawDown = true;
+      }
+    } catch (_) {
+      sawDown = true;
+    }
+  }
+  location.reload();
+}
+document.getElementById("update-bar-apply").onclick = async () => {
+  const btn = document.getElementById("update-bar-apply");
+  const txt = document.getElementById("update-bar-text");
+  btn.disabled = true;
+  btn.textContent = "Aktualizuji…";
+  try {
+    const r = await fetch("/api/admin/update/apply", { method: "POST", headers: { "X-Requested-With": "pos-ui" } });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.restarting) {
+      txt.textContent = "Pokladna se restartuje, chvilku počkejte…";
+      waitForRestartAndReload(window.__posVersion || "");
+      return;
+    }
+    if (r.ok) {
+      txt.textContent = d.msg || "Pokladna je aktuální.";
+      btn.disabled = false;
+      btn.textContent = "Aktualizovat teď";
+    } else {
+      txt.textContent = `Aktualizace selhala: ${d.error || "zkuste to znovu"}`;
+      btn.disabled = false;
+      btn.textContent = "Aktualizovat teď";
+    }
+  } catch (e) {
+    txt.textContent = "Pokladna se restartuje, chvilku počkejte…";
+    waitForRestartAndReload(window.__posVersion || "");
+  }
+};
 document.getElementById("setup-notice-dismiss").onclick = () =>
   document.getElementById("setup-notice").classList.add("hidden");
 </script>
