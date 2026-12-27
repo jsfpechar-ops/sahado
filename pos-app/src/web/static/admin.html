@@ -896,17 +896,68 @@ $("btn-update-check").onclick = async () => {
     ? `Máte verzi ${d.current}, nejnovější je ${d.latest ?? "—"}.`
     : `Chyba: ${d.error}`;
 };
+async function waitForPosRestartAndReload(oldVersion) {
+  let sawDown = false;
+  const deadline = Date.now() + 90000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const resp = await fetch("/api/ready", { cache: "no-store" });
+      if (resp.ok) {
+        const j = await resp.json().catch(() => ({}));
+        if (j.ok && ((oldVersion && j.version && j.version !== oldVersion) || sawDown)) {
+          location.reload();
+          return;
+        }
+      } else {
+        sawDown = true;
+      }
+    } catch (_) {
+      sawDown = true;
+    }
+  }
+  location.reload();
+}
 $("btn-update-apply").onclick = async () => {
-  if (!confirm("Nainstalovat novou verzi? Potom stiskněte Restartovat pokladnu.")) return;
-  const r = await fetch("/api/admin/update/apply", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
-  const d = await r.json();
-  $("update-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
+  const btn = $("btn-update-apply");
+  btn.disabled = true;
+  $("update-result").textContent = "Stahuji a instaluji novou verzi…";
+  try {
+    const curVer = ($("update-status").textContent.match(/\d+\.\d+\.\d+/) || [""])[0];
+    const r = await fetch("/api/admin/update/apply", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
+    const d = await r.json().catch(() => ({}));
+    $("update-result").textContent = r.ok ? (d.msg || "Hotovo.") : `Chyba: ${d.error}`;
+    if (r.ok && d.restarting) {
+      waitForPosRestartAndReload(curVer);
+      return;
+    }
+  } catch (_) {
+    $("update-result").textContent = "Pokladna se restartuje, chvilku počkejte…";
+    waitForPosRestartAndReload("");
+    return;
+  }
+  btn.disabled = false;
 };
 $("btn-rollback").onclick = async () => {
-  if (!confirm("Vrátit předchozí verzi? Potom stiskněte Restartovat pokladnu.")) return;
-  const r = await fetch("/api/admin/rollback", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
-  const d = await r.json();
-  $("update-result").textContent = r.ok ? d.msg : `Chyba: ${d.error}`;
+  if (!confirm("Vrátit předchozí verzi? Pokladna se sama restartuje.")) return;
+  const btn = $("btn-rollback");
+  btn.disabled = true;
+  $("update-result").textContent = "Vracím předchozí verzi…";
+  try {
+    const curVer = ($("update-status").textContent.match(/\d+\.\d+\.\d+/) || [""])[0];
+    const r = await fetch("/api/admin/rollback", { method: "POST", headers: {"X-Requested-With":"pos-ui"} });
+    const d = await r.json().catch(() => ({}));
+    $("update-result").textContent = r.ok ? (d.msg || "Hotovo.") : `Chyba: ${d.error}`;
+    if (r.ok && d.restarting) {
+      waitForPosRestartAndReload(curVer);
+      return;
+    }
+  } catch (_) {
+    $("update-result").textContent = "Pokladna se restartuje, chvilku počkejte…";
+    waitForPosRestartAndReload("");
+    return;
+  }
+  btn.disabled = false;
 };
 window.resolveOutbox = async (outboxId, action) => {
   let note = "";
