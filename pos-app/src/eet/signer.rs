@@ -40,7 +40,12 @@ impl Signer {
 
     /// Build the complete signed SOAP envelope for a Trzba payload.
     /// `body_id_hex` / `suffix` are the 32-hex-char ids used in wsu:Id attributes.
-    pub fn sign_envelope(&self, data: &xml::ReceiptData, body_id_hex: &str, rand_hex: &str) -> String {
+    pub fn sign_envelope(
+        &self,
+        data: &xml::ReceiptData,
+        body_id_hex: &str,
+        rand_hex: &str,
+    ) -> Result<String, EetError> {
         let token_id = format!("X509-{rand_hex}");
         let sig_id = format!("SIG-{rand_hex}");
         let ki_id = format!("KI-{rand_hex}");
@@ -64,7 +69,7 @@ impl Signer {
                 Pkcs1v15Sign::new::<Sha256>(),
                 &Sha256::digest(signed_info.as_bytes()),
             )
-            .expect("RSA sign with loaded key cannot fail");
+            .map_err(|e| EetError::Sign(format!("podepsání EET zprávy selhalo: {e}")))?;
         let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig);
 
         let cert_b64 = base64::engine::general_purpose::STANDARD.encode(&self.cert_der);
@@ -84,7 +89,7 @@ impl Signer {
             wsu = xml::NS_WSU,
         );
 
-        xml::envelope_shell(&xml::body_wire_xml(data, body_id_hex)).replace("{HEADER}", &header)
+        Ok(xml::envelope_shell(&xml::body_wire_xml(data, body_id_hex)).replace("{HEADER}", &header))
     }
 }
 

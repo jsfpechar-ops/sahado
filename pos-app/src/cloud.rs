@@ -185,12 +185,16 @@ fn check_snapshot_mode(snapshot_mode: Option<&str>, expected_mode: &str) -> Resu
 }
 
 pub(crate) fn cloud_enabled(state: &AppState) -> bool {
-    let c = state.cfg();
+    let Ok(c) = state.read_cfg() else {
+        return false;
+    };
     c.cloud.enabled && !c.cloud.worker_url.is_empty() && !c.cloud.device_key.is_empty()
 }
 
 pub(crate) fn auth_headers(state: &AppState) -> Vec<(String, String)> {
-    let c = state.cfg();
+    let Ok(c) = state.read_cfg() else {
+        return Vec::new();
+    };
     vec![
         ("X-Device-Id".into(), c.cloud.device_id.clone()),
         ("X-Device-Key".into(), c.cloud.device_key.clone()),
@@ -344,12 +348,13 @@ fn plan_parts(path: &Path, part_bytes: usize) -> Result<UploadPlan, String> {
         if n == 0 {
             break;
         }
-        whole.update(&buf[..n]);
+        let chunk = buf.get(..n).unwrap_or(&[]);
+        whole.update(chunk);
         parts.push(PartPlan {
             index: parts.len(),
             offset,
             size: n,
-            sha256: hex_string(&Sha256::digest(&buf[..n])),
+            sha256: hex_string(&Sha256::digest(chunk)),
         });
         offset += n as u64;
         if n < part_bytes {
@@ -381,9 +386,12 @@ fn read_part(path: &Path, part: &PartPlan) -> Result<Vec<u8>, String> {
 fn read_full(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize, String> {
     let mut filled = 0;
     while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
+        let Some(slice) = buf.get_mut(filled..) else {
+            break;
+        };
+        match reader.read(slice) {
             Ok(0) => break,
-            Ok(n) => filled += n,
+            Ok(n) => filled = filled.saturating_add(n),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.to_string()),
         }
@@ -401,7 +409,9 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        if let Some(chunk) = buf.get(..n) {
+            hasher.update(chunk);
+        }
     }
     Ok(hex_string(&hasher.finalize()))
 }
@@ -499,7 +509,7 @@ pub async fn upload_backup(state: &Arc<AppState>) -> Result<Value, String> {
 async fn upload_backup_in_parts(state: &Arc<AppState>, part_bytes: usize) -> Result<Value, String> {
     let _job = state.cloud_jobs.lock().await;
     let (db_path, backup_dir, device_id, worker_url, mode, config_snapshot) = {
-        let cfg = state.cfg();
+        let cfg = state.read_cfg()?;
         (
             cfg.db_path(),
             cfg.backup_dir(),
@@ -512,7 +522,7 @@ async fn upload_backup_in_parts(state: &Arc<AppState>, part_bytes: usize) -> Res
     // Never send an empty register: on a replacement PC it would become the
     // "latest backup" and hide the real one.
     let install_id = {
-        let db = state.db.lock().unwrap();
+        let db = state.lock_db()?;
         if inspect_db(&db)?.sale_count == 0 {
             return Ok(json!({"uploaded": null}));
         }
@@ -581,8 +591,7 @@ async fn upload_backup_in_parts(state: &Arc<AppState>, part_bytes: usize) -> Res
     }
 
     // Persist the verified cloud backup timestamp for restore-point age monitoring.
-    {
-        let db = state.db.lock().unwrap();
+    if let Ok(db) = state.lock_db() {
         let now_ts = OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
@@ -680,7 +689,7 @@ async fn send_backup_bytes(
 /// the cloud lacks and brings back the ones this PC lacks (a replaced computer).
 pub async fn sync_archives(state: &Arc<AppState>) -> Result<(usize, usize), String> {
     let (worker_url, mode, dir) = {
-        let cfg = state.cfg();
+        let cfg = state.read_cfg()?;
         (
             cfg.cloud.worker_url.trim_end_matches('/').to_string(),
             backup_mode_tag(&cfg).to_string(),
@@ -703,8 +712,9 @@ pub async fn sync_archives(state: &Arc<AppState>) -> Result<(usize, usize), Stri
     let list: Value = serde_json::from_slice(&send(client.get(format!("{worker_url}/api/archives"))).await?)
         .map_err(|e| e.to_string())?;
     let prefix = format!("archive_{mode}_");
-    let remote: Vec<String> = list["archives"]
-        .as_array()
+    let remote: Vec<String> = list
+        .get("archives")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str())
@@ -753,7 +763,7 @@ async fn copy_response(mut resp: reqwest::Response, out: &mut std::fs::File) -> 
 /// Returns the path of the zip and its name.
 async fn download_latest(state: &AppState, job_dir: &Path) -> Result<(PathBuf, String), String> {
     let (base, mode) = {
-        let cfg = state.cfg();
+        let cfg = state.read_cfg()?;
         (cfg.cloud.worker_url.trim_end_matches('/').to_string(), backup_mode_tag(&cfg))
     };
     let zip_path = job_dir.join("download.zip");
@@ -768,27 +778,45 @@ async fn download_latest(state: &AppState, job_dir: &Path) -> Result<(PathBuf, S
     }
     let manifest: Value = serde_json::from_slice(&manifest_resp.bytes().await.map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    let expected_sha = manifest["sha256"].as_str().unwrap_or_default().to_string();
-    if manifest["format"] == "object" {
+    let expected_sha = manifest
+        .get("sha256")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if manifest.get("format").and_then(Value::as_str) == Some("object") {
         return download_object(state, &base, mode, &zip_path, Some(expected_sha)).await;
     }
 
-    let name = manifest["name"].as_str().ok_or("záloha nemá název")?.to_string();
-    let upload_id = manifest["upload_id"].as_str().ok_or("záloha nemá identifikátor")?.to_string();
-    let total_size = manifest["total_size"].as_u64().ok_or("manifest nemá velikost")?;
-    let parts = manifest["parts"].as_array().ok_or("manifest nemá části")?;
+    let name = manifest
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("záloha nemá název")?
+        .to_string();
+    let upload_id = manifest
+        .get("upload_id")
+        .and_then(Value::as_str)
+        .ok_or("záloha nemá identifikátor")?
+        .to_string();
+    let total_size = manifest
+        .get("total_size")
+        .and_then(Value::as_u64)
+        .ok_or("manifest nemá velikost")?;
+    let parts = manifest
+        .get("parts")
+        .and_then(Value::as_array)
+        .ok_or("manifest nemá části")?;
     if parts.is_empty() || parts.len() > BACKUP_MAX_PARTS {
         return Err("manifest má neplatný počet částí — obnovení zastaveno".into());
     }
 
     let mut out = std::fs::File::create(&zip_path).map_err(|e| e.to_string())?;
     for (expected_idx, part) in parts.iter().enumerate() {
-        let index = part["index"].as_u64().unwrap_or(u64::MAX);
+        let index = part.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX);
         if index != expected_idx as u64 {
             return Err("manifest má neplatné pořadí částí — obnovení zastaveno".into());
         }
-        let size = part["size"].as_u64().unwrap_or(u64::MAX);
-        let part_sha = part["sha256"].as_str().unwrap_or_default();
+        let size = part.get("size").and_then(Value::as_u64).unwrap_or(u64::MAX);
+        let part_sha = part.get("sha256").and_then(Value::as_str).unwrap_or_default();
         let url = format!("{base}/api/backup/part?upload={upload_id}&index={index}&mode={mode}");
         let resp = get_backup(state, &url).await?;
         if !resp.status().is_success() {
@@ -850,9 +878,9 @@ fn cleanup_staging_files(staging: &Path) {
 /// mode, check it against the cloud's manifest, compare it with the live database and
 /// return a short-lived `restore_token` for step 2.
 pub async fn preview_latest_restore(state: &Arc<AppState>) -> Result<Value, String> {
-    let _job = state.cloud_jobs.lock().await;
+    let job_guard = state.cloud_jobs.clone().lock_owned().await;
     let (backup_dir, expected_mode) = {
-        let cfg = state.cfg();
+        let cfg = state.read_cfg()?;
         (cfg.backup_dir(), backup_mode_tag(&cfg).to_string())
     };
     let job = JobDir::create(&backup_dir)?;
@@ -865,6 +893,8 @@ pub async fn preview_latest_restore(state: &Arc<AppState>) -> Result<Value, Stri
     let copies = sales_since_backup(state, &plain).await?;
     let state_c = state.clone();
     tokio::task::spawn_blocking(move || {
+        let _guard = job_guard;
+        let _job_dir = job;
         stage_restore(&state_c, &plain, backup_name, expected_mode, backup_dir, &copies)
     })
     .await
@@ -928,9 +958,9 @@ pub fn local_backups(backup_dir: &Path, mode: &str) -> Vec<Value> {
 /// Same first step as the internet restore, from a backup file on this PC.
 /// Works without internet.
 pub async fn preview_local_restore(state: &Arc<AppState>, name: &str) -> Result<Value, String> {
-    let _job = state.cloud_jobs.lock().await;
+    let job_guard = state.cloud_jobs.clone().lock_owned().await;
     let (backup_dir, mode) = {
-        let cfg = state.cfg();
+        let cfg = state.read_cfg()?;
         (cfg.backup_dir(), backup_mode_tag(&cfg).to_string())
     };
     // Only a name from the list: it becomes a file name.
@@ -943,6 +973,8 @@ pub async fn preview_local_restore(state: &Arc<AppState>, name: &str) -> Result<
     let plain = job.path().join("restore.db");
     let state_c = state.clone();
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let _guard = job_guard;
+        let _job_dir = job;
         crate::archive::unpack_to_file(&src, &plain)?;
         stage_restore(&state_c, &plain, name, mode, backup_dir, &[])
     })
@@ -1008,14 +1040,14 @@ fn stage_restore(
     };
 
     let live = {
-        let db_guard = state.db.lock().unwrap();
+        let db_guard = state.lock_db()?;
         inspect_db(&db_guard)?
     };
     let lose_sales = would_lose_sales(&live, &snapshot);
 
     // Replace any previous staged restore session and clean up its temp file.
     {
-        let mut slot = state.pending_restore.lock().unwrap();
+        let mut slot = state.lock_pending_restore()?;
         if let Some(prev) = slot.take() {
             cleanup_staging_files(&prev.staging_path);
         }
@@ -1099,11 +1131,32 @@ pub fn apply_staged_restore(
         .flatten()
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
+    let live_max_qr_vs: i64 = live
+        .query_row("SELECT COALESCE(MAX(vs), 0) FROM qr_reservations", [], |r| r.get(0))
+        .unwrap_or(0);
     let receipt_no_floor = live_summary
         .last_receipt_no
         .max(snapshot.last_receipt_no)
         .max(existing_floor)
-        .max(snapshot_floor);
+        .max(snapshot_floor)
+        .max(live_max_qr_vs);
+
+    // Write AND verify the preserved receipt-number floor in the STAGED database
+    // BEFORE activating it onto `live`, so a power cut immediately after the copy
+    // can never let an older snapshot reuse receipt numbers or QR references.
+    if receipt_no_floor > 0 {
+        db::set_meta(&staging_conn, "receipt_no_floor", &receipt_no_floor.to_string())
+            .map_err(|e| RestoreError::Other(e.to_string()))?;
+        let verified = db::get_meta(&staging_conn, "receipt_no_floor")
+            .map_err(|e| RestoreError::Other(e.to_string()))?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if verified < receipt_no_floor {
+            return Err(RestoreError::Other(
+                "nepodařilo se ověřit zachování číselné řady účtenek v připravené záloze".into(),
+            ));
+        }
+    }
 
     let config_snapshot: Option<Value> = db::get_meta(&staging_conn, "config_snapshot")
         .ok()
@@ -1128,10 +1181,16 @@ pub fn apply_staged_restore(
         .run_to_completion(500, std::time::Duration::ZERO, None)
         .map_err(|e| RestoreError::Other(e.to_string()))?;
 
-    // Preserve monotonic receipt numbering even after restoring an older snapshot.
+    // Verify floor is present on live after activation as well.
     if receipt_no_floor > 0 {
-        db::set_meta(live, "receipt_no_floor", &receipt_no_floor.to_string())
-            .map_err(|e| RestoreError::Other(e.to_string()))?;
+        let live_floor = db::get_meta(live, "receipt_no_floor")
+            .map_err(|e| RestoreError::Other(e.to_string()))?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if live_floor < receipt_no_floor {
+            db::set_meta(live, "receipt_no_floor", &receipt_no_floor.to_string())
+                .map_err(|e| RestoreError::Other(e.to_string()))?;
+        }
     }
 
     Ok(RestoreApplyOutcome {
@@ -1148,10 +1207,13 @@ pub async fn commit_staged_restore(
     state: &Arc<AppState>,
     opts: RestoreCommitOptions,
 ) -> Result<Value, RestoreError> {
-    let _job = state.cloud_jobs.lock().await;
-    let expected_mode = backup_mode_tag(&state.cfg()).to_string();
+    let job_guard = state.cloud_jobs.clone().lock_owned().await;
+    let expected_mode = {
+        let cfg = state.read_cfg().map_err(RestoreError::Other)?;
+        backup_mode_tag(&cfg).to_string()
+    };
     let pending = {
-        let mut slot = state.pending_restore.lock().unwrap();
+        let mut slot = state.lock_pending_restore().map_err(RestoreError::Other)?;
         let Some(p) = slot.as_ref() else {
             return Err(RestoreError::Other(
                 "Nejprve načtěte náhled zálohy (/api/admin/restore-preview).".into(),
@@ -1164,8 +1226,9 @@ pub async fn commit_staged_restore(
         }
         let age = (OffsetDateTime::now_utc() - p.created_at).whole_seconds();
         if age > RESTORE_SESSION_TTL_SECS {
-            let expired = slot.take().unwrap();
-            cleanup_staging_files(&expired.staging_path);
+            if let Some(expired) = slot.take() {
+                cleanup_staging_files(&expired.staging_path);
+            }
             return Err(RestoreError::Other(
                 "Náhled zálohy vypršel (5 min) — načtěte náhled znovu.".into(),
             ));
@@ -1182,14 +1245,17 @@ pub async fn commit_staged_restore(
     };
 
     let state_c = state.clone();
-    let backup_dir = state.cfg().backup_dir();
+    let backup_dir = state.read_cfg().map_err(RestoreError::Other)?.backup_dir();
     let allow_data_loss = opts.allow_data_loss;
     let mode_c = expected_mode.clone();
     let staging_path = pending.staging_path.clone();
     let expected_sha = pending.sha256.clone();
 
     let outcome = tokio::task::spawn_blocking(move || -> Result<RestoreApplyOutcome, RestoreError> {
-        let mut live = state_c.db.lock().unwrap();
+        let _guard = job_guard;
+        let mut live = state_c
+            .lock_db()
+            .map_err(RestoreError::Other)?;
         apply_staged_restore(
             &mut live,
             &staging_path,
@@ -1203,8 +1269,7 @@ pub async fn commit_staged_restore(
     .map_err(|e| RestoreError::Other(e.to_string()))??;
 
     // Clear staged session & delete temp files after commit succeeds.
-    {
-        let mut slot = state.pending_restore.lock().unwrap();
+    if let Ok(mut slot) = state.lock_pending_restore() {
         if slot.as_ref().map(|p| p.token == opts.token).unwrap_or(false) {
             slot.take();
         }
@@ -1221,18 +1286,18 @@ pub async fn commit_staged_restore(
                 }
             }
             if !patch.is_empty() {
-                let save_res = {
-                    let mut cfg = state.config.write().unwrap();
-                    cfg.save_overrides(&Value::Object(patch))
-                };
+                let save_res = state
+                    .write_cfg()
+                    .and_then(|mut cfg| cfg.save_overrides(&Value::Object(patch)).map_err(|e| e.to_string()));
                 if save_res.is_ok() {
-                    let (hw, mock) = {
-                        let cfg = state.cfg();
-                        (cfg.hardware.clone(), cfg.server.mock_hardware)
-                    };
-                    state.hardware.reload_config(&hw);
-                    state.scanner.reconfigure(&hw, !mock);
-                    config_restored = true;
+                    if let Ok(cfg) = state.read_cfg() {
+                        let hw = cfg.hardware.clone();
+                        let mock = cfg.server.mock_hardware;
+                        drop(cfg);
+                        state.hardware.reload_config(&hw);
+                        state.scanner.reconfigure(&hw, !mock);
+                        config_restored = true;
+                    }
                 }
             }
         }
@@ -1268,10 +1333,10 @@ pub async fn commit_staged_restore(
 
 pub async fn push_sales_summary(state: &Arc<AppState>, date: &str) -> Result<(), String> {
     let summary = {
-        let db = state.db.lock().unwrap();
+        let db = state.lock_db()?;
         daily_summary(&db, date)
     };
-    let url = format!("{}/api/sales/summary", state.cfg().cloud.worker_url.trim_end_matches('/'));
+    let url = format!("{}/api/sales/summary", state.read_cfg()?.cloud.worker_url.trim_end_matches('/'));
     let mut req = state.http_client().post(&url).json(&summary);
     for (k, v) in auth_headers(state) {
         req = req.header(k, v);
@@ -1286,43 +1351,55 @@ pub async fn push_sales_summary(state: &Arc<AppState>, date: &str) -> Result<(),
 /// Collect the secret-free health + subsystem status + recent warn/error ops
 /// events payload pushed to `cloud-helper` on every heartbeat.
 pub fn build_health_payload(state: &AppState) -> Value {
-    let (pending, retry, waiting, failed, last_pok, cert_days, recent_events, mode, version) = {
-        let db = state.db.lock().unwrap();
-        let q = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
-        let last_pok: Option<String> = db
-            .query_row("SELECT pok_code FROM eet_outbox WHERE status='sent' ORDER BY sent_at DESC LIMIT 1", [], |r| r.get(0))
-            .unwrap_or(None);
-        let cert_not_after: Option<String> = db
-            .query_row("SELECT cert_not_after FROM eet_config WHERE id=1", [], |r| r.get(0))
-            .unwrap_or(None);
-        let days = cert_not_after
-            .and_then(|na| time::OffsetDateTime::parse(&na, &time::format_description::well_known::Rfc3339).ok())
-            .map(|d| (d.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp()) / 86400);
-        let recent_events: Vec<Value> = db
-            .prepare(
-                "SELECT ts, level, code, subsystem, message FROM ops_events \
-                 WHERE level IN ('warn','error') ORDER BY id DESC LIMIT 25",
-            )
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_map([], |r| {
-                    Ok(json!({
-                        "ts": r.get::<_, String>(0)?,
-                        "level": r.get::<_, String>(1)?,
-                        "code": r.get::<_, String>(2)?,
-                        "subsystem": r.get::<_, String>(3)?,
-                        "message": r.get::<_, String>(4)?,
-                    }))
-                })
+    let mode = state
+        .read_cfg()
+        .map(|c| c.server.mode.clone())
+        .unwrap_or_else(|_| "unknown".into());
+    let (pending, retry, waiting, failed, last_pok, cert_days, recent_events, version) = {
+        if let Ok(db) = state.lock_db() {
+            let q = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+            let last_pok: Option<String> = db
+                .query_row("SELECT pok_code FROM eet_outbox WHERE status='sent' ORDER BY sent_at DESC LIMIT 1", [], |r| r.get(0))
+                .unwrap_or(None);
+            let cert_not_after: Option<String> = db
+                .query_row("SELECT cert_not_after FROM eet_config WHERE id=1", [], |r| r.get(0))
+                .unwrap_or(None);
+            let days = cert_not_after
+                .and_then(|na| time::OffsetDateTime::parse(&na, &time::format_description::well_known::Rfc3339).ok())
+                .map(|d| (d.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp()) / 86400);
+            let recent_events: Vec<Value> = db
+                .prepare(
+                    "SELECT ts, level, code, subsystem, message FROM ops_events \
+                     WHERE level IN ('warn','error') ORDER BY id DESC LIMIT 25",
+                )
                 .ok()
-                .map(|rows| rows.filter_map(Result::ok).collect())
-            })
-            .unwrap_or_default();
-        (q("SELECT COUNT(*) FROM eet_outbox WHERE status='pending'"),
-         q("SELECT COUNT(*) FROM eet_outbox WHERE status='retry'"),
-         q("SELECT COUNT(*) FROM eet_outbox WHERE status='waiting_for_cert'"),
-         q("SELECT COUNT(*) FROM eet_outbox WHERE status='failed'"),
-         last_pok, days, recent_events, state.cfg().server.mode.clone(), env!("CARGO_PKG_VERSION").to_string())
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |r| {
+                        Ok(json!({
+                            "ts": r.get::<_, String>(0)?,
+                            "level": r.get::<_, String>(1)?,
+                            "code": r.get::<_, String>(2)?,
+                            "subsystem": r.get::<_, String>(3)?,
+                            "message": r.get::<_, String>(4)?,
+                        }))
+                    })
+                    .ok()
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+                })
+                .unwrap_or_default();
+            (
+                q("SELECT COUNT(*) FROM eet_outbox WHERE status='pending'"),
+                q("SELECT COUNT(*) FROM eet_outbox WHERE status='retry'"),
+                q("SELECT COUNT(*) FROM eet_outbox WHERE status='waiting_for_cert'"),
+                q("SELECT COUNT(*) FROM eet_outbox WHERE status='failed'"),
+                last_pok,
+                days,
+                recent_events,
+                env!("CARGO_PKG_VERSION").to_string(),
+            )
+        } else {
+            (0, 0, 0, 0, None, None, Vec::new(), env!("CARGO_PKG_VERSION").to_string())
+        }
     };
     let health = crate::ops::overall_health(state);
     let statuses = crate::ops::status_snapshot(state);
@@ -1338,13 +1415,13 @@ pub fn build_health_payload(state: &AppState) -> Value {
         "last_pok": last_pok, "cert_days_left": cert_days,
         "statuses": statuses,
         "recent_events": recent_events,
-        "ts": OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
+        "ts": OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
     })
 }
 
 pub async fn push_health(state: &Arc<AppState>) -> Result<(), String> {
     let body = build_health_payload(state);
-    let url = format!("{}/api/health", state.cfg().cloud.worker_url.trim_end_matches('/'));
+    let url = format!("{}/api/health", state.read_cfg()?.cloud.worker_url.trim_end_matches('/'));
     let mut req = state.http_client().post(&url).json(&body);
     for (k, v) in auth_headers(state) {
         req = req.header(k, v);
@@ -1357,8 +1434,11 @@ pub async fn push_health(state: &Arc<AppState>) -> Result<(), String> {
 }
 
 fn record_status(state: &AppState, key: &str, value: Value) {
-    let mut st = state.cloud_status.write().unwrap();
-    st[key] = value;
+    if let Ok(mut st) = state.write_cloud_status() {
+        if let Some(obj) = st.as_object_mut() {
+            obj.insert(key.to_string(), value);
+        }
+    }
 }
 
 /// Background loop. Never blocks checkout: every fallible step is logged.
@@ -1380,7 +1460,9 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
             continue;
         }
         if !was_enabled {
-            tracing::info!("cloud sidecar enabled -> {}", state.cfg().cloud.worker_url);
+            if let Ok(c) = state.read_cfg() {
+                tracing::info!("cloud sidecar enabled -> {}", c.cloud.worker_url);
+            }
             was_enabled = true;
             last_health = 0;
             last_backup_attempt = 0;
@@ -1388,7 +1470,9 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
             last_sales_attempt = 0;
         }
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        let cfg = state.cfg().clone();
+        let Ok(cfg) = state.read_cfg().map(|c| c.clone()) else {
+            continue;
+        };
         let today = ymd(db::prague_now().date());
 
         if now - last_health >= cfg.cloud.health_interval_secs as i64 {
@@ -1411,7 +1495,7 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
         if cfg.cloud.push_sales && last_sales_date != today && now - last_sales_attempt >= 900 {
             last_sales_attempt = now;
             let dates: Result<Vec<String>, String> = (|| {
-                let db = state.db.lock().unwrap();
+                let db = state.lock_db()?;
                 let mut stmt = db
                     .prepare("SELECT DISTINCT substr(ts,1,10) FROM sales WHERE substr(ts,1,10) < ?1 ORDER BY 1 DESC LIMIT 7")
                     .map_err(|e| e.to_string())?;
@@ -1463,13 +1547,16 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
         }
 
         let (last_cloud_ts, latest_sale_ts) = {
-            let db = state.db.lock().unwrap();
-            let lct = db::get_meta(&db, "last_cloud_backup_ts").ok().flatten();
-            let lst: Option<String> = db
-                .query_row("SELECT MAX(ts) FROM sales", [], |r| r.get(0))
-                .ok()
-                .flatten();
-            (lct, lst)
+            if let Ok(db) = state.lock_db() {
+                let lct = db::get_meta(&db, "last_cloud_backup_ts").ok().flatten();
+                let lst: Option<String> = db
+                    .query_row("SELECT MAX(ts) FROM sales", [], |r| r.get(0))
+                    .ok()
+                    .flatten();
+                (lct, lst)
+            } else {
+                (None, None)
+            }
         };
         if should_upload_cloud_backup(
             OffsetDateTime::now_utc(),
@@ -1482,8 +1569,9 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
             match upload_backup(&state).await {
                 Ok(v) => {
                     tracing::info!("backup uploaded");
-                    record_status(&state, "last_backup", json!({"ok": true, "name": v["uploaded"]}));
-                    crate::ops::set_status(&state, "last_backup", "ok", None, &format!("záloha nahrána: {}", v["uploaded"]));
+                    let uploaded = v.get("uploaded").cloned().unwrap_or(Value::Null);
+                    record_status(&state, "last_backup", json!({"ok": true, "name": uploaded}));
+                    crate::ops::set_status(&state, "last_backup", "ok", None, &format!("záloha nahrána: {uploaded}"));
                 }
                 Err(e) => {
                     tracing::warn!("backup upload failed: {e}");
@@ -1536,7 +1624,11 @@ mod tests {
                     qty: 1,
                     line_hale: total_hale,
                     recycling_fee_hale: 0,
-                    orig_item_id: None,
+                    orig_item_id: storno_of.and_then(|no| {
+                        db::refundable_items(conn, no)
+                            .ok()
+                            .and_then(|v| v.first().map(|i| i.item_id))
+                    }),
                     ..Default::default()
                 }],
                 payment_method: "cash".into(),
@@ -1550,6 +1642,7 @@ mod tests {
                 is_storno: storno_of.is_some(),
                 storno_of,
                 checkout_id: None,
+                ..Default::default()
             },
             &rates,
         )
@@ -1712,6 +1805,7 @@ mod tests {
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,
+                ..Default::default()
             },
             &rates,
         )
@@ -1858,7 +1952,11 @@ mod tests {
             signer: RwLock::new(None),
             cloud_status: RwLock::new(json!({})),
             pending_restore: Mutex::new(None),
-            cloud_jobs: tokio::sync::Mutex::new(()),
+            cloud_jobs: Arc::new(tokio::sync::Mutex::new(())),
+            eet_notify: Arc::new(tokio::sync::Notify::new()),
+            print_notify: Arc::new(tokio::sync::Notify::new()),
+            pole_slot: Mutex::new(None),
+            pole_notify: Arc::new(tokio::sync::Notify::new()),
             http: reqwest::Client::new(),
         })
     }
@@ -1891,7 +1989,7 @@ mod tests {
     }
 
     async fn get_json(state: &AppState, path: &str) -> Value {
-        let base = state.cfg().cloud.worker_url.clone();
+        let base = state.read_cfg().unwrap().cloud.worker_url.clone();
         let mut req = state.http_client().get(format!("{base}{path}"));
         for (k, v) in auth_headers(state) {
             req = req.header(k, v);
@@ -2027,12 +2125,12 @@ mod tests {
         std::fs::create_dir_all(&job).unwrap();
         let install = install_id(&old.db.lock().unwrap()).unwrap();
         let (zip, name) = pack_db_snapshot(
-            &old.cfg().db_path(),
+            &old.read_cfg().unwrap().db_path(),
             &job,
             "shop-01",
             &install,
             "production",
-            &build_non_secret_config_snapshot(&old.cfg()),
+            &build_non_secret_config_snapshot(&old.read_cfg().unwrap()),
         )
         .unwrap();
         let url = format!("{}/api/backup?name={name}&mode=production", cloud.url);

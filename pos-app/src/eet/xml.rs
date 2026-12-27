@@ -187,25 +187,30 @@ pub fn extract_error(response_xml: &str) -> Option<(i64, String)> {
 /// parse its `kod` attribute + inner text.
 fn find_chyba(xml: &str) -> Option<(i64, String)> {
     let mut from = 0usize;
-    while let Some(rel) = xml[from..].find("Chyba") {
+    while let Some(rel) = xml.get(from..).and_then(|s| s.find("Chyba")) {
         let i = from + rel;
-        let before_ok = i > 0 && matches!(xml.as_bytes()[i - 1], b'<' | b':');
-        let after = &xml[i + "Chyba".len()..];
+        let before_ok = i > 0 && matches!(xml.as_bytes().get(i - 1), Some(b'<' | b':'));
+        let after = xml.get(i + "Chyba".len()..).unwrap_or("");
         let after_ok = after.starts_with(' ') || after.starts_with('>') || after.starts_with('/');
         // Must be inside a tag OPENING (not text content, not a closing tag):
         // no '>' between the last '<' and "Chyba", and not "</…".
-        let tag_open = xml[..i]
-            .rfind('<')
-            .map(|lt| !xml[lt..i].contains('>') && !xml[lt..].starts_with("</"))
+        let tag_open = xml
+            .get(..i)
+            .and_then(|head| head.rfind('<'))
+            .map(|lt| {
+                !xml.get(lt..i).is_some_and(|s| s.contains('>'))
+                    && !xml.get(lt..).is_some_and(|s| s.starts_with("</"))
+            })
             .unwrap_or(false);
         if before_ok && after_ok && tag_open {
-            let seg = &xml[i..];
+            let seg = xml.get(i..)?;
             let k = seg.find("kod=\"")? + 5;
-            let kend = seg[k..].find('"')?;
-            let kod: i64 = seg[k..k + kend].parse().ok()?;
-            let gt = seg[k + kend..].find('>')?;
+            let kend = seg.get(k..)?.find('"')?;
+            let kod: i64 = seg.get(k..k + kend)?.parse().ok()?;
+            let gt = seg.get(k + kend..)?.find('>')?;
             let text_start = k + kend + gt + 1;
-            let text_end = seg[text_start..]
+            let text_end = seg
+                .get(text_start..)?
                 .find("</")
                 .map(|e| e + text_start)
                 .unwrap_or(seg.len());

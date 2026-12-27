@@ -484,7 +484,7 @@ async fn send_email_via_cloud_worker(
         let text = resp.text().await.unwrap_or_default();
         let detail = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
-            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .and_then(|v| v.get("error").and_then(serde_json::Value::as_str).map(str::to_string))
             .unwrap_or(text);
         return Err(format!(
             "E-mail přes cloud se neodeslal ({status}): {detail}"
@@ -535,11 +535,13 @@ async fn send_email_to(
     let from = cfg.mail.smtp_user.clone();
     let mut multi = MultiPart::mixed().singlepart(SinglePart::plain(subjekt));
     {
-        let ct = lettre::message::header::ContentType::parse("text/plain; charset=utf-8").unwrap();
+        let ct = lettre::message::header::ContentType::parse("text/plain; charset=utf-8")
+            .map_err(|e| e.to_string())?;
         multi = multi.singlepart(Attachment::new("subjekt.txt".to_string()).body(subjekt_txt.into_bytes(), ct));
     }
     for (name, bytes) in attachments {
-        let ct = lettre::message::header::ContentType::parse("text/csv; charset=utf-8").unwrap();
+        let ct = lettre::message::header::ContentType::parse("text/csv; charset=utf-8")
+            .map_err(|e| e.to_string())?;
         multi = multi.singlepart(Attachment::new(name).body(bytes, ct));
     }
     let msg = Message::builder()
@@ -593,12 +595,16 @@ pub async fn send_owner_alert_once(
     subject: &str,
     body_text: &str,
 ) {
-    let cfg = state.cfg().clone();
+    let Ok(cfg) = state.read_cfg().map(|c| c.clone()) else {
+        return;
+    };
     if !cfg.can_send_mail() {
         return;
     }
     let already = {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else {
+            return;
+        };
         db.query_row(
             "SELECT COUNT(*) FROM sent_reports WHERE report_key=?1",
             params![dedup_key],
@@ -611,12 +617,13 @@ pub async fn send_owner_alert_once(
     }
     match send_owner_alert(&cfg, subject, body_text).await {
         Ok(recip) => {
-            let db = state.db.lock().unwrap();
-            let nows = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
-            let _ = db.execute(
-                "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
-                params![dedup_key, nows, recip],
-            );
+            if let Ok(db) = state.lock_db() {
+                let nows = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
+                let _ = db.execute(
+                    "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
+                    params![dedup_key, nows, recip],
+                );
+            }
         }
         Err(e) => {
             crate::ops::record(
@@ -684,7 +691,9 @@ fn completed_periods_back(today: Date, quarterly: bool, count: usize) -> Vec<(St
     let mut cursor = today;
     for _ in 0..count {
         let (key, months, label) = last_completed_period(cursor, quarterly);
-        let first_m = months[0];
+        let Some(&first_m) = months.first() else {
+            break;
+        };
         out.push((key, months, label));
         // Step cursor to the 1st of the first month of this completed period so
         // the next iteration yields the period immediately preceding it.
@@ -743,11 +752,11 @@ pub fn plan_missing_reports(conn: &Connection, today: Date, quarterly: bool) -> 
     // 1. Missing daily reports (up to 90 days back, strictly before today).
     for day_str in missing_sales_days(conn, today, 90)? {
         let parts: Vec<&str> = day_str.split('-').collect();
-        if parts.len() != 3 {
+        let [y_str, m_str, _] = parts.as_slice() else {
             continue;
-        }
-        let Ok(y) = parts[0].parse::<i32>() else { continue };
-        let Ok(m) = parts[1].parse::<u8>() else { continue };
+        };
+        let Ok(y) = y_str.parse::<i32>() else { continue };
+        let Ok(m) = m_str.parse::<u8>() else { continue };
         let csv = build_prehled_dph_csv(conn, y, m)?;
         let attachments = vec![StoredAttachment {
             name: format!("prehled_DPH_{y:04}-{m:02}.csv"),
@@ -868,7 +877,9 @@ pub fn record_pending_report_failure(
 /// Refresh `ops_status("mail_queue", ...)` from the persisted `pending_reports` table.
 pub fn refresh_mail_queue_ops_status(state: &Arc<crate::AppState>) {
     let (count, oldest_created, last_err): (i64, Option<String>, Option<String>) = {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else {
+            return;
+        };
         let count = db
             .query_row("SELECT COUNT(*) FROM pending_reports", [], |r| r.get(0))
             .unwrap_or(0);
@@ -917,7 +928,7 @@ pub fn refresh_mail_queue_ops_status(state: &Arc<crate::AppState>) {
 
 fn ymd(d: Date) -> String {
     d.format(&time::macros::format_description!("[year]-[month]-[day]"))
-        .unwrap()
+        .unwrap_or_else(|_| format!("{:04}-{:02}-{:02}", d.year(), d.month() as u8, d.day()))
 }
 
 /// The most recently COMPLETED reporting period as of `today`, per the
@@ -974,7 +985,9 @@ pub fn period_has_sales(conn: &Connection, months: &[(i32, u8)]) -> DbResult<boo
 /// Catch-up: discover all unsent past sales days and closed periods, persist
 /// them in `pending_reports`, and drain due deliveries with exponential backoff.
 pub async fn catch_up(state: &Arc<crate::AppState>) {
-    let cfg = state.cfg().clone();
+    let Ok(cfg) = state.read_cfg().map(|c| c.clone()) else {
+        return;
+    };
     if !cfg.mail.enabled {
         return;
     }
@@ -993,7 +1006,7 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
         .unwrap_or_else(|e| Err(e.to_string()))
     };
     let enqueue_res = planned.and_then(|planned| {
-        let db = state.db.lock().unwrap();
+        let db = state.lock_db()?;
         store_pending_reports(&db, &planned).map_err(|e| e.to_string())
     });
     if let Err(e) = enqueue_res {
@@ -1010,7 +1023,9 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
     // 2. Drain due pending_reports rows (up to 10 per tick).
     let now_s = utc_iso_now();
     let due_rows: Vec<PendingReportRow> = {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else {
+            return;
+        };
         db.prepare(
             r#"SELECT report_key, subject, body, attachments_json
                FROM pending_reports
@@ -1045,25 +1060,25 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
                     .format(&Rfc3339)
                     .unwrap_or_default();
                 let recip = cfg.mail_recipient().unwrap_or("").to_string();
-                let mut db = state.db.lock().unwrap();
-                if let Err(e) = mark_pending_report_sent(&mut db, &row.report_key, &recip, &sent_at) {
-                    tracing::error!("mark_pending_report_sent({}) failed: {e}", row.report_key);
-                } else {
-                    drop(db);
-                    tracing::info!("accountant report {} sent", row.report_key);
-                    crate::ops::set_status(
-                        state,
-                        "last_mail",
-                        "ok",
-                        None,
-                        &format!("odeslán report {}", row.report_key),
-                    );
+                if let Ok(mut db) = state.lock_db() {
+                    if let Err(e) = mark_pending_report_sent(&mut db, &row.report_key, &recip, &sent_at) {
+                        tracing::error!("mark_pending_report_sent({}) failed: {e}", row.report_key);
+                    } else {
+                        drop(db);
+                        tracing::info!("accountant report {} sent", row.report_key);
+                        crate::ops::set_status(
+                            state,
+                            "last_mail",
+                            "ok",
+                            None,
+                            &format!("odeslán report {}", row.report_key),
+                        );
+                    }
                 }
             }
             Err(e) => {
                 tracing::warn!("accountant report {} failed: {e}", row.report_key);
-                {
-                    let db = state.db.lock().unwrap();
+                if let Ok(db) = state.lock_db() {
                     let _ = record_pending_report_failure(
                         &db,
                         &row.report_key,
@@ -1095,9 +1110,13 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
 /// Cert expiry alarm: always updates ops_status (independent of accountant mail),
 /// and e-mails the shop owner (`owner_alert_recipient`) at 30 / 14 / 3 days before notAfter.
 pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
-    let cfg = state.cfg().clone();
+    let Ok(cfg) = state.read_cfg().map(|c| c.clone()) else {
+        return;
+    };
     let (not_after, eic) = {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else {
+            return;
+        };
         let r = db.query_row(
             "SELECT cert_not_after, eic FROM eet_config WHERE id=1",
             [],
@@ -1144,7 +1163,9 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
 
     let alert_key = format!("cert_alert_{eic}_{not_after}_{bucket}d");
     let already = {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else {
+            return;
+        };
         db.query_row(
             "SELECT COUNT(*) FROM sent_reports WHERE report_key=?1",
             params![alert_key],
@@ -1173,12 +1194,13 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
     }
     match send_owner_alert(&cfg, &subject, &body).await {
         Ok(recip) => {
-            let db = state.db.lock().unwrap();
-            let nows = now.format(&Rfc3339).unwrap();
-            let _ = db.execute(
-                "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
-                params![alert_key, nows, recip],
-            );
+            if let Ok(db) = state.lock_db() {
+                let nows = now.format(&Rfc3339).unwrap_or_default();
+                let _ = db.execute(
+                    "INSERT OR IGNORE INTO sent_reports (report_key, sent_at, recipient) VALUES (?1,?2,?3)",
+                    params![alert_key, nows, recip],
+                );
+            }
         }
         Err(e) => {
             crate::ops::record(
@@ -1286,7 +1308,11 @@ mod tests {
                     qty: 1,
                     line_hale: if storno { -price_hale } else { price_hale },
                     recycling_fee_hale: 0,
-                    orig_item_id: None,
+                    orig_item_id: storno_of.and_then(|no| {
+                        crate::db::refundable_items(conn, no)
+                            .ok()
+                            .and_then(|v| v.first().map(|i| i.item_id))
+                    }),
                     ..Default::default()
                 }],
                 payment_method: pay.into(),
@@ -1300,6 +1326,7 @@ mod tests {
                 refund_account: None,
                 cash_given_hale: None,
                 checkout_id: None,
+                ..Default::default()
             },
             &rates,
         )
@@ -1430,6 +1457,7 @@ mod tests {
                 is_storno: storno_of.is_some(),
                 storno_of,
                 checkout_id: None,
+                ..Default::default()
             };
             db::commit_sale(&mut conn, &input, &rates).unwrap()
         };
@@ -1713,6 +1741,7 @@ mod tests {
                 refund_account: None,
                 cash_given_hale: None,
                 checkout_id: None,
+                ..Default::default()
             },
             rates,
         )

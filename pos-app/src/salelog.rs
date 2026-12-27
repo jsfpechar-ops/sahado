@@ -57,7 +57,7 @@ pub fn waiting(conn: &Connection) -> Result<(Vec<i64>, Vec<Value>), String> {
             continue;
         };
         records.push(json!({
-            "receipt_no": sale["receipt_no"],
+            "receipt_no": sale.get("receipt_no").cloned().unwrap_or(Value::Null),
             "record": {
                 "sales": [sale],
                 "sale_items": rows(conn, "SELECT * FROM sale_items WHERE sale_id = ?1 ORDER BY id", sale_id)?,
@@ -104,32 +104,196 @@ fn insert(conn: &Connection, table: &str, row: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Write the copies over a database restored from a full backup.
+fn eet_status_rank(status: &str) -> u8 {
+    match status {
+        "sent" => 5,
+        "resolved" => 4,
+        "failed" => 3,
+        "retry" => 2,
+        "pending" => 1,
+        "waiting_for_cert" => 0,
+        _ => 0,
+    }
+}
+
+fn validate_sale_row(sale: &Value) -> Result<(i64, i64, Option<String>), String> {
+    let obj = sale.as_object().ok_or("damaged sale copy: sale is not an object")?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_i64)
+        .filter(|&v| v > 0)
+        .ok_or("damaged sale copy: invalid id")?;
+    let no = obj
+        .get("receipt_no")
+        .and_then(Value::as_i64)
+        .filter(|&v| v > 0)
+        .ok_or("damaged sale copy: invalid receipt_no")?;
+    let _ts = obj
+        .get("ts")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("damaged sale copy: missing ts")?;
+    let _pm = obj
+        .get("payment_method")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "cash" | "card"))
+        .ok_or("damaged sale copy: invalid payment_method")?;
+    let _total = obj
+        .get("total_hale")
+        .and_then(Value::as_i64)
+        .ok_or("damaged sale copy: missing total_hale")?;
+    let checkout_id = obj
+        .get("checkout_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Ok((id, no, checkout_id))
+}
+
+/// Write cloud sale copies over a database restored from a full backup.
+/// Preserves confirmed fiscal acknowledgements (`sent` / `pok_code` / higher-ranked
+/// outbox state) so an overlapping older cloud copy can never regress a snapshot,
+/// and clears only the replayed sales' `cloud_queue` entries (never wiping unacknowledged
+/// queue entries during a local restore with empty `records`).
 pub fn apply(conn: &Connection, records: &[Value]) -> Result<(), String> {
+    if records.is_empty() {
+        return Ok(());
+    }
     let err = |e: rusqlite::Error| e.to_string();
     conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN;").map_err(err)?;
     let result = (|| {
+        let mut replayed_sale_ids: Vec<i64> = Vec::with_capacity(records.len());
         for record in records {
-            let sale = &record["sales"][0];
-            let (Some(id), Some(no)) = (sale["id"].as_i64(), sale["receipt_no"].as_i64()) else {
-                return Err("damaged sale copy".to_string());
+            let rec_obj = record.as_object().ok_or("damaged sale copy: not an object")?;
+            let sales_arr = rec_obj
+                .get("sales")
+                .and_then(Value::as_array)
+                .ok_or("damaged sale copy: missing sales array")?;
+            let sale = sales_arr
+                .first()
+                .ok_or("damaged sale copy: empty sales array")?;
+            let (id, no, checkout_id) = validate_sale_row(sale)?;
+
+            // Match existing sale by durable identity: checkout_id first, then receipt_no / id.
+            let existing_ids: Vec<i64> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id FROM sales WHERE id = ?1 OR receipt_no = ?2 OR (?3 IS NOT NULL AND checkout_id = ?3)",
+                    )
+                    .map_err(err)?;
+                let ids = stmt
+                    .query_map(rusqlite::params![id, no, checkout_id], |r| r.get::<_, i64>(0))
+                    .map_err(err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(err)?;
+                ids
             };
-            for table in ["sale_items", "eet_outbox"] {
-                conn.execute(
-                    &format!("DELETE FROM {table} WHERE sale_id IN (SELECT id FROM sales WHERE id = ?1 OR receipt_no = ?2)"),
-                    [id, no],
-                )
-                .map_err(err)?;
+
+            // Snapshot any existing fiscal state before replacing rows so we never regress it.
+            let mut preserved_pok: Option<String> = None;
+            let mut preserved_outbox: Vec<Value> = Vec::new();
+            for &ex_id in &existing_ids {
+                if preserved_pok.is_none() {
+                    if let Ok(Some(pok)) = conn.query_row(
+                        "SELECT pok_code FROM sales WHERE id = ?1",
+                        [ex_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    ) {
+                        if !pok.trim().is_empty() {
+                            preserved_pok = Some(pok);
+                        }
+                    }
+                }
+                preserved_outbox.extend(rows(conn, "SELECT * FROM eet_outbox WHERE sale_id = ?1 ORDER BY id", ex_id)?);
             }
-            conn.execute("DELETE FROM sales WHERE id = ?1 OR receipt_no = ?2", [id, no]).map_err(err)?;
-            for table in ["sales", "sale_items", "eet_outbox"] {
-                for row in record[table].as_array().into_iter().flatten() {
-                    insert(conn, table, row)?;
+
+            for &ex_id in &existing_ids {
+                for table in ["sale_items", "eet_outbox", "print_jobs"] {
+                    let _ = conn.execute(&format!("DELETE FROM {table} WHERE sale_id = ?1"), [ex_id]);
+                }
+                conn.execute("DELETE FROM sales WHERE id = ?1", [ex_id]).map_err(err)?;
+            }
+
+            // Merge sale row, preserving confirmed POK if the cloud copy lacks it.
+            let mut sale_to_insert = sale.clone();
+            if let Some(ref pok) = preserved_pok {
+                if let Some(map) = sale_to_insert.as_object_mut() {
+                    let incoming_has_pok = map
+                        .get("pok_code")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !incoming_has_pok {
+                        map.insert("pok_code".to_string(), Value::String(pok.clone()));
+                    }
                 }
             }
+            insert(conn, "sales", &sale_to_insert)?;
+            replayed_sale_ids.push(id);
+
+            if let Some(items_arr) = rec_obj.get("sale_items").and_then(Value::as_array) {
+                for row in items_arr {
+                    insert(conn, "sale_items", row)?;
+                }
+            }
+
+            // Merge eet_outbox rows monotonically by fiscal status rank.
+            let incoming_outbox: Vec<Value> = rec_obj
+                .get("eet_outbox")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let best_existing_rank = preserved_outbox
+                .iter()
+                .filter_map(|r| r.get("status").and_then(Value::as_str))
+                .map(eet_status_rank)
+                .max();
+            let best_incoming_rank = incoming_outbox
+                .iter()
+                .filter_map(|r| r.get("status").and_then(Value::as_str))
+                .map(eet_status_rank)
+                .max();
+            let keep_existing_outbox = match (best_existing_rank, best_incoming_rank) {
+                (Some(ex), Some(inc)) if ex > inc => true,
+                (Some(ex), None) => {
+                    let _ = ex;
+                    true
+                }
+                (Some(ex), Some(inc)) if ex == inc => {
+                    let ex_has_pok = preserved_outbox.iter().any(|r| {
+                        r.get("pok_code")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    });
+                    let inc_has_pok = incoming_outbox.iter().any(|r| {
+                        r.get("pok_code")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    });
+                    ex_has_pok && !inc_has_pok
+                }
+                _ => false,
+            };
+
+            let outbox_to_insert = if keep_existing_outbox {
+                &preserved_outbox
+            } else {
+                &incoming_outbox
+            };
+            for row in outbox_to_insert {
+                let mut r = row.clone();
+                if let Some(map) = r.as_object_mut() {
+                    map.insert("sale_id".to_string(), json!(id));
+                }
+                insert(conn, "eet_outbox", &r)?;
+            }
         }
-        // These came from the cloud; no need to send them back.
-        conn.execute("DELETE FROM cloud_queue", []).map_err(err)?;
+        // Only clear cloud_queue for sales that were just replayed from the cloud
+        // (triggered by INSERT on sales above); preserve any other unacknowledged queue rows.
+        for sale_id in replayed_sale_ids {
+            conn.execute("DELETE FROM cloud_queue WHERE sale_id = ?1", [sale_id])
+                .map_err(err)?;
+        }
         Ok(())
     })();
     let end = if result.is_ok() { "COMMIT;" } else { "ROLLBACK;" };
@@ -140,7 +304,7 @@ pub fn apply(conn: &Connection, records: &[Value]) -> Result<(), String> {
 
 async fn send(state: &AppState) -> Result<usize, String> {
     let (install, seqs, records) = {
-        let db = state.db.lock().unwrap();
+        let db = state.lock_db()?;
         let (seqs, records) = waiting(&db)?;
         if seqs.is_empty() {
             return Ok(0);
@@ -149,7 +313,7 @@ async fn send(state: &AppState) -> Result<usize, String> {
     };
     if !records.is_empty() {
         let (url, mode) = {
-            let cfg = state.cfg();
+            let cfg = state.read_cfg()?;
             (cfg.cloud.worker_url.trim_end_matches('/').to_string(), backup_mode_tag(&cfg))
         };
         let mut req = state
@@ -165,7 +329,7 @@ async fn send(state: &AppState) -> Result<usize, String> {
             return Err(format!("worker {}", resp.status()));
         }
     }
-    let db = state.db.lock().unwrap();
+    let db = state.lock_db()?;
     clear(&db, &seqs)?;
     Ok(seqs.len())
 }
@@ -173,7 +337,7 @@ async fn send(state: &AppState) -> Result<usize, String> {
 /// Every copy of one register made since `since` (an ISO time).
 pub async fn fetch(state: &AppState, install: &str, since: &str) -> Result<Vec<Value>, String> {
     let (url, mode) = {
-        let cfg = state.cfg();
+        let cfg = state.read_cfg()?;
         (cfg.cloud.worker_url.trim_end_matches('/').to_string(), backup_mode_tag(&cfg))
     };
     let (mut after, mut records) = (0_i64, Vec::new());
@@ -195,9 +359,13 @@ pub async fn fetch(state: &AppState, install: &str, since: &str) -> Result<Vec<V
             return Err(format!("worker {}", resp.status()));
         }
         let page: Value = resp.json().await.map_err(|e| e.to_string())?;
-        let found = page["sales"].as_array().cloned().unwrap_or_default();
+        let found = page
+            .get("sales")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         records.extend(found);
-        match page["next"].as_i64() {
+        match page.get("next").and_then(Value::as_i64) {
             Some(next) if next > after => after = next,
             _ => return Ok(records),
         }
@@ -276,5 +444,49 @@ mod tests {
         assert_eq!(count("SELECT COUNT(*) FROM cloud_queue"), 0);
         clear(&old, &seqs).unwrap();
         assert_eq!(waiting(&old).unwrap().0.len(), 0);
+    }
+
+    #[test]
+    fn replay_preserves_confirmed_fiscal_ack_and_empty_replay_keeps_cloud_queue() {
+        // Snapshot already has sale 1 confirmed by the tax office with a POK.
+        let restored = fresh();
+        sell(&restored, 1);
+        restored
+            .execute(
+                "UPDATE sales SET pok_code = 'POK-CONFIRMED-1' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        restored
+            .execute(
+                "UPDATE eet_outbox SET status = 'sent', pok_code = 'POK-CONFIRMED-1' WHERE sale_id = 1",
+                [],
+            )
+            .unwrap();
+
+        // Empty replay (local restore) must NOT wipe unacknowledged cloud_queue entries.
+        apply(&restored, &[]).unwrap();
+        let queued_before: i64 = restored
+            .query_row("SELECT COUNT(*) FROM cloud_queue", [], |r| r.get(0))
+            .unwrap();
+        assert!(queued_before > 0, "local restore with no cloud copies must not wipe cloud_queue");
+
+        // Older cloud sidecar copy still has sale 1 as pending with NULL pok_code.
+        let stale_source = fresh();
+        sell(&stale_source, 1);
+        let (_, records) = waiting(&stale_source).unwrap();
+        let copies: Vec<Value> = records.iter().map(|r| r["record"].clone()).collect();
+        apply(&restored, &copies).unwrap();
+
+        let (sale_pok, outbox_status, outbox_pok): (Option<String>, String, Option<String>) = restored
+            .query_row(
+                "SELECT s.pok_code, o.status, o.pok_code FROM sales s JOIN eet_outbox o ON o.sale_id = s.id WHERE s.id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(sale_pok.as_deref(), Some("POK-CONFIRMED-1"));
+        assert_eq!(outbox_status, "sent");
+        assert_eq!(outbox_pok.as_deref(), Some("POK-CONFIRMED-1"));
     }
 }

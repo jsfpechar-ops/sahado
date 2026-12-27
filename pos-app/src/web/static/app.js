@@ -1272,12 +1272,30 @@ $("pm-qr").onclick = async () => {
   const p = state.pendingPay;
   if (!p) return;
   p.method = "qr"; // at once: nothing may be confirmed as cash meanwhile
+  const amountHale = payableHale("qr");
+  if (p.qrNo && p.qrAmountHale === amountHale) {
+    updatePayModal();
+    return;
+  }
   p.qrNo = null;
+  p.qrAmountHale = amountHale;
   updatePayModal();
   try {
-    // The variable symbol is the number this receipt will get.
-    p.qrNo = (await (await fetch("/api/qr-payment/next")).json()).receipt_no;
-    if (state.pendingPay === p) updatePayModal();
+    // Atomically reserve a unique bank variable symbol bound to this exact amount.
+    const r = await fetch("/api/qr-payment/reserve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ amount_hale: amountHale }),
+    });
+    const d = await r.json();
+    if (!r.ok) {
+      toast(d.error || "Nepodařilo se připravit QR kód.", true);
+      return;
+    }
+    if (state.pendingPay === p && p.qrAmountHale === amountHale) {
+      p.qrNo = d.vs || d.receipt_no;
+      updatePayModal();
+    }
   } catch (e) {
     toast("Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
   }
@@ -1348,67 +1366,182 @@ function makeCheckoutId() {
   return "chk-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
 }
 
-function cartSignature(cart, buyer) {
+function cartSignature(cart, buyer, paymentMethod, qrVs, cashGivenHale) {
   return JSON.stringify({
     items: (cart || []).map((it) => [
       it.position,
       it.price_czk,
+      it.qty || 1,
+      it.vat_rate,
       it.barcode || "",
       it.label_suffix || "",
       it.discount ? it.discount.discHale : 0,
       it.discount ? it.discount.label : "",
     ]),
     buyer: Object.keys(BUYER_FIELDS).map((k) => (buyer && buyer[k]) || ""),
+    pm: paymentMethod || "",
+    qr_vs: qrVs || null,
+    cash_given: cashGivenHale || null,
   });
 }
 
-function loadPendingCheckout() {
+let pendingCheckoutsMem = [];
+const shownDrawerAlerts = new Set();
+
+function loadPendingCheckouts() {
   try {
-    const raw = localStorage.getItem("pos_pending_checkout");
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && parsed.checkout_id ? parsed : null;
-  } catch (e) { return null; }
+    const rawList = localStorage.getItem("pos_pending_checkouts");
+    if (rawList) {
+      const parsed = JSON.parse(rawList);
+      if (Array.isArray(parsed)) {
+        pendingCheckoutsMem = parsed.filter((x) => x && x.checkout_id);
+        return pendingCheckoutsMem.slice();
+      }
+    }
+    const legacy = localStorage.getItem("pos_pending_checkout");
+    if (legacy) {
+      const parsed = JSON.parse(legacy);
+      if (parsed && parsed.checkout_id) {
+        pendingCheckoutsMem = [parsed];
+        return pendingCheckoutsMem.slice();
+      }
+    }
+  } catch (e) {}
+  return pendingCheckoutsMem.slice();
 }
 
-function savePendingCheckout(obj) {
-  try { localStorage.setItem("pos_pending_checkout", JSON.stringify(obj)); } catch (e) {}
+function savePendingCheckouts(list) {
+  pendingCheckoutsMem = (list || []).filter((x) => x && x.checkout_id).slice(-8);
+  try {
+    if (pendingCheckoutsMem.length) {
+      localStorage.setItem("pos_pending_checkouts", JSON.stringify(pendingCheckoutsMem));
+      localStorage.setItem("pos_pending_checkout", JSON.stringify(pendingCheckoutsMem[pendingCheckoutsMem.length - 1]));
+    } else {
+      localStorage.removeItem("pos_pending_checkouts");
+      localStorage.removeItem("pos_pending_checkout");
+    }
+  } catch (e) {}
 }
 
-function clearPendingCheckout() {
-  try { localStorage.removeItem("pos_pending_checkout"); } catch (e) {}
+function loadPendingCheckout() {
+  const list = loadPendingCheckouts();
+  return list.length ? list[list.length - 1] : null;
+}
+
+function upsertPendingCheckout(obj) {
+  const list = loadPendingCheckouts().filter((x) => x.checkout_id !== obj.checkout_id);
+  list.push(obj);
+  savePendingCheckouts(list);
+}
+
+function clearPendingCheckoutById(checkoutId) {
+  if (!checkoutId) {
+    savePendingCheckouts([]);
+    return;
+  }
+  const list = loadPendingCheckouts().filter((x) => x.checkout_id !== checkoutId);
+  savePendingCheckouts(list);
 }
 
 // The cashier removed goods after a failed sale: a reload must not bring them
 // back. The key stays, so a sale that was saved after all is still found.
 function forgetPendingCart() {
-  const pending = loadPendingCheckout();
-  if (pending && pending.cart) savePendingCheckout({ ...pending, cart: null });
+  const list = loadPendingCheckouts();
+  if (!list.length) return;
+  let changed = false;
+  for (const item of list) {
+    if (item.cart) {
+      item.cart = null;
+      changed = true;
+    }
+  }
+  if (changed) savePendingCheckouts(list);
 }
 
-function setFailedPrintBanner(receiptNo) {
+function setFailedPrintBanner(receiptNo, unknownOutcome = false) {
   failedPrintReceiptNo = receiptNo || null;
   const bar = $("print-fail-bar");
   const txt = $("print-fail-text");
   if (!bar) return;
   if (failedPrintReceiptNo) {
-    txt.textContent = `Prodej uložen (účtenka č. ${failedPrintReceiptNo}). Vytisknout účtenku`;
+    txt.textContent = unknownOutcome
+      ? `Prodej uložen (účtenka č. ${failedPrintReceiptNo}), stav tisku není jistý. Vytisknout kopii`
+      : `Prodej uložen (účtenka č. ${failedPrintReceiptNo}). Vytisknout účtenku`;
     bar.classList.remove("hidden");
   } else {
     bar.classList.add("hidden");
   }
 }
 
-function showCompletedSale(data, recovered) {
+async function checkAttentionPrintJobs() {
+  try {
+    const r = await fetch("/api/print-jobs/attention");
+    if (!r.ok) return;
+    const d = await r.json();
+    const jobs = Array.isArray(d.jobs) ? d.jobs : [];
+    const printIssue = jobs.find((j) => j.status === "failed" || j.status === "unknown");
+    if (printIssue) {
+      setFailedPrintBanner(printIssue.receipt_no, printIssue.status === "unknown");
+    }
+    for (const j of jobs) {
+      if ((j.drawer_status === "failed" || j.drawer_status === "unknown") && !shownDrawerAlerts.has(j.receipt_no)) {
+        shownDrawerAlerts.add(j.receipt_no);
+        toast(`Účtenka č. ${j.receipt_no} je uložená, ale zásuvka se nemusela otevřít. Otevřete ji ručně.`, true);
+      }
+    }
+  } catch (e) {}
+}
+
+function watchCheckoutStatus(checkoutId, receiptNo) {
+  if (!checkoutId) return;
+  const delays = [200, 600, 1500, 3000];
+  let idx = 0;
+  const tick = async () => {
+    try {
+      const r = await fetch(`/api/sale/by-checkout/${encodeURIComponent(checkoutId)}`);
+      if (!r.ok) return;
+      const d = await r.json();
+      if (!d.found) return;
+      if ($("done-print").dataset.receiptNo === String(receiptNo)) {
+        if (d.receipt) $("done-receipt").textContent = d.receipt;
+        if (d.pok) {
+          $("done-title").textContent = `Účtenka č. ${d.receipt_no} — hotovo`;
+        }
+      }
+      if (d.print_failed || d.print_status === "failed" || d.print_status === "unknown") {
+        setFailedPrintBanner(d.receipt_no, d.print_status === "unknown");
+        if ($("done-print").dataset.receiptNo === String(receiptNo)) {
+          $("done-print-warn").textContent = "Prodej uložen. Vytisknout účtenku";
+          $("done-print-warn").classList.remove("hidden");
+        }
+      }
+      if ((d.drawer_status === "failed" || d.drawer_status === "unknown") && !shownDrawerAlerts.has(d.receipt_no)) {
+        shownDrawerAlerts.add(d.receipt_no);
+        toast(`Účtenka č. ${d.receipt_no} je uložená, ale zásuvka se neotevřela. Otevřete ji ručně.`, true);
+      }
+      const printDone = d.print_status !== "pending" && d.print_status !== "submitted";
+      const drawerDone = d.drawer_status !== "pending";
+      if (printDone && drawerDone && d.pok) return;
+    } catch (e) {}
+    if (idx < delays.length) {
+      const wait = delays[idx++];
+      setTimeout(tick, wait);
+    }
+  };
+  setTimeout(tick, delays[idx++]);
+}
+
+function showCompletedSale(data, recovered, checkoutId, pendingEntry) {
   setLastReceiptNo(data.receipt_no);
-  const pending = loadPendingCheckout();
+  const pending = pendingEntry || loadPendingCheckouts().find((x) => x.checkout_id === checkoutId) || loadPendingCheckout();
   const change = (pending && pending.change_hale) || 0;
   $("done-change").classList.toggle("hidden", !(change > 0));
   $("done-change").lastElementChild.textContent = fmtCzk(change);
-  if (pending && pending.qr_no && pending.qr_no !== data.receipt_no) {
-    toast(`V bance bude variabilní symbol ${pending.qr_no}, účtenka má číslo ${data.receipt_no}. Poznamenejte si to.`, true);
+  const qrVs = data.qr_vs || (pending && pending.qr_no);
+  if (qrVs && qrVs !== data.receipt_no) {
+    toast(`V bance bude variabilní symbol ${qrVs}, účtenka má číslo ${data.receipt_no}. Poznamenejte si to.`, true);
   }
-  clearPendingCheckout();
+  clearPendingCheckoutById(checkoutId || (pending && pending.checkout_id));
   state.cart = [];
   setBuyer(null);
   renderCart();
@@ -1418,17 +1551,23 @@ function showCompletedSale(data, recovered) {
   $("done-title").textContent = `${prefix}Účtenka č. ${data.receipt_no} — ${suffix}`;
   $("done-receipt").textContent = data.receipt || "";
   const warn = $("done-print-warn");
-  if (data.print_failed) {
+  if (data.print_failed || data.print_status === "failed" || data.print_status === "unknown") {
     warn.textContent = "Prodej uložen. Vytisknout účtenku";
     warn.classList.remove("hidden");
-    setFailedPrintBanner(data.receipt_no);
+    setFailedPrintBanner(data.receipt_no, data.print_status === "unknown");
   } else {
     warn.classList.add("hidden");
-    setFailedPrintBanner(null);
+    // Do NOT clear an unrelated earlier failed-print banner just because this sale succeeded.
+    if (failedPrintReceiptNo === data.receipt_no) {
+      setFailedPrintBanner(null);
+    }
   }
   $("done-print").dataset.receiptNo = String(data.receipt_no);
   playSound("sold");
   $("done-modal").classList.remove("hidden");
+  if (checkoutId && (data.print_status === "pending" || data.print_status === "submitted" || data.drawer_status === "pending" || !data.pok)) {
+    watchCheckoutStatus(checkoutId, data.receipt_no);
+  }
 }
 
 // restoreCart = true ONLY right after the page loads. The periodic check must
@@ -1439,27 +1578,38 @@ let restoreWanted = false;
 async function reconcilePendingCheckout(restoreCart = false) {
   if (restoreCart) restoreWanted = true;
   if (saleInFlight || reconcileInFlight) return;
-  const pending = loadPendingCheckout();
-  if (!pending) return;
   reconcileInFlight = true;
   try {
-    const resp = await fetch(`/api/sale/by-checkout/${encodeURIComponent(pending.checkout_id)}`);
-    if (!resp.ok) return;
-    const data = await resp.json();
-    if (data.found) {
-      const currentSig = cartSignature(state.cart, pending);
-      if (!state.cart.length || currentSig === pending.sig) {
-        showCompletedSale(data, true);
-      } else {
-        // The cashier is already serving the next customer — keep that cart.
-        setLastReceiptNo(data.receipt_no);
-        clearPendingCheckout();
+    await reconcilePendingStorno();
+    const pendingList = loadPendingCheckouts();
+    if (!pendingList.length) {
+      restoreWanted = false;
+      return;
+    }
+    let anyRestored = false;
+    for (const pending of pendingList) {
+      const resp = await fetch(`/api/sale/by-checkout/${encodeURIComponent(pending.checkout_id)}`);
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      if (data.found) {
+        const currentSig = cartSignature(state.cart, pending, pending.payment_method, pending.qr_no, pending.cash_given_hale);
+        if (!state.cart.length || currentSig === pending.sig) {
+          showCompletedSale(data, true, pending.checkout_id, pending);
+        } else {
+          // The cashier is already serving the next customer — keep that cart and clear only this settled ID.
+          setLastReceiptNo(data.receipt_no);
+          clearPendingCheckoutById(pending.checkout_id);
+          if (data.print_failed || data.print_status === "failed" || data.print_status === "unknown") {
+            setFailedPrintBanner(data.receipt_no, data.print_status === "unknown");
+          }
+        }
+        toast(`Předchozí prodej byl uložen — účtenka č. ${data.receipt_no}`);
+      } else if (!anyRestored && restoreWanted && !state.cart.length && Array.isArray(pending.cart) && pending.cart.length) {
+        state.cart = pending.cart;
+        setBuyer(pending);
+        renderCart();
+        anyRestored = true;
       }
-      toast(`Předchozí prodej byl uložen — účtenka č. ${data.receipt_no}`);
-    } else if (restoreWanted && !state.cart.length && Array.isArray(pending.cart) && pending.cart.length) {
-      state.cart = pending.cart;
-      setBuyer(pending);
-      renderCart();
     }
     restoreWanted = false;
   } catch (e) {
@@ -1481,19 +1631,23 @@ async function commitSale() {
   $("pay-modal").classList.add("hidden");
 
   const buyer = getBuyer();
-  const sig = cartSignature(state.cart, buyer);
-  const existing = loadPendingCheckout();
-  const checkout_id = existing && existing.sig === sig ? existing.checkout_id : makeCheckoutId();
-  savePendingCheckout({
+  const qrVs = p.method === "qr" ? p.qrNo : null;
+  const cashGivenHale = p.method === "cash" && p.tapped ? p.received : null;
+  const sig = cartSignature(state.cart, buyer, p.method, qrVs, cashGivenHale);
+  const existing = loadPendingCheckouts().find((x) => x.sig === sig);
+  const checkout_id = existing ? existing.checkout_id : makeCheckoutId();
+  const pendingRecord = {
     checkout_id,
     sig,
     cart: state.cart.slice(),
     payment_method: p.method,
-    qr_no: p.method === "qr" ? p.qrNo : null,
+    qr_no: qrVs,
+    cash_given_hale: cashGivenHale,
     change_hale: p.method === "cash" && p.tapped ? p.received - payableHale("cash") : 0,
     ...buyer,
     ts: Date.now(),
-  });
+  };
+  upsertPendingCheckout(pendingRecord);
 
   const body = {
     checkout_id,
@@ -1508,26 +1662,31 @@ async function commitSale() {
       vat_rate: it.vat_rate,
     })),
     payment_method: p.method,
-    cash_given_hale: p.method === "cash" && p.tapped ? p.received : null,
+    qr_vs: qrVs,
+    cash_given_hale: cashGivenHale,
     ...buyer,
   };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
   try {
     const resp = await fetch("/api/sale", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
       body: JSON.stringify(body),
+      signal: ctrl.signal,
     });
     const data = await resp.json();
     if (!resp.ok) {
-      clearPendingCheckout();
+      if (resp.status !== 409) clearPendingCheckoutById(checkout_id);
       toast(data.error || "Chyba prodeje", true);
       return;
     }
-    showCompletedSale(data, !!data.duplicate);
+    showCompletedSale(data, !!data.duplicate, checkout_id, pendingRecord);
   } catch (e) {
     toast("Pokladna neodpovídá. Počkejte, zjišťuji, jestli se prodej uložil…", true);
     setTimeout(() => reconcilePendingCheckout(), 2000);
   } finally {
+    clearTimeout(timer);
     saleInFlight = false;
     state.pendingPay = null;
     $("pay-confirm").disabled = false;
@@ -1557,6 +1716,7 @@ async function printReceipt(receiptNo) {
       if (failedPrintReceiptNo === target) {
         setFailedPrintBanner(null);
         $("done-print-warn").classList.add("hidden");
+        checkAttentionPrintJobs();
       }
       return true;
     }
@@ -1918,11 +2078,96 @@ function renderStornoItems(items) {
   $("storno-part").open = false;
 }
 
+let stornoSubmittedPayload = null;
+let pendingStornoMem = null;
+let stornoLoadSeq = 0;
+
+function loadPendingStorno() {
+  try {
+    const raw = localStorage.getItem("pos_pending_storno");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.checkout_id) {
+        pendingStornoMem = parsed;
+        return parsed;
+      }
+    }
+  } catch (e) {}
+  return pendingStornoMem;
+}
+
+function savePendingStorno(obj) {
+  pendingStornoMem = obj || null;
+  try {
+    if (pendingStornoMem) {
+      localStorage.setItem("pos_pending_storno", JSON.stringify(pendingStornoMem));
+    } else {
+      localStorage.removeItem("pos_pending_storno");
+    }
+  } catch (e) {}
+}
+
+function setStornoInputsLocked(locked) {
+  for (const el of document.querySelectorAll("#storno-items input, #storno-items button")) {
+    el.disabled = !!locked;
+  }
+  $("storno-reason").disabled = !!locked;
+  $("storno-account").disabled = !!locked;
+  $("storno-input").disabled = !!locked;
+  $("storno-show").disabled = !!locked;
+}
+
+function formatPayoutSentence(data) {
+  const amt = fmtCzk(Math.abs(data.received_hale));
+  const how = { cash: "v hotovosti", card: "na kartu", qr: "převodem z banky" }[data.payment_method] || "";
+  return `Vraťte zákazníkovi ${amt}${how ? " " + how : ""}.`;
+}
+
+function applyCompletedStorno(data, fallbackAccount, checkoutId) {
+  savePendingStorno(null);
+  stornoSubmittedPayload = null;
+  setStornoInputsLocked(false);
+  $("storno-modal").classList.add("hidden");
+  if (data.payment_method === "qr") {
+    $("refund-amount").textContent = fmtCzk(Math.abs(data.received_hale));
+    $("refund-to").textContent = fallbackAccount || "zjistěte v bance u platby zákazníka";
+    $("refund-vs").textContent = String(data.receipt_no);
+    $("refund-modal").classList.remove("hidden");
+  } else {
+    toast(`Hotovo, účtenka č. ${data.storno_of} je stornovaná. ${formatPayoutSentence(data)}`);
+  }
+  playSound("sold");
+  setLastReceiptNo(data.receipt_no);
+  if (data.print_failed || data.print_status === "failed" || data.print_status === "unknown") {
+    setFailedPrintBanner(data.receipt_no, data.print_status === "unknown");
+  }
+  if (checkoutId && (data.print_status === "pending" || data.print_status === "submitted" || data.drawer_status === "pending")) {
+    watchCheckoutStatus(checkoutId, data.receipt_no);
+  }
+  resetStornoPreview();
+}
+
+async function reconcilePendingStorno() {
+  if (stornoInFlight) return;
+  const pending = loadPendingStorno();
+  if (!pending) return;
+  try {
+    const resp = await fetch(`/api/sale/by-checkout/${encodeURIComponent(pending.checkout_id)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data.found) {
+      applyCompletedStorno(data, pending.refund_account || "", pending.checkout_id);
+    }
+  } catch (e) {}
+}
+
 function resetStornoPreview() {
   stornoReceiptNo = null;
   stornoReceipt = null;
+  stornoSubmittedPayload = null;
   stornoPreviewSeq++;
   stornoPreview = null;
+  setStornoInputsLocked(false);
   $("storno-items").innerHTML = "";
   $("storno-part").classList.add("hidden");
   $("storno-bank").classList.add("hidden");
@@ -1936,9 +2181,11 @@ function resetStornoPreview() {
 async function showStornoPreview(no) {
   resetStornoPreview();
   if (!no) return;
+  const loadSeq = ++stornoLoadSeq;
   try {
     const r = await fetch(`/api/receipts/${no}`);
     const d = await r.json();
+    if (loadSeq !== stornoLoadSeq) return;
     if (!r.ok) { toast(d.error || "Účtenka s tímto číslem není.", true); return; }
     if (d.is_storno) { toast("Tohle už je storno. Vyberte původní účtenku.", true); return; }
     if (!(d.items || []).some((i) => i.remaining_hale > 0)) { toast("Tato účtenka už je celá vrácená.", true); return; }
@@ -1951,12 +2198,13 @@ async function showStornoPreview(no) {
     renderStornoItems(d.items);
     updateStornoButton();
   } catch (e) {
+    if (loadSeq !== stornoLoadSeq) return;
     toast("Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
   }
 }
-$("storno-part").ontoggle = updateStornoButton;
-$("storno-input").oninput = () => resetStornoPreview();
-$("storno-show").onclick = () => showStornoPreview(parseInt($("storno-input").value, 10));
+$("storno-part").ontoggle = () => { if (!stornoSubmittedPayload) updateStornoButton(); };
+$("storno-input").oninput = () => { if (!stornoSubmittedPayload) resetStornoPreview(); };
+$("storno-show").onclick = () => { if (!stornoSubmittedPayload) showStornoPreview(parseInt($("storno-input").value, 10)); };
 
 $("btn-storno").onclick = async () => {
   $("storno-input").value = "";
@@ -1992,51 +2240,84 @@ $("btn-storno").onclick = async () => {
   }
 };
 $("refund-ok").onclick = () => $("refund-modal").classList.add("hidden");
-$("storno-cancel").onclick = () => $("storno-modal").classList.add("hidden");
+$("storno-cancel").onclick = () => {
+  setStornoInputsLocked(false);
+  $("storno-modal").classList.add("hidden");
+};
 let stornoInFlight = false;
 $("storno-confirm").onclick = async () => {
-  const no = stornoReceiptNo;
-  const parts = stornoParts();
-  if (!no || !parts || !parts.length || !stornoPreview) return;
   if (stornoInFlight) return;
+  let payload = stornoSubmittedPayload;
+  if (!payload) {
+    const no = stornoReceiptNo;
+    const parts = stornoParts();
+    if (!no || !parts || !parts.length || !stornoPreview) return;
+    payload = {
+      receipt_no: no,
+      reason: $("storno-reason").value,
+      items: parts,
+      checkout_id: stornoCheckoutId || makeCheckoutId(),
+      refund_account: $("storno-account").value.trim() || null,
+      expected_received_hale: stornoPreview.received_hale,
+    };
+    stornoSubmittedPayload = payload;
+    savePendingStorno(payload);
+  }
   stornoInFlight = true;
-  const confirmed = $("storno-confirm").textContent.replace("Stornovat a vrátit", "Vraťte zákazníkovi") + ".";
+  setStornoInputsLocked(true);
   $("storno-confirm").disabled = true;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
   try {
     const resp = await fetch("/api/storno", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-      body: JSON.stringify({
-        receipt_no: no, reason: $("storno-reason").value, items: parts, checkout_id: stornoCheckoutId,
-        refund_account: $("storno-account").value.trim() || null,
-        expected_received_hale: stornoPreview.received_hale,
-      }),
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
     });
     const data = await resp.json();
-    if (resp.status === 400) { toast(data.error, true); return; } // a typo: fix it and try again
-    if (resp.status === 409) {
-      await showStornoPreview(no);
+    if (resp.status === 400) {
+      // Validation error before commit (e.g. typo in bank account): unlock and let cashier fix it with a fresh key.
+      savePendingStorno(null);
+      stornoSubmittedPayload = null;
+      stornoCheckoutId = makeCheckoutId();
+      setStornoInputsLocked(false);
       toast(data.error, true);
       return;
     }
-    $("storno-modal").classList.add("hidden");
-    if (!resp.ok) { resetStornoPreview(); toast(data.error || "Storno se nepovedlo. Zkuste to znovu.", true); return; }
-    if (stornoReceipt.payment_method === "qr") {
-      $("refund-amount").textContent = fmtCzk(Math.abs(data.received_hale));
-      $("refund-to").textContent = $("storno-account").value.trim() || "zjistěte v bance u platby zákazníka";
-      $("refund-vs").textContent = String(data.receipt_no);
-      $("refund-modal").classList.remove("hidden");
-    } else toast(`Hotovo, účtenka č. ${data.storno_of} je stornovaná. ${confirmed}`);
-    playSound("sold");
-    setLastReceiptNo(data.receipt_no);
-    if (data.print_failed) setFailedPrintBanner(data.receipt_no);
-    resetStornoPreview();
+    if (resp.status === 409) {
+      savePendingStorno(null);
+      stornoSubmittedPayload = null;
+      setStornoInputsLocked(false);
+      await showStornoPreview(payload.receipt_no);
+      toast(data.error, true);
+      return;
+    }
+    if (!resp.ok) {
+      savePendingStorno(null);
+      stornoSubmittedPayload = null;
+      setStornoInputsLocked(false);
+      $("storno-modal").classList.add("hidden");
+      resetStornoPreview();
+      toast(data.error || "Storno se nepovedlo. Zkuste to znovu.", true);
+      return;
+    }
+    applyCompletedStorno(data, payload.refund_account || "", payload.checkout_id);
   } catch (e) {
-    // Keep the window and the same key: pressing again can never refund twice.
-    toast("Chyba spojení s pokladnou. Stiskněte tlačítko znovu, peníze se nevrátí dvakrát.", true);
+    // Keep the window, the locked immutable payload, and the same key so retrying cannot mutate or duplicate.
+    toast("Chyba spojení s pokladnou. Stiskněte tlačítko znovu pro ověření, peníze se nevrátí dvakrát.", true);
+    setTimeout(() => reconcilePendingStorno(), 2000);
   } finally {
+    clearTimeout(timer);
     stornoInFlight = false;
-    if (stornoReceipt) updateStornoButton(); else resetStornoPreview();
+    if (stornoSubmittedPayload) {
+      $("storno-confirm").disabled = false;
+      $("storno-confirm").textContent = "Ověřit / dokončit vrácení";
+    } else if (stornoReceipt) {
+      updateStornoButton();
+    } else {
+      resetStornoPreview();
+    }
   }
 };
 
@@ -2065,6 +2346,7 @@ Promise.all([loadConfig(), loadButtons()]).finally(splashLoaded).then(() => {
   renderParkedButton();
   hydrateLastReceiptNo();
   reconcilePendingCheckout(true);
+  checkAttentionPrintJobs();
   // "Storno" in the receipts list opens the same safe window as here.
   const wanted = parseInt(new URLSearchParams(location.search).get("storno"), 10);
   if (wanted) {

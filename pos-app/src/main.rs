@@ -1,6 +1,8 @@
 //! POS appliance entry point: config -> SQLite (WAL) -> hardware -> EET worker
 //! -> mailer scheduler -> axum on 127.0.0.1:8080 (playground default).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::indexing_slicing))]
+
 mod archive;
 mod ares;
 mod cloud;
@@ -39,8 +41,16 @@ pub struct AppState {
     /// Short-lived staged restore session created by POST /api/admin/restore-preview.
     pub pending_restore: Mutex<Option<cloud::PendingRestore>>,
     /// Serializes cloud backup uploads and restore downloads/commits, so two jobs
-    /// never write the same restore point or staging file.
-    pub cloud_jobs: tokio::sync::Mutex<()>,
+    /// never write the same restore point or staging file. Arc-wrapped so blocking
+    /// tasks own the guard through completion even if an HTTP request is cancelled.
+    pub cloud_jobs: Arc<tokio::sync::Mutex<()>>,
+    /// Wakeup signal for the background EET outbox worker (hint only; SQLite is authoritative).
+    pub eet_notify: Arc<tokio::sync::Notify>,
+    /// Wakeup signal for the background printer & cash-drawer worker.
+    pub print_notify: Arc<tokio::sync::Notify>,
+    /// Single latest-value slot + wakeup for the customer pole display worker.
+    pub pole_slot: Mutex<Option<(String, String)>>,
+    pub pole_notify: Arc<tokio::sync::Notify>,
     http: reqwest::Client,
 }
 
@@ -52,9 +62,68 @@ impl AppState {
     pub fn http_client(&self) -> reqwest::Client {
         self.http.clone()
     }
-    /// Read guard for the configuration (clone values out before any .await).
-    pub fn cfg(&self) -> std::sync::RwLockReadGuard<'_, Config> {
-        self.config.read().unwrap()
+    pub fn lock_db(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.db
+            .lock()
+            .map_err(|_| "interní chyba zámku databáze — restartujte pokladnu".to_string())
+    }
+    pub fn read_cfg(&self) -> Result<std::sync::RwLockReadGuard<'_, Config>, String> {
+        self.config
+            .read()
+            .map_err(|_| "interní chyba zámku konfigurace".to_string())
+    }
+    pub fn write_cfg(&self) -> Result<std::sync::RwLockWriteGuard<'_, Config>, String> {
+        self.config
+            .write()
+            .map_err(|_| "interní chyba zámku konfigurace".to_string())
+    }
+    pub fn read_signer(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, Option<eet::signer::Signer>>, String> {
+        self.signer
+            .read()
+            .map_err(|_| "interní chyba zámku EET certifikátu".to_string())
+    }
+    pub fn write_signer(
+        &self,
+    ) -> Result<std::sync::RwLockWriteGuard<'_, Option<eet::signer::Signer>>, String> {
+        self.signer
+            .write()
+            .map_err(|_| "interní chyba zámku EET certifikátu".to_string())
+    }
+    pub fn lock_pending_restore(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, Option<cloud::PendingRestore>>, String> {
+        self.pending_restore
+            .lock()
+            .map_err(|_| "interní chyba zámku obnovení zálohy".to_string())
+    }
+    pub fn read_cloud_status(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, serde_json::Value>, String> {
+        self.cloud_status
+            .read()
+            .map_err(|_| "interní chyba zámku stavu cloudu".to_string())
+    }
+    pub fn write_cloud_status(
+        &self,
+    ) -> Result<std::sync::RwLockWriteGuard<'_, serde_json::Value>, String> {
+        self.cloud_status
+            .write()
+            .map_err(|_| "interní chyba zámku stavu cloudu".to_string())
+    }
+    /// Non-blocking latest-value update for the customer pole display.
+    pub fn queue_pole_display(&self, line1: String, line2: String) {
+        if let Ok(mut slot) = self.pole_slot.lock() {
+            *slot = Some((line1, line2));
+        }
+        self.pole_notify.notify_one();
+    }
+    pub fn wake_eet(&self) {
+        self.eet_notify.notify_one();
+    }
+    pub fn wake_printer(&self) {
+        self.print_notify.notify_one();
     }
 }
 
@@ -63,7 +132,9 @@ impl AppState {
 /// error) and the outbox queues receipts as `waiting_for_cert`.
 pub fn reload_signer(state: &AppState) {
     let (path, password) = {
-        let cfg = state.config.read().unwrap();
+        let Ok(cfg) = state.read_cfg() else {
+            return;
+        };
         (
             cfg.resolve_path(&cfg.eet.cert_path),
             cfg.eet.cert_password.clone(),
@@ -81,12 +152,16 @@ pub fn reload_signer(state: &AppState) {
     match result {
         Ok(signer) => {
             tracing::info!("EET signer loaded from {}", path.display());
-            *state.signer.write().unwrap() = Some(signer);
+            if let Ok(mut w) = state.write_signer() {
+                *w = Some(signer);
+            }
             ops::set_status(state, "eet_signer", "ok", None, "EET certifikát načten");
         }
         Err(e) => {
             tracing::warn!("EET signer NOT loaded ({e}); outbox will wait_for_cert");
-            *state.signer.write().unwrap() = None;
+            if let Ok(mut w) = state.write_signer() {
+                *w = None;
+            }
             ops::set_status(
                 state,
                 "eet_signer",
@@ -107,7 +182,7 @@ pub fn reload_signer(state: &AppState) {
 
 /// reqwest client with the official EET Root/Sub CA certs pinned in addition
 /// to the system/webpki roots (docs/eet2/*.crt|*.pem, per mode).
-fn build_http_client(cfg: &Config) -> reqwest::Client {
+fn build_http_client(cfg: &Config) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder().use_rustls_tls();
     let ca_files: &[&str] = if cfg.is_playground() {
         &[
@@ -139,7 +214,7 @@ fn build_http_client(cfg: &Config) -> reqwest::Client {
             .pool_max_idle_per_host(2)
             .pool_idle_timeout(Some(std::time::Duration::from_secs(10)));
     }
-    builder.build().expect("http client")
+    builder.build().map_err(|e| format!("inicializace HTTP klienta selhala: {e}"))
 }
 
 fn exe_dir() -> std::path::PathBuf {
@@ -199,12 +274,14 @@ fn main() {
                 other => other.to_string(),
             };
             exit_if_update_pending(&reason);
-            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            rt.block_on(recovery::serve(recovery::Recovery::new(
-                reason,
-                recovery::emergency_port(&exe_dir()),
-                None,
-            )));
+            match tokio::runtime::Runtime::new() {
+                Ok(rt) => rt.block_on(recovery::serve(recovery::Recovery::new(
+                    reason,
+                    recovery::emergency_port(&exe_dir()),
+                    None,
+                ))),
+                Err(e) => tracing::error!("cannot start recovery runtime: {e}"),
+            }
             std::process::exit(1);
         }
     };
@@ -216,11 +293,17 @@ fn main() {
     } else {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
     };
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .enable_all()
         .build()
-        .expect("tokio runtime");
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!("tokio runtime build failed: {e}");
+            std::process::exit(1);
+        }
+    };
     rt.block_on(async_main(lowspec, config));
 }
 
@@ -231,7 +314,7 @@ fn exit_if_update_pending(reason: &str) {
     let swapped = std::fs::read_to_string(exe_dir().join("update_pending.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .map(|m| m["swapped"] == true)
+        .and_then(|m| m.get("swapped").and_then(serde_json::Value::as_bool))
         .unwrap_or(false);
     if swapped {
         tracing::error!("startup failed with an unconfirmed update: {reason}; exiting for rollback");
@@ -274,16 +357,29 @@ fn init_logging(service_mode: bool, log_dir: std::path::PathBuf) {
 async fn async_main(lowspec: bool, config: Config) {
     let _ = lowspec; // consumed via ops::lowspec() where needed
     // Golden VAT self-check against the CONFIGURED rates: a config edit that
-    // breaks the tax math crashes here at boot, never at checkout.
-    let rates = config::VatRates::from_cfg(&config.vat).expect("VAT rates must validate");
-    vat::self_check(&rates).expect("VAT self-check failed");
+    // breaks the tax math enters recovery at boot, never failing at checkout.
+    let rates = match config::VatRates::from_cfg(&config.vat)
+        .and_then(|r| vat::self_check(&r).map(|()| r))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let reason = format!("neplatné sazby DPH: {e}");
+            exit_if_update_pending(&reason);
+            recovery::serve(recovery::Recovery::new(reason, config.server.port, None)).await;
+            std::process::exit(1);
+        }
+    };
     tracing::info!("VAT self-check OK (basic={}%, reduced={}%, exempt=0%)", rates.basic, rates.reduced);
     let mode = if config.is_playground() { "PLAYGROUND" } else { "PRODUCTION" };
     tracing::info!("starting POS in {mode} mode, mock_hardware={}", config.server.mock_hardware);
 
     // --- storage ---
     let db_path = config.db_path();
-    let opened = db::open(&db_path).and_then(|conn| {
+    // Resume any emergency restore swap that was interrupted by a power cut.
+    if let Err(e) = recovery::resume_interrupted_restore(&db_path) {
+        tracing::error!("cannot resume interrupted emergency restore for {}: {e}", db_path.display());
+    }
+    let opened = db::open(&db_path).and_then(|mut conn| {
         db::migrate(&conn)?;
         if !config.is_playground() {
             // A problem with the test data must never stop the real register.
@@ -296,6 +392,12 @@ async fn async_main(lowspec: bool, config: Config) {
         db::seed_buttons(&conn, &rates, &config.ui.button_label_prefix, config.shop.default_typical_max_czk)?;
         if db::apply_vat_rate_change(&conn, &rates)? {
             tracing::warn!("VAT rates changed: buttons and barcodes moved to {} % / {} %", rates.basic, rates.reduced);
+        }
+        let (interrupted_prints, interrupted_drawers) = db::mark_interrupted_print_jobs_unknown(&mut conn)?;
+        if interrupted_prints > 0 || interrupted_drawers > 0 {
+            tracing::warn!(
+                "marked interrupted hardware jobs as unknown after restart (prints={interrupted_prints}, drawers={interrupted_drawers})"
+            );
         }
         Ok(conn)
     });
@@ -321,7 +423,16 @@ async fn async_main(lowspec: bool, config: Config) {
 
     // --- hardware ---
     let hardware: Arc<dyn HardwareAdapter> = if config.server.mock_hardware {
-        Arc::new(hardware::mock::MockHardware::new(&config.log_dir()).expect("mock hw"))
+        let log_dir = config.log_dir();
+        match hardware::mock::MockHardware::new(&log_dir) {
+            Ok(hw) => Arc::new(hw),
+            Err(e) => {
+                let reason = format!("nelze inicializovat zkušební hardware v {}: {e}", log_dir.display());
+                exit_if_update_pending(&reason);
+                recovery::serve(recovery::Recovery::new(reason, config.server.port, None)).await;
+                std::process::exit(1);
+            }
+        }
     } else {
         // Real hardware (USB spooler / serial / TCP printer, drawer, pole display)
         Arc::new(hardware::windows_shop::WindowsShopHardware::new(&config.hardware))
@@ -329,8 +440,17 @@ async fn async_main(lowspec: bool, config: Config) {
     let scanner = hardware::scanner::ScannerHub::new();
     scanner.reconfigure(&config.hardware, !config.server.mock_hardware);
 
+    let http = match build_http_client(&config) {
+        Ok(c) => c,
+        Err(reason) => {
+            exit_if_update_pending(&reason);
+            recovery::serve(recovery::Recovery::new(reason, config.server.port, None)).await;
+            std::process::exit(1);
+        }
+    };
+
     let state = Arc::new(AppState {
-        http: build_http_client(&config),
+        http,
         config: RwLock::new(config),
         db: Mutex::new(conn),
         hardware,
@@ -338,16 +458,23 @@ async fn async_main(lowspec: bool, config: Config) {
         signer: RwLock::new(None),
         cloud_status: RwLock::new(serde_json::json!({})),
         pending_restore: Mutex::new(None),
-        cloud_jobs: tokio::sync::Mutex::new(()),
+        cloud_jobs: Arc::new(tokio::sync::Mutex::new(())),
+        eet_notify: Arc::new(tokio::sync::Notify::new()),
+        print_notify: Arc::new(tokio::sync::Notify::new()),
+        pole_slot: Mutex::new(None),
+        pole_notify: Arc::new(tokio::sync::Notify::new()),
     });
     reload_signer(&state);
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's
     // updated_at, so /api/admin/ops response shape stays unchanged (brief 02).
     ops::set_status(&state, "boot", "ok", None, "pos.exe start");
-    let settings_problem = state.cfg().settings_problem.clone();
+    let (settings_problem, settings_lost) = state
+        .read_cfg()
+        .map(|c| (c.settings_problem.clone(), c.settings_lost))
+        .unwrap_or((None, false));
     match settings_problem {
         Some(msg) => {
-            let level = if state.cfg().settings_lost { "error" } else { "warn" };
+            let level = if settings_lost { "error" } else { "warn" };
             tracing::error!("{msg}");
             ops::record(&state, level, "SETTINGS_DAMAGED", "config", &msg);
             ops::set_status(&state, "settings", level, Some("SETTINGS_DAMAGED"), &msg);
@@ -357,32 +484,34 @@ async fn async_main(lowspec: bool, config: Config) {
 
     // record cert expiry into eet_config for the admin page / alerts
     {
-        let info = {
-            let cfg = state.config.read().unwrap();
+        let info = state.read_cfg().ok().and_then(|cfg| {
             let path = cfg.resolve_path(&cfg.eet.cert_path);
             std::fs::read(&path)
                 .ok()
                 .and_then(|b| eet::p12val::inspect(&b, &cfg.eet.cert_password).ok())
-        };
+        });
         match info {
             Some(info) => {
                 let na = OffsetDateTime::from_unix_timestamp(info.not_after_unix)
-                    .map(|d| d.format(&time::format_description::well_known::Rfc3339).unwrap())
+                    .ok()
+                    .and_then(|d| d.format(&time::format_description::well_known::Rfc3339).ok())
                     .unwrap_or_default();
-                let db = state.db.lock().unwrap();
-                let now = db::now_rfc3339();
-                let _ = db.execute(
-                    "UPDATE eet_config SET cert_not_after=?1, cert_updated_at=?2 WHERE id=1",
-                    rusqlite::params![na, now],
-                );
+                if let Ok(db) = state.lock_db() {
+                    let now = db::now_rfc3339();
+                    let _ = db.execute(
+                        "UPDATE eet_config SET cert_not_after=?1, cert_updated_at=?2 WHERE id=1",
+                        rusqlite::params![na, now],
+                    );
+                }
                 let days_left = (info.not_after_unix - OffsetDateTime::now_utc().unix_timestamp()) / 86400;
                 tracing::info!("EET cert CN={:?} valid until {} ({} days left)", info.subject_cn, na, days_left);
             }
             None => {
                 // H-8b: no readable cert -> clear any stale expiry date so
                 // /admin never shows a dead certificate's validity.
-                let db = state.db.lock().unwrap();
-                let _ = db.execute("UPDATE eet_config SET cert_not_after = NULL WHERE id = 1", []);
+                if let Ok(db) = state.lock_db() {
+                    let _ = db.execute("UPDATE eet_config SET cert_not_after = NULL WHERE id = 1", []);
+                }
             }
         }
     }
@@ -398,6 +527,8 @@ async fn async_main(lowspec: bool, config: Config) {
 
     // --- background workers ---
     tokio::spawn(eet::worker::run_outbox_worker(state.clone()));
+    tokio::spawn(hardware::worker::run_device_worker(state.clone()));
+    tokio::spawn(hardware::worker::run_pole_worker(state.clone()));
     tokio::spawn(mailer::run_mail_scheduler(state.clone()));
     tokio::spawn(cloud::run_cloud_loop(state.clone()));
     tokio::spawn(salelog::run_sale_copy_loop(state.clone()));
@@ -408,12 +539,21 @@ async fn async_main(lowspec: bool, config: Config) {
     // --- web server ---
     // Retry bind briefly in case the previous pos.exe is still releasing the port
     // during a fast watchdog restart (exit 42).
-    let (bind, port) = {
-        let cfg = state.cfg();
-        (cfg.server.bind.clone(), cfg.server.port)
+    let (bind, port) = match state.read_cfg() {
+        Ok(cfg) => (cfg.server.bind.clone(), cfg.server.port),
+        Err(e) => {
+            tracing::error!("cannot read listen address config: {e}");
+            std::process::exit(1);
+        }
     };
-    let addr = config::loopback_listen_addr(&bind, port).unwrap_or_else(|e| panic!("{e}"));
-    let mut last_err = None;
+    let addr = match config::loopback_listen_addr(&bind, port) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!("invalid listen address {bind}:{port}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut last_err: Option<std::io::Error> = None;
     let mut listener = None;
     for attempt in 1..=10 {
         match tokio::net::TcpListener::bind(&addr).await {
@@ -428,9 +568,15 @@ async fn async_main(lowspec: bool, config: Config) {
             }
         }
     }
-    let listener = listener.unwrap_or_else(|| {
-        panic!("bind {addr}: {}", last_err.unwrap());
-    });
+    let Some(listener) = listener else {
+        tracing::error!(
+            "cannot bind listen address {addr} after 10 attempts: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "neznámá chyba".into())
+        );
+        std::process::exit(1);
+    };
     if port != 0 {
         recovery::remember_listen_port(&exe_dir(), port);
     }
@@ -440,7 +586,7 @@ async fn async_main(lowspec: bool, config: Config) {
     // those same endpoints via a post-serve self-probe before clearing the marker.
     let under_watchdog = std::env::args().any(|a| a == "--service");
     if !under_watchdog {
-        let port = state.config.read().unwrap().server.port;
+        let port = state.read_cfg().map(|c| c.server.port).unwrap_or(port);
         let http_probe = state.http_client();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -462,5 +608,8 @@ async fn async_main(lowspec: bool, config: Config) {
         });
     }
     tracing::info!("listening on http://{addr} (db: {})", db_path.display());
-    axum::serve(listener, web::router(state)).await.expect("serve");
+    if let Err(e) = axum::serve(listener, web::router(state)).await {
+        tracing::error!("HTTP server exited with error on {addr}: {e}");
+        std::process::exit(1);
+    }
 }

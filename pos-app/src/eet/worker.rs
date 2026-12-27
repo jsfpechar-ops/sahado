@@ -35,6 +35,7 @@ static CHECKOUT_SKIP_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::At
 const CHECKOUT_SKIP_SECS: i64 = 60;
 
 /// May checkout wait (max `send_timeout_ms`) for the EET answer right now?
+#[cfg(test)]
 pub fn checkout_may_wait_for_eet() -> bool {
     OffsetDateTime::now_utc().unix_timestamp()
         >= CHECKOUT_SKIP_UNTIL.load(std::sync::atomic::Ordering::Relaxed)
@@ -205,7 +206,9 @@ pub fn resolve_failed_outbox_row(
 /// worker and the ops loop (N-8).
 pub fn refresh_outbox_ops_status(state: &AppState) {
     let (pending, retry, waiting, failed, oldest) = {
-        let db = state.db.lock().unwrap();
+        let Ok(db) = state.lock_db() else {
+            return;
+        };
         let q = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
         (
             q("SELECT COUNT(*) FROM eet_outbox WHERE status='pending'"),
@@ -514,19 +517,23 @@ pub async fn send_outbox_row(
     outbox_id: i64,
 ) -> Result<String, crate::eet::EetError> {
     // 1. No signer -> waiting_for_cert (do NOT increment attempts, C-8c).
-    let signer = state.signer.read().unwrap().clone();
+    let signer = state
+        .read_signer()
+        .map_err(crate::eet::EetError::Http)?
+        .clone();
     let Some(signer) = signer else {
         {
-            let db = state.db.lock().unwrap();
-            let next = format_utc_iso(OffsetDateTime::now_utc() + time::Duration::seconds(60));
-            let _ = db.execute(
-                r#"UPDATE eet_outbox
-                      SET status='waiting_for_cert', next_retry_at=?1, last_error='no certificate loaded'
-                    WHERE id=?2
-                      AND status NOT IN ('sent','failed','resolved')
-                      AND (claim_token IS NULL OR claim_expires_at <= ?3)"#,
-                params![next, outbox_id, now_utc_iso()],
-            );
+            if let Ok(db) = state.lock_db() {
+                let next = format_utc_iso(OffsetDateTime::now_utc() + time::Duration::seconds(60));
+                let _ = db.execute(
+                    r#"UPDATE eet_outbox
+                          SET status='waiting_for_cert', next_retry_at=?1, last_error='no certificate loaded'
+                        WHERE id=?2
+                          AND status NOT IN ('sent','failed','resolved')
+                          AND (claim_token IS NULL OR claim_expires_at <= ?3)"#,
+                    params![next, outbox_id, now_utc_iso()],
+                );
+            }
         }
         crate::ops::set_status(
             state,
@@ -546,10 +553,14 @@ pub async fn send_outbox_row(
     };
 
     // 2. Acquire exclusive ownership BEFORE network I/O (single attempts increment).
-    let timeout_ms = state.cfg().eet.send_timeout_ms;
+    let timeout_ms = state
+        .read_cfg()
+        .map_err(crate::eet::EetError::Http)?
+        .eet
+        .send_timeout_ms;
     let lease_secs = ((timeout_ms / 1000) as i64 * 2).max(90);
     let claimed = {
-        let mut db = state.db.lock().unwrap();
+        let mut db = state.lock_db().map_err(crate::eet::EetError::Http)?;
         match claim_outbox_row(&mut db, outbox_id, OffsetDateTime::now_utc(), lease_secs) {
             Ok(ClaimOutcome::Claimed(c)) => c,
             Ok(ClaimOutcome::AlreadySent(pok)) => return Ok(pok),
@@ -572,20 +583,16 @@ pub async fn send_outbox_row(
     };
 
     let sale = {
-        let db = state.db.lock().unwrap();
+        let mut db = state.lock_db().map_err(crate::eet::EetError::Http)?;
         match get_sale_by_id(&db, claimed.sale_id) {
             Ok(Some(s)) => s,
             Ok(None) => {
-                drop(db);
-                let mut db2 = state.db.lock().unwrap();
-                let _ = release_outbox_retry(&mut db2, outbox_id, &claimed.claim_token, "sale missing");
+                let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, "sale missing");
                 return Err(crate::eet::EetError::Http("sale missing".into()));
             }
             Err(e) => {
                 let msg = e.to_string();
-                drop(db);
-                let mut db2 = state.db.lock().unwrap();
-                let _ = release_outbox_retry(&mut db2, outbox_id, &claimed.claim_token, &msg);
+                let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, &msg);
                 return Err(crate::eet::EetError::Http(msg));
             }
         }
@@ -594,7 +601,7 @@ pub async fn send_outbox_row(
     // 3. Build the v4 message using the original registered EET identity stored
     //    with the queued sale (falling back to live config only for pre-v7 rows).
     let (endpoint, data) = {
-        let cfg = state.cfg();
+        let cfg = state.read_cfg().map_err(crate::eet::EetError::Http)?;
         let eic_popl = claimed
             .eic
             .clone()
@@ -626,7 +633,23 @@ pub async fn send_outbox_row(
 
     let body_id_hex = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
     let rand_hex = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
-    let envelope = signer.sign_envelope(&data, &body_id_hex, &rand_hex);
+    let envelope = match signer.sign_envelope(&data, &body_id_hex, &rand_hex) {
+        Ok(env) => env,
+        Err(e) => {
+            let msg = e.to_string();
+            if let Ok(mut db) = state.lock_db() {
+                let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, &msg);
+            }
+            crate::ops::record(
+                state,
+                "error",
+                crate::ops::Code::EetSendFail.as_str(),
+                "eet",
+                &format!("outbox #{outbox_id}: {msg}"),
+            );
+            return Err(e);
+        }
+    };
 
     // 4. Bounded SOAP send (per-request timeout keeps checkout fast; the
     //    client-wide 30 s timeout is only a safety net).
@@ -648,8 +671,7 @@ pub async fn send_outbox_row(
             Err(e) => {
                 note_eet_network_result(false);
                 let msg = e.to_string();
-                {
-                    let mut db = state.db.lock().unwrap();
+                if let Ok(mut db) = state.lock_db() {
                     let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, &msg);
                 }
                 crate::ops::record(
@@ -665,8 +687,7 @@ pub async fn send_outbox_row(
         Err(e) => {
             note_eet_network_result(false);
             let msg = e.to_string();
-            {
-                let mut db = state.db.lock().unwrap();
+            if let Ok(mut db) = state.lock_db() {
                 let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, &msg);
             }
             crate::ops::record(
@@ -681,16 +702,16 @@ pub async fn send_outbox_row(
     };
 
     if let Some(pok) = xml::extract_pok(&text) {
-        let ack_res = {
-            let mut db = state.db.lock().unwrap();
-            commit_outbox_ack(
+        let ack_res = match state.lock_db() {
+            Ok(mut db) => commit_outbox_ack(
                 &mut db,
                 outbox_id,
                 claimed.sale_id,
                 &claimed.claim_token,
                 &pok,
                 &now_utc_iso(),
-            )
+            ),
+            Err(e) => Err(e),
         };
         if let Err(e) = ack_res {
             crate::ops::record(
@@ -717,8 +738,7 @@ pub async fn send_outbox_row(
         let is_transient = kod < 0 || (kod == 8 && claimed.prev_attempts < 3);
         let err_text = format!("EET chyba {kod}: {msg}");
         if is_transient {
-            {
-                let mut db = state.db.lock().unwrap();
+            if let Ok(mut db) = state.lock_db() {
                 let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, &err_text);
             }
             crate::ops::record(
@@ -729,9 +749,9 @@ pub async fn send_outbox_row(
                 &format!("outbox #{outbox_id}: {err_text} (bude opakováno)"),
             );
         } else {
-            let fail_res = {
-                let mut db = state.db.lock().unwrap();
-                mark_outbox_failed(&mut db, outbox_id, &claimed.claim_token, &err_text)
+            let fail_res = match state.lock_db() {
+                Ok(mut db) => mark_outbox_failed(&mut db, outbox_id, &claimed.claim_token, &err_text),
+                Err(e) => Err(e),
             };
             if let Err(e) = fail_res {
                 tracing::error!("outbox #{outbox_id}: failed to persist failed status: {e}");
@@ -748,8 +768,7 @@ pub async fn send_outbox_row(
         return Err(crate::eet::EetError::Server(kod, msg));
     }
 
-    {
-        let mut db = state.db.lock().unwrap();
+    if let Ok(mut db) = state.lock_db() {
         let _ = release_outbox_retry(
             &mut db,
             outbox_id,
@@ -797,7 +816,9 @@ pub fn due_outbox_ids_in(conn: &Connection, now: &str, limit: i64) -> rusqlite::
 }
 
 fn due_outbox_ids(state: &AppState, limit: i64) -> Vec<i64> {
-    let db = state.db.lock().unwrap();
+    let Ok(db) = state.lock_db() else {
+        return Vec::new();
+    };
     due_outbox_ids_in(&db, &now_utc_iso(), limit).unwrap_or_default()
 }
 
@@ -839,8 +860,8 @@ async fn drain_due_outbox(state: &AppState) {
     }
 }
 
-/// Background loop: drain due outbox rows every 5 s (30 s under POS_LOWSPEC=1,
-/// brief 06 — weak-hardware profile relaxes the poll interval).
+/// Background loop: drain due outbox rows immediately when woken by checkout
+/// (`eet_notify`) and on a fallback poll every 5 s (30 s under POS_LOWSPEC=1).
 /// Status after `send_outbox_row` returns is NEVER overwritten here (C-8c).
 pub async fn run_outbox_worker(state: std::sync::Arc<AppState>) {
     let poll_secs = if crate::ops::lowspec() { 30 } else { 5 };
@@ -848,7 +869,10 @@ pub async fn run_outbox_worker(state: std::sync::Arc<AppState>) {
         refresh_outbox_ops_status(&state);
         drain_due_outbox(&state).await;
         refresh_outbox_ops_status(&state);
-        tokio::time::sleep(Duration::from_secs(poll_secs)).await;
+        tokio::select! {
+            _ = state.eet_notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(poll_secs)) => {}
+        }
     }
 }
 
@@ -918,6 +942,7 @@ mod tests {
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,
+                ..Default::default()
             },
             &rates,
             Some(&identity),

@@ -56,9 +56,33 @@ impl VatSummary {
     /// be one of the configured rates — an unknown rate is a config/code
     /// mismatch and must fail loudly, never silently misstate tax.
     pub fn from_lines(lines: &[(i64, u8)], rates: &VatRates) -> Result<VatSummary, String> {
+        let mut splits = Vec::with_capacity(lines.len());
+        for &(total, rate) in lines {
+            if !rates.is_allowed(rate) {
+                return Err(format!(
+                    "sazba DPH {rate} % už neplatí (platné sazby: {} %, {} %, {} %) — opravte ji u tlačítka nebo čárového kódu v /admin",
+                    rates.basic, rates.reduced, rates.exempt
+                ));
+            }
+            if total.unsigned_abs() > MAX_AMOUNT_HALE as u64 {
+                return Err("částka přesahuje povolený limit".into());
+            }
+            let (zaklad, dph) = split_vat_inclusive(total, rate);
+            splits.push((total, zaklad, dph, rate));
+        }
+        Self::from_line_splits(&splits, rates)
+    }
+
+    /// Aggregate pre-allocated `(gross_hale, zaklad_hale, dph_hale, vat_rate)` lines.
+    /// Used by cumulative refund allocation so each line's exact VAT delta is preserved
+    /// without re-rounding.
+    pub fn from_line_splits(
+        lines: &[(i64, i64, i64, u8)],
+        rates: &VatRates,
+    ) -> Result<VatSummary, String> {
         const LIMIT_ERR: &str = "částka přesahuje povolený limit";
         let mut s = VatSummary::default();
-        for &(total, rate) in lines {
+        for &(total, zaklad, dph, rate) in lines {
             if !rates.is_allowed(rate) {
                 return Err(format!(
                     "sazba DPH {rate} % už neplatí (platné sazby: {} %, {} %, {} %) — opravte ji u tlačítka nebo čárového kódu v /admin",
@@ -68,7 +92,9 @@ impl VatSummary {
             if total.unsigned_abs() > MAX_AMOUNT_HALE as u64 {
                 return Err(LIMIT_ERR.into());
             }
-            let (zaklad, dph) = split_vat_inclusive(total, rate);
+            if zaklad.checked_add(dph) != Some(total) {
+                return Err("interní chyba výpočtu DPH".into());
+            }
             if rate == rates.basic {
                 s.zaklad_basic = s.zaklad_basic.checked_add(zaklad).ok_or_else(|| LIMIT_ERR.to_string())?;
                 s.dph_basic = s.dph_basic.checked_add(dph).ok_or_else(|| LIMIT_ERR.to_string())?;
@@ -76,6 +102,9 @@ impl VatSummary {
                 s.zaklad_reduced = s.zaklad_reduced.checked_add(zaklad).ok_or_else(|| LIMIT_ERR.to_string())?;
                 s.dph_reduced = s.dph_reduced.checked_add(dph).ok_or_else(|| LIMIT_ERR.to_string())?;
             } else {
+                if dph != 0 {
+                    return Err("interní chyba výpočtu DPH".into());
+                }
                 s.osvobozeno = s.osvobozeno.checked_add(zaklad).ok_or_else(|| LIMIT_ERR.to_string())?;
             }
             s.celkem = s.celkem.checked_add(total).ok_or_else(|| LIMIT_ERR.to_string())?;
@@ -88,32 +117,38 @@ impl VatSummary {
 
     /// Exact opposite of an already booked sale. A storno must return precisely
     /// the VAT that was booked, even if the VAT rates have changed since.
+    #[allow(dead_code)]
     pub fn negated(&self) -> VatSummary {
         VatSummary {
-            zaklad_basic: -self.zaklad_basic,
-            dph_basic: -self.dph_basic,
-            zaklad_reduced: -self.zaklad_reduced,
-            dph_reduced: -self.dph_reduced,
-            osvobozeno: -self.osvobozeno,
-            celkem: -self.celkem,
+            zaklad_basic: self.zaklad_basic.saturating_neg(),
+            dph_basic: self.dph_basic.saturating_neg(),
+            zaklad_reduced: self.zaklad_reduced.saturating_neg(),
+            dph_reduced: self.dph_reduced.saturating_neg(),
+            osvobozeno: self.osvobozeno.saturating_neg(),
+            celkem: self.celkem.saturating_neg(),
         }
     }
 
+    #[allow(dead_code)]
     pub fn minus(&self, o: &VatSummary) -> VatSummary {
         VatSummary {
-            zaklad_basic: self.zaklad_basic - o.zaklad_basic,
-            dph_basic: self.dph_basic - o.dph_basic,
-            zaklad_reduced: self.zaklad_reduced - o.zaklad_reduced,
-            dph_reduced: self.dph_reduced - o.dph_reduced,
-            osvobozeno: self.osvobozeno - o.osvobozeno,
-            celkem: self.celkem - o.celkem,
+            zaklad_basic: self.zaklad_basic.saturating_sub(o.zaklad_basic),
+            dph_basic: self.dph_basic.saturating_sub(o.dph_basic),
+            zaklad_reduced: self.zaklad_reduced.saturating_sub(o.zaklad_reduced),
+            dph_reduced: self.dph_reduced.saturating_sub(o.dph_reduced),
+            osvobozeno: self.osvobozeno.saturating_sub(o.osvobozeno),
+            celkem: self.celkem.saturating_sub(o.celkem),
         }
     }
 
     /// Invariant: Zaklad + DPH == Celkem, per bucket and in total.
     pub fn is_consistent(&self) -> bool {
-        self.zaklad_basic + self.dph_basic + self.zaklad_reduced + self.dph_reduced + self.osvobozeno
-            == self.celkem
+        let sum = i128::from(self.zaklad_basic)
+            + i128::from(self.dph_basic)
+            + i128::from(self.zaklad_reduced)
+            + i128::from(self.dph_reduced)
+            + i128::from(self.osvobozeno);
+        sum == i128::from(self.celkem)
     }
 }
 
@@ -153,21 +188,22 @@ pub fn cash_rounding_hale(total_hale: i64, payment_method: &str) -> i64 {
     if payment_method != "cash" {
         return 0;
     }
-    let rounded = (total_hale.abs() + 50) / 100 * 100;
-    rounded * total_hale.signum() - total_hale
+    let total = i128::from(total_hale);
+    let rounded = ((total.abs() + 50) / 100) * 100;
+    (rounded * total.signum() - total) as i64
 }
 
 /// Format haléře as Czech koruna with decimal comma: 125000 -> "1250,00".
 pub fn fmt_czk_comma(hale: i64) -> String {
     let sign = if hale < 0 { "-" } else { "" };
-    let a = hale.abs();
+    let a = hale.unsigned_abs();
     format!("{sign}{},{:02}", a / 100, a % 100)
 }
 
 /// Format haléře as XML decimal (dot separator, 2 places) for EET v4 CastkaType.
 pub fn fmt_czk_dot(hale: i64) -> String {
     let sign = if hale < 0 { "-" } else { "" };
-    let a = hale.abs();
+    let a = hale.unsigned_abs();
     format!("{sign}{}.{:02}", a / 100, a % 100)
 }
 
@@ -339,5 +375,13 @@ mod tests {
         assert!(VatSummary::from_lines(&[(i64::MAX, 21), (i64::MAX, 21)], &rates).is_err());
         // Negative (storno) lines over the limit are rejected too.
         assert!(VatSummary::from_lines(&[(-(MAX_AMOUNT_HALE + 1), 21)], &rates).is_err());
+    }
+
+    #[test]
+    fn formatting_and_rounding_never_panic_on_i64_min() {
+        assert!(fmt_czk_comma(i64::MIN).starts_with('-'));
+        assert!(fmt_czk_dot(i64::MIN).starts_with('-'));
+        assert_eq!(cash_rounding_hale(i64::MIN, "card"), 0);
+        let _ = cash_rounding_hale(i64::MIN, "cash");
     }
 }

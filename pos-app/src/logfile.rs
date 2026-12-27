@@ -98,7 +98,10 @@ impl Write for RotatingWriter {
         if total == 0 {
             return Ok(0);
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("log writer lock poisoned"))?;
         if st.max_bytes == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "max_bytes must be positive"));
         }
@@ -118,12 +121,13 @@ impl Write for RotatingWriter {
                     st.rotate()?;
                     continue;
                 }
+                let (head, rest) = buf.split_at(line_len);
                 st.file
                     .as_mut()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "log file handle unavailable"))?
-                    .write_all(&buf[..line_len])?;
+                    .ok_or_else(|| io::Error::other("log file handle unavailable"))?
+                    .write_all(head)?;
                 st.written += line_len as u64;
-                buf = &buf[line_len..];
+                buf = rest;
                 continue;
             }
             if st.written > 0 {
@@ -132,7 +136,7 @@ impl Write for RotatingWriter {
             }
             let mut take = room.min(buf.len() as u64) as usize;
             if take < buf.len() {
-                while take > 0 && (buf[take] & 0xC0) == 0x80 {
+                while take > 0 && buf.get(take).is_some_and(|b| (b & 0xC0) == 0x80) {
                     take -= 1;
                 }
                 if take == 0 {
@@ -142,18 +146,23 @@ impl Write for RotatingWriter {
                     ));
                 }
             }
+            let (head, rest) = buf.split_at(take);
             st.file
                 .as_mut()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "log file handle unavailable"))?
-                .write_all(&buf[..take])?;
+                .ok_or_else(|| io::Error::other("log file handle unavailable"))?
+                .write_all(head)?;
             st.written += take as u64;
-            buf = &buf[take..];
+            buf = rest;
         }
         Ok(total)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Some(f) = self.state.lock().unwrap().file.as_mut() {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("log writer lock poisoned"))?;
+        if let Some(f) = st.file.as_mut() {
             f.flush()?;
         }
         Ok(())

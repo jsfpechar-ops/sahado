@@ -7,6 +7,7 @@ pub mod mock;
 pub mod scanner;
 pub mod windows_shop;
 pub mod winspool;
+pub mod worker;
 
 use crate::config::HardwareCfg;
 use thiserror::Error;
@@ -30,6 +31,10 @@ pub enum HardwareError {
 /// and self-heal (re-open port / re-bind USB COM) on the next call.
 pub trait HardwareAdapter: Send + Sync {
     fn print_receipt(&self, receipt_text: &str) -> Result<(), HardwareError>;
+    /// Print a receipt and return the OS print spooler job ID when available.
+    fn print_receipt_with_job_id(&self, receipt_text: &str) -> Result<Option<u32>, HardwareError> {
+        self.print_receipt(receipt_text).map(|()| None)
+    }
     /// Slip with a bank payment code, printed BEFORE payment. Not a receipt.
     fn print_payment_slip(&self, text: &str, qr_text: &str) -> Result<(), HardwareError>;
     fn kick_drawer(&self) -> Result<(), HardwareError>;

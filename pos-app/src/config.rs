@@ -736,7 +736,9 @@ impl Config {
     /// because mode/mock_hardware only take effect after a restart.
     pub fn saved_server_flag(&self, key: &str) -> Option<bool> {
         match read_saved_settings(&self.overrides_path()) {
-            SavedSettings::Good(v) | SavedSettings::FromBackup(v) => v["server"][key].as_bool(),
+            SavedSettings::Good(v) | SavedSettings::FromBackup(v) => {
+                v.get("server").and_then(|s| s.get(key)).and_then(serde_json::Value::as_bool)
+            }
             _ => None,
         }
     }

@@ -349,7 +349,10 @@ fn usb_location_map() -> std::collections::HashMap<String, String> {
     fn decode_first_wide_str(bytes: &[u8]) -> Option<String> {
         let wide: Vec<u16> = bytes
             .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .filter_map(|c| {
+                let [lo, hi] = c else { return None };
+                Some(u16::from_le_bytes([*lo, *hi]))
+            })
             .take_while(|&u| u != 0)
             .collect();
         let s = OsString::from_wide(&wide).to_string_lossy().trim().to_string();
@@ -400,7 +403,8 @@ fn usb_location_map() -> std::collections::HashMap<String, String> {
         if rc != 0 || plen < 2 {
             continue;
         }
-        let Some(port_name) = decode_first_wide_str(&pbuf[..plen as usize]) else {
+        let plen_bounded = (plen as usize).min(pbuf.len());
+        let Some(port_name) = pbuf.get(..plen_bounded).and_then(decode_first_wide_str) else {
             continue;
         };
 
@@ -422,7 +426,7 @@ fn usb_location_map() -> std::collections::HashMap<String, String> {
             };
             if got != 0 && req >= 2 {
                 let n = (req as usize).min(lbuf.len());
-                if let Some(s) = decode_first_wide_str(&lbuf[..n]) {
+                if let Some(s) = lbuf.get(..n).and_then(decode_first_wide_str) {
                     loc = Some(s);
                     break;
                 }
@@ -647,11 +651,12 @@ pub fn resolve_serial_port_strict_from(
             .iter()
             .filter(|d| d.usb_vid == Some(v) && d.usb_pid == Some(p))
             .collect();
-        return match matches.len() {
-            1 => Ok(matches[0].port_name.clone()),
-            0 => Err(format!("USB zařízení {port} ({v:04X}:{p:04X}) není připojeno")),
-            n => Err(format!(
-                "nejednoznačný USB port pro {port}: připojeno {n} stejných převodníků ({v:04X}:{p:04X}) bez sériového čísla/USB zásuvky"
+        return match matches.as_slice() {
+            [only] => Ok(only.port_name.clone()),
+            [] => Err(format!("USB zařízení {port} ({v:04X}:{p:04X}) není připojeno")),
+            many => Err(format!(
+                "nejednoznačný USB port pro {port}: připojeno {} stejných převodníků ({v:04X}:{p:04X}) bez sériového čísla/USB zásuvky",
+                many.len()
             )),
         };
     }

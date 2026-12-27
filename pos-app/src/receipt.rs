@@ -210,6 +210,9 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
         "qr" => "QR platba",
         _ => "Hotově",
     });
+    if let Some(vs) = sale.qr_vs.filter(|_| !sale.is_storno) {
+        pair(&mut lines, "Variabilní symbol:", &vs.to_string());
+    }
     if let Some(account) = &sale.refund_account {
         wrapped(&mut lines, &format!("Účet: {account}"));
     }
@@ -595,6 +598,7 @@ mod tests {
             }],
             stored_received_hale: None,
             rate_pair: crate::db::RatePair { basic: Some(21), reduced: None },
+            qr_vs: None,
         }
     }
 
@@ -942,6 +946,7 @@ mod tests {
             discount_hale: 4_000,
             discount_label: "20 %".into(),
             orig_item_id: None,
+            ..Default::default()
         }];
 
         // Simplified tax document (§ 30a ZDPH)

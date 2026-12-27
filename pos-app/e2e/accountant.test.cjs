@@ -40,7 +40,12 @@ test("T1 small cash purchase, rounded down", async () => {
   assert.match(t, /ZJEDNODUŠENÝ DAŇOVÝ DOKLAD/);
   assert.match(t, /hotovost\):\s+-0,40[\s\S]*K ÚHRADĚ:\s+35,00/);
   assert.match(t, /Zaokrouhlení \(mimo DPH\)/);
-  assert.match(t, /POK:\s+POK-1-/);
+  // EET runs asynchronously in the background worker so checkout never waits for it.
+  for (let i = 0; i < 40; i++) {
+    if (/POK:\s+POK-1-/.test(await app.lastText())) break;
+    await sleep(100);
+  }
+  assert.match(await app.lastText(), /POK:\s+POK-1-/);
 });
 
 test("T2 rounded up, T3 card exact", async () => {
@@ -79,7 +84,7 @@ test("T5 over 10 000 Kč for a company needs its name and address", async () => 
   const t = await c.pay("card");
   assert.match(t, /\n\s+DAŇOVÝ DOKLAD\n[\s\S]*Alza\.cz a\.s\.[\s\S]*x 12500,00 Kč bez DPH/);
   assert.equal(await c.page.inputValue("#buyer-name"), "", "cleared for the next customer");
-  const r = await app.post("/api/sale", { items: [{ position: 1, price_czk: "12100" }], payment_method: "card", buyer_ico: "27082440" });
+  const r = await app.post("/api/sale", { checkout_id: "e2e-ico-only", items: [{ position: 1, price_czk: "12100" }], payment_method: "card", buyer_ico: "27082440" });
   assert.equal(r.status, 400, "IČO alone is not enough");
   assert.equal((await report()).cash_rounding_hale, -40);
 });
