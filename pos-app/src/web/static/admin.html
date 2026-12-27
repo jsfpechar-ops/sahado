@@ -606,8 +606,9 @@ async function refreshLive() {
         `<div style="margin:6px 0;padding:6px;background:#fff;border:1px solid #fecaca;border-radius:6px">` +
           `<b>Účtenka č. ${it.receipt_no}</b> (${(it.total_hale / 100).toFixed(2).replace(".", ",")} Kč · ${it.sale_ts}) — pokusy: ${it.attempts}<br>` +
           `<span class="muted">${String(it.last_error || "").replace(/[<>&]/g, (c) => ({"<":"&lt;",">":"&gt;","&":"&amp;"}[c]))}</span><br>` +
-          `<button type="button" class="ghost" onclick="resolveOutbox(${it.outbox_id}, 'retry')">Zkusit znovu odeslat</button> ` +
-          `<button type="button" class="ghost" onclick="resolveOutbox(${it.outbox_id}, 'resolve')">Označit jako vyřešené</button>` +
+          `<button type="button" class="ghost" onclick="resolveOutbox(${it.outbox_id}, 'retry', false)">Zkusit znovu odeslat</button> ` +
+          `<button type="button" class="ghost" onclick="resolveOutbox(${it.outbox_id}, 'retry', true)">Odeslat s aktuálním EET</button> ` +
+          `<button type="button" class="ghost" onclick="resolveOutbox(${it.outbox_id}, 'resolve', false)">Označit jako vyřešené</button>` +
         `</div>`
       ).join("");
     } catch (_) {}
@@ -1003,18 +1004,22 @@ $("btn-rollback").onclick = async () => {
   }
   btn.disabled = false;
 };
-window.resolveOutbox = async (outboxId, action) => {
+window.resolveOutbox = async (outboxId, action, useCurrentIdentity = false) => {
   let note = "";
   if (action === "resolve") {
     note = prompt("Zadejte krátkou poznámku k vyřešení (např. ruční evidence / domluva s účetní):", "") || "";
     if (!note.trim()) return;
+  } else if (useCurrentIdentity) {
+    if (!confirm("Poslat odmítnutou účtenku znovu s aktuálně uloženým nastavením EET (EIČ, jednotka, pokladna)?")) {
+      return;
+    }
   } else if (!confirm("Poslat odmítnutou účtenku na úřad znovu?")) {
     return;
   }
   const r = await fetch(`/api/admin/outbox/${outboxId}/resolve`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-    body: JSON.stringify({ action, note }),
+    body: JSON.stringify({ action, note, use_current_identity: !!useCurrentIdentity }),
   });
   const d = await r.json();
   if (!r.ok) alert(`Chyba: ${d.error}`);

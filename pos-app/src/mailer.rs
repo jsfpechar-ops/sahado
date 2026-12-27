@@ -590,7 +590,7 @@ pub async fn send_owner_alert(
 /// Send an operational owner alert at most once per `dedup_key` (persisted in
 /// `sent_reports`). Safe no-op when SMTP credentials or recipient are missing.
 pub async fn send_owner_alert_once(
-    state: &Arc<crate::AppState>,
+    state: &crate::AppState,
     dedup_key: &str,
     subject: &str,
     body_text: &str,

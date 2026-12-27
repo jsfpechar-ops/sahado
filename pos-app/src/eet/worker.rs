@@ -13,7 +13,7 @@
 
 use crate::db::{format_utc_iso, get_sale_by_id, now_utc_iso};
 use crate::{eet::xml, AppState};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -151,10 +151,55 @@ pub fn list_failed_outbox(conn: &Connection) -> Result<Vec<FailedOutboxItem>, St
 
 /// Re-queue a `failed` outbox row for another send attempt (keeps `attempts` so
 /// EET still receives `prvni_zaslani=false` and a fresh `uuid_zpravy`).
+#[cfg(test)]
 pub fn retry_failed_outbox_row(conn: &mut Connection, outbox_id: i64) -> Result<(), String> {
+    retry_failed_outbox_row_with_identity(conn, outbox_id, None).map(|_| ())
+}
+
+/// Re-queue a `failed` outbox row, optionally replacing its stored EET identity
+/// `(eic, evidencni_jednotka, pokladni_zarizeni)` with corrected values from
+/// current settings. Returns a short audit description when the stored identity
+/// was changed.
+pub fn retry_failed_outbox_row_with_identity(
+    conn: &mut Connection,
+    outbox_id: i64,
+    new_identity: Option<(&str, &str, &str)>,
+) -> Result<Option<String>, String> {
+    let prev: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT eic, evidencni_jednotka, pokladni_zarizeni FROM eet_outbox WHERE id = ?1 AND status = 'failed'",
+            params![outbox_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((old_eic, old_ej, old_pz)) = prev else {
+        return Err("Položka nebyla nalezena ve stavu 'failed'.".into());
+    };
     let now = now_utc_iso();
-    let changed = conn
-        .execute(
+    let audit = if let Some((new_eic, new_ej, new_pz)) = new_identity {
+        conn.execute(
+            r#"UPDATE eet_outbox
+                  SET status = 'pending',
+                      next_retry_at = ?1,
+                      last_error = '',
+                      claim_token = NULL,
+                      claim_expires_at = NULL,
+                      eic = ?2,
+                      evidencni_jednotka = ?3,
+                      pokladni_zarizeni = ?4
+                WHERE id = ?5 AND status = 'failed'"#,
+            params![now, new_eic, new_ej, new_pz, outbox_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Some(format!(
+            "identita upravena: ({}/{}/{}) -> ({new_eic}/{new_ej}/{new_pz})",
+            old_eic.as_deref().unwrap_or(""),
+            old_ej.as_deref().unwrap_or(""),
+            old_pz.as_deref().unwrap_or(""),
+        ))
+    } else {
+        conn.execute(
             r#"UPDATE eet_outbox
                   SET status = 'pending',
                       next_retry_at = ?1,
@@ -165,10 +210,9 @@ pub fn retry_failed_outbox_row(conn: &mut Connection, outbox_id: i64) -> Result<
             params![now, outbox_id],
         )
         .map_err(|e| e.to_string())?;
-    if changed == 0 {
-        return Err("Položka nebyla nalezena ve stavu 'failed'.".into());
-    }
-    Ok(())
+        None
+    };
+    Ok(audit)
 }
 
 /// Mark a permanently rejected (`failed`) outbox row as resolved by support with
@@ -725,8 +769,46 @@ pub async fn send_outbox_row(
                 "failed to persist EET acknowledgement: {e}"
             )));
         }
-        for w in xml::extract_warnings(&text) {
-            tracing::warn!("EET warning {w} for receipt {}", sale.receipt_no);
+        let warnings = xml::extract_warnings(&text);
+        if !warnings.is_empty() {
+            let joined = warnings
+                .iter()
+                .map(|w| format!("varování {w}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let msg = format!("účtenka č. {}: {joined}", sale.receipt_no);
+            tracing::warn!("EET warning for receipt {}: {joined}", sale.receipt_no);
+            crate::ops::set_status(
+                state,
+                "eet_warning",
+                "error",
+                Some(crate::ops::Code::EetWarning.as_str()),
+                &msg,
+            );
+            crate::ops::record(
+                state,
+                "error",
+                crate::ops::Code::EetWarning.as_str(),
+                "eet",
+                &format!("varování GFŘ u účtenky č. {}: {joined}", sale.receipt_no),
+            );
+            let dedup_key = format!("eet_warning:{}:{joined}", crate::db::prague_today_ymd());
+            let body = format!(
+                "Finanční správa vrátila varování u účtenky č. {}.\n\n\
+                 Varování: {joined}\n\
+                 Odeslané EIČ: {}\n\n\
+                 Zkontrolujte v /admin -> EET, zda EIČ přesně odpovídá nahranému certifikátu a údajům provozovny.",
+                sale.receipt_no, data.eic_popl
+            );
+            crate::mailer::send_owner_alert_once(
+                state,
+                &dedup_key,
+                "POZOR: Varování EET od Finanční správy",
+                &body,
+            )
+            .await;
+        } else {
+            crate::ops::set_status(state, "eet_warning", "ok", None, "bez varování GFŘ");
         }
         return Ok(pok);
     }

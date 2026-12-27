@@ -595,6 +595,12 @@ impl Config {
         if !self.eet.eic.is_empty() {
             validate_eic(&self.eet.eic).map_err(v)?;
         }
+        if !self.eet.evidencni_jednotka.is_empty() {
+            validate_evidencni_jednotka(&self.eet.evidencni_jednotka).map_err(v)?;
+        }
+        if !self.eet.pokladni_zarizeni.is_empty() {
+            validate_pokladni_zarizeni(&self.eet.pokladni_zarizeni).map_err(v)?;
+        }
         if self.mail.enabled
             && !self.mail.report_period.eq_ignore_ascii_case("monthly")
             && !self.mail.report_period.eq_ignore_ascii_case("quarterly")
@@ -626,6 +632,18 @@ impl Config {
     pub fn has_test_identity(&self) -> bool {
         self.has_test_shop_identity()
             || TEST_EICS.iter().any(|t| self.eet.eic.trim().eq_ignore_ascii_case(t))
+    }
+
+    /// Shop name or address is empty or still set to the playground template values?
+    pub fn has_test_shop_name_or_address(&self) -> bool {
+        let name = self.shop.name.trim();
+        let addr = self.shop.address.trim();
+        let name_upper = name.to_ascii_uppercase();
+        name.is_empty()
+            || addr.is_empty()
+            || name_upper.contains("TEST PROVOZOVNA")
+            || name_upper.contains("PLAYGROUND")
+            || addr.eq_ignore_ascii_case("Testovaci 1, 100 00 Praha")
     }
 
     pub fn is_playground(&self) -> bool {
@@ -1068,6 +1086,36 @@ pub fn validate_eic(eic: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate EET `id_jednotky` (IdEvidJednotkyType): `[1-9][0-9]{0,8}` (1..=999999999).
+pub fn validate_evidencni_jednotka(v: &str) -> Result<(), String> {
+    let s = v.trim();
+    let ok = (1..=9).contains(&s.len())
+        && s.as_bytes().first().is_some_and(|b| (b'1'..=b'9').contains(b))
+        && s.bytes().all(|b| b.is_ascii_digit());
+    if !ok {
+        return Err(
+            "Evidenční jednotka musí být celé číslo od 1 do 999999999 bez úvodních nul".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Validate EET `id_pokl` (string20): `[0-9a-zA-Z\.,:;/#\-_ ]{1,20}` (not whitespace-only).
+pub fn validate_pokladni_zarizeni(v: &str) -> Result<(), String> {
+    let s = v.trim();
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '.' | ',' | ':' | ';' | '/' | '#' | '-' | '_' | ' ')
+    };
+    if s.is_empty() || s.len() > 20 || !s.chars().all(allowed) {
+        return Err(
+            "Označení pokladního zařízení musí mít 1 až 20 znaků (písmena bez diakritiky, číslice a .,:;/#-_ )"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Validate IČO (8 digits) and DIČ (CZ + 8..10 digits) formats.
 pub fn validate_shop_identity(ico: &str, dic: &str) -> Result<(), String> {
     let ico_ok = ico.len() == 8 && ico.chars().all(|c| c.is_ascii_digit());
@@ -1099,6 +1147,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn eet_unit_and_device_validation_matches_official_schema() {
+        use super::{validate_evidencni_jednotka, validate_pokladni_zarizeni};
+        assert!(validate_evidencni_jednotka("1").is_ok());
+        assert!(validate_evidencni_jednotka("181").is_ok());
+        assert!(validate_evidencni_jednotka("999999999").is_ok());
+        assert!(validate_evidencni_jednotka("").is_err());
+        assert!(validate_evidencni_jednotka("0").is_err());
+        assert!(validate_evidencni_jednotka("01").is_err());
+        assert!(validate_evidencni_jednotka("1000000000").is_err());
+        assert!(validate_evidencni_jednotka("<b>1</b>").is_err());
+
+        assert!(validate_pokladni_zarizeni("POS-01").is_ok());
+        assert!(validate_pokladni_zarizeni("A1_.:;/#- 9").is_ok());
+        assert!(validate_pokladni_zarizeni("12345678901234567890").is_ok());
+        assert!(validate_pokladni_zarizeni("").is_err());
+        assert!(validate_pokladni_zarizeni("   ").is_err());
+        assert!(validate_pokladni_zarizeni("123456789012345678901").is_err());
+        assert!(validate_pokladni_zarizeni("<script>alert(1)</script>").is_err());
     }
 
     #[test]
