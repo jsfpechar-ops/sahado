@@ -101,6 +101,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
         .route("/api/admin/daily-report", get(api_daily_report))
         .route("/api/admin/daily-report/print", post(api_daily_report_print))
+        .route("/api/admin/monthly-report/{ym}", get(api_monthly_report))
+        .route("/api/admin/monthly-report/{ym}/print", post(api_monthly_report_print))
         .route("/api/ares/{ico}", get(api_ares))
         .route("/api/receipts", get(api_receipts_list))
         .route("/api/receipts/{receipt_no}", get(api_receipt_detail))
@@ -2608,6 +2610,73 @@ async fn api_daily_report_print(
                 crate::ops::Code::HwPrintFail.as_str(),
                 "hardware",
                 &format!("tisk denní uzávěrky {ymd}: {e}"),
+            );
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
+        }
+    }
+}
+
+async fn load_monthly_report_for_web(s: &Arc<AppState>, ym: &str) -> Result<db::DailyReport, (StatusCode, String)> {
+    let Some((y, m)) = parse_year_month(ym) else {
+        return Err((StatusCode::BAD_REQUEST, "Vyberte měsíc.".into()));
+    };
+    let (archive_dir, mode) = archive_place(s);
+    let st = s.clone();
+    let ym_owned = format!("{y:04}-{m:02}");
+    let res = tokio::task::spawn_blocking(move || {
+        crate::ops::with_live_snapshot(&st, |db| {
+            crate::archive::with_month(db, &archive_dir, mode, y, m, |c| {
+                db::monthly_report(c, &ym_owned)
+            })
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    res.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+/// GET /api/admin/monthly-report/{ym} — monthly summary metrics + formatted thermal slip.
+async fn api_monthly_report(
+    State(s): State<Arc<AppState>>,
+    Path(ym): Path<String>,
+) -> Response {
+    let report = match load_monthly_report_for_web(&s, &ym).await {
+        Ok(r) => r,
+        Err((code, msg)) => return (code, Json(json!({"error": msg}))).into_response(),
+    };
+    let cfg = s.cfg();
+    let text = crate::receipt::render_monthly_report(&cfg, &report);
+    Json(json!({
+        "report": report,
+        "text": text,
+        "vat_rates": { "basic": cfg.vat.basic_rate, "reduced": cfg.vat.reduced_rate },
+    }))
+    .into_response()
+}
+
+/// POST /api/admin/monthly-report/{ym}/print — print the monthly summary slip (never kicks drawer).
+async fn api_monthly_report_print(
+    State(s): State<Arc<AppState>>,
+    Path(ym): Path<String>,
+) -> Response {
+    let report = match load_monthly_report_for_web(&s, &ym).await {
+        Ok(r) => r,
+        Err((code, msg)) => return (code, Json(json!({"error": msg}))).into_response(),
+    };
+    let text = crate::receipt::render_monthly_report(&s.cfg(), &report);
+    let hw = s.hardware.clone();
+    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
+        .await
+        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    match res {
+        Ok(()) => Json(json!({ "ok": true, "ym": report.date, "msg": format!("Měsíční uzávěrka za {} odeslána na tiskárnu.", report.date) })).into_response(),
+        Err(e) => {
+            crate::ops::record(
+                &s,
+                "warn",
+                crate::ops::Code::HwPrintFail.as_str(),
+                "hardware",
+                &format!("tisk měsíční uzávěrky {}: {e}", report.date),
             );
             (StatusCode::BAD_GATEWAY, Json(json!({"error": e.to_string()}))).into_response()
         }

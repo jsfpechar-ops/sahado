@@ -2064,6 +2064,25 @@ pub fn validate_ymd(ymd: &str) -> Result<(), String> {
 /// Prague local date (guaranteed by `format_prague_rfc3339`).
 pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
     validate_ymd(ymd).map_err(DbError::Invalid)?;
+    period_report(conn, 10, ymd)
+}
+
+/// Compute the Monthly Summary ("Měsíční uzávěrka") for one Czech calendar
+/// month (`"YYYY-MM"`). Aggregates every sale and refund booked in that month.
+pub fn monthly_report(conn: &Connection, ym: &str) -> DbResult<DailyReport> {
+    let b = ym.as_bytes();
+    let ok = b.len() == 7
+        && b[4] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..].iter().all(u8::is_ascii_digit)
+        && (1..=12).contains(&ym[5..7].parse::<u32>().unwrap_or(0));
+    if !ok {
+        return Err(DbError::Invalid("měsíc musí být ve formátu RRRR-MM".into()));
+    }
+    period_report(conn, 7, ym)
+}
+
+fn period_report(conn: &Connection, prefix_len: usize, period: &str) -> DbResult<DailyReport> {
     let row = conn.query_row(
         &format!(r#"SELECT
             COALESCE(SUM(CASE WHEN is_storno = 0 THEN 1 ELSE 0 END), 0),
@@ -2085,8 +2104,8 @@ pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
             COALESCE(SUM({CASH_ROUNDING_SQL}), 0),
             COALESCE(SUM(CASE WHEN is_qr = 1 THEN total_hale ELSE 0 END), 0)
            FROM sales
-           WHERE substr(ts, 1, 10) = ?1"#),
-        params![ymd],
+           WHERE substr(ts, 1, {prefix_len}) = ?1"#),
+        params![period],
         |r| {
             let cash_sales: i64 = r.get(4)?;
             let cash_storno: i64 = r.get(5)?;
@@ -2094,7 +2113,7 @@ pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
             let card_storno: i64 = r.get(7)?;
             let total_net: i64 = r.get(13)?;
             Ok(DailyReport {
-                date: ymd.to_string(),
+                date: period.to_string(),
                 sale_count: r.get(0)?,
                 storno_count: r.get(1)?,
                 first_receipt_no: r.get(2)?,
@@ -3395,5 +3414,26 @@ mod tests {
         assert!(validate_ymd("2101-02-29").is_err());
         assert!(validate_ymd("2100-12-31").is_ok());
         assert!(validate_ymd("2101-01-01").is_ok());
+    }
+
+    #[test]
+    fn monthly_report_aggregates_all_days_in_month_and_excludes_others() {
+        let mut conn = test_conn();
+        let s1 = cash_sale(&mut conn, 10_000);
+        let s2 = cash_sale(&mut conn, 25_000);
+        let s3 = cash_sale(&mut conn, 99_900);
+        conn.execute("UPDATE sales SET ts = '2026-11-02T10:00:00+01:00' WHERE receipt_no = ?1", params![s1.receipt_no]).unwrap();
+        conn.execute("UPDATE sales SET ts = '2026-11-29T18:30:00+01:00' WHERE receipt_no = ?1", params![s2.receipt_no]).unwrap();
+        conn.execute("UPDATE sales SET ts = '2026-12-01T09:00:00+01:00' WHERE receipt_no = ?1", params![s3.receipt_no]).unwrap();
+
+        let nov = monthly_report(&conn, "2026-11").unwrap();
+        assert_eq!(nov.date, "2026-11");
+        assert_eq!(nov.sale_count, 2);
+        assert_eq!(nov.total_net_hale, 35_000);
+        assert_eq!(nov.first_receipt_no, Some(s1.receipt_no));
+        assert_eq!(nov.last_receipt_no, Some(s2.receipt_no));
+
+        assert!(monthly_report(&conn, "2026-13").is_err());
+        assert!(monthly_report(&conn, "2026-11-01").is_err());
     }
 }

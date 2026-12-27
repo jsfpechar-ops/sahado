@@ -103,11 +103,16 @@
     <label for="resend-ym">Měsíc</label>
     <select id="resend-ym"></select>
     <div class="hw-actions">
-      <button id="btn-resend" class="primary">Odeslat účetní e-mailem</button>
+      <button id="btn-monthly-print" type="button" class="primary">🖨 Vytisknout měsíční uzávěrku</button>
+      <button id="btn-resend" class="ghost">Odeslat účetní e-mailem</button>
       <button id="btn-ucetni" type="button" class="ghost">Uložit soubor do počítače</button>
       <button id="btn-ucetni-detail" type="button" class="ghost">Uložit podrobně po účtenkách</button>
     </div>
     <div id="resend-result"></div>
+    <details id="monthly-preview-wrap" style="margin-top:8px">
+      <summary style="cursor:pointer;font-size:.9rem">Náhled měsíční uzávěrky</summary>
+      <pre id="monthly-preview" class="receipt-preview" style="margin-top:6px"></pre>
+    </details>
   </div>
 
   <div class="card" data-view="firma">
@@ -645,6 +650,29 @@ const downloadUcetni = (query) => {
 };
 $("btn-ucetni").onclick = () => downloadUcetni("");
 $("btn-ucetni-detail").onclick = () => downloadUcetni("?detail=1");
+async function loadMonthlyPreview() {
+  const ym = $("resend-ym").value.trim();
+  if (!/^\d{4}-\d{2}$/.test(ym)) { $("monthly-preview").textContent = ""; return; }
+  $("monthly-preview").textContent = "načítám…";
+  const r = await fetch(`/api/admin/monthly-report/${encodeURIComponent(ym)}`);
+  const d = await r.json().catch(() => ({}));
+  $("monthly-preview").textContent = r.ok ? (d.text || "") : `Chyba: ${d.error || "nelze načíst"}`;
+}
+$("monthly-preview-wrap").ontoggle = () => {
+  if ($("monthly-preview-wrap").open) loadMonthlyPreview();
+};
+$("resend-ym").onchange = () => {
+  if ($("monthly-preview-wrap").open) loadMonthlyPreview();
+};
+$("btn-monthly-print").onclick = async () => {
+  const ym = $("resend-ym").value.trim();
+  if (!/^\d{4}-\d{2}$/.test(ym)) { setResult("resend-result", false, "Vyberte měsíc."); return; }
+  const out = await posAction($("btn-monthly-print"), { busy: "Tisknu…", fallback: "Měsíční uzávěrku se nepodařilo vytisknout. Zkontrolujte tiskárnu a papír." }, async (signal) => {
+    const { ok, data } = await posJson(`/api/admin/monthly-report/${encodeURIComponent(ym)}/print`, { method: "POST", headers: {"X-Requested-With":"pos-ui"} }, signal);
+    return { ok, message: ok ? (data.msg || `Měsíční uzávěrka za ${ym} odeslána na tiskárnu.`) : `Chyba tisku: ${data.error || "Zkontrolujte tiskárnu a papír."}` };
+  });
+  if (out) setResult("resend-result", out.ok, out.message);
+};
 async function saveMail() {
   const own = $("mail-user").value.trim();
   const out = await posAction($("btn-mail-save"), { busy: "Ukládám…", fallback: SAVE_FAIL }, async (signal) => {

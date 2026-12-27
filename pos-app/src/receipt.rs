@@ -271,6 +271,23 @@ pub fn render_payment_slip(cfg: &Config, amount_hale: i64, symbol: Option<i64>) 
 /// calendar day. Shows exact net cash expected in the cash drawer, net card
 /// sales, stornos, VAT breakdown by configured rates, and EET queue state.
 pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String {
+    render_period_report(cfg, report, "DENNÍ UZÁVĚRKA (Z-REPORT)", "Datum", "HOTOVOST V KASE:")
+}
+
+/// Plain-text thermal Monthly Summary ("Měsíční uzávěrka") for one calendar
+/// month (`YYYY-MM`). Prints one concise summary slip with monthly totals,
+/// payment breakdown, VAT breakdown, and EET counts for the accountant.
+pub fn render_monthly_report(cfg: &Config, report: &crate::db::DailyReport) -> String {
+    render_period_report(cfg, report, "MĚSÍČNÍ UZÁVĚRKA", "Období", "HOTOVOST CELKEM:")
+}
+
+fn render_period_report(
+    cfg: &Config,
+    report: &crate::db::DailyReport,
+    title: &str,
+    period_label: &str,
+    cash_total_label: &str,
+) -> String {
     let mut out = String::new();
     let w = cfg.hardware.printer_cols.clamp(28, 48);
     let line = "-".repeat(w);
@@ -279,10 +296,10 @@ pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String 
     if cfg.is_playground() {
         out.push_str("*** TEST REŽIM (PLAYGROUND) ***\n");
     }
-    out.push_str(&format!("{}\n", center("DENNÍ UZÁVĚRKA (Z-REPORT)", w)));
+    out.push_str(&format!("{}\n", center(title, w)));
     out.push_str(&format!("{}\n", center(&cfg.shop.name, w)));
     out.push_str(&format!("IČO: {}  DIČ: {}\n", cfg.shop.ico, cfg.shop.dic));
-    out.push_str(&format!("Datum: {}\n", report.date));
+    out.push_str(&format!("{period_label}: {}\n", report.date));
     out.push_str(&format!("Vytvořeno: {}\n", pretty_ts(&crate::db::now_rfc3339())));
     out.push_str(&eq);
     out.push('\n');
@@ -316,7 +333,7 @@ pub fn render_z_report(cfg: &Config, report: &crate::db::DailyReport) -> String 
         ));
     }
     out.push_str(&format!(
-        "HOTOVOST V KASE: {:>10} Kč\n",
+        "{cash_total_label:<16} {:>10} Kč\n",
         fmt_czk_comma(report.cash_net_hale + report.cash_rounding_hale)
     ));
     out.push_str(&line);
@@ -826,5 +843,42 @@ mod tests {
         // Sale without any electronics prints no RP lines at all.
         let plain = render_receipt(&cfg80, &test_sale(10_000));
         assert!(!plain.contains("recykl. příspěvku"), "{plain}");
+    }
+
+    #[test]
+    fn monthly_report_renders_month_summary_header_and_totals() {
+        let cfg = test_cfg();
+        let rep = crate::db::DailyReport {
+            date: "2026-12".into(),
+            sale_count: 120,
+            storno_count: 2,
+            first_receipt_no: Some(1),
+            last_receipt_no: Some(122),
+            cash_sales_hale: 8_000_000,
+            cash_storno_hale: -100_000,
+            cash_net_hale: 7_900_000,
+            cash_rounding_hale: 0,
+            card_sales_hale: 4_500_000,
+            card_storno_hale: 0,
+            card_net_hale: 4_500_000,
+            qr_net_hale: 0,
+            total_net_hale: 12_400_000,
+            vat: VatSummary {
+                zaklad_basic: 10_247_934,
+                dph_basic: 2_152_066,
+                zaklad_reduced: 0,
+                dph_reduced: 0,
+                osvobozeno: 0,
+                celkem: 12_400_000,
+            },
+            eet_sent_count: 122,
+            eet_pending_count: 0,
+        };
+        let txt = render_monthly_report(&cfg, &rep);
+        assert!(txt.contains("MĚSÍČNÍ UZÁVĚRKA"), "{txt}");
+        assert!(txt.contains("Období: 2026-12"), "{txt}");
+        assert!(txt.contains("HOTOVOST CELKEM:"), "{txt}");
+        assert!(txt.contains("CELKEM ČISTÁ:"), "{txt}");
+        assert!(txt.contains("124000,00 Kč"), "{txt}");
     }
 }

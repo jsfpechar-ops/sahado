@@ -151,6 +151,8 @@ window.POS_VI = {
 "např. Otevírací doba nebo poznámka k recyklačnímu příspěvku": "vd. Giờ mở cửa hoặc ghi chú phí tái chế",
 "Recyklační příspěvek v Kč za 1 ks (jen elektro, jinak prázdné)": "Phí tái chế (Kč / 1 sp, chỉ đồ điện tử, còn lại để trống)",
 "např. 1,50": "vd. 1,50",
+"🖨 Vytisknout měsíční uzávěrku": "🖨 In tổng kết tháng",
+"Náhled měsíční uzávěrky": "Xem trước tổng kết tháng",
 "Další údaje, nemusí být": "Thông tin thêm, không bắt buộc",
 "Jméno, které se tiskne na účtenku jako „Vystavil“": "Tên in trên hóa đơn ở dòng „Vystavil“ (người lập)",
 "Číslo provozovny": "Số địa điểm kinh doanh",
