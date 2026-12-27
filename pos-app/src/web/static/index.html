@@ -22,7 +22,7 @@
 </script>
 <div id="header-stack" class="header-stack">
   <div id="banner" class="banner hidden">ZKUŠEBNÍ REŽIM: účtenky nejsou platné</div>
-  <div id="hw-alert" class="hw-alert hidden" role="alert"><span id="hw-alert-text"></span> <a href="/admin#tiskarna">Najít zařízení</a></div>
+  <div id="hw-alert" class="hw-alert hidden" role="alert"><span id="hw-alert-text"></span> <a href="/admin#tiskarna">Najít zařízení</a><button type="button" id="hw-alert-close" class="hw-alert-close" aria-label="Zavřít upozornění">×</button></div>
   <div id="print-fail-bar" class="banner ops-banner hidden" role="alert">
     <span id="print-fail-text">Prodej uložen. Vytisknout účtenku</span>
     <button type="button" id="print-fail-retry" class="topbar-btn">Vytisknout účtenku</button>
@@ -351,8 +351,16 @@ async function checkOpsHealth() {
     txt.textContent = sig.label || "Vše v pořádku";
     pill.dataset.detail = sig.detail || "";
     const hw = document.getElementById("hw-alert");
-    hw.classList.toggle("hidden", !sig.hardware_alert);
-    if (sig.hardware_alert) document.getElementById("hw-alert-text").textContent = sig.hardware_alert + ". Zkontrolujte kabel a zapnutí.";
+    const alertMsg = sig.hardware_alert || "";
+    hw.dataset.alert = alertMsg;
+    if (!alertMsg) {
+      sessionStorage.removeItem("hwAlertDismissed");
+      hw.classList.add("hidden");
+    } else {
+      document.getElementById("hw-alert-text").textContent = alertMsg + ". Zkontrolujte kabel a zapnutí.";
+      const dismissed = sessionStorage.getItem("hwAlertDismissed") === alertMsg;
+      hw.classList.toggle("hidden", dismissed);
+    }
     if (typeof window.reconcilePendingCheckout === "function") {
       window.reconcilePendingCheckout();
     }
@@ -372,6 +380,11 @@ setInterval(checkOpsHealth, 10000);
     document.getElementById("setup-notice").classList.remove("hidden");
   } catch (e) {}
 })();
+document.getElementById("hw-alert-close").onclick = () => {
+  const hw = document.getElementById("hw-alert");
+  if (hw.dataset.alert) sessionStorage.setItem("hwAlertDismissed", hw.dataset.alert);
+  hw.classList.add("hidden");
+};
 document.getElementById("setup-notice-dismiss").onclick = () =>
   document.getElementById("setup-notice").classList.add("hidden");
 </script>
