@@ -158,7 +158,7 @@ mod imp {
             return None;
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(OsString::from_wide(&buf[..end]).to_string_lossy().into_owned())
+        Some(OsString::from_wide(buf.get(..end).unwrap_or(&[])).to_string_lossy().into_owned())
     }
 
     pub fn list_windows_printers() -> Vec<WindowsPrinterInfo> {
@@ -252,7 +252,7 @@ mod imp {
         printer_name: &str,
         doc_name: &str,
         data: &[u8],
-    ) -> Result<(), HardwareError> {
+    ) -> Result<Option<u32>, HardwareError> {
         if printer_name.trim().is_empty() {
             return Err(HardwareError::Spooler("název tiskárny není nastaven".into()));
         }
@@ -292,17 +292,20 @@ mod imp {
 
         let mut written_total = 0usize;
         while written_total < data.len() {
-            let chunk = &data[written_total..];
+            let Some(chunk) = data.get(written_total..) else {
+                break;
+            };
+            let chunk_len = chunk.len().min(u32::MAX as usize) as u32;
             let mut written: u32 = 0;
             let ok = unsafe {
                 WritePrinter(
                     handle,
                     chunk.as_ptr() as *const c_void,
-                    chunk.len().min(u32::MAX as usize) as u32,
+                    chunk_len,
                     &mut written,
                 )
             };
-            if ok == 0 || written == 0 {
+            if ok == 0 || written == 0 || written > chunk_len {
                 let err = std::io::Error::last_os_error();
                 unsafe {
                     EndPagePrinter(handle);
@@ -312,14 +315,32 @@ mod imp {
                     "zápis na tiskárnu '{printer_name}' selhal: {err}"
                 )));
             }
-            written_total += written as usize;
+            written_total = written_total.saturating_add(written as usize);
         }
 
-        unsafe {
-            EndPagePrinter(handle);
-            EndDocPrinter(handle);
+        let end_page_ok = unsafe { EndPagePrinter(handle) };
+        let end_page_err = if end_page_ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        let end_doc_ok = unsafe { EndDocPrinter(handle) };
+        let end_doc_err = if end_doc_ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        if let Some(err) = end_page_err {
+            return Err(HardwareError::Spooler(format!(
+                "EndPagePrinter selhal pro '{printer_name}' (úloha #{job_id}): {err}"
+            )));
         }
-        Ok(())
+        if let Some(err) = end_doc_err {
+            return Err(HardwareError::Spooler(format!(
+                "EndDocPrinter selhal pro '{printer_name}' (úloha #{job_id}): {err}"
+            )));
+        }
+        Ok(Some(job_id))
     }
     /// 1-click helper: binds the first unused (or first detected) Windows USB printer
     /// port (`USB001`..) to Windows' built-in `Generic / Text Only` driver so ESC/POS
@@ -400,7 +421,7 @@ mod imp {
         printer_name: &str,
         _doc_name: &str,
         _data: &[u8],
-    ) -> Result<(), HardwareError> {
+    ) -> Result<Option<u32>, HardwareError> {
         Err(HardwareError::Spooler(format!(
             "Windows tiskový spooler ('{printer_name}') je dostupný pouze na Windows"
         )))

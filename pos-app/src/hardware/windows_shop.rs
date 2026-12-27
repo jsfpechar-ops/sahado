@@ -253,7 +253,9 @@ pub fn build_pole_bytes(line1: &str, line2: &str, protocol: &str, codepage: &str
 pub fn build_test_receipt(shop_name: &str, cols: usize, codepage: &str) -> String {
     let w = cols.clamp(28, 48);
     let sep = "-".repeat(w);
-    let ruler: String = (1..=w).map(|i| char::from_digit((i % 10) as u32, 10).unwrap()).collect();
+    let ruler: String = (1..=w)
+        .map(|i| char::from_digit((i % 10) as u32, 10).unwrap_or('0'))
+        .collect();
     format!(
         "*** TEST TISKÁRNY ***\n\
          {shop_name}\n\
@@ -319,7 +321,7 @@ fn write_serial_oneshot(
 pub fn send_printer_raw(cfg: &HardwareCfg, doc_name: &str, bytes: &[u8]) -> Result<(), HardwareError> {
     match cfg.printer_transport.as_str() {
         "none" => Ok(()),
-        "windows_spooler" => write_raw_to_printer(&cfg.printer_port, doc_name, bytes),
+        "windows_spooler" => write_raw_to_printer(&cfg.printer_port, doc_name, bytes).map(|_| ()),
         "tcp" => write_tcp_raw(&cfg.printer_port, bytes),
         _ => {
             write_serial_oneshot(
@@ -491,11 +493,15 @@ impl WindowsShopHardware {
         baud: u32,
         bytes: &[u8],
     ) -> Result<(), HardwareError> {
-        let mut guard = slot.lock().unwrap();
+        let mut guard = slot
+            .lock()
+            .map_err(|_| HardwareError::Serial("interní chyba zámku sériového portu".into()))?;
         if guard.is_none() {
             *guard = Some(Self::open_serial(id, baud)?);
         }
-        let cached = guard.as_mut().unwrap();
+        let Some(cached) = guard.as_mut() else {
+            return Err(HardwareError::Serial("sériový port není otevřen".into()));
+        };
         if let Err(e) = cached.handle.write_all(bytes) {
             let old_name = cached.resolved_name.clone();
             tracing::warn!("hardware write failed on {old_name}, attempting verified reopen/rebind: {e}");
@@ -514,11 +520,11 @@ impl WindowsShopHardware {
         Ok(())
     }
 
-    fn write_printer_bytes(&self, cfg: &HardwareCfg, doc_name: &str, bytes: &[u8]) -> Result<(), HardwareError> {
+    fn write_printer_bytes(&self, cfg: &HardwareCfg, doc_name: &str, bytes: &[u8]) -> Result<Option<u32>, HardwareError> {
         match cfg.printer_transport.as_str() {
-            "none" => Ok(()),
+            "none" => Ok(None),
             "windows_spooler" => write_raw_to_printer(&cfg.printer_port, doc_name, bytes),
-            "tcp" => write_tcp_raw(&cfg.printer_port, bytes),
+            "tcp" => write_tcp_raw(&cfg.printer_port, bytes).map(|()| None),
             _ => Self::write_serial_selfhealing(
                 &self.printer,
                 SerialIdentity {
@@ -530,19 +536,20 @@ impl WindowsShopHardware {
                 },
                 cfg.printer_baud,
                 bytes,
-            ),
+            )
+            .map(|()| None),
         }
     }
 }
 
 impl HardwareAdapter for WindowsShopHardware {
     fn pole_busy(&self) -> Option<String> {
-        let cfg = self.cfg.read().unwrap().clone();
+        let cfg = self.cfg.read().ok()?.clone();
         if cfg.pole_transport == "none" {
             return None;
         }
         // Already open by us: nothing else can be holding it.
-        let guard = self.pole.lock().unwrap();
+        let guard = self.pole.lock().ok()?;
         if guard.is_some() {
             return None;
         }
@@ -558,28 +565,45 @@ impl HardwareAdapter for WindowsShopHardware {
     }
 
     fn print_receipt(&self, receipt_text: &str) -> Result<(), HardwareError> {
-        let cfg = self.cfg.read().unwrap().clone();
+        self.print_receipt_with_job_id(receipt_text).map(|_| ())
+    }
+
+    fn print_receipt_with_job_id(&self, receipt_text: &str) -> Result<Option<u32>, HardwareError> {
+        let cfg = self
+            .cfg
+            .read()
+            .map_err(|_| HardwareError::Printer("interní chyba zámku konfigurace tiskárny".into()))?
+            .clone();
         if cfg.printer_transport == "none" {
-            return Ok(());
+            return Ok(None);
         }
         let bytes = build_receipt_bytes(receipt_text, &cfg.codepage);
         self.write_printer_bytes(&cfg, "POS Uctenka", &bytes)
     }
 
     fn print_payment_slip(&self, text: &str, qr_text: &str) -> Result<(), HardwareError> {
-        let cfg = self.cfg.read().unwrap().clone();
+        let cfg = self
+            .cfg
+            .read()
+            .map_err(|_| HardwareError::Printer("interní chyba zámku konfigurace tiskárny".into()))?
+            .clone();
         let picture = crate::qrpay::escpos_qr(qr_text)
             .filter(|_| cfg.printer_transport != "none")
             .ok_or_else(|| HardwareError::Printer("payment code cannot be printed".into()))?;
         // The receipt bytes end with feed + cut; the picture goes just before them.
         let mut bytes = build_receipt_bytes(text, &cfg.codepage);
-        let end = bytes.len() - cut_bytes().len() - 3;
+        let tail = cut_bytes().len() + 3;
+        let end = bytes.len().saturating_sub(tail);
         bytes.splice(end..end, picture);
-        self.write_printer_bytes(&cfg, "POS QR platba", &bytes)
+        self.write_printer_bytes(&cfg, "POS QR platba", &bytes).map(|_| ())
     }
 
     fn kick_drawer(&self) -> Result<(), HardwareError> {
-        let cfg = self.cfg.read().unwrap().clone();
+        let cfg = self
+            .cfg
+            .read()
+            .map_err(|_| HardwareError::Printer("interní chyba zámku konfigurace zásuvky".into()))?
+            .clone();
         let kick = drawer_kick_bytes(cfg.drawer_pin);
         match cfg.drawer_mode.as_str() {
             "none" => Ok(()),
@@ -599,13 +623,17 @@ impl HardwareAdapter for WindowsShopHardware {
                 if cfg.printer_transport == "none" {
                     return Ok(());
                 }
-                self.write_printer_bytes(&cfg, "POS Pokladni Zasuvka", &kick)
+                self.write_printer_bytes(&cfg, "POS Pokladni Zasuvka", &kick).map(|_| ())
             }
         }
     }
 
     fn pole_display(&self, line1: &str, line2: &str) -> Result<(), HardwareError> {
-        let cfg = self.cfg.read().unwrap().clone();
+        let cfg = self
+            .cfg
+            .read()
+            .map_err(|_| HardwareError::Serial("interní chyba zámku konfigurace displeje".into()))?
+            .clone();
         if cfg.pole_transport == "none" || cfg.pole_port.trim().is_empty() {
             return Ok(());
         }
@@ -630,11 +658,19 @@ impl HardwareAdapter for WindowsShopHardware {
     }
 
     fn reload_config(&self, cfg: &HardwareCfg) {
-        *self.cfg.write().unwrap() = cfg.clone();
+        if let Ok(mut w) = self.cfg.write() {
+            *w = cfg.clone();
+        }
         // Drop cached handles so new ports/bauds take effect on the next call.
-        *self.pole.lock().unwrap() = None;
-        *self.printer.lock().unwrap() = None;
-        *self.drawer.lock().unwrap() = None;
+        if let Ok(mut p) = self.pole.lock() {
+            *p = None;
+        }
+        if let Ok(mut p) = self.printer.lock() {
+            *p = None;
+        }
+        if let Ok(mut d) = self.drawer.lock() {
+            *d = None;
+        }
         tracing::info!(
             "hardware config reloaded live: printer={}({}), drawer={}({}), pole={}({}/{}), scanner={}",
             cfg.printer_transport,
@@ -649,7 +685,9 @@ impl HardwareAdapter for WindowsShopHardware {
     }
 
     fn preview(&self) -> serde_json::Value {
-        let cfg = self.cfg.read().unwrap();
+        let Ok(cfg) = self.cfg.read() else {
+            return serde_json::json!({"adapter": "windows_shop", "error": "lock poisoned"});
+        };
         serde_json::json!({
             "adapter": "windows_shop",
             "supported": true,

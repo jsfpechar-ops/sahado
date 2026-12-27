@@ -62,7 +62,10 @@ impl MockHardware {
 impl HardwareAdapter for MockHardware {
     fn print_receipt(&self, receipt_text: &str) -> Result<(), HardwareError> {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| HardwareError::Printer("interní chyba zámku mock tiskárny".into()))?;
             st.last_receipt = receipt_text.to_string();
         }
         let mut buf = String::from("[PRINT_RECEIPT]\n");
@@ -77,7 +80,10 @@ impl HardwareAdapter for MockHardware {
 
     fn kick_drawer(&self) -> Result<(), HardwareError> {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| HardwareError::Printer("interní chyba zámku mock zásuvky".into()))?;
             st.drawer_kicks += 1;
         }
         self.append("[CASH_DRAWER_KICK]")
@@ -85,7 +91,10 @@ impl HardwareAdapter for MockHardware {
 
     fn pole_display(&self, line1: &str, line2: &str) -> Result<(), HardwareError> {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| HardwareError::Printer("interní chyba zámku mock displeje".into()))?;
             st.pole_line1 = line1.to_string();
             st.pole_line2 = line2.to_string();
         }
@@ -93,7 +102,9 @@ impl HardwareAdapter for MockHardware {
     }
 
     fn preview(&self) -> serde_json::Value {
-        let st = self.state.lock().unwrap();
+        let Ok(st) = self.state.lock() else {
+            return serde_json::json!({"adapter": "mock", "error": "lock poisoned"});
+        };
         serde_json::json!({
             "adapter": "mock",
             "last_receipt": st.last_receipt,

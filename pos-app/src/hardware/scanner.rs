@@ -56,11 +56,12 @@ impl ScannerHub {
             ts: crate::db::now_rfc3339(),
         };
         {
-            let mut q = self.recent.lock().unwrap();
-            if q.len() >= RECENT_CAP {
-                q.pop_front();
+            if let Ok(mut q) = self.recent.lock() {
+                if q.len() >= RECENT_CAP {
+                    q.pop_front();
+                }
+                q.push_back(ev.clone());
             }
-            q.push_back(ev.clone());
         }
         let _ = self.tx.send(ev.clone());
         Some(ev)
@@ -89,7 +90,9 @@ impl ScannerHub {
     }
 
     fn events_after(&self, after_seq: u64) -> Vec<ScannedEvent> {
-        let q = self.recent.lock().unwrap();
+        let Ok(q) = self.recent.lock() else {
+            return Vec::new();
+        };
         q.iter().filter(|e| e.seq > after_seq).cloned().collect()
     }
 
@@ -97,14 +100,18 @@ impl ScannerHub {
     /// match `cfg.scanner_mode` / `cfg.scanner_port`.
     pub fn reconfigure(self: &Arc<Self>, cfg: &HardwareCfg, enabled: bool) {
         // Stop any running worker first.
-        if let Some(flag) = self.worker_stop.lock().unwrap().take() {
-            flag.store(true, Ordering::SeqCst);
+        if let Ok(mut slot) = self.worker_stop.lock() {
+            if let Some(flag) = slot.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
         if !enabled || cfg.scanner_mode != "serial" || cfg.scanner_port.trim().is_empty() {
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        *self.worker_stop.lock().unwrap() = Some(stop.clone());
+        if let Ok(mut slot) = self.worker_stop.lock() {
+            *slot = Some(stop.clone());
+        }
         let hub = self.clone();
         let port = cfg.scanner_port.clone();
         let baud = cfg.scanner_baud.max(1200);
@@ -184,13 +191,13 @@ fn serial_reader_loop(
         while !stop.load(Ordering::SeqCst) {
             match port.read(&mut buf) {
                 Ok(n) if n > 0 => {
-                    for &b in &buf[..n] {
+                    for &b in buf.get(..n).unwrap_or(&[]) {
                         if b == b'\r' || b == b'\n' || b == b'\t' {
                             if !line.is_empty() {
                                 let code = std::mem::take(&mut line);
                                 hub.publish(&code, &format!("serial:{port_name}"));
                             }
-                        } else if b >= 0x20 && b < 0x7F && line.len() < 64 {
+                        } else if (0x20..0x7F).contains(&b) && line.len() < 64 {
                             line.push(b as char);
                         }
                     }

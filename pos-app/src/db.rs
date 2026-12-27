@@ -18,6 +18,8 @@ pub enum DbError {
     Io(#[from] std::io::Error),
     #[error("invalid input: {0}")]
     Invalid(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 pub type DbResult<T> = Result<T, DbError>;
@@ -556,6 +558,88 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
         }
         sql.push_str("PRAGMA user_version = 21;\n");
         run_migration(conn, &sql)?;
+    }
+
+    // Schema v22:
+    // - immutable request fingerprint on sales (detect mismatched checkout_id replays)
+    // - reserved QR variable symbol (sales.qr_vs + qr_reservations)
+    // - per-line booked VAT split (sale_items.zaklad_hale / dph_hale) for exact cumulative refunds
+    // - persistent print & drawer job queue (print_jobs) committed with every sale/storno
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 22 {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> DbResult<()> {
+            for (tbl, col, ddl) in [
+                ("sales", "request_fingerprint", "ALTER TABLE sales ADD COLUMN request_fingerprint TEXT"),
+                ("sales", "qr_vs", "ALTER TABLE sales ADD COLUMN qr_vs INTEGER"),
+                ("sale_items", "zaklad_hale", "ALTER TABLE sale_items ADD COLUMN zaklad_hale INTEGER"),
+                ("sale_items", "dph_hale", "ALTER TABLE sale_items ADD COLUMN dph_hale INTEGER"),
+            ] {
+                let has_col: i64 = conn.query_row(
+                    &format!("SELECT COUNT(*) FROM pragma_table_info('{tbl}') WHERE name='{col}'"),
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_col == 0 {
+                    conn.execute_batch(ddl)?;
+                }
+            }
+            conn.execute_batch(
+                r#"
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_qr_vs
+                    ON sales(qr_vs) WHERE qr_vs IS NOT NULL;
+                CREATE TABLE IF NOT EXISTS qr_reservations (
+                    vs          INTEGER PRIMARY KEY,
+                    amount_hale INTEGER NOT NULL,
+                    created_at  TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS print_jobs (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sale_id        INTEGER NOT NULL UNIQUE REFERENCES sales(id),
+                    receipt_no     INTEGER NOT NULL,
+                    kind           TEXT NOT NULL CHECK (kind IN ('receipt', 'storno')),
+                    status         TEXT NOT NULL CHECK (status IN ('pending', 'submitted', 'printed', 'failed', 'unknown', 'skipped')),
+                    spool_job_id   INTEGER,
+                    attempts       INTEGER NOT NULL DEFAULT 0,
+                    last_error     TEXT,
+                    drawer_status  TEXT NOT NULL DEFAULT 'none' CHECK (drawer_status IN ('none', 'pending', 'done', 'failed', 'unknown')),
+                    drawer_error   TEXT,
+                    created_at     TEXT NOT NULL,
+                    updated_at     TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_print_jobs_pending
+                    ON print_jobs(status, id) WHERE status IN ('pending', 'submitted');
+                CREATE INDEX IF NOT EXISTS idx_print_jobs_attention
+                    ON print_jobs(id DESC) WHERE status IN ('failed', 'unknown') OR drawer_status IN ('failed', 'unknown');
+                "#,
+            )?;
+            let missing: Vec<(i64, i64, i64)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, line_hale, vat_rate FROM sale_items WHERE zaklad_hale IS NULL OR dph_hale IS NULL",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for (item_id, line_hale, vat_rate) in missing {
+                let rate = u8::try_from(vat_rate).unwrap_or(0);
+                let (zaklad, dph) = crate::vat::split_vat_inclusive(line_hale, rate);
+                conn.execute(
+                    "UPDATE sale_items SET zaklad_hale = ?1, dph_hale = ?2 WHERE id = ?3",
+                    params![zaklad, dph, item_id],
+                )?;
+            }
+            conn.execute_batch("PRAGMA user_version = 22;")?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }
@@ -1249,9 +1333,13 @@ pub struct SaleItemInput {
     pub discount_label: String,
     /// Refund lines only: `sale_items.id` of the original line being refunded.
     pub orig_item_id: Option<i64>,
+    /// Booked VAT base in haléře (populated on write & loaded from DB).
+    pub zaklad_hale: Option<i64>,
+    /// Booked VAT amount in haléře (populated on write & loaded from DB).
+    pub dph_hale: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SaleInput {
     pub items: Vec<SaleItemInput>,
     pub payment_method: String, // "cash" | "card" | "qr"
@@ -1265,9 +1353,13 @@ pub struct SaleInput {
     pub cash_given_hale: Option<i64>,
     pub is_storno: bool,
     pub storno_of: Option<i64>, // receipt_no of the original sale (stornos only)
-    /// Optional client-generated idempotency key; prevents duplicate sales when
+    /// Client-generated idempotency key; prevents duplicate sales when
     /// a response is lost and the browser retries the same checkout.
     pub checkout_id: Option<String>,
+    /// Canonical immutable request fingerprint bound to `checkout_id`.
+    pub request_fingerprint: Option<String>,
+    /// Reserved bank variable symbol for QR payments.
+    pub qr_vs: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1297,6 +1389,8 @@ pub struct Sale {
     pub stored_received_hale: Option<i64>,
     /// VAT rates behind the basic and reduced buckets of this document.
     pub rate_pair: RatePair,
+    /// Reserved QR bank variable symbol (`sales.qr_vs`).
+    pub qr_vs: Option<i64>,
 }
 
 /// The VAT rates behind a document's basic and reduced buckets. `None` means
@@ -1607,12 +1701,498 @@ pub fn commit_sale_idempotent(
 pub fn next_receipt_no(conn: &Connection) -> DbResult<i64> {
     let max_existing: i64 = conn.query_row("SELECT COALESCE(MAX(receipt_no), 0) FROM sales", [], |r| r.get(0))?;
     let floor = get_meta(conn, "receipt_no_floor")?.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-    Ok(max_existing.max(floor) + 1)
+    max_existing
+        .max(floor)
+        .checked_add(1)
+        .ok_or_else(|| DbError::Invalid("číselná řada účtenek dosáhla maxima".into()))
+}
+
+/// Atomically reserve a unique bank variable symbol (VS) for a QR payment of `amount_hale`.
+/// Never collides with another open QR view or an earlier receipt/reservation.
+pub fn reserve_qr_vs(conn: &mut Connection, amount_hale: i64) -> DbResult<i64> {
+    if amount_hale <= 0 || amount_hale > crate::vat::MAX_AMOUNT_HALE {
+        return Err(DbError::Invalid("neplatná částka pro QR platbu".into()));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let max_receipt: i64 = tx.query_row("SELECT COALESCE(MAX(receipt_no), 0) FROM sales", [], |r| r.get(0))?;
+    let max_sale_vs: i64 = tx.query_row("SELECT COALESCE(MAX(qr_vs), 0) FROM sales", [], |r| r.get(0))?;
+    let max_reserved: i64 = tx.query_row("SELECT COALESCE(MAX(vs), 0) FROM qr_reservations", [], |r| r.get(0))?;
+    let floor = get_meta(&tx, "receipt_no_floor")?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let vs = max_receipt
+        .max(max_sale_vs)
+        .max(max_reserved)
+        .max(floor)
+        .checked_add(1)
+        .ok_or_else(|| DbError::Invalid("variabilní symbol dosáhl maxima".into()))?;
+    tx.execute(
+        "INSERT INTO qr_reservations (vs, amount_hale, created_at) VALUES (?1, ?2, ?3)",
+        params![vs, amount_hale, now_utc_iso()],
+    )?;
+    tx.commit()?;
+    Ok(vs)
+}
+
+/// Persistent receipt print & cash-drawer job committed atomically with a sale/storno.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PrintJob {
+    pub id: i64,
+    pub sale_id: i64,
+    pub receipt_no: i64,
+    pub kind: String,
+    pub status: String,
+    pub spool_job_id: Option<i64>,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub drawer_status: String,
+    pub drawer_error: Option<String>,
+}
+
+impl PrintJob {
+    pub fn print_failed(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "unknown")
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrintJobSpec {
+    pub should_print: bool,
+    pub should_kick_drawer: bool,
+}
+
+fn print_job_from_row(r: &rusqlite::Row) -> rusqlite::Result<PrintJob> {
+    Ok(PrintJob {
+        id: r.get(0)?,
+        sale_id: r.get(1)?,
+        receipt_no: r.get(2)?,
+        kind: r.get(3)?,
+        status: r.get(4)?,
+        spool_job_id: r.get(5)?,
+        attempts: r.get(6)?,
+        last_error: r.get(7)?,
+        drawer_status: r.get(8)?,
+        drawer_error: r.get(9)?,
+    })
+}
+
+const PRINT_JOB_SELECT: &str = "SELECT id, sale_id, receipt_no, kind, status, spool_job_id, attempts, last_error, drawer_status, drawer_error FROM print_jobs";
+
+pub fn get_print_job_by_sale_id(conn: &Connection, sale_id: i64) -> DbResult<Option<PrintJob>> {
+    match conn.query_row(
+        &format!("{PRINT_JOB_SELECT} WHERE sale_id = ?1"),
+        params![sale_id],
+        print_job_from_row,
+    ) {
+        Ok(job) => Ok(Some(job)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[allow(dead_code)]
+pub fn get_print_job_by_receipt_no(conn: &Connection, receipt_no: i64) -> DbResult<Option<PrintJob>> {
+    match conn.query_row(
+        &format!("{PRINT_JOB_SELECT} WHERE receipt_no = ?1"),
+        params![receipt_no],
+        print_job_from_row,
+    ) {
+        Ok(job) => Ok(Some(job)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Recent print/drawer jobs that need cashier attention (failed or interrupted by power cut).
+pub fn list_attention_print_jobs(conn: &Connection, limit: usize) -> DbResult<Vec<PrintJob>> {
+    let lim = limit.clamp(1, 20) as i64;
+    let mut stmt = conn.prepare(&format!(
+        "{PRINT_JOB_SELECT} WHERE status IN ('failed','unknown') OR drawer_status IN ('failed','unknown') ORDER BY id DESC LIMIT ?1"
+    ))?;
+    let rows = stmt.query_map(params![lim], print_job_from_row)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// On startup, any print job interrupted mid-spool (`submitted`) becomes `unknown` so
+/// the cashier can explicitly print a copy without blind double-printing, and any
+/// pending drawer kick from before restart becomes `unknown` so the drawer is never
+/// kicked unexpectedly after a power cut.
+pub fn mark_interrupted_print_jobs_unknown(conn: &mut Connection) -> DbResult<(usize, usize)> {
+    let now = now_utc_iso();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let prints = tx.execute(
+        "UPDATE print_jobs SET status = 'unknown', last_error = COALESCE(last_error, 'Tisk byl přerušen restartem pokladny — zkontrolujte papír a případně vytiskněte kopii.'), updated_at = ?1 WHERE status = 'submitted'",
+        params![now],
+    )?;
+    let drawers = tx.execute(
+        "UPDATE print_jobs SET drawer_status = 'unknown', drawer_error = COALESCE(drawer_error, 'Otevření zásuvky mohlo být přerušeno restartem pokladny.'), updated_at = ?1 WHERE drawer_status = 'pending'",
+        params![now],
+    )?;
+    tx.commit()?;
+    Ok((prints, drawers))
+}
+
+/// Claim the oldest pending print job by transitioning it to `submitted` before I/O.
+pub fn claim_next_print_job(conn: &mut Connection) -> DbResult<Option<PrintJob>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = match tx.query_row(
+        &format!("{PRINT_JOB_SELECT} WHERE status = 'pending' ORDER BY id ASC LIMIT 1"),
+        [],
+        print_job_from_row,
+    ) {
+        Ok(j) => j,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let now = now_utc_iso();
+    tx.execute(
+        "UPDATE print_jobs SET status = 'submitted', attempts = attempts + 1, updated_at = ?1 WHERE id = ?2",
+        params![now, job.id],
+    )?;
+    tx.commit()?;
+    let mut claimed = job;
+    claimed.status = "submitted".to_string();
+    claimed.attempts += 1;
+    Ok(Some(claimed))
+}
+
+pub fn mark_print_job_printed(conn: &Connection, job_id: i64, spool_job_id: Option<u32>) -> DbResult<()> {
+    conn.execute(
+        "UPDATE print_jobs SET status = 'printed', spool_job_id = COALESCE(?1, spool_job_id), last_error = NULL, updated_at = ?2 WHERE id = ?3",
+        params![spool_job_id.map(i64::from), now_utc_iso(), job_id],
+    )?;
+    Ok(())
+}
+
+pub fn mark_print_job_failed(conn: &Connection, job_id: i64, err: &str) -> DbResult<()> {
+    conn.execute(
+        "UPDATE print_jobs SET status = 'failed', last_error = ?1, updated_at = ?2 WHERE id = ?3",
+        params![err, now_utc_iso(), job_id],
+    )?;
+    Ok(())
+}
+
+/// Mark a receipt's print job printed after a manual reprint succeeds.
+pub fn mark_receipt_printed_manually(conn: &Connection, receipt_no: i64, spool_job_id: Option<u32>) -> DbResult<()> {
+    conn.execute(
+        "UPDATE print_jobs SET status = 'printed', spool_job_id = COALESCE(?1, spool_job_id), last_error = NULL, updated_at = ?2 WHERE receipt_no = ?3",
+        params![spool_job_id.map(i64::from), now_utc_iso(), receipt_no],
+    )?;
+    Ok(())
+}
+
+/// Claim the oldest pending drawer kick by transitioning it to `unknown` BEFORE kicking,
+/// so a crash during the physical kick never replays it automatically.
+pub fn claim_next_drawer_job(conn: &mut Connection) -> DbResult<Option<PrintJob>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = match tx.query_row(
+        &format!("{PRINT_JOB_SELECT} WHERE drawer_status = 'pending' ORDER BY id ASC LIMIT 1"),
+        [],
+        print_job_from_row,
+    ) {
+        Ok(j) => j,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    tx.execute(
+        "UPDATE print_jobs SET drawer_status = 'unknown', updated_at = ?1 WHERE id = ?2",
+        params![now_utc_iso(), job.id],
+    )?;
+    tx.commit()?;
+    Ok(Some(job))
+}
+
+pub fn mark_drawer_job_done(conn: &Connection, job_id: i64) -> DbResult<()> {
+    conn.execute(
+        "UPDATE print_jobs SET drawer_status = 'done', drawer_error = NULL, updated_at = ?1 WHERE id = ?2",
+        params![now_utc_iso(), job_id],
+    )?;
+    Ok(())
+}
+
+pub fn mark_drawer_job_failed(conn: &Connection, job_id: i64, err: &str) -> DbResult<()> {
+    conn.execute(
+        "UPDATE print_jobs SET drawer_status = 'failed', drawer_error = ?1, updated_at = ?2 WHERE id = ?3",
+        params![err, now_utc_iso(), job_id],
+    )?;
+    Ok(())
+}
+
+/// Dismiss a failed/unknown drawer alert once the cashier acknowledges it.
+pub fn acknowledge_drawer_alert(conn: &Connection, receipt_no: i64) -> DbResult<()> {
+    conn.execute(
+        "UPDATE print_jobs SET drawer_status = 'done', drawer_error = NULL, updated_at = ?1 WHERE receipt_no = ?2 AND drawer_status IN ('failed','unknown')",
+        params![now_utc_iso(), receipt_no],
+    )?;
+    Ok(())
 }
 
 /// Round to whole koruna, half up, for a non-negative haléř amount.
 fn round_to_koruna_hale(hale: i64) -> i64 {
-    (hale + 50) / 100 * 100
+    (((i128::from(hale) + 50) / 100) * 100) as i64
+}
+
+/// Selection of what to refund on an original receipt: either everything remaining
+/// (`All`) or explicit per-line positive haléř amounts (`Parts`).
+#[derive(Debug, Clone)]
+pub enum RefundSelection {
+    All,
+    Parts(Vec<RefundPartInput>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RefundPartInput {
+    pub item_id: i64,
+    pub amount_hale: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefundQuote {
+    pub original: Sale,
+    pub items: Vec<SaleItemInput>,
+    pub vat: VatSummary,
+    pub total_hale: i64,
+    pub received_hale: i64,
+}
+
+struct OrigLineLedger {
+    item_id: i64,
+    position: i64,
+    label: String,
+    vat_rate: u8,
+    qty: i64,
+    orig_gross: i64,
+    orig_dph: i64,
+    orig_fee: i64,
+    prior_gross: i64,
+    prior_dph: i64,
+    prior_fee: i64,
+}
+
+fn load_orig_line_ledgers(conn: &Connection, receipt_no: i64) -> DbResult<Vec<OrigLineLedger>> {
+    let mut stmt = conn.prepare(
+        r#"SELECT i.id, i.position, i.label, i.vat_rate, i.qty, i.line_hale,
+                  i.dph_hale, i.recycling_fee_hale,
+                  COALESCE((SELECT -SUM(r.line_hale) FROM sale_items r WHERE r.orig_item_id = i.id), 0),
+                  COALESCE((SELECT -SUM(COALESCE(r.dph_hale, 0)) FROM sale_items r WHERE r.orig_item_id = i.id), 0),
+                  COALESCE((SELECT -SUM(r.recycling_fee_hale) FROM sale_items r WHERE r.orig_item_id = i.id), 0)
+           FROM sale_items i JOIN sales s ON s.id = i.sale_id
+           WHERE s.receipt_no = ?1 ORDER BY i.id"#,
+    )?;
+    let rows = stmt.query_map(params![receipt_no], |r| {
+        let rate_raw: i64 = r.get(3)?;
+        let vat_rate = u8::try_from(rate_raw).unwrap_or(0);
+        let orig_gross: i64 = r.get(5)?;
+        let stored_dph: Option<i64> = r.get(6)?;
+        let orig_dph = stored_dph.unwrap_or_else(|| crate::vat::split_vat_inclusive(orig_gross, vat_rate).1);
+        Ok(OrigLineLedger {
+            item_id: r.get(0)?,
+            position: r.get(1)?,
+            label: r.get(2)?,
+            vat_rate,
+            qty: r.get(4)?,
+            orig_gross,
+            orig_dph,
+            orig_fee: r.get(7)?,
+            prior_gross: r.get(8)?,
+            prior_dph: r.get(9)?,
+            prior_fee: r.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn allocate_one_refund_line(orig: &OrigLineLedger, requested_gross: i64) -> DbResult<SaleItemInput> {
+    if requested_gross <= 0 || requested_gross > crate::vat::MAX_AMOUNT_HALE {
+        return Err(DbError::Invalid("neplatná částka k vrácení".into()));
+    }
+    if orig.orig_gross <= 0 {
+        return Err(DbError::Conflict(
+            "Původní položka má neplatnou částku. Vrácení je zablokováno — vyřešte s účetní.".into(),
+        ));
+    }
+    if orig.prior_gross < 0 || orig.prior_gross > orig.orig_gross {
+        return Err(DbError::Conflict(
+            "U této účtenky došlo v historii k přečerpání vrácené částky. Vrácení je zablokováno — vyřešte s účetní.".into(),
+        ));
+    }
+    let cum_gross = orig
+        .prior_gross
+        .checked_add(requested_gross)
+        .ok_or_else(|| DbError::Invalid("částka k vrácení přesahuje povolený limit".into()))?;
+    if cum_gross > orig.orig_gross {
+        return Err(DbError::Invalid(format!(
+            "u položky „{}“ nelze vrátit tolik",
+            orig.label
+        )));
+    }
+    if orig.prior_dph < 0 || orig.prior_dph > orig.orig_dph {
+        return Err(DbError::Conflict(
+            "U této účtenky došlo v historii k nesouladu DPH při vrácení. Vrácení je zablokováno — vyřešte s účetní.".into(),
+        ));
+    }
+    let cum_dph = if cum_gross == orig.orig_gross {
+        orig.orig_dph
+    } else {
+        crate::vat::split_vat_inclusive(cum_gross, orig.vat_rate)
+            .1
+            .min(orig.orig_dph)
+    };
+    let delta_dph = cum_dph.checked_sub(orig.prior_dph).ok_or_else(|| {
+        DbError::Conflict(
+            "U této účtenky došlo v historii k nesouladu DPH při vrácení. Vrácení je zablokováno — vyřešte s účetní.".into(),
+        )
+    })?;
+    if delta_dph < 0 || delta_dph > requested_gross {
+        return Err(DbError::Conflict(
+            "U této účtenky došlo v historii k nesouladu DPH při vrácení. Vrácení je zablokováno — vyřešte s účetní.".into(),
+        ));
+    }
+    let delta_zaklad = requested_gross
+        .checked_sub(delta_dph)
+        .ok_or_else(|| DbError::Invalid("interní chyba výpočtu DPH".into()))?;
+
+    let orig_fee = orig.orig_fee.max(0);
+    if orig.prior_fee < 0 || orig.prior_fee > orig_fee {
+        return Err(DbError::Conflict(
+            "U této účtenky došlo v historii k nesouladu recyklačního příspěvku při vrácení. Vrácení je zablokováno — vyřešte s účetní.".into(),
+        ));
+    }
+    let cum_fee = if orig_fee == 0 {
+        0
+    } else if cum_gross == orig.orig_gross {
+        orig_fee
+    } else {
+        let num = i128::from(orig_fee) * i128::from(cum_gross) + i128::from(orig.orig_gross) / 2;
+        ((num / i128::from(orig.orig_gross)) as i64).clamp(0, orig_fee)
+    };
+    let delta_fee = cum_fee.checked_sub(orig.prior_fee).ok_or_else(|| {
+        DbError::Conflict(
+            "U této účtenky došlo v historii k nesouladu recyklačního příspěvku při vrácení. Vrácení je zablokováno — vyřešte s účetní.".into(),
+        )
+    })?;
+    if delta_fee < 0 || delta_fee > orig_fee {
+        return Err(DbError::Conflict(
+            "U této účtenky došlo v historii k nesouladu recyklačního příspěvku při vrácení. Vrácení je zablokováno — vyřešte s účetní.".into(),
+        ));
+    }
+
+    Ok(SaleItemInput {
+        position: orig.position,
+        label: if requested_gross < orig.orig_gross {
+            format!("{} (část)", orig.label)
+        } else {
+            orig.label.clone()
+        },
+        vat_rate: orig.vat_rate,
+        qty: if requested_gross >= orig.orig_gross {
+            orig.qty.max(1)
+        } else {
+            1
+        },
+        line_hale: -requested_gross,
+        recycling_fee_hale: -delta_fee,
+        discount_hale: 0,
+        discount_label: String::new(),
+        orig_item_id: Some(orig.item_id),
+        zaklad_hale: Some(-delta_zaklad),
+        dph_hale: Some(-delta_dph),
+    })
+}
+
+/// Compute the exact refund quote (cumulative per-line VAT & recycling fee deltas
+/// plus cumulative cash payout) shared identically between preview and commit.
+pub fn quote_refund(
+    conn: &Connection,
+    receipt_no: i64,
+    selection: &RefundSelection,
+    fallback_rates: &VatRates,
+) -> DbResult<RefundQuote> {
+    let orig = get_sale(conn, receipt_no)?
+        .ok_or_else(|| DbError::Invalid("původní účtenka neexistuje".into()))?;
+    if orig.is_storno {
+        return Err(DbError::Conflict("nelze stornovat storno doklad".into()));
+    }
+    let ledgers = load_orig_line_ledgers(conn, receipt_no)?;
+    let mut items = Vec::new();
+    match selection {
+        RefundSelection::All => {
+            for l in &ledgers {
+                let rem = l.orig_gross.checked_sub(l.prior_gross).ok_or_else(|| {
+                    DbError::Conflict(
+                        "U této účtenky došlo v historii k přečerpání vrácené částky.".into(),
+                    )
+                })?;
+                if rem > 0 {
+                    items.push(allocate_one_refund_line(l, rem)?);
+                }
+            }
+            if items.is_empty() {
+                return Err(DbError::Conflict("tato účtenka již byla stornována".into()));
+            }
+        }
+        RefundSelection::Parts(parts) => {
+            if parts.is_empty() {
+                return Err(DbError::Invalid("vyberte, co se vrací".into()));
+            }
+            let mut seen = std::collections::HashSet::with_capacity(parts.len());
+            for p in parts {
+                if !seen.insert(p.item_id) {
+                    return Err(DbError::Invalid("položka je ve vrácení uvedena vícekrát".into()));
+                }
+                let Some(orig_line) = ledgers.iter().find(|l| l.item_id == p.item_id) else {
+                    return Err(DbError::Invalid("neplatná položka ke stornu".into()));
+                };
+                items.push(allocate_one_refund_line(orig_line, p.amount_hale)?);
+            }
+        }
+    }
+
+    let mut total_hale: i64 = 0;
+    for it in &items {
+        total_hale = total_hale
+            .checked_add(it.line_hale)
+            .ok_or_else(|| DbError::Invalid("částka přesahuje povolený limit".into()))?;
+    }
+    let refunded: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(total_hale), 0) FROM sales WHERE storno_of = ?1",
+        params![receipt_no],
+        |r| r.get(0),
+    )?;
+    let rest = orig
+        .total_hale
+        .checked_add(refunded)
+        .ok_or_else(|| DbError::Invalid("interní chyba součtu účtenky".into()))?;
+    if rest <= 0 {
+        return Err(DbError::Conflict("tato účtenka již byla stornována".into()));
+    }
+    if total_hale >= 0 || rest.checked_add(total_hale).map_or(true, |v| v < 0) {
+        return Err(DbError::Invalid("nelze vrátit víc, než zákazník zaplatil".into()));
+    }
+
+    let orig_rates = orig.rates_used(fallback_rates);
+    let splits: Vec<(i64, i64, i64, u8)> = items
+        .iter()
+        .map(|it| {
+            let (z, d) = match (it.zaklad_hale, it.dph_hale) {
+                (Some(z), Some(d)) => (z, d),
+                _ => crate::vat::split_vat_inclusive(it.line_hale, it.vat_rate),
+            };
+            (it.line_hale, z, d, it.vat_rate)
+        })
+        .collect();
+    let vat = VatSummary::from_line_splits(&splits, &orig_rates).map_err(DbError::Invalid)?;
+    if !vat.is_consistent() {
+        return Err(DbError::Invalid("interní chyba výpočtu DPH".into()));
+    }
+    let received_hale = refund_received_hale(conn, &orig, total_hale)?;
+    Ok(RefundQuote {
+        original: orig,
+        items,
+        vat,
+        total_hale,
+        received_hale,
+    })
 }
 
 /// Cash that a refund of `exact_hale` (signed, negative) moves, signed: the
@@ -1660,8 +2240,37 @@ fn cash_for_next_refund(collected: i64, prev_exact: i64, prev_cash: i64, new_exa
     if prev_cash > round_to_koruna_hale(prev_exact).min(collected) {
         return None;
     }
-    let target = round_to_koruna_hale(prev_exact + new_exact).min(collected);
+    let next_exact = prev_exact.checked_add(new_exact)?;
+    let target = round_to_koruna_hale(next_exact).min(collected);
     Some((target - prev_cash).max(0).min(collected - prev_cash))
+}
+
+/// Look up an existing committed operation by `checkout_id`, returning the sale,
+/// its stored canonical request fingerprint (if recorded), and its print job (if any).
+pub fn lookup_checkout_operation(
+    conn: &Connection,
+    checkout_id: &str,
+) -> DbResult<Option<(Sale, Option<String>, Option<PrintJob>)>> {
+    let Some(cid) = normalize_checkout_id(Some(checkout_id))? else {
+        return Ok(None);
+    };
+    let row: Option<(i64, Option<String>)> = match conn.query_row(
+        "SELECT receipt_no, request_fingerprint FROM sales WHERE checkout_id = ?1",
+        params![cid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let Some((no, fp)) = row else {
+        return Ok(None);
+    };
+    let Some(sale) = get_sale(conn, no)? else {
+        return Err(DbError::Invalid("uložená účtenka nebyla nalezena".into()));
+    };
+    let job = get_print_job_by_sale_id(conn, sale.id)?;
+    Ok(Some((sale, fp, job)))
 }
 
 /// Idempotent sale commit that stamps the original registered EET identity
@@ -1673,6 +2282,23 @@ pub fn commit_sale_idempotent_with_identity(
     rates: &VatRates,
     eet_identity: Option<&EetIdentity>,
 ) -> DbResult<(Sale, bool)> {
+    let (sale, dup, _) =
+        commit_sale_with_print_job(conn, input, rates, eet_identity, PrintJobSpec::default())?;
+    Ok((sale, dup))
+}
+
+/// Full transactional commit: books the sale/storno, per-line VAT & fee allocations,
+/// EET outbox row, and persistent print/drawer job in ONE `IMMEDIATE` transaction.
+/// When `input.checkout_id` already exists:
+/// - exact fingerprint match returns `(existing_sale, true, existing_print_job)`
+/// - mismatched fingerprint returns `DbError::Conflict`
+pub fn commit_sale_with_print_job(
+    conn: &mut Connection,
+    input: &SaleInput,
+    rates: &VatRates,
+    eet_identity: Option<&EetIdentity>,
+    print_spec: PrintJobSpec,
+) -> DbResult<(Sale, bool, Option<PrintJob>)> {
     if input.items.is_empty() {
         return Err(DbError::Invalid("prázdný nákup".into()));
     }
@@ -1684,27 +2310,46 @@ pub fn commit_sale_idempotent_with_identity(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     if let Some(ref cid) = checkout_id {
-        let existing_no: Option<i64> = tx
-            .query_row(
-                "SELECT receipt_no FROM sales WHERE checkout_id = ?1",
-                params![cid],
-                |r| r.get(0),
-            )
-            .ok();
-        if let Some(no) = existing_no {
+        let existing: Option<(i64, Option<String>)> = match tx.query_row(
+            "SELECT receipt_no, request_fingerprint FROM sales WHERE checkout_id = ?1",
+            params![cid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some((no, stored_fp)) = existing {
+            if let (Some(ref stored), Some(ref incoming)) = (&stored_fp, &input.request_fingerprint) {
+                if stored != incoming {
+                    return Err(DbError::Conflict(
+                        "Toto ID operace už patří jinému nákupu nebo vrácení. Zkontrolujte poslední účtenku a zkuste operaci znovu.".into(),
+                    ));
+                }
+            }
             drop(tx);
             if let Some(sale) = get_sale(conn, no)? {
-                return Ok((sale, true));
+                let job = get_print_job_by_sale_id(conn, sale.id)?;
+                return Ok((sale, true, job));
             }
             return Err(DbError::Invalid("uložená účtenka nebyla nalezena".into()));
         }
     }
 
-    // Refund guards: the original must exist, must not itself be a storno, and
-    // all refunds together must never exceed it — in total and per line.
-    let items_total: i64 = input.items.iter().map(|i| i.line_hale).sum();
+    // Checked sum of incoming item amounts.
+    let mut items_total: i64 = 0;
+    for item in &input.items {
+        items_total = items_total
+            .checked_add(item.line_hale)
+            .ok_or_else(|| DbError::Invalid("částka přesahuje povolený limit".into()))?;
+    }
+
+    // Refund guards & cumulative per-line allocation: the original must exist,
+    // must not itself be a storno, and cumulative gross/VAT/recycling-fee deltas
+    // must stay within bounds without ever reversing VAT sign.
     let mut original: Option<Sale> = None;
-    let mut completes_refund = false;
+    let committed_items: Vec<SaleItemInput>;
+    let vat: VatSummary;
     if input.is_storno {
         let orig_no = input
             .storno_of
@@ -1719,66 +2364,160 @@ pub fn commit_sale_idempotent_with_identity(
             params![orig_no],
             |r| r.get(0),
         )?;
-        let rest = orig.total_hale + refunded;
+        let rest = orig
+            .total_hale
+            .checked_add(refunded)
+            .ok_or_else(|| DbError::Invalid("interní chyba součtu účtenky".into()))?;
         if rest <= 0 {
             return Err(DbError::Invalid("tato účtenka již byla stornována".into()));
         }
-        if items_total >= 0 || rest + items_total < 0 {
+        if items_total >= 0 || rest.checked_add(items_total).map_or(true, |v| v < 0) {
             return Err(DbError::Invalid("nelze vrátit víc, než zákazník zaplatil".into()));
         }
-        let refundable = refundable_items(&tx, orig_no)?;
-        for item in &input.items {
-            let Some(id) = item.orig_item_id else { continue };
-            let ok = refundable
-                .iter()
-                .any(|r| r.item_id == id && item.line_hale < 0 && r.remaining_hale + item.line_hale >= 0);
-            if !ok {
-                return Err(DbError::Invalid(format!("u položky „{}“ nelze vrátit tolik", item.label)));
-            }
+
+        let all_linked = input.items.iter().all(|i| i.orig_item_id.is_some());
+        let any_linked = input.items.iter().any(|i| i.orig_item_id.is_some());
+        if any_linked && !all_linked {
+            return Err(DbError::Invalid("chybí vazba na původní položku účtenky".into()));
         }
-        completes_refund = rest + items_total == 0;
+        if all_linked {
+            let ledgers = load_orig_line_ledgers(&tx, orig_no)?;
+            let mut seen = std::collections::HashSet::with_capacity(input.items.len());
+            let mut allocated = Vec::with_capacity(input.items.len());
+            for item in &input.items {
+                let id = item
+                    .orig_item_id
+                    .ok_or_else(|| DbError::Invalid("chybí vazba na původní položku účtenky".into()))?;
+                if !seen.insert(id) {
+                    return Err(DbError::Invalid("položka je ve vrácení uvedena vícekrát".into()));
+                }
+                let Some(orig_line) = ledgers.iter().find(|l| l.item_id == id) else {
+                    return Err(DbError::Invalid("neplatná položka ke stornu".into()));
+                };
+                if item.line_hale >= 0 {
+                    return Err(DbError::Invalid("vrácená částka musí být záporná".into()));
+                }
+                let requested_gross = item
+                    .line_hale
+                    .checked_neg()
+                    .ok_or_else(|| DbError::Invalid("neplatná částka k vrácení".into()))?;
+                let mut alloc = allocate_one_refund_line(orig_line, requested_gross)?;
+                // Preserve caller's display label/qty if customized while keeping authoritative VAT/fee deltas.
+                if !item.label.trim().is_empty() {
+                    alloc.label = item.label.clone();
+                }
+                if item.qty > 0 {
+                    alloc.qty = item.qty;
+                }
+                allocated.push(alloc);
+            }
+            let orig_rates = orig.rates_used(rates);
+            let splits: Vec<(i64, i64, i64, u8)> = allocated
+                .iter()
+                .map(|i| {
+                    let (z, d) = match (i.zaklad_hale, i.dph_hale) {
+                        (Some(z), Some(d)) => (z, d),
+                        _ => crate::vat::split_vat_inclusive(i.line_hale, i.vat_rate),
+                    };
+                    (i.line_hale, z, d, i.vat_rate)
+                })
+                .collect();
+            vat = VatSummary::from_line_splits(&splits, &orig_rates).map_err(DbError::Invalid)?;
+            committed_items = allocated;
+        } else {
+            // Unlinked legacy full-storno path (used only by synthetic tests without orig_item_id).
+            if refunded != 0 || rest.checked_add(items_total) != Some(0) {
+                return Err(DbError::Invalid("částečné vrácení vyžaduje výběr původních položek".into()));
+            }
+            let orig_rates = orig.rates_used(rates);
+            let mut items_with_vat = Vec::with_capacity(input.items.len());
+            for item in &input.items {
+                let (z, d) = crate::vat::split_vat_inclusive(item.line_hale, item.vat_rate);
+                let mut cloned = item.clone();
+                cloned.zaklad_hale = Some(z);
+                cloned.dph_hale = Some(d);
+                items_with_vat.push(cloned);
+            }
+            let lines: Vec<(i64, u8)> = items_with_vat.iter().map(|i| (i.line_hale, i.vat_rate)).collect();
+            let computed = VatSummary::from_lines(&lines, &orig_rates).map_err(DbError::Invalid)?;
+            vat = if computed == orig.vat.negated() { computed } else { orig.vat.negated() };
+            committed_items = items_with_vat;
+        }
         original = Some(orig);
+    } else {
+        let mut items_with_vat = Vec::with_capacity(input.items.len());
+        let mut splits = Vec::with_capacity(input.items.len());
+        for item in &input.items {
+            if item.line_hale <= 0 || item.line_hale > crate::vat::MAX_AMOUNT_HALE {
+                return Err(DbError::Invalid("částka musí být kladná".into()));
+            }
+            let (z, d) = crate::vat::split_vat_inclusive(item.line_hale, item.vat_rate);
+            let mut cloned = item.clone();
+            cloned.zaklad_hale = Some(z);
+            cloned.dph_hale = Some(d);
+            splits.push((item.line_hale, z, d, item.vat_rate));
+            items_with_vat.push(cloned);
+        }
+        vat = VatSummary::from_line_splits(&splits, rates).map_err(DbError::Invalid)?;
+        committed_items = items_with_vat;
     }
 
-    let receipt_no = next_receipt_no(&tx)?;
-    let ts = now_rfc3339();
-
-    // The refund that empties a receipt returns exactly the VAT that is left on
-    // it, so original + refunds always cancel out to the haléř. Partial refunds
-    // use the rates of the original receipt, even if config changed since.
-    let vat = match (&original, completes_refund) {
-        (Some(orig), true) => {
-            let mut left = orig.vat.negated();
-            let mut stmt = tx.prepare("SELECT receipt_no FROM sales WHERE storno_of = ?1")?;
-            let earlier = stmt
-                .query_map(params![orig.receipt_no], |r| r.get::<_, i64>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            for no in earlier {
-                if let Some(s) = get_sale(&tx, no)? {
-                    left = left.minus(&s.vat);
-                }
-            }
-            left
-        }
-        _ => {
-            let rates = original.as_ref().map(|o| o.rates_used(rates)).unwrap_or(*rates);
-            let lines: Vec<(i64, u8)> =
-                input.items.iter().map(|i| (i.line_hale, i.vat_rate)).collect();
-            VatSummary::from_lines(&lines, &rates).map_err(DbError::Invalid)?
-        }
-    };
     if !vat.is_consistent() {
         return Err(DbError::Invalid("interní chyba výpočtu DPH".into()));
     }
     let total = vat.celkem;
     let received = match &original {
         Some(orig) => refund_received_hale(&tx, orig, total)?,
-        None => total + crate::vat::cash_rounding_hale(total, &input.payment_method),
+        None => total
+            .checked_add(crate::vat::cash_rounding_hale(total, &input.payment_method))
+            .ok_or_else(|| DbError::Invalid("částka přesahuje povolený limit".into()))?,
     };
+
+    // Validate reserved QR bank reference when present on a QR sale.
+    let qr_vs = if !input.is_storno && input.payment_method == "qr" {
+        if let Some(vs) = input.qr_vs {
+            let reserved_amount: Option<i64> = match tx.query_row(
+                "SELECT amount_hale FROM qr_reservations WHERE vs = ?1",
+                params![vs],
+                |r| r.get(0),
+            ) {
+                Ok(a) => Some(a),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            };
+            let Some(res_amt) = reserved_amount else {
+                return Err(DbError::Invalid("variabilní symbol QR platby není platně rezervován".into()));
+            };
+            if res_amt != total {
+                return Err(DbError::Conflict(
+                    "Částka nákupu se změnila oproti vygenerovanému QR kódu. Vygenerujte QR kód znovu.".into(),
+                ));
+            }
+            let already_used: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sales WHERE qr_vs = ?1",
+                params![vs],
+                |r| r.get(0),
+            )?;
+            if already_used > 0 {
+                return Err(DbError::Conflict(
+                    "Tento variabilní symbol QR platby už byl použit u jiné účtenky. Vygenerujte nový QR kód.".into(),
+                ));
+            }
+            Some(vs)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let receipt_no = next_receipt_no(&tx)?;
+    let ts = now_rfc3339();
+
     // A refund keeps the rates of the receipt it returns, even if config changed since.
     let rate_pair = match &original {
         Some(orig) => orig.rate_pair,
-        None => rate_pair_for_lines(&input.items, rates),
+        None => rate_pair_for_lines(&committed_items, rates),
     };
     let filled = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
     let full_document = filled(&input.buyer_name) && filled(&input.buyer_address);
@@ -1790,8 +2529,8 @@ pub fn commit_sale_idempotent_with_identity(
             zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
             buyer_ico, buyer_dic, is_storno, kh_section, storno_of, checkout_id,
             buyer_name, buyer_address, storno_reason, cash_given_hale, is_qr, refund_account,
-            received_hale, vat_basic_rate, vat_reduced_rate)
-           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)"#,
+            received_hale, vat_basic_rate, vat_reduced_rate, request_fingerprint, qr_vs)
+           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)"#,
         params![
             receipt_no,
             ts,
@@ -1817,13 +2556,19 @@ pub fn commit_sale_idempotent_with_identity(
             received,
             rate_pair.basic.map(i64::from),
             rate_pair.reduced.map(i64::from),
+            input.request_fingerprint,
+            qr_vs,
         ],
     )?;
     let sale_id = tx.last_insert_rowid();
 
-    for item in &input.items {
+    for item in &committed_items {
+        let (z, d) = match (item.zaklad_hale, item.dph_hale) {
+            (Some(z), Some(d)) => (z, d),
+            _ => crate::vat::split_vat_inclusive(item.line_hale, item.vat_rate),
+        };
         tx.execute(
-            "INSERT INTO sale_items (sale_id, position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, discount_hale, discount_label) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO sale_items (sale_id, position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, discount_hale, discount_label, zaklad_hale, dph_hale) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![
                 sale_id,
                 item.position,
@@ -1835,13 +2580,13 @@ pub fn commit_sale_idempotent_with_identity(
                 item.recycling_fee_hale,
                 item.discount_hale.max(0),
                 item.discount_label.trim(),
+                z,
+                d,
             ],
         )?;
     }
 
     // EET 2.0 outbox row — same transaction, so a sale can never exist unsent-unqueued.
-    // Retain the original registered EET identity with the queued sale so
-    // subsequent settings edits never rewrite previously issued receipts.
     let (id_eic, id_jednotka, id_pokl): (Option<String>, Option<String>, Option<String>) =
         if let Some(id) = eet_identity {
             (
@@ -1869,11 +2614,9 @@ pub fn commit_sale_idempotent_with_identity(
             .unwrap_or((None, None, None))
         };
 
-    // next_retry_at is 10 s in the future (fixed UTC ISO format) so the background
-    // worker cannot race the api_sale/api_storno fast-path send.
+    // Outbox row is immediately due for the background EET worker (checkout does not block on EET).
     let uuid = Uuid::new_v4().to_string();
     let created_at = now_utc_iso();
-    let next_retry_at = format_utc_iso(OffsetDateTime::now_utc() + time::Duration::seconds(10));
     tx.execute(
         r#"INSERT INTO eet_outbox
                (message_uuid, sale_id, status, attempts, next_retry_at, created_at,
@@ -1882,13 +2625,41 @@ pub fn commit_sale_idempotent_with_identity(
         params![
             uuid,
             sale_id,
-            next_retry_at,
+            created_at,
             created_at,
             id_eic,
             id_jednotka,
             id_pokl
         ],
     )?;
+
+    // Persistent print & drawer job committed in the same transaction as the sale.
+    let print_job = if print_spec.should_print || print_spec.should_kick_drawer {
+        let kind = if input.is_storno { "storno" } else { "receipt" };
+        let status = if print_spec.should_print { "pending" } else { "skipped" };
+        let drawer_status = if print_spec.should_kick_drawer { "pending" } else { "none" };
+        tx.execute(
+            r#"INSERT INTO print_jobs
+                   (sale_id, receipt_no, kind, status, attempts, drawer_status, created_at, updated_at)
+               VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?6)"#,
+            params![sale_id, receipt_no, kind, status, drawer_status, created_at],
+        )?;
+        let job_id = tx.last_insert_rowid();
+        Some(PrintJob {
+            id: job_id,
+            sale_id,
+            receipt_no,
+            kind: kind.to_string(),
+            status: status.to_string(),
+            spool_job_id: None,
+            attempts: 0,
+            last_error: None,
+            drawer_status: drawer_status.to_string(),
+            drawer_error: None,
+        })
+    } else {
+        None
+    };
 
     tx.commit()?;
 
@@ -1912,14 +2683,17 @@ pub fn commit_sale_idempotent_with_identity(
             kh_section: kh,
             pok_code: None,
             storno_of: input.storno_of,
-            items: input.items.clone(),
+            items: committed_items,
             stored_received_hale: Some(received),
             rate_pair,
+            qr_vs,
         },
         false,
+        print_job,
     ))
 }
 
+#[cfg(test)]
 pub fn get_sale_by_checkout_id(conn: &Connection, checkout_id: &str) -> DbResult<Option<Sale>> {
     let Some(cid) = normalize_checkout_id(Some(checkout_id))? else {
         return Ok(None);
@@ -1947,22 +2721,25 @@ fn sale_select() -> String {
                   buyer_ico, buyer_dic, is_storno, kh_section, pok_code, storno_of,
                   buyer_name, buyer_address, storno_reason, cash_given_hale,
                   (SELECT o.total_hale FROM sales o WHERE o.receipt_no = sales.storno_of),
-                  refund_account, received_hale, vat_basic_rate, vat_reduced_rate
+                  refund_account, received_hale, vat_basic_rate, vat_reduced_rate, qr_vs
            FROM sales"#
     )
 }
 
 fn sale_item_from_row(r: &rusqlite::Row) -> rusqlite::Result<SaleItemInput> {
+    let rate_raw: i64 = r.get(2)?;
     Ok(SaleItemInput {
         position: r.get(0)?,
         label: r.get(1)?,
-        vat_rate: r.get::<_, i64>(2)? as u8,
+        vat_rate: u8::try_from(rate_raw).unwrap_or(0),
         qty: r.get(3)?,
         line_hale: r.get(4)?,
         orig_item_id: r.get(5)?,
         recycling_fee_hale: r.get(6)?,
         discount_hale: r.get(7)?,
         discount_label: r.get(8)?,
+        zaklad_hale: r.get(9)?,
+        dph_hale: r.get(10)?,
     })
 }
 
@@ -1980,7 +2757,10 @@ fn sale_from_row(row: &rusqlite::Row, items: Vec<SaleItemInput>) -> rusqlite::Re
     let rate_pair = if stored_basic.is_none() && stored_reduced.is_none() {
         derive_rate_pair(&items, &vat)
     } else {
-        RatePair { basic: stored_basic.map(|r| r as u8), reduced: stored_reduced.map(|r| r as u8) }
+        RatePair {
+            basic: stored_basic.and_then(|r| u8::try_from(r).ok()),
+            reduced: stored_reduced.and_then(|r| u8::try_from(r).ok()),
+        }
     };
     Ok(Sale {
         orig_total_hale: row.get(20)?,
@@ -2004,6 +2784,7 @@ fn sale_from_row(row: &rusqlite::Row, items: Vec<SaleItemInput>) -> rusqlite::Re
         items,
         stored_received_hale: row.get(22)?,
         rate_pair,
+        qr_vs: row.get(25)?,
     })
 }
 
@@ -2013,7 +2794,7 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
     let Some(row) = rows.next()? else { return Ok(None) };
     let id: i64 = row.get(0)?;
     let mut istmt = conn.prepare(
-        "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, discount_hale, discount_label FROM sale_items WHERE sale_id=?1 ORDER BY id",
+        "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, discount_hale, discount_label, zaklad_hale, dph_hale FROM sale_items WHERE sale_id=?1 ORDER BY id",
     )?;
     let items = istmt
         .query_map(params![id], sale_item_from_row)?
@@ -2029,12 +2810,12 @@ pub fn sales_in_month(conn: &Connection, ym: &str) -> DbResult<Vec<Sale>> {
     let mut items: std::collections::HashMap<i64, Vec<SaleItemInput>> = std::collections::HashMap::new();
     {
         let mut stmt = conn.prepare(&format!(
-            "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, discount_hale, discount_label, sale_id FROM sale_items \
+            "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, discount_hale, discount_label, zaklad_hale, dph_hale, sale_id FROM sale_items \
              WHERE sale_id IN (SELECT id FROM sales WHERE {IN_MONTH}) ORDER BY sale_id, id"
         ))?;
         let mut rows = stmt.query(params![ym])?;
         while let Some(row) = rows.next()? {
-            let sale_id: i64 = row.get(9)?;
+            let sale_id: i64 = row.get(11)?;
             items.entry(sale_id).or_default().push(sale_item_from_row(row)?);
         }
     }
@@ -2100,12 +2881,12 @@ pub struct ReceiptSummary {
 /// Validate a `"YYYY-MM-DD"` Czech calendar date string.
 pub fn validate_ymd(ymd: &str) -> Result<(), String> {
     let bytes = ymd.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
         return Err("datum musí být ve formátu RRRR-MM-DD".into());
     }
-    let y: i32 = ymd[0..4].parse().map_err(|_| "neplatný rok".to_string())?;
-    let m: u8 = ymd[5..7].parse().map_err(|_| "neplatný měsíc".to_string())?;
-    let d: u8 = ymd[8..10].parse().map_err(|_| "neplatný den".to_string())?;
+    let y: i32 = ymd.get(0..4).ok_or("neplatný rok")?.parse().map_err(|_| "neplatný rok".to_string())?;
+    let m: u8 = ymd.get(5..7).ok_or("neplatný měsíc")?.parse().map_err(|_| "neplatný měsíc".to_string())?;
+    let d: u8 = ymd.get(8..10).ok_or("neplatný den")?.parse().map_err(|_| "neplatný den".to_string())?;
     let month = time::Month::try_from(m).map_err(|_| "neplatný měsíc".to_string())?;
     time::Date::from_calendar_date(y, month, d).map_err(|_| "neplatné datum".to_string())?;
     Ok(())
@@ -2124,10 +2905,13 @@ pub fn daily_report(conn: &Connection, ymd: &str) -> DbResult<DailyReport> {
 pub fn monthly_report(conn: &Connection, ym: &str) -> DbResult<DailyReport> {
     let b = ym.as_bytes();
     let ok = b.len() == 7
-        && b[4] == b'-'
-        && b[..4].iter().all(u8::is_ascii_digit)
-        && b[5..].iter().all(u8::is_ascii_digit)
-        && (1..=12).contains(&ym[5..7].parse::<u32>().unwrap_or(0));
+        && b.get(4) == Some(&b'-')
+        && b.get(..4).is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+        && b.get(5..).is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+        && ym
+            .get(5..7)
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|m| (1..=12).contains(&m));
     if !ok {
         return Err(DbError::Invalid("měsíc musí být ve formátu RRRR-MM".into()));
     }
@@ -2468,6 +3252,7 @@ mod tests {
             is_storno: false,
             storno_of: None,
             checkout_id: None,
+            ..Default::default()
         }
     }
 
@@ -2851,7 +3636,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 21);
+        assert_eq!(version, 22);
         let stored: Option<i64> = conn
             .query_row("SELECT received_hale FROM sales WHERE receipt_no = 1", [], |r| r.get(0))
             .unwrap();
@@ -2925,7 +3710,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 21);
+        assert_eq!(version, 22);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -2994,7 +3779,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 21);
+        assert_eq!(version, 22);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -3201,6 +3986,7 @@ mod tests {
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,
+                ..Default::default()
             },
             &rates,
         )
@@ -3220,6 +4006,7 @@ mod tests {
                 is_storno: false,
                 storno_of: None,
                 checkout_id: None,
+                ..Default::default()
             },
             &rates,
         )
@@ -3240,6 +4027,7 @@ mod tests {
                 is_storno: true,
                 storno_of: Some(s1.receipt_no),
                 checkout_id: None,
+                ..Default::default()
             },
             &rates,
         )
@@ -3488,5 +4276,209 @@ mod tests {
 
         assert!(monthly_report(&conn, "2026-13").is_err());
         assert!(monthly_report(&conn, "2026-11-01").is_err());
+    }
+
+    #[test]
+    fn split_refund_of_8_haler_line_never_books_positive_vat() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        // 8 haléře at 21% -> original books 1 haléř VAT (zaklad=7, dph=1).
+        let orig = cash_sale(&mut conn, 8);
+        assert_eq!((orig.vat.zaklad_basic, orig.vat.dph_basic), (7, 1));
+        let item_id = refundable_items(&conn, orig.receipt_no).unwrap()[0].item_id;
+
+        // Forward split: 3 + 3 + 2
+        let r1 = refund(&mut conn, orig.receipt_no, -3);
+        let r2 = refund(&mut conn, orig.receipt_no, -3);
+        let r3 = refund(&mut conn, orig.receipt_no, -2);
+        for (idx, r) in [r1.clone(), r2.clone(), r3.clone()].into_iter().enumerate() {
+            assert!(r.vat.dph_basic <= 0, "refund {} booked positive VAT: {:?}", idx + 1, r.vat);
+            assert!(r.vat.zaklad_basic <= 0, "refund {} booked positive base: {:?}", idx + 1, r.vat);
+            assert!(r.vat.is_consistent());
+        }
+        assert_eq!(r1.vat.dph_basic + r2.vat.dph_basic + r3.vat.dph_basic, -1);
+        assert_eq!(r1.vat.zaklad_basic + r2.vat.zaklad_basic + r3.vat.zaklad_basic, -7);
+        assert_eq!(r1.vat.celkem + r2.vat.celkem + r3.vat.celkem, -8);
+
+        // Reverse split on a fresh receipt: 2 + 3 + 3
+        let orig2 = cash_sale(&mut conn, 8);
+        let _ = item_id;
+        let a1 = refund(&mut conn, orig2.receipt_no, -2);
+        let a2 = refund(&mut conn, orig2.receipt_no, -3);
+        let a3 = refund(&mut conn, orig2.receipt_no, -3);
+        for r in [&a1, &a2, &a3] {
+            assert!(r.vat.dph_basic <= 0);
+            assert!(r.vat.zaklad_basic <= 0);
+            assert!(r.vat.is_consistent());
+        }
+        assert_eq!(a1.vat.dph_basic + a2.vat.dph_basic + a3.vat.dph_basic, -1);
+        assert_eq!(a1.vat.zaklad_basic + a2.vat.zaklad_basic + a3.vat.zaklad_basic, -7);
+        let _ = rates;
+    }
+
+    #[test]
+    fn split_refund_of_recycling_fee_reverses_exact_original_fee() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let mut input = sale_input(300);
+        input.payment_method = "card".into();
+        input.items[0].recycling_fee_hale = 200;
+        let orig = commit_sale(&mut conn, &input, &rates).unwrap();
+        let item_id = refundable_items(&conn, orig.receipt_no).unwrap()[0].item_id;
+
+        let mut total_fee_back = 0i64;
+        for _ in 0..3 {
+            let q = quote_refund(
+                &conn,
+                orig.receipt_no,
+                &RefundSelection::Parts(vec![RefundPartInput { item_id, amount_hale: 100 }]),
+                &rates,
+            )
+            .unwrap();
+            let mut r_in = SaleInput {
+                items: q.items,
+                payment_method: "card".into(),
+                is_storno: true,
+                storno_of: Some(orig.receipt_no),
+                ..Default::default()
+            };
+            r_in.checkout_id = None;
+            let booked = commit_sale(&mut conn, &r_in, &rates).unwrap();
+            assert!(booked.items[0].recycling_fee_hale <= 0);
+            total_fee_back += booked.items[0].recycling_fee_hale;
+        }
+        assert_eq!(total_fee_back, -200, "3x100 refund must reverse exactly 200 hale fee, never 201");
+    }
+
+    #[test]
+    fn historical_vat_over_allocation_refuses_further_refund_instead_of_reversing_sign() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let orig = cash_sale(&mut conn, 8);
+        let orig_item_id = refundable_items(&conn, orig.receipt_no).unwrap()[0].item_id;
+        // Simulate legacy pre-v22 over-allocation: two 3-haléř refunds that each booked -1 haléř DPH.
+        conn.execute(
+            "INSERT INTO sales (receipt_no, ts, payment_method, total_hale, zaklad21_hale, dph21_hale, is_storno, storno_of) VALUES (2, '2026-07-15T10:01:00+02:00', 'cash', -6, -4, -2, 1, 1)",
+            [],
+        )
+        .unwrap();
+        let s2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO sale_items (sale_id, position, label, vat_rate, qty, line_hale, orig_item_id, zaklad_hale, dph_hale) VALUES (?1, 1, 'Položka 01 (část)', 21, 1, -6, ?2, -4, -2)",
+            params![s2, orig_item_id],
+        )
+        .unwrap();
+
+        let err = quote_refund(
+            &conn,
+            orig.receipt_no,
+            &RefundSelection::Parts(vec![RefundPartInput { item_id: orig_item_id, amount_hale: 2 }]),
+            &rates,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DbError::Conflict(_)), "expected Conflict on historical over-allocation, got {err:?}");
+    }
+
+    #[test]
+    fn refund_quote_rejects_duplicate_unknown_and_overflowing_inputs() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let orig = cash_sale(&mut conn, 1_000);
+        let item_id = refundable_items(&conn, orig.receipt_no).unwrap()[0].item_id;
+
+        assert!(quote_refund(
+            &conn,
+            orig.receipt_no,
+            &RefundSelection::Parts(vec![
+                RefundPartInput { item_id, amount_hale: 100 },
+                RefundPartInput { item_id, amount_hale: 100 },
+            ]),
+            &rates,
+        )
+        .is_err());
+        assert!(quote_refund(
+            &conn,
+            orig.receipt_no,
+            &RefundSelection::Parts(vec![RefundPartInput { item_id: 99999, amount_hale: 100 }]),
+            &rates,
+        )
+        .is_err());
+        assert!(quote_refund(
+            &conn,
+            orig.receipt_no,
+            &RefundSelection::Parts(vec![RefundPartInput { item_id, amount_hale: i64::MAX }]),
+            &rates,
+        )
+        .is_err());
+        assert!(quote_refund(
+            &conn,
+            orig.receipt_no,
+            &RefundSelection::Parts(vec![RefundPartInput { item_id, amount_hale: -50 }]),
+            &rates,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn qr_reservation_allocates_unique_vs_and_enforces_exact_amount_and_single_use() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let vs1 = reserve_qr_vs(&mut conn, 3_540).unwrap();
+        let vs2 = reserve_qr_vs(&mut conn, 3_540).unwrap();
+        assert_ne!(vs1, vs2);
+        assert!(vs2 > vs1);
+
+        // Wrong amount for reserved VS -> Conflict.
+        let mut wrong = sale_input(5_000);
+        wrong.payment_method = "qr".into();
+        wrong.qr_vs = Some(vs1);
+        assert!(matches!(commit_sale(&mut conn, &wrong, &rates), Err(DbError::Conflict(_))));
+
+        // Exact amount commits and records qr_vs on the sale.
+        let mut ok_in = sale_input(3_540);
+        ok_in.payment_method = "qr".into();
+        ok_in.qr_vs = Some(vs1);
+        let booked = commit_sale(&mut conn, &ok_in, &rates).unwrap();
+        assert_eq!(booked.qr_vs, Some(vs1));
+        assert_eq!(get_sale(&conn, booked.receipt_no).unwrap().unwrap().qr_vs, Some(vs1));
+
+        // Reusing vs1 on another sale -> Conflict.
+        assert!(matches!(commit_sale(&mut conn, &ok_in, &rates), Err(DbError::Conflict(_))));
+    }
+
+    #[test]
+    fn print_job_persists_with_sale_and_marks_interrupted_jobs_unknown_after_restart() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let input = sale_input(2_500);
+        let (sale, dup, job) = commit_sale_with_print_job(
+            &mut conn,
+            &input,
+            &rates,
+            None,
+            PrintJobSpec { should_print: true, should_kick_drawer: true },
+        )
+        .unwrap();
+        assert!(!dup);
+        let job = job.expect("print job committed with sale");
+        assert_eq!(job.status, "pending");
+        assert_eq!(job.drawer_status, "pending");
+
+        // Simulate worker claiming the print job (status -> submitted) then PC losing power before completion.
+        let claimed = claim_next_print_job(&mut conn).unwrap().unwrap();
+        assert_eq!(claimed.id, job.id);
+        assert_eq!(claimed.status, "submitted");
+
+        let (prints, drawers) = mark_interrupted_print_jobs_unknown(&mut conn).unwrap();
+        assert_eq!((prints, drawers), (1, 1));
+        let reloaded = get_print_job_by_sale_id(&conn, sale.id).unwrap().unwrap();
+        assert_eq!(reloaded.status, "unknown");
+        assert_eq!(reloaded.drawer_status, "unknown");
+        // Drawer must NOT be claimed for auto-replay after restart.
+        assert!(claim_next_drawer_job(&mut conn).unwrap().is_none());
+        // Recovery screen sees the interrupted job.
+        let attn = list_attention_print_jobs(&conn, 10).unwrap();
+        assert_eq!(attn.len(), 1);
+        assert_eq!(attn[0].receipt_no, sale.receipt_no);
     }
 }
