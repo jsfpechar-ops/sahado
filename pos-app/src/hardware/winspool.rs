@@ -305,6 +305,56 @@ mod imp {
         }
         Ok(())
     }
+    /// 1-click helper: binds the first detected Windows USB printer port (`USB001`..)
+    /// to Windows' built-in `Generic / Text Only` driver so ESC/POS printers work with
+    /// zero vendor driver downloads. Idempotent: reuses an existing USB printer if present.
+    pub fn setup_generic_usb_printer() -> Result<String, String> {
+        // Reuse an already-installed POS USB printer on USB00x if present.
+        for p in list_windows_printers() {
+            if p.port_name.to_ascii_uppercase().starts_with("USB")
+                && is_likely_pos_printer(&p.name, &p.port_name, &p.driver_name)
+            {
+                return Ok(p.name);
+            }
+        }
+        let ps = r#"
+$ErrorActionPreference = 'Stop'
+$port = Get-PrinterPort | Where-Object { $_.Name -match '^USB\d+$' } | Sort-Object Name | Select-Object -First 1
+if (-not $port) {
+    Write-Output 'ERR:NO_USB_PORT'
+    exit 0
+}
+$driver = 'Generic / Text Only'
+if (-not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) {
+    Add-PrinterDriver -Name $driver
+}
+$name = 'POS Pokladní tiskárna'
+$existing = Get-Printer -Name $name -ErrorAction SilentlyContinue
+if ($existing) {
+    Set-Printer -Name $name -PortName $port.Name -DriverName $driver
+} else {
+    Add-Printer -Name $name -DriverName $driver -PortName $port.Name
+}
+Write-Output ("OK:" + $name + "|" + $port.Name)
+"#;
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .output()
+            .map_err(|e| format!("Nepodařilo se spustit nastavení tiskárny: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if let Some(rest) = stdout.lines().find_map(|l| l.trim().strip_prefix("OK:")) {
+            let name = rest.split('|').next().unwrap_or("POS Pokladní tiskárna");
+            return Ok(name.to_string());
+        }
+        if stdout.contains("ERR:NO_USB_PORT") {
+            return Err("Žádná USB tiskárna nebyla nalezena — zapojte ji do USB, zapněte a zkuste znovu.".into());
+        }
+        Err(format!(
+            "Nepodařilo se přidat USB tiskárnu (zkuste spustit pokladnu jako správce): {}",
+            if !stderr.is_empty() { stderr } else { stdout }
+        ))
+    }
 }
 
 #[cfg(not(windows))]
@@ -324,9 +374,13 @@ mod imp {
             "Windows tiskový spooler ('{printer_name}') je dostupný pouze na Windows"
         )))
     }
+
+    pub fn setup_generic_usb_printer() -> Result<String, String> {
+        Err("Automatické přidání USB tiskárny funguje jen na Windows.".into())
+    }
 }
 
-pub use imp::{list_windows_printers, write_raw_to_printer};
+pub use imp::{list_windows_printers, setup_generic_usb_printer, write_raw_to_printer};
 
 #[cfg(test)]
 mod tests {

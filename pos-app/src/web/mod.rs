@@ -94,6 +94,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/hardware/test-drawer", post(api_hw_test_drawer))
         .route("/api/admin/hardware/test-pole", post(api_hw_test_pole))
         .route("/api/admin/hardware/probe-pole", post(api_hw_probe_pole))
+        .route("/api/admin/hardware/setup-usb-printer", post(api_hw_setup_usb_printer))
         .route("/api/admin/buttons", get(api_admin_buttons_get).post(api_admin_buttons_post))
         .route("/api/admin/barcodes", get(api_barcodes_list).post(api_barcodes_upsert))
         .route("/api/admin/barcodes/import", post(api_barcodes_import))
@@ -101,6 +102,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
         .route("/api/admin/daily-report", get(api_daily_report))
         .route("/api/admin/daily-report/print", post(api_daily_report_print))
+        .route("/api/admin/daily-report/auto", post(api_daily_report_auto))
         .route("/api/admin/monthly-report/{ym}", get(api_monthly_report))
         .route("/api/admin/monthly-report/{ym}/print", post(api_monthly_report_print))
         .route("/api/ares/{ico}", get(api_ares))
@@ -2710,14 +2712,115 @@ async fn api_daily_report(State(s): State<Arc<AppState>>, Query(q): Query<DateQu
             }
         }
     };
+    let (last_auto_z, last_auto_email, last_auto_monthly) = {
+        let db = s.db.lock().unwrap();
+        (
+            db::get_meta(&db, "last_auto_z_report_date").ok().flatten(),
+            db::get_meta(&db, "last_auto_daily_email_date").ok().flatten(),
+            db::get_meta(&db, "last_auto_monthly_z_report_ym").ok().flatten(),
+        )
+    };
     let cfg = s.cfg();
     let text = crate::receipt::render_z_report(&cfg, &report);
     Json(json!({
         "report": report,
         "text": text,
         "vat_rates": { "basic": cfg.vat.basic_rate, "reduced": cfg.vat.reduced_rate },
+        "auto_print": {
+            "enabled": cfg.ops.auto_z_report_enabled,
+            "hour": cfg.ops.auto_z_report_hour,
+            "last_printed_date": last_auto_z,
+            "daily_email": cfg.ops.auto_daily_summary_email,
+            "last_email_date": last_auto_email,
+            "monthly_print": cfg.ops.auto_monthly_z_report_enabled,
+            "last_monthly_ym": last_auto_monthly,
+            "can_send_mail": cfg.can_send_mail() && cfg.owner_alert_recipient().is_some(),
+        },
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct DailyAutoPrintReq {
+    enabled: bool,
+    hour: u8,
+    #[serde(default)]
+    daily_email: Option<bool>,
+    #[serde(default)]
+    monthly_print: Option<bool>,
+}
+
+/// POST /api/admin/daily-report/auto — toggle automatic end-of-day Z-report printing,
+/// daily owner summary email, monthly Z-report print on the 1st, and pick hour (0..=23).
+async fn api_daily_report_auto(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<DailyAutoPrintReq>,
+) -> Response {
+    if req.hour > 23 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Hodina musí být v rozsahu 0 až 23."})),
+        )
+            .into_response();
+    }
+    let (daily_email, monthly_print) = {
+        let cfg = s.cfg();
+        (
+            req.daily_email.unwrap_or(cfg.ops.auto_daily_summary_email),
+            req.monthly_print.unwrap_or(cfg.ops.auto_monthly_z_report_enabled),
+        )
+    };
+    let patch = json!({
+        "ops": {
+            "auto_z_report_enabled": req.enabled,
+            "auto_z_report_hour": req.hour,
+            "auto_daily_summary_email": daily_email,
+            "auto_monthly_z_report_enabled": monthly_print,
+        }
+    });
+    let save_res = {
+        let mut cfg = s.config.write().unwrap();
+        cfg.save_overrides(&patch)
+    };
+    match save_res {
+        Ok(()) => {
+            let can_send = {
+                let cfg = s.cfg();
+                cfg.can_send_mail() && cfg.owner_alert_recipient().is_some()
+            };
+            Json(json!({
+                "ok": true,
+                "enabled": req.enabled,
+                "hour": req.hour,
+                "daily_email": daily_email,
+                "monthly_print": monthly_print,
+                "can_send_mail": can_send,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/admin/hardware/setup-usb-printer — 1-click setup binding a USB printer port
+/// (`USB001`..) to Windows' built-in `Generic / Text Only` driver (zero vendor download).
+async fn api_hw_setup_usb_printer() -> Response {
+    let res = tokio::task::spawn_blocking(crate::hardware::winspool::setup_generic_usb_printer)
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(name) => Json(json!({
+            "ok": true,
+            "printer_name": name,
+            "msg": format!("Tiskárna „{name}“ je připravená. Klikněte na Vytisknout zkušební účtenku a Uložit."),
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
 }
 
 #[derive(Default, Deserialize)]

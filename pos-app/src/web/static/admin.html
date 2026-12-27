@@ -58,6 +58,29 @@
       <button type="button" id="btn-z-print" class="primary">🖨 Vytisknout uzávěrku</button>
       <span id="z-result" class="muted"></span>
     </div>
+    <div class="z-auto-bar">
+      <div class="z-auto-row">
+        <label class="z-auto-toggle" for="z-auto-enabled">
+          <input type="checkbox" id="z-auto-enabled">
+          <span>Automatický tisk uzávěrky na konci dne</span>
+        </label>
+        <label class="z-auto-hour-wrap" for="z-auto-hour">
+          <span>v</span>
+          <select id="z-auto-hour" aria-label="Hodina automatického tisku uzávěrky"></select>
+        </label>
+        <span id="z-auto-status" class="muted"></span>
+      </div>
+      <div class="z-auto-row z-auto-extras">
+        <label class="z-auto-toggle" for="z-auto-email">
+          <input type="checkbox" id="z-auto-email">
+          <span>Poslat denní přehled e-mailem majiteli</span>
+        </label>
+        <label class="z-auto-toggle" for="z-auto-monthly">
+          <input type="checkbox" id="z-auto-monthly">
+          <span>Vytisknout měsíční uzávěrku 1. den v měsíci</span>
+        </label>
+      </div>
+    </div>
     <div id="z-kpis" class="z-kpis">načítám…</div>
     <details style="margin-top:8px">
       <summary style="cursor:pointer;font-size:.9rem">Náhled tiskové uzávěrky (Z-report)</summary>
@@ -1450,6 +1473,7 @@ async function loadDailyReport() {
   const rep = d.report;
   if (!$("z-date").value) $("z-date").value = rep.date;
   $("z-preview").textContent = d.text || "";
+  if (d.auto_print) renderAutoZControls(d.auto_print);
 
   const kpis = [
     ["Hotovost v zásuvce z prodeje", fmtCzkSigned(rep.cash_net_hale + (rep.cash_rounding_hale || 0))],
@@ -1600,6 +1624,82 @@ $("btn-z-print").onclick = async () => {
   $("z-result").className = r.ok ? "ok" : "err";
   $("z-result").textContent = r.ok ? `✓ ${d.msg}` : `Nevytisklo se. Zkontrolujte tiskárnu a papír. (${d.error})`;
 };
+
+function initAutoZHourSelect() {
+  const sel = $("z-auto-hour");
+  if (!sel || sel.options.length > 0) return;
+  for (let h = 0; h < 24; h++) {
+    const opt = document.createElement("option");
+    opt.value = String(h);
+    opt.textContent = `${String(h).padStart(2, "0")}:00`;
+    sel.appendChild(opt);
+  }
+}
+initAutoZHourSelect();
+
+function renderAutoZControls(ap) {
+  initAutoZHourSelect();
+  const enabled = Boolean(ap.enabled);
+  const dailyEmail = Boolean(ap.daily_email);
+  const monthlyPrint = Boolean(ap.monthly_print);
+  $("z-auto-enabled").checked = enabled;
+  $("z-auto-email").checked = dailyEmail;
+  $("z-auto-monthly").checked = monthlyPrint;
+  $("z-auto-hour").value = String(Number.isInteger(ap.hour) ? ap.hour : 20);
+  $("z-auto-hour").disabled = !enabled && !dailyEmail;
+  const st = $("z-auto-status");
+  if (!enabled && !dailyEmail && !monthlyPrint) {
+    st.className = "muted";
+    st.textContent = "Vypnuto";
+  } else if (dailyEmail && ap.can_send_mail === false) {
+    st.className = "warn";
+    st.textContent = "Nastavte e-mail majitele v Nastavení → Účetní";
+  } else {
+    const hh = `${String(ap.hour).padStart(2, "0")}:00`;
+    const today = $("z-date").value;
+    st.className = "ok";
+    if (enabled || dailyEmail) {
+      st.textContent = ap.last_printed_date && ap.last_printed_date === today
+        ? `✓ Každý den v ${hh} (dnes vytištěno)`
+        : `✓ Každý den v ${hh}`;
+    } else {
+      st.textContent = "✓ Měsíční uzávěrka zapnuta";
+    }
+  }
+}
+
+async function saveAutoZSettings() {
+  const enabled = $("z-auto-enabled").checked;
+  const daily_email = $("z-auto-email").checked;
+  const monthly_print = $("z-auto-monthly").checked;
+  const hour = Number($("z-auto-hour").value);
+  $("z-auto-hour").disabled = !enabled && !daily_email;
+  const st = $("z-auto-status");
+  st.className = "muted";
+  st.textContent = "ukládám…";
+  const r = await fetch("/api/admin/daily-report/auto", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+    body: JSON.stringify({ enabled, hour, daily_email, monthly_print }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    st.className = "err";
+    st.textContent = d.error || "Nepodařilo se uložit.";
+    return;
+  }
+  renderAutoZControls({
+    enabled: d.enabled,
+    hour: d.hour,
+    daily_email: d.daily_email,
+    monthly_print: d.monthly_print,
+    can_send_mail: d.can_send_mail,
+  });
+}
+$("z-auto-enabled").onchange = saveAutoZSettings;
+$("z-auto-hour").onchange = saveAutoZSettings;
+$("z-auto-email").onchange = saveAutoZSettings;
+$("z-auto-monthly").onchange = saveAutoZSettings;
 
 /* --- One part at a time: everyday things first, settings behind a click --- */
 const VIEWS = { dnes: "Dnešní přehled", nastaveni: "Nastavení", zbozi: "Zboží", carove: "Čárové kódy", qr: "QR platba", ucetni: "Účetní",
