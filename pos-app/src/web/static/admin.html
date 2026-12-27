@@ -1482,40 +1482,63 @@ async function loadDailyReport() {
     box.textContent = `Za den ${rep.date} zatím nejsou žádné účtenky.`;
     return;
   }
-  const tbl = document.createElement("table");
-  tbl.className = "bc-table";
-  const hdr = document.createElement("tr");
-  for (const h of ["č.", "Čas", "Zboží", "Platba", "Částka", "EET", ""]) {
-    const th = document.createElement("th");
-    th.textContent = h;
-    hdr.appendChild(th);
-  }
-  tbl.appendChild(hdr);
+  const wrap = document.createElement("div");
+  wrap.className = "z-receipt-list";
   for (const it of list) {
-    const tr = document.createElement("tr");
+    const card = document.createElement("div");
+    card.className = "z-receipt-card" + (it.is_storno ? " is-storno" : "");
+
     const time = (it.ts || "").slice(11, 19);
-    const pay = { cash: "Hotově", card: "Karta", qr: "QR kód" }[it.payment_method];
+    const pay = { cash: "Hotově", card: "Karta", qr: "QR kód" }[it.payment_method] || it.payment_method || "";
     const label = it.is_storno
       ? `STORNO č. ${it.storno_of ?? "?"} (${it.item_summary})`
       : it.item_summary;
-    const eet = it.pok_code ? "odesláno" : "čeká";
-    for (const val of [String(it.receipt_no), time, label, pay, fmtCzkSigned(it.total_hale), eet]) {
-      const td = document.createElement("td");
-      td.textContent = val;
-      tr.appendChild(td);
-    }
-    const tdAct = document.createElement("td");
-    tdAct.style.whiteSpace = "nowrap";
+    const eetOk = Boolean(it.pok_code);
+
+    const head = document.createElement("div");
+    head.className = "z-rcpt-head";
+    const meta = document.createElement("div");
+    meta.className = "z-rcpt-meta";
+
+    const noEl = document.createElement("span");
+    noEl.className = "z-rcpt-no";
+    noEl.textContent = `č. ${it.receipt_no}`;
+    const timeEl = document.createElement("span");
+    timeEl.className = "z-rcpt-time";
+    timeEl.textContent = time;
+    const payEl = document.createElement("span");
+    payEl.className = "z-badge";
+    payEl.textContent = pay;
+    const eetEl = document.createElement("span");
+    eetEl.className = "z-badge " + (eetOk ? "ok" : "warn");
+    eetEl.textContent = eetOk ? "odesláno" : "čeká";
+    meta.append(noEl, timeEl, payEl, eetEl);
+
+    const totalEl = document.createElement("span");
+    totalEl.className = "z-rcpt-total";
+    totalEl.textContent = fmtCzkSigned(it.total_hale);
+
+    head.append(meta, totalEl);
+    card.appendChild(head);
+
+    const itemsEl = document.createElement("div");
+    itemsEl.className = "z-rcpt-items";
+    itemsEl.textContent = label;
+    card.appendChild(itemsEl);
+
+    const actions = document.createElement("div");
+    actions.className = "z-rcpt-actions";
 
     const btnView = document.createElement("button");
+    btnView.type = "button";
     btnView.className = "ghost";
     btnView.textContent = "Ukázat";
     btnView.onclick = () => openReceiptPreview(it.receipt_no);
-    tdAct.appendChild(btnView);
+    actions.appendChild(btnView);
 
     const btnPr = document.createElement("button");
-    btnPr.className = "ghost";
-    btnPr.style.marginLeft = "4px";
+    btnPr.type = "button";
+    btnPr.className = "primary";
     btnPr.textContent = "Tisk";
     btnPr.onclick = async () => {
       const pr = await fetch(`/api/print/${it.receipt_no}`, {
@@ -1528,29 +1551,28 @@ async function loadDailyReport() {
         ? `✓ Účtenka č. ${it.receipt_no} odeslána na tiskárnu.`
         : `Nevytisklo se. Zkontrolujte tiskárnu a papír. (${pd.error})`;
     };
-    tdAct.appendChild(btnPr);
+    actions.appendChild(btnPr);
 
     if (!it.is_storno && !it.already_stornoed) {
       const btnSt = document.createElement("button");
-      btnSt.className = "ghost";
-      btnSt.style.marginLeft = "4px";
+      btnSt.type = "button";
+      btnSt.className = "ghost z-act-storno";
       btnSt.textContent = "Storno";
       // Never cancel from here directly: the register shows the receipt first.
       btnSt.onclick = () => { location.href = `/?storno=${it.receipt_no}`; };
-      tdAct.appendChild(btnSt);
+      actions.appendChild(btnSt);
     } else if (it.already_stornoed) {
       const tag = document.createElement("span");
-      tag.className = "muted";
-      tag.style.marginLeft = "6px";
+      tag.className = "z-storno-tag";
       tag.textContent = "stornováno";
-      tdAct.appendChild(tag);
+      actions.appendChild(tag);
     }
 
-    tr.appendChild(tdAct);
-    tbl.appendChild(tr);
+    card.appendChild(actions);
+    wrap.appendChild(card);
   }
   box.innerHTML = "";
-  box.appendChild(tbl);
+  box.appendChild(wrap);
 }
 
 $("btn-z-load").onclick = () => {
