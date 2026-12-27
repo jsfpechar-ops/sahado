@@ -6,7 +6,7 @@ const { startApp, fakeEet, openCashier } = require("./helpers.cjs");
 let app, eet, c;
 before(async () => {
   eet = await fakeEet("hang"); // the worst case: EET accepts the call, never answers
-  app = await startApp({ eetUrl: eet.url });
+  app = await startApp({ eetUrl: eet.url, scannerMode: "keyboard_wedge" });
   for (const [code, label, price] of [["8590000000011", "Chleb", ""], ["8590000000028", "Kava", "35,40"], ["KC90000028", "Kod s K", "10"]]) {
     await app.post("/api/admin/barcodes", { code, label, vat_rate: 12, price_czk: price, button_position: 1 });
   }
@@ -128,8 +128,14 @@ test("the shop can split its goods into groups", async () => {
   assert.equal((await c.page.$$("#grid button")).length, 8);
   await c.add("70", 30);
   assert.deepEqual(await c.cart(), ["Položka 30"]);
-  assert.equal(await c.page.textContent("#groups .on"), "Oblečení", "back to the first group");
-  await c.page.click(".row-del");
+  assert.equal(await c.page.textContent("#groups .on"), "Ostatní", "active group is retained while ringing a sale");
+  await c.type("25");
+  await c.page.click('#grid button[data-pos="29"]');
+  assert.deepEqual(await c.cart(), ["Položka 30", "Položka 29"]);
+  assert.equal(await c.page.textContent("#groups .on"), "Ostatní", "stays on Ostatní after second item");
+  await c.page.click("#btn-clear-cart");
+  await c.page.click("#modal-yes");
+  assert.equal(await c.page.textContent("#groups .on"), "Oblečení", "resets to first group when cart is cleared");
   await save(() => "");
   await c.page.reload();
   await c.page.waitForSelector("#grid button");
@@ -559,4 +565,60 @@ test("goods buttons grow past 60 while keeping healthy caps of 8 groups and 15 i
   const receipt = await c.pay("cash");
   assert.match(receipt, /Novinka 65/);
   assert.deepEqual(c.errors, [], "JavaScript errors");
+});
+
+test("receipt preview VAT table uses the Rust quote and matches booked ledger VAT to the haléř", async () => {
+  await c.add("1", 1);
+  await c.add("1", 1);
+  await c.add("1", 1);
+  await c.page.click("#btn-pay");
+  await c.shown("pay-modal");
+  await c.page.waitForFunction(() => document.querySelectorAll(".pr-vat-tbl tr").length >= 2);
+  const cells = await c.page.$$eval(".pr-vat-tbl tr:nth-child(2) td", (tds) => tds.map((t) => t.textContent));
+  assert.deepEqual(cells, ["21%", "2,49", "0,51", "3,00"]);
+  const receipt = await c.pay("cash");
+  assert.match(receipt, /21 %\s+2,49\s+0,51\s+3,00/);
+  assert.deepEqual(c.errors, [], "JavaScript errors");
+});
+
+test("default scanner_mode=none hides scanner prompts/controls while manual keypad shortcuts still work", async () => {
+  const noScanApp = await startApp({ eetUrl: eet.url });
+  const nc = await openCashier(noScanApp);
+  try {
+    const emptyText = await nc.page.textContent(".cart-empty");
+    assert.equal(emptyText, "Napište cenu a klikněte na zboží");
+    assert.doesNotMatch(emptyText, /čtečkou/i);
+
+    const adminPage = await nc.context.newPage();
+    try {
+      await adminPage.goto(`${noScanApp.url}/admin#nastaveni`);
+      await adminPage.waitForSelector("#set-list .set-row");
+      const titles = await adminPage.$$eval("#set-list .set-title", (els) => els.map((e) => e.textContent));
+      assert.ok(!titles.includes("Čárové kódy"), `Expected Čárové kódy hidden when scanner_mode=none, got ${JSON.stringify(titles)}`);
+
+      await adminPage.goto(`${noScanApp.url}/admin#tiskarna`);
+      await adminPage.waitForSelector("#hw-sc-mode");
+      assert.equal(await adminPage.inputValue("#hw-sc-mode"), "none");
+      const testWrapHidden = await adminPage.$eval("#hw-sc-test-wrap", (el) => el.classList.contains("hidden"));
+      assert.equal(testWrapHidden, true, "scanner test box must be hidden when scanner_mode=none");
+    } finally {
+      await adminPage.close();
+    }
+
+    await nc.page.keyboard.type("45", { delay: 10 });
+    await nc.page.click('#grid .sku-tile[data-pos="1"]');
+    assert.deepEqual(await nc.cart(), ["Položka 01"]);
+    await nc.page.keyboard.press("Enter");
+    await nc.shown("pay-modal");
+    await nc.page.keyboard.press("k");
+    assert.equal(await nc.page.evaluate(() => state.pendingPay.method), "card");
+    await nc.page.keyboard.press("Enter");
+    await nc.shown("done-modal");
+    await nc.page.keyboard.press("Enter");
+    assert.equal((await noScanApp.receipts()).length, 1);
+    assert.deepEqual(nc.errors, [], "JavaScript errors");
+  } finally {
+    await nc.browser.close();
+    await noScanApp.stop();
+  }
 });

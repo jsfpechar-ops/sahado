@@ -14,10 +14,18 @@ const COMPANIES = {
     sidlo: { textovaAdresa: "Jankovcova 1522/53, Holešovice, 17000 Praha 7" },
     seznamRegistraci: { stavZdrojeDph: "AKTIVNI", stavZdrojeSkDph: "NEEXISTUJICI" },
   },
+  "00000019": {
+    ico: "00000019",
+    obchodniJmeno: "Rychlá firma s.r.o.",
+    dic: "CZ00000019",
+    sidlo: { textovaAdresa: "Rychlá 2, 120 00 Praha 2" },
+    seznamRegistraci: { stavZdrojeDph: "AKTIVNI", stavZdrojeSkDph: "NEEXISTUJICI" },
+  },
 };
 
 async function mockAres() {
   const seen = [];
+  const delays = {};
   const server = http.createServer((req, res) => {
     if (!req.url.startsWith(ROUTE)) {
       res.writeHead(500, { "Content-Type": "text/plain" }).end("unexpected route");
@@ -26,14 +34,21 @@ async function mockAres() {
     const ico = req.url.slice(ROUTE.length);
     seen.push(ico);
     const company = COMPANIES[ico];
-    res.writeHead(company ? 200 : 404, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify(company || { kod: "NOT_FOUND", popis: "Subjekt nebyl nalezen" }));
+    const send = () => {
+      if (res.writableEnded || req.destroyed) return;
+      res.writeHead(company ? 200 : 404, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(company || { kod: "NOT_FOUND", popis: "Subjekt nebyl nalezen" }));
+    };
+    const ms = delays[ico] || 0;
+    if (ms > 0) setTimeout(send, ms);
+    else send();
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   return {
     url: `http://127.0.0.1:${port}${ROUTE.slice(0, -1)}`,
     seen,
+    delays,
     stop: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -91,4 +106,28 @@ test("an unknown IČO says so in plain Czech and manual entry completes the sale
   await c.page.click("#firm-continue");
   const receipt = await c.pay("cash");
   assert.match(receipt, /DAŇOVÝ DOKLAD[\s\S]*Ruční firma s\.r\.o\./);
+});
+
+test("a slower ARES response for an earlier IČO is aborted and never overwrites a newer input", async () => {
+  ares.delays["27082440"] = 600;
+  ares.delays["00000019"] = 20;
+  try {
+    await openCompanyDialog("12000");
+    await c.page.fill("#buyer-ico", "27082440");
+    await c.page.click("#btn-ares");
+    await c.page.waitForTimeout(50);
+    await c.page.fill("#buyer-ico", "00000019");
+    await c.page.click("#btn-ares");
+    await c.page.waitForFunction(() => document.getElementById("buyer-name").value === "Rychlá firma s.r.o.");
+    await c.page.waitForTimeout(800);
+    assert.equal(await c.page.inputValue("#buyer-ico"), "00000019");
+    assert.equal(await c.page.inputValue("#buyer-name"), "Rychlá firma s.r.o.");
+    assert.equal(await c.page.inputValue("#buyer-address"), "Rychlá 2, 120 00 Praha 2");
+    await c.page.click("#firm-back");
+    await c.page.click("#firm-back");
+    await c.page.click(".row-del");
+  } finally {
+    delete ares.delays["27082440"];
+    delete ares.delays["00000019"];
+  }
 });

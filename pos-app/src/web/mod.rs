@@ -55,6 +55,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/qr-payment/reserve", post(api_qr_reserve))
         .route("/api/qr-payment/print", post(api_qr_print))
         .route("/api/sale", post(api_sale))
+        .route("/api/sale/preview", post(api_sale_preview))
         .route("/api/sale/by-checkout/{checkout_id}", get(api_sale_by_checkout))
         .route("/api/print-jobs/attention", get(api_print_jobs_attention))
         .route("/api/print-jobs/{receipt_no}/ack-drawer", post(api_ack_drawer_alert))
@@ -1056,6 +1057,88 @@ async fn api_sale_by_checkout(
         obj.insert("found".to_string(), json!(true));
     }
     Json(body).into_response()
+}
+
+#[derive(Deserialize)]
+struct SalePreviewItem {
+    line_hale: i64,
+    vat_rate: u8,
+}
+
+#[derive(Deserialize)]
+struct SalePreviewReq {
+    items: Vec<SalePreviewItem>,
+    #[serde(default)]
+    payment_method: Option<String>,
+}
+
+/// POST /api/sale/preview — authoritative Rust VAT-summary & rounding quote for
+/// the checkout receipt preview so the UI never diverges from `vat::VatSummary`.
+async fn api_sale_preview(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<SalePreviewReq>,
+) -> Response {
+    let Ok(cfg) = s.read_cfg() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Interní chyba konfigurace."}))).into_response();
+    };
+    let rates = crate::config::VatRates::from_cfg(&cfg.vat).unwrap_or_default();
+    let method = req.payment_method.as_deref().unwrap_or("cash");
+    let mut lines: Vec<(i64, u8)> = Vec::with_capacity(req.items.len());
+    let mut has_exempt = false;
+    let mut has_reduced = false;
+    let mut has_basic = false;
+    for it in &req.items {
+        if it.line_hale <= 0 {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": "neplatná částka položky"}))).into_response();
+        }
+        if it.vat_rate == rates.basic {
+            has_basic = true;
+        } else if it.vat_rate == rates.reduced {
+            has_reduced = true;
+        } else if it.vat_rate == rates.exempt {
+            has_exempt = true;
+        }
+        lines.push((it.line_hale, it.vat_rate));
+    }
+    let summary = match crate::vat::VatSummary::from_lines(&lines, &rates) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response(),
+    };
+    let rounding = crate::vat::cash_rounding_hale(summary.celkem, method);
+    let payable = summary.celkem.saturating_add(rounding);
+    let mut vat_rows: Vec<Value> = Vec::with_capacity(3);
+    if has_exempt {
+        vat_rows.push(json!({
+            "rate": rates.exempt,
+            "netto_hale": summary.osvobozeno,
+            "dph_hale": 0,
+            "gross_hale": summary.osvobozeno,
+        }));
+    }
+    if has_reduced {
+        vat_rows.push(json!({
+            "rate": rates.reduced,
+            "netto_hale": summary.zaklad_reduced,
+            "dph_hale": summary.dph_reduced,
+            "gross_hale": summary.zaklad_reduced.saturating_add(summary.dph_reduced),
+        }));
+    }
+    if has_basic {
+        vat_rows.push(json!({
+            "rate": rates.basic,
+            "netto_hale": summary.zaklad_basic,
+            "dph_hale": summary.dph_basic,
+            "gross_hale": summary.zaklad_basic.saturating_add(summary.dph_basic),
+        }));
+    }
+    vat_rows.sort_by_key(|r| r.get("rate").and_then(Value::as_u64).unwrap_or(0));
+    Json(json!({
+        "total_hale": summary.celkem,
+        "rounding_hale": rounding,
+        "payable_hale": payable,
+        "vat_rows": vat_rows,
+    }))
+    .into_response()
 }
 
 /// GET /api/print-jobs/attention — recent print or drawer jobs that failed or had
@@ -4101,7 +4184,33 @@ mod tests {
         assert_eq!(merged.pole_usb_vid, Some(0x0403));
         // Untouched fields keep base defaults.
         assert_eq!(merged.pole_port, "COM4");
-        assert_eq!(merged.scanner_mode, "keyboard_wedge");
+        assert_eq!(merged.scanner_mode, "none");
+    }
+
+    #[test]
+    fn sale_preview_matches_ledger_per_line_vat_rounding() {
+        let s = test_state();
+        let req = super::SalePreviewReq {
+            payment_method: Some("cash".into()),
+            items: vec![
+                super::SalePreviewItem { line_hale: 100, vat_rate: 21 },
+                super::SalePreviewItem { line_hale: 100, vat_rate: 21 },
+                super::SalePreviewItem { line_hale: 100, vat_rate: 21 },
+            ],
+        };
+        let (status, v) = run(async {
+            reply(super::api_sale_preview(axum::extract::State(s.clone()), axum::Json(req)).await).await
+        });
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(v["total_hale"], 300);
+        assert_eq!(v["payable_hale"], 300);
+        assert_eq!(v["rounding_hale"], 0);
+        let rows = v["vat_rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["rate"], 21);
+        assert_eq!(rows[0]["netto_hale"], 249);
+        assert_eq!(rows[0]["dph_hale"], 51);
+        assert_eq!(rows[0]["gross_hale"], 300);
     }
 
     #[test]

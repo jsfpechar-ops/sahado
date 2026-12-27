@@ -152,6 +152,10 @@ function syncHeaderStack() {
 new ResizeObserver(syncHeaderStack).observe($("header-stack"));
 window.addEventListener("resize", syncHeaderStack);
 
+function isScannerEnabled() {
+  return !!state.config && state.config.scanner_mode !== "none";
+}
+
 async function loadConfig() {
   state.config = await (await fetch("/api/config")).json();
   $("shop-name").textContent = state.config.shop.name;
@@ -163,6 +167,7 @@ async function loadConfig() {
   renderPrinterToggle();
   $("pm-qr").classList.toggle("hidden", !state.config.qr_enabled);
   if (state.config.scanner_mode === "serial") startSerialScannerLoop();
+  renderCart();
 }
 
 function vatAccentClass(rate) {
@@ -310,7 +315,9 @@ function renderCart() {
   if (!state.cart.length) {
     const empty = document.createElement("div");
     empty.className = "cart-empty";
-    empty.textContent = "Napište cenu a klikněte na zboží, nebo zboží pípněte čtečkou";
+    empty.textContent = isScannerEnabled()
+      ? "Napište cenu a klikněte na zboží, nebo zboží pípněte čtečkou"
+      : "Napište cenu a klikněte na zboží";
     c.appendChild(empty);
   } else {
     for (const [i, it] of state.cart.entries()) {
@@ -579,11 +586,13 @@ $("firm-yes").onclick = () => {
   $("buyer-ico").focus();
 };
 $("firm-no").onclick = () => {
+  cancelAresLookup();
   setBuyer(null);
   $("firm-modal").classList.add("hidden");
   showPayModal("cash");
 };
 $("firm-back").onclick = () => {
+  cancelAresLookup();
   // From the company form back to the question, from the question back to the goods.
   if (buyerWanted) setBuyer(null);
   else $("firm-modal").classList.add("hidden");
@@ -599,33 +608,58 @@ $("firm-continue").onclick = () => {
   showPayModal("cash");
 };
 
+let aresCtrl = null;
+let aresSeq = 0;
+
+function cancelAresLookup() {
+  aresSeq++;
+  if (aresCtrl) {
+    aresCtrl.abort();
+    aresCtrl = null;
+  }
+  $("btn-ares").disabled = false;
+  $("btn-ares").textContent = "Najít firmu";
+}
+
 async function loadFromAres() {
   const ico = $("buyer-ico").value.trim();
   if (!ico) { $("buyer-ico").focus(); return; }
+  cancelAresLookup();
+  const seq = aresSeq;
   $("btn-ares").disabled = true;
   $("btn-ares").textContent = "Hledám…";
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15000);
+  aresCtrl = ctrl;
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, 15000);
   try {
     const r = await fetch(`/api/ares/${encodeURIComponent(ico)}`, { signal: ctrl.signal });
     const d = await r.json();
+    if (seq !== aresSeq || $("buyer-ico").value.trim() !== ico) return;
     if (!r.ok) { toast(d.error || "Seznam firem teď neodpovídá. Vyplňte název a sídlo ručně.", true); return; }
     const c = d.company;
     setBuyer({ buyer_ico: c.ico, buyer_dic: c.dic, buyer_name: c.name, buyer_address: c.address });
     if (c.ended) toast("POZOR: tato firma už podle úřadů neexistuje.", true);
     $("buyer-ico").blur();
   } catch (e) {
-    toast(e.name === "AbortError" ? "Seznam firem neodpověděl včas. Vyplňte název a sídlo ručně." : "Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
+    if (seq !== aresSeq) return;
+    toast(timedOut ? "Seznam firem neodpověděl včas. Vyplňte název a sídlo ručně." : "Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
   } finally {
     clearTimeout(timer);
-    $("btn-ares").disabled = false;
-    $("btn-ares").textContent = "Najít firmu";
+    if (seq === aresSeq) {
+      aresCtrl = null;
+      $("btn-ares").disabled = false;
+      $("btn-ares").textContent = "Najít firmu";
+    }
   }
 }
 $("btn-ares").onclick = () => loadFromAres();
 $("buyer-ico").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); loadFromAres(); } };
-// Another IČO means another company: never keep the previous one's details.
-$("buyer-ico").oninput = () => { for (const id of ["buyer-name", "buyer-address", "buyer-dic"]) $(id).value = ""; };
+// Another IČO means another company: abort any in-flight lookup and clear previous details.
+$("buyer-ico").oninput = () => {
+  cancelAresLookup();
+  for (const id of ["buyer-name", "buyer-address", "buyer-dic"]) $(id).value = "";
+};
 
 $("btn-clear-cart").onclick = () => {
   if (!state.cart.length) return;
@@ -635,10 +669,12 @@ $("btn-clear-cart").onclick = () => {
 function emptyCart() {
   // Do NOT clear the pending checkout here: if the last sale was saved but its
   // answer got lost, the reconnect check still has to find it.
+  cancelAresLookup();
   state.cart = [];
   forgetPendingCart();
   dismissUndo();
   setBuyer(null);
+  if (state.firstGroup !== undefined) showFirstGroup();
   renderCart();
   updatePoleDisplay("Celkem", "0,00 Kč");
 }
@@ -833,7 +869,7 @@ function appendKeypadChar(k) {
   if (k === "clear") {
     state.price = "";
     state.selected = null;
-    showFirstGroup();
+    showGroup(state.group);
   } else if (k === "back") {
     state.price = state.price.slice(0, -1);
   } else if (k === ",") {
@@ -885,7 +921,7 @@ function addItemForButton(button) {
     });
     state.price = "";
     state.selected = null;
-    showFirstGroup();
+    showGroup(state.group);
     syncPriceInput();
     $("display-line1").textContent = `Přidáno: ${displayLabel} (${fmtCzk(parsed.hale)})`;
     renderCart();
@@ -1100,12 +1136,55 @@ for (const n of NOTES) {
   $("czk-notes").appendChild(b);
 }
 
+let salePreviewCtrl = null;
+let salePreviewKey = "";
+let salePreviewQuote = null;
+
+function buildSalePreviewPayload(method) {
+  return {
+    payment_method: method || "cash",
+    items: state.cart.map((it) => ({
+      line_hale: cartLineHale(it),
+      vat_rate: it.vat_rate || 0,
+    })),
+  };
+}
+
+function requestSalePreview(method) {
+  const payload = buildSalePreviewPayload(method);
+  const key = JSON.stringify(payload);
+  if (key === salePreviewKey && salePreviewQuote) return;
+  salePreviewKey = key;
+  salePreviewQuote = null;
+  if (salePreviewCtrl) salePreviewCtrl.abort();
+  const ctrl = new AbortController();
+  salePreviewCtrl = ctrl;
+  fetch("/api/sale/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+    body: key,
+    signal: ctrl.signal,
+  })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((q) => {
+      if (q && key === salePreviewKey) {
+        salePreviewQuote = q;
+        renderPaperPreview();
+      }
+    })
+    .catch(() => {});
+}
+
 function renderPaperPreview() {
-  const total = cartTotalHale();
   const p = state.pendingPay;
+  const method = p ? p.method : "cash";
+  const payload = buildSalePreviewPayload(method);
+  const key = JSON.stringify(payload);
+  if (key !== salePreviewKey) requestSalePreview(method);
+  const quote = key === salePreviewKey ? salePreviewQuote : null;
+  const total = quote ? quote.total_hale : cartTotalHale();
   const itemsBox = $("pay-receipt-items");
   itemsBox.innerHTML = "";
-  const vatBuckets = {};
 
   let totalDiscount = 0;
   for (const [idx, it] of state.cart.entries()) {
@@ -1114,7 +1193,6 @@ function renderPaperPreview() {
     const origHale = hale + discHale;
     totalDiscount += discHale;
     const rate = it.vat_rate || 0;
-    vatBuckets[rate] = (vatBuckets[rate] || 0) + hale;
 
     const row = document.createElement("div");
     row.className = "pr-item";
@@ -1162,7 +1240,7 @@ function renderPaperPreview() {
   if (totalDiscount > 0) addLine("Celkem sleva:", fmtCzk(-totalDiscount), false);
   addLine("Celkem:", fmtCzk(total), true);
   if (p && p.method === "cash") {
-    const payable = payableHale("cash");
+    const payable = quote ? quote.payable_hale : payableHale("cash");
     if (payable !== total) {
       addLine("Zaokrouhlení:", fmtCzk(payable - total), false);
       addLine("K úhradě:", fmtCzk(payable), true);
@@ -1170,7 +1248,7 @@ function renderPaperPreview() {
     addLine("Přijato:", fmtCzk(p.received), false);
     if (p.received > payable) addLine("Vrátit:", fmtCzk(p.received - payable), false);
   }
-  addLine("Platba:", METHOD_NAMES[p ? p.method : "cash"], false);
+  addLine("Platba:", METHOD_NAMES[method], false);
   const buyer = getBuyer();
   if (buyer.buyer_name) addLine("Na firmu:", buyer.buyer_name, false);
 
@@ -1187,12 +1265,14 @@ function renderPaperPreview() {
     th.appendChild(el);
   }
   tbl.appendChild(th);
-  for (const rate of Object.keys(vatBuckets).map(Number).sort((a, b) => a - b)) {
-    const gross = vatBuckets[rate];
-    const dph = rate > 0 ? Math.round((gross * rate) / (100 + rate)) : 0;
-    const netto = gross - dph;
+  for (const row of (quote && quote.vat_rows) || []) {
     const tr = document.createElement("tr");
-    for (const v of [`${rate}%`, fmtPriceInput(netto), fmtPriceInput(dph), fmtPriceInput(gross)]) {
+    for (const v of [
+      `${row.rate}%`,
+      fmtPriceInput(row.netto_hale),
+      fmtPriceInput(row.dph_hale),
+      fmtPriceInput(row.gross_hale),
+    ]) {
       const td = document.createElement("td");
       td.textContent = v;
       tr.appendChild(td);
@@ -1880,7 +1960,7 @@ document.addEventListener("keydown", (e) => {
       if (back) { back.click(); e.preventDefault(); }
     }
     // A scanner's Enter, or Enter on the question window, must not press a focused button.
-    if (e.key === "Enter" && (topDialog?.id === "modal" || (!inField && msSincePrintable < 150))) {
+    if (e.key === "Enter" && (topDialog?.id === "modal" || (isScannerEnabled() && !inField && msSincePrintable < 150))) {
       e.preventDefault();
     }
     scanBuf = "";
@@ -1889,7 +1969,7 @@ document.addEventListener("keydown", (e) => {
 
   // Scanner detection runs FIRST, also while the payment / done windows are open.
   const now = performance.now();
-  const scannerEnabled = !state.config || state.config.scanner_mode !== "none";
+  const scannerEnabled = isScannerEnabled();
 
   if (scannerEnabled && (e.key === "Enter" || e.key === "Tab")) {
     const duration = now - scanFirstTs;
@@ -1934,8 +2014,8 @@ document.addEventListener("keydown", (e) => {
       isUnselectedPayMethod
     );
     if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
-    else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); e.preventDefault(); }
-    else if (e.key === "k" || e.key === "K") { $("pm-card").click(); e.preventDefault(); }
+    else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); $("pm-cash").focus(); e.preventDefault(); }
+    else if (e.key === "k" || e.key === "K") { $("pm-card").click(); $("pm-card").focus(); e.preventDefault(); }
     else if (isContinue && isOwnActionBtn) {
       // Enter/Space on Zavřít, QR print, cash tender keys, or an unselected payment tab keeps its own button action.
     } else if (isContinue) {
