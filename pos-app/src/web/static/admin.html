@@ -59,15 +59,27 @@
       <span id="z-result" class="muted"></span>
     </div>
     <div class="z-auto-bar">
-      <label class="z-auto-toggle" for="z-auto-enabled">
-        <input type="checkbox" id="z-auto-enabled">
-        <span>Automatický tisk uzávěrky na konci dne</span>
-      </label>
-      <label class="z-auto-hour-wrap" for="z-auto-hour">
-        <span>v</span>
-        <select id="z-auto-hour" aria-label="Hodina automatického tisku uzávěrky"></select>
-      </label>
-      <span id="z-auto-status" class="muted"></span>
+      <div class="z-auto-row">
+        <label class="z-auto-toggle" for="z-auto-enabled">
+          <input type="checkbox" id="z-auto-enabled">
+          <span>Automatický tisk uzávěrky na konci dne</span>
+        </label>
+        <label class="z-auto-hour-wrap" for="z-auto-hour">
+          <span>v</span>
+          <select id="z-auto-hour" aria-label="Hodina automatického tisku uzávěrky"></select>
+        </label>
+        <span id="z-auto-status" class="muted"></span>
+      </div>
+      <div class="z-auto-row z-auto-extras">
+        <label class="z-auto-toggle" for="z-auto-email">
+          <input type="checkbox" id="z-auto-email">
+          <span>Poslat denní přehled e-mailem majiteli</span>
+        </label>
+        <label class="z-auto-toggle" for="z-auto-monthly">
+          <input type="checkbox" id="z-auto-monthly">
+          <span>Vytisknout měsíční uzávěrku 1. den v měsíci</span>
+        </label>
+      </div>
     </div>
     <div id="z-kpis" class="z-kpis">načítám…</div>
     <details style="margin-top:8px">
@@ -1627,34 +1639,48 @@ initAutoZHourSelect();
 
 function renderAutoZControls(ap) {
   initAutoZHourSelect();
-  $("z-auto-enabled").checked = Boolean(ap.enabled);
+  const enabled = Boolean(ap.enabled);
+  const dailyEmail = Boolean(ap.daily_email);
+  const monthlyPrint = Boolean(ap.monthly_print);
+  $("z-auto-enabled").checked = enabled;
+  $("z-auto-email").checked = dailyEmail;
+  $("z-auto-monthly").checked = monthlyPrint;
   $("z-auto-hour").value = String(Number.isInteger(ap.hour) ? ap.hour : 20);
-  $("z-auto-hour").disabled = !ap.enabled;
+  $("z-auto-hour").disabled = !enabled && !dailyEmail;
   const st = $("z-auto-status");
-  if (!ap.enabled) {
+  if (!enabled && !dailyEmail && !monthlyPrint) {
     st.className = "muted";
     st.textContent = "Vypnuto";
+  } else if (dailyEmail && ap.can_send_mail === false) {
+    st.className = "warn";
+    st.textContent = "Nastavte e-mail majitele v Nastavení → Účetní";
   } else {
     const hh = `${String(ap.hour).padStart(2, "0")}:00`;
     const today = $("z-date").value;
     st.className = "ok";
-    st.textContent = ap.last_printed_date && ap.last_printed_date === today
-      ? `✓ Každý den v ${hh} (dnes vytištěno)`
-      : `✓ Každý den v ${hh}`;
+    if (enabled || dailyEmail) {
+      st.textContent = ap.last_printed_date && ap.last_printed_date === today
+        ? `✓ Každý den v ${hh} (dnes vytištěno)`
+        : `✓ Každý den v ${hh}`;
+    } else {
+      st.textContent = "✓ Měsíční uzávěrka zapnuta";
+    }
   }
 }
 
 async function saveAutoZSettings() {
   const enabled = $("z-auto-enabled").checked;
+  const daily_email = $("z-auto-email").checked;
+  const monthly_print = $("z-auto-monthly").checked;
   const hour = Number($("z-auto-hour").value);
-  $("z-auto-hour").disabled = !enabled;
+  $("z-auto-hour").disabled = !enabled && !daily_email;
   const st = $("z-auto-status");
   st.className = "muted";
   st.textContent = "ukládám…";
   const r = await fetch("/api/admin/daily-report/auto", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-    body: JSON.stringify({ enabled, hour }),
+    body: JSON.stringify({ enabled, hour, daily_email, monthly_print }),
   });
   const d = await r.json().catch(() => ({}));
   if (!r.ok) {
@@ -1662,10 +1688,18 @@ async function saveAutoZSettings() {
     st.textContent = d.error || "Nepodařilo se uložit.";
     return;
   }
-  renderAutoZControls({ enabled: d.enabled, hour: d.hour });
+  renderAutoZControls({
+    enabled: d.enabled,
+    hour: d.hour,
+    daily_email: d.daily_email,
+    monthly_print: d.monthly_print,
+    can_send_mail: d.can_send_mail,
+  });
 }
 $("z-auto-enabled").onchange = saveAutoZSettings;
 $("z-auto-hour").onchange = saveAutoZSettings;
+$("z-auto-email").onchange = saveAutoZSettings;
+$("z-auto-monthly").onchange = saveAutoZSettings;
 
 /* --- One part at a time: everyday things first, settings behind a click --- */
 const VIEWS = { dnes: "Dnešní přehled", nastaveni: "Nastavení", zbozi: "Zboží", carove: "Čárové kódy", qr: "QR platba", ucetni: "Účetní",

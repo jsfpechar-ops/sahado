@@ -72,6 +72,7 @@
       </div>
       <div class="hw-actions">
         <button type="button" id="hw-btn-test-printer" class="ghost">Vytisknout zkušební účtenku</button>
+        <button type="button" id="hw-btn-usb-generic" class="ghost">Přidat USB tiskárnu bez ovladače</button>
         <span id="hw-pr-res" class="muted"></span>
       </div>
     </div>
@@ -602,6 +603,20 @@
       serialPollActive = false;
     }
   }
+
+  // --- 1-click built-in USB printer setup (Generic / Text Only on USB001..) ---
+  el("hw-btn-usb-generic").onclick = async () => {
+    const out = await window.posAction(el("hw-btn-usb-generic"), { fallback: "Nepodařilo se přidat USB tiskárnu." }, async (signal) => {
+      const { ok, data } = await postJson("/api/admin/hardware/setup-usb-printer", {}, signal);
+      if (ok && data.printer_name) {
+        el("hw-pr-transport").value = "windows_spooler";
+        el("hw-pr-port").value = data.printer_name;
+        if (el("hw-btn-scan")) el("hw-btn-scan").click();
+      }
+      return { ok, message: ok ? `✓ ${data.msg}` : (data.error || "Nepodařilo se přidat USB tiskárnu.") };
+    });
+    if (out) setStatus("hw-pr-res", out.ok, out.message);
+  };
 
   // --- Save hardware ---
   el("hw-btn-save").onclick = async () => {

@@ -947,5 +947,10 @@ window.POS_VI = {
 "Hodina automatického tisku uzávěrky": "Giờ tự động in báo cáo cuối ngày",
 "Vypnuto": "Đang tắt",
 "✓ Každý den v {0}": "✓ Mỗi ngày lúc {0}",
-"✓ Každý den v {0} (dnes vytištěno)": "✓ Mỗi ngày lúc {0} (hôm nay đã in)"
+"✓ Každý den v {0} (dnes vytištěno)": "✓ Mỗi ngày lúc {0} (hôm nay đã in)",
+"Poslat denní přehled e-mailem majiteli": "Gửi tổng kết ngày qua e-mail cho chủ tiệm",
+"Vytisknout měsíční uzávěrku 1. den v měsíci": "Tự động in báo cáo tháng vào ngày mùng 1",
+"✓ Měsíční uzávěrka zapnuta": "✓ Đã bật in báo cáo tháng",
+"Nastavte e-mail majitele v Nastavení → Účetní": "Hãy nhập e-mail chủ tiệm ở Cài đặt → Kế toán",
+"Přidat USB tiskárnu bez ovladače": "Thêm máy in USB không cần cài driver"
 };

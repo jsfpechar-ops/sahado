@@ -1473,6 +1473,8 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     let mut last_update_check = 0i64;
     let mut last_local_backup_attempt = 0i64;
     let mut last_auto_z_attempt = 0i64;
+    let mut last_auto_email_attempt = 0i64;
+    let mut last_auto_monthly_attempt = 0i64;
     let mut last_archive_day = String::new();
     // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
     probe_eet_connectivity(&state).await;
@@ -1522,6 +1524,8 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
         }
         check_backup_freshness(&state).await;
         maybe_print_auto_z_report(&state, now, &mut last_auto_z_attempt).await;
+        maybe_send_auto_daily_summary_email(&state, now, &mut last_auto_email_attempt).await;
+        maybe_print_auto_monthly_z_report(&state, now, &mut last_auto_monthly_attempt).await;
         let auto_update = state.cfg().cloud.auto_update;
 
         // 2. update check every 30 min: download + sha256-verify into <exe>.new
@@ -1720,6 +1724,193 @@ async fn maybe_print_auto_z_report(state: &Arc<AppState>, now_unix: i64, last_at
                 Code::HwPrintFail.as_str(),
                 "hardware",
                 &format!("automatický tisk denní uzávěrky {today}: {e}"),
+            );
+        }
+    }
+}
+
+/// Format a concise end-of-day sales summary email for the shop owner.
+pub fn format_daily_owner_summary(shop_name: &str, report: &crate::db::DailyReport) -> String {
+    let fmt = |hale: i64| -> String {
+        let sign = if hale < 0 { "-" } else { "" };
+        let a = hale.abs();
+        format!("{sign}{},{:02} Kč", a / 100, a % 100)
+    };
+    let cash_drawer = report.cash_net_hale + report.cash_rounding_hale;
+    let mut body = format!(
+        "Denní přehled prodeje — {} ({})\n\n\
+         Celkem tržby (čisté): {}\n\
+         - Hotově (v zásuvce): {}\n\
+         - Kartou: {}\n",
+        shop_name,
+        report.date,
+        fmt(report.total_net_hale),
+        fmt(cash_drawer),
+        fmt(report.card_net_hale),
+    );
+    if report.qr_net_hale != 0 {
+        body.push_str(&format!("- QR platby: {}\n", fmt(report.qr_net_hale)));
+    }
+    body.push_str(&format!(
+        "\nÚčtenek: {} prodejů, {} storn\nEET 2.0: odesláno {}, ve frontě {}\n",
+        report.sale_count, report.storno_count, report.eet_sent_count, report.eet_pending_count
+    ));
+    body
+}
+
+async fn maybe_send_auto_daily_summary_email(
+    state: &Arc<AppState>,
+    now_unix: i64,
+    last_attempt: &mut i64,
+) {
+    let (enabled, target_hour, can_send) = {
+        let cfg = state.cfg();
+        (
+            cfg.ops.auto_daily_summary_email,
+            cfg.ops.auto_z_report_hour,
+            cfg.can_send_mail() && cfg.owner_alert_recipient().is_some(),
+        )
+    };
+    if !enabled || !can_send {
+        return;
+    }
+    let prague = crate::db::prague_now();
+    let today = format!("{:04}-{:02}-{:02}", prague.year(), prague.month() as u8, prague.day());
+    let now_hour = prague.hour();
+    let (last_sent, report) = {
+        let db = state.db.lock().unwrap();
+        let ls = crate::db::get_meta(&db, "last_auto_daily_email_date").ok().flatten();
+        let rep = crate::db::daily_report(&db, &today).ok();
+        (ls, rep)
+    };
+    let Some(report) = report else { return };
+    let has_activity = report.sale_count > 0 || report.storno_count > 0;
+    if !should_run_auto_z_report(
+        enabled,
+        target_hour,
+        now_hour,
+        &today,
+        last_sent.as_deref(),
+        has_activity,
+        now_unix,
+        *last_attempt,
+    ) {
+        return;
+    }
+    *last_attempt = now_unix;
+    let cfg = state.cfg().clone();
+    let subject = format!("Denní přehled {} — {}", today, cfg.shop.name);
+    let body = format_daily_owner_summary(&cfg.shop.name, &report);
+    match crate::mailer::send_owner_alert(&cfg, &subject, &body).await {
+        Ok(recip) => {
+            {
+                let db = state.db.lock().unwrap();
+                let _ = crate::db::set_meta(&db, "last_auto_daily_email_date", &today);
+            }
+            record(
+                state,
+                "info",
+                "AUTO_DAILY_EMAIL_SENT",
+                "mail",
+                &format!("denní přehled za {today} odeslán na {recip}"),
+            );
+        }
+        Err(e) => {
+            record(
+                state,
+                "warn",
+                Code::MailSendFail.as_str(),
+                "mail",
+                &format!("automatický denní přehled {today}: {e}"),
+            );
+        }
+    }
+}
+
+/// Previous completed calendar month as `"YYYY-MM"` (e.g. Jan 2027 -> `"2026-12"`).
+pub fn prev_calendar_ym(year: i32, month: u8) -> String {
+    let (py, pm) = if month <= 1 { (year - 1, 12) } else { (year, month - 1) };
+    format!("{py:04}-{pm:02}")
+}
+
+/// Pure decision helper for automatic monthly Z-report printing on the 1st of the new month
+/// (or the first opening day of the new month if the shop was closed on the 1st).
+pub fn should_run_auto_monthly_z_report(
+    enabled: bool,
+    prev_ym: &str,
+    last_printed_ym: Option<&str>,
+    has_activity: bool,
+    now_unix: i64,
+    last_attempt_unix: i64,
+) -> bool {
+    if !enabled || !has_activity || last_printed_ym == Some(prev_ym) {
+        return false;
+    }
+    if last_attempt_unix > 0 && now_unix.saturating_sub(last_attempt_unix) < 10 * 60 {
+        return false;
+    }
+    true
+}
+
+async fn maybe_print_auto_monthly_z_report(
+    state: &Arc<AppState>,
+    now_unix: i64,
+    last_attempt: &mut i64,
+) {
+    let enabled = state.cfg().ops.auto_monthly_z_report_enabled;
+    if !enabled {
+        return;
+    }
+    let prague = crate::db::prague_now();
+    let prev_ym = prev_calendar_ym(prague.year(), prague.month() as u8);
+    let (last_printed, report) = {
+        let db = state.db.lock().unwrap();
+        let lp = crate::db::get_meta(&db, "last_auto_monthly_z_report_ym").ok().flatten();
+        let rep = crate::db::monthly_report(&db, &prev_ym).ok();
+        (lp, rep)
+    };
+    let Some(report) = report else { return };
+    let has_activity = report.sale_count > 0 || report.storno_count > 0;
+    if !should_run_auto_monthly_z_report(
+        enabled,
+        &prev_ym,
+        last_printed.as_deref(),
+        has_activity,
+        now_unix,
+        *last_attempt,
+    ) {
+        return;
+    }
+    *last_attempt = now_unix;
+    let text = {
+        let cfg = state.cfg();
+        crate::receipt::render_monthly_report(&cfg, &report)
+    };
+    let hw = state.hardware.clone();
+    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
+        .await
+        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    match res {
+        Ok(()) => {
+            {
+                let db = state.db.lock().unwrap();
+                let _ = crate::db::set_meta(&db, "last_auto_monthly_z_report_ym", &prev_ym);
+            }
+            record(
+                state,
+                "info",
+                "AUTO_MONTHLY_Z_PRINTED",
+                "ops",
+                &format!("automatická měsíční uzávěrka za {prev_ym} vytištěna"),
+            );
+        }
+        Err(e) => {
+            record(
+                state,
+                "warn",
+                Code::HwPrintFail.as_str(),
+                "hardware",
+                &format!("automatický tisk měsíční uzávěrky {prev_ym}: {e}"),
             );
         }
     }
@@ -2455,5 +2646,43 @@ mod tests {
         assert!(should_run_auto_z_report(true, 20, 20, today, None, true, 1600, 1000));
         // Invalid hour > 23 -> never prints.
         assert!(!should_run_auto_z_report(true, 24, 23, today, None, true, 1000, 0));
+    }
+
+    #[test]
+    fn auto_monthly_z_report_and_owner_summary_email_helpers() {
+        assert_eq!(prev_calendar_ym(2027, 1), "2026-12");
+        assert_eq!(prev_calendar_ym(2026, 7), "2026-06");
+        assert!(!should_run_auto_monthly_z_report(false, "2026-12", None, true, 1000, 0));
+        assert!(!should_run_auto_monthly_z_report(true, "2026-12", None, false, 1000, 0));
+        assert!(should_run_auto_monthly_z_report(true, "2026-12", None, true, 1000, 0));
+        assert!(!should_run_auto_monthly_z_report(true, "2026-12", Some("2026-12"), true, 5000, 0));
+        assert!(should_run_auto_monthly_z_report(true, "2027-01", Some("2026-12"), true, 5000, 0));
+        assert!(!should_run_auto_monthly_z_report(true, "2026-12", None, true, 1200, 1000));
+
+        let rep = crate::db::DailyReport {
+            date: "2026-12-27".into(),
+            sale_count: 12,
+            storno_count: 1,
+            first_receipt_no: Some(1),
+            last_receipt_no: Some(13),
+            cash_sales_hale: 100_000,
+            cash_storno_hale: -10_000,
+            cash_net_hale: 90_000,
+            cash_rounding_hale: 40,
+            card_sales_hale: 50_000,
+            card_storno_hale: 0,
+            card_net_hale: 50_000,
+            qr_net_hale: 0,
+            total_net_hale: 140_000,
+            vat: Default::default(),
+            eet_sent_count: 13,
+            eet_pending_count: 0,
+        };
+        let body = format_daily_owner_summary("Večerka U Mostu", &rep);
+        assert!(body.contains("Večerka U Mostu"), "{body}");
+        assert!(body.contains("1400,00 Kč"), "{body}");
+        assert!(body.contains("900,40 Kč"), "{body}");
+        assert!(body.contains("500,00 Kč"), "{body}");
+        assert!(body.contains("12 prodejů, 1 storn"), "{body}");
     }
 }
