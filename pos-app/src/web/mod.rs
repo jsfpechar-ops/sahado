@@ -101,7 +101,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/hardware/setup-usb-printer", post(api_hw_setup_usb_printer))
         .route("/api/admin/buttons", get(api_admin_buttons_get).post(api_admin_buttons_post))
         .route("/api/admin/barcodes", get(api_barcodes_list).post(api_barcodes_upsert))
-        .route("/api/admin/barcodes/import", post(api_barcodes_import))
+        .route(
+            "/api/admin/barcodes/import",
+            post(api_barcodes_import).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/api/admin/barcodes/export.csv", get(api_barcodes_export))
         .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
         .route("/api/admin/daily-report", get(api_daily_report))

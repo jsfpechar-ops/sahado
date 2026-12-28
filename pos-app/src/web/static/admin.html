@@ -329,7 +329,7 @@
 </div>
 
 <!-- One goods button: everything about it in one small window -->
-<div id="goods-modal" class="modal hidden">
+<div id="goods-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="g-title">
   <div class="modal-box">
     <h2>Změnit zboží</h2>
     <label for="g-label">Název</label>
@@ -418,6 +418,7 @@ const OPS_KEY_LABELS = {
   archive_blocker: "Roční archiv čeká na účtenky",
   cloud_archive: "Archiv na internetu",
   last_health: "Spojení se zálohami",
+  sale_copy: "Kopie prodejů do cloudu",
   last_sales_push: "Poslední souhrn tržeb",
   last_update_check: "Poslední kontrola aktualizace",
   update_staged: "Připravená aktualizace",
@@ -425,6 +426,7 @@ const OPS_KEY_LABELS = {
   mail_queue: "E-maily k odeslání",
 };
 const HEALTH_LABEL = { ok: ["OK", "ok"], warn: ["ZKONTROLUJTE", "warn"], error: ["CHYBA", "err"] };
+const escHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 let opsEventsCache = [];
 
 function relTime(ts) {
@@ -474,11 +476,11 @@ async function refreshOps() {
   $("ops-statuses").innerHTML = statuses.length
     ? statuses.map((s) => {
         const [lText, lCls] = s.level === "error" ? ["CHYBA", "err"] : s.level === "warn" ? ["ZKONTROLUJTE", "warn"] : ["OK", "ok"];
-        const code = s.code ? ` (${s.code})` : "";
-        return `<div class="ops-row"><span class="ops-key">${OPS_KEY_LABELS[s.key] || s.key}</span>` +
+        const code = s.code ? ` (${escHtml(s.code)})` : "";
+        return `<div class="ops-row"><span class="ops-key">${escHtml(OPS_KEY_LABELS[s.key] || s.key)}</span>` +
           `<b class="${lCls}">${lText}${code}</b>` +
-          `<span class="muted">${s.message || ""}</span>` +
-          `<span class="muted">${relTime(s.updated_at)}</span></div>`;
+          `<span class="muted">${escHtml(s.message || "")}</span>` +
+          `<span class="muted">${escHtml(relTime(s.updated_at))}</span></div>`;
       }).join("")
     : "nic k zobrazení";
   const ev = await (await fetch("/api/admin/ops/events?limit=2000")).json();
@@ -507,13 +509,15 @@ $("ops-filter").onchange = () => renderOpsLog();
 $("btn-self-check").onclick = async () => {
   $("ops-action-res").className = "muted";
   $("ops-action-res").textContent = "kontroluji databázi, EET, disk a hardware…";
-  const r = await fetch("/api/admin/self-check", {
-    method: "POST",
-    headers: { "X-Requested-With": "pos-ui" },
+  const out = await posAction($("btn-self-check"), { busy: "Kontroluji…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const r = await fetch("/api/admin/self-check", { method: "POST", headers: { "X-Requested-With": "pos-ui" }, signal });
+    await refreshOps();
+    return { ok: r.ok, message: r.ok ? "✓ Kontrola dokončena." : "Chyba kontroly." };
   });
-  await refreshOps();
-  $("ops-action-res").className = r.ok ? "ok" : "err";
-  $("ops-action-res").textContent = r.ok ? "✓ Kontrola dokončena." : "Chyba kontroly.";
+  if (out) {
+    $("ops-action-res").className = out.ok ? "ok" : "err";
+    $("ops-action-res").textContent = out.message;
+  }
 };
 
 $("btn-restart").onclick = async () => {
@@ -583,16 +587,16 @@ async function refreshLive() {
   try { await refreshOps(); } catch (e) { /* ops card nesmí shodit zbytek adminu */ }
   const o = await (await fetch("/api/admin/outbox")).json();
   const oldestHtml = o.oldest_unconfirmed
-    ? `nejdéle čeká: <b>účtenka č. ${o.oldest_unconfirmed.receipt_no}</b> (čeká ${o.oldest_unconfirmed.age_hours} h, od ${o.oldest_unconfirmed.created_at})<br>`
+    ? `nejdéle čeká: <b>účtenka č. ${escHtml(o.oldest_unconfirmed.receipt_no)}</b> (čeká ${escHtml(o.oldest_unconfirmed.age_hours)} h, od ${escHtml(o.oldest_unconfirmed.created_at)})<br>`
     : "";
   $("outbox").innerHTML =
     `<b>${o.mode === "production" ? "Ostrý provoz" : "Zkušební režim"}</b>` +
     (o.signer_loaded ? "" : ` · <b style="color:#b91c1c">Chybí platný certifikát EET, účtenky se neodesílají</b>`) + `<br>` +
-    `čeká na odeslání: ${o.pending + o.retry + o.waiting_for_cert} · úřad odmítl: ${o.failed ?? 0}<br>` +
+    `čeká na odeslání: ${Number(o.pending + o.retry + o.waiting_for_cert) || 0} · úřad odmítl: ${Number(o.failed ?? 0) || 0}<br>` +
     oldestHtml +
-    `poslední potvrzení od úřadu: ${o.last_pok || "—"}<br>` +
-    `EIČ: ${o.cert?.eic ?? "?"} · jednotka: ${o.cert?.evidencni_jednotka ?? "?"} · zařízení: ${o.cert?.pokladni_zarizeni ?? "?"}<br>` +
-    `certifikát do: ${o.cert?.cert_not_after ?? "?"} (zbývá ${o.cert_days_left ?? "?"} dní)`;
+    `poslední potvrzení od úřadu: ${escHtml(o.last_pok || "—")}<br>` +
+    `EIČ: ${escHtml(o.cert?.eic ?? "?")} · jednotka: ${escHtml(o.cert?.evidencni_jednotka ?? "?")} · zařízení: ${escHtml(o.cert?.pokladni_zarizeni ?? "?")}<br>` +
+    `certifikát do: ${escHtml(o.cert?.cert_not_after ?? "?")} (zbývá ${escHtml(o.cert_days_left ?? "?")} dní)`;
   const { real_cert } = await (await fetch("/api/setup/status")).json();
   $("cert-state").textContent = o.signer_loaded
     ? real_cert ? `V pokladně je certifikát, platí ještě ${o.cert_days_left ?? "?"} dní.` : "V pokladně je teď jen zkušební certifikát. Nahrajte ten svůj." : "V pokladně zatím žádný platný certifikát není.";
@@ -642,12 +646,21 @@ function showQrTry(account) {
 }
 $("btn-qr-save").onclick = async () => {
   const account = $("qr-account").value.trim();
-  const r = await fetch("/api/admin/shop", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
-    body: JSON.stringify({ bank_account: account }) });
-  const d = await r.json();
-  $("qr-result").className = r.ok ? "ok" : "err";
-  $("qr-result").textContent = !r.ok ? d.error : account ? "✓ Uloženo. Při placení uvidíte tlačítko QR kód." : "✓ Uloženo. QR platba je vypnutá.";
-  if (r.ok) showQrTry(account);
+  const out = await posAction($("btn-qr-save"), { busy: "Ukládám…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/shop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ bank_account: account }),
+    }, signal);
+    return {
+      ok,
+      message: !ok ? (data.error || "Chyba ukládání.") : account ? "✓ Uloženo. Při placení uvidíte tlačítko QR kód." : "✓ Uloženo. QR platba je vypnutá.",
+    };
+  });
+  if (!out) return;
+  $("qr-result").className = out.ok ? "ok" : "err";
+  $("qr-result").textContent = out.message;
+  if (out.ok) showQrTry(account);
 };
 $("btn-shop-find").onclick = async () => {
   const say = (text, cls) => { $("shop-result").className = cls; $("shop-result").textContent = text; };
@@ -763,11 +776,14 @@ $("btn-backup").onclick = async () => {
   refreshLive();
 };
 $("btn-backups").onclick = async () => {
-  const r = await fetch("/api/admin/backups");
-  const d = await r.json();
-  const backups = d.backups || [];
-  fillWithText($("backups-list"), backups.length
-    ? backups.map((b) => [`${b.name} (${b.size ?? b.size_bytes} B, ${b.uploaded_at})`])
+  const out = await posAction($("btn-backups"), { busy: "Načítám…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/backups", {}, signal);
+    return { ok, backups: data.backups || [], message: data.error || "Nepodařilo se načíst zálohy." };
+  });
+  if (!out) return;
+  if (!out.ok) { fillWithText($("backups-list"), [[out.message]]); return; }
+  fillWithText($("backups-list"), out.backups.length
+    ? out.backups.map((b) => [`${b.name} (${b.size ?? b.size_bytes} B, ${b.uploaded_at})`])
     : [["žádné zálohy"]]);
 };
 const localWhen = (unix) => new Date(unix * 1000).toLocaleString("cs-CZ",
@@ -935,11 +951,14 @@ $("btn-restore").onclick = async () => {
   }
 };
 $("btn-update-check").onclick = async () => {
-  const r = await fetch("/api/admin/update");
-  const d = await r.json();
-  $("update-status").textContent = r.ok
-    ? `Máte verzi ${d.current}, nejnovější je ${d.latest ?? "—"}.`
-    : `Chyba: ${d.error}`;
+  const out = await posAction($("btn-update-check"), { busy: "Kontroluji…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/update", {}, signal);
+    return {
+      ok,
+      message: ok ? `Máte verzi ${data.current}, nejnovější je ${data.latest ?? "—"}.` : `Chyba: ${data.error || "kontrola selhala"}`,
+    };
+  });
+  if (out) $("update-status").textContent = out.message;
 };
 async function waitForPosRestartAndReload(oldVersion) {
   let sawDown = false;
@@ -1170,11 +1189,17 @@ function renderBarcodePage(d) {
     del.textContent = "Smazat";
     del.onclick = async () => {
       if (!confirm(`Smazat ${it.label}?`)) return;
-      await fetch(`/api/admin/barcodes/${encodeURIComponent(it.code)}`, {
-        method: "DELETE",
-        headers: { "X-Requested-With": "pos-ui" },
+      const out = await posAction(del, { busy: "Mažu…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+        const { ok, data } = await posJson(`/api/admin/barcodes/${encodeURIComponent(it.code)}`, {
+          method: "DELETE",
+          headers: { "X-Requested-With": "pos-ui" },
+        }, signal);
+        return { ok, message: ok ? "✓ Smazáno." : (data.error || "Smazání selhalo.") };
       });
-      loadBarcodesAdmin();
+      if (!out) return;
+      $("adm-bc-res").className = out.ok ? "ok" : "err";
+      $("adm-bc-res").textContent = out.message;
+      if (out.ok) loadBarcodesAdmin();
     };
     tdAct.appendChild(del);
     tr.appendChild(tdAct);
@@ -1207,22 +1232,25 @@ $("btn-bc-save").onclick = async () => {
     return;
   }
   const [posStr, vatStr] = $("adm-bc-btn").value.split(":");
-  const r = await fetch("/api/admin/barcodes", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-    body: JSON.stringify({
-      code: $("adm-bc-code").value.trim(),
-      label: $("adm-bc-label").value.trim(),
-      price_czk: $("adm-bc-price").value.trim() || null,
-      recycling_fee_czk: $("adm-bc-rp").value.trim() || null,
-      button_position: parseInt(posStr, 10) || 1,
-      vat_rate: parseInt(vatStr, 10) || 0,
-    }),
+  const out = await posAction($("btn-bc-save"), { busy: "Ukládám…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/barcodes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({
+        code: $("adm-bc-code").value.trim(),
+        label: $("adm-bc-label").value.trim(),
+        price_czk: $("adm-bc-price").value.trim() || null,
+        recycling_fee_czk: $("adm-bc-rp").value.trim() || null,
+        button_position: parseInt(posStr, 10) || 1,
+        vat_rate: parseInt(vatStr, 10) || 0,
+      }),
+    }, signal);
+    return { ok, message: ok ? "✓ Uloženo." : `Chyba: ${data.error || "neplatné údaje"}` };
   });
-  const d = await r.json();
-  $("adm-bc-res").className = r.ok ? "ok" : "err";
-  $("adm-bc-res").textContent = r.ok ? "✓ Uloženo." : `Chyba: ${d.error}`;
-  if (r.ok) {
+  if (!out) return;
+  $("adm-bc-res").className = out.ok ? "ok" : "err";
+  $("adm-bc-res").textContent = out.message;
+  if (out.ok) {
     $("adm-bc-code").value = "";
     $("adm-bc-label").value = "";
     $("adm-bc-price").value = "";
@@ -1240,18 +1268,29 @@ $("btn-bc-import").onclick = async () => {
   }
   $("adm-bc-csv-res").className = "muted";
   $("adm-bc-csv-res").textContent = "nahrávám…";
-  const csv = await f.text();
-  const r = await fetch("/api/admin/barcodes/import", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-    body: JSON.stringify({ csv }),
+  const out = await posAction($("btn-bc-import"), { busy: "Nahrávám…", fallback: "Pokladna neodpovídá nebo je soubor příliš velký." }, async (signal) => {
+    // P2-6: detect Windows-1250 CSV exported by Czech Excel when bytes are not valid UTF-8.
+    const buf = await f.arrayBuffer();
+    let csv;
+    try {
+      csv = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    } catch (_) {
+      csv = new TextDecoder("windows-1250").decode(buf);
+    }
+    const { ok, data } = await posJson("/api/admin/barcodes/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ csv }),
+    }, signal);
+    return { ok, data, message: ok ? "" : `Chyba: ${data.error || "import se nepovedl"}` };
   });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) {
+  if (!out) return;
+  if (!out.ok) {
     $("adm-bc-csv-res").className = "err";
-    $("adm-bc-csv-res").textContent = `Chyba: ${d.error}`;
+    $("adm-bc-csv-res").textContent = out.message;
     return;
   }
+  const d = out.data;
   $("adm-bc-csv-res").className = d.skipped ? "warn" : "ok";
   const extra = d.errors?.length ? ` (${d.errors.slice(0, 3).join("; ")})` : "";
   $("adm-bc-csv-res").textContent = `✓ Nahráno: ${d.imported}, přeskočeno: ${d.skipped}${extra}`;
@@ -1413,7 +1452,20 @@ $("g-image").onchange = async () => {
 $("g-image-pick").onclick = () => $("g-image").click();
 $("g-image-remove").onclick = () => { $("g-image").value = ""; showPicture(""); };
 $("g-cancel").onclick = () => $("goods-modal").classList.add("hidden");
-addEventListener("keydown", (e) => { if (e.key === "Escape") $("goods-modal").classList.add("hidden"); });
+addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    $("goods-modal").classList.add("hidden");
+    $("adm-receipt-modal").classList.add("hidden");
+  }
+  if (e.key === "Tab" && !$("goods-modal").classList.contains("hidden")) {
+    const items = [...$("goods-modal").querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled])")].filter((el) => el.offsetParent !== null);
+    if (items.length) {
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  }
+});
 
 async function saveGoods(buttons) {
   const r = await fetch("/api/admin/buttons", {
@@ -1439,18 +1491,22 @@ $("g-save").onclick = async () => {
     if (!/^\d+(\.\d{1,2})?$/.test(rpRaw)) { $("g-result").textContent = "Recyklační příspěvek napište jako částku v Kč (např. 1,50)."; return; }
     rpHale = Math.round(Number(rpRaw) * 100);
   }
-  const error = await saveGoods([{
-    position: editedGoods.position,
-    label: $("g-label").value.trim(),
-    group,
-    vat_rate: Number(document.querySelector("#g-vat .on").dataset.rate),
-    typical_max_czk: parseInt($("g-max").value.replace(/\s/g, ""), 10) || editedGoods.typical_max_czk,
-    recycling_fee_hale: rpHale,
-    active: $("g-active").checked,
-    image: picture,
-  }]);
-  $("g-result").textContent = error;
-  if (error) return;
+  const out = await posAction($("g-save"), { busy: "Ukládám…", fallback: "Pokladna neodpovídá." }, async () => {
+    const error = await saveGoods([{
+      position: editedGoods.position,
+      label: $("g-label").value.trim(),
+      group,
+      vat_rate: Number(document.querySelector("#g-vat .on").dataset.rate),
+      typical_max_czk: parseInt($("g-max").value.replace(/\s/g, ""), 10) || editedGoods.typical_max_czk,
+      recycling_fee_hale: rpHale,
+      active: $("g-active").checked,
+      image: picture,
+    }]);
+    return { ok: !error, message: error || "" };
+  });
+  if (!out) return;
+  $("g-result").textContent = out.message;
+  if (!out.ok) return;
   $("goods-modal").classList.add("hidden");
   $("goods-result").className = "ok";
   $("goods-result").textContent = "✓ Uloženo.";
@@ -1650,9 +1706,16 @@ async function loadDailyReport() {
   box.appendChild(wrap);
 }
 
-$("btn-z-load").onclick = () => {
+$("btn-z-load").onclick = async () => {
   $("z-result").textContent = "";
-  loadDailyReport();
+  const out = await posAction($("btn-z-load"), { busy: "Načítám…", fallback: "Pokladna neodpovídá." }, async () => {
+    await loadDailyReport();
+    return { ok: true, message: "" };
+  });
+  if (out && !out.ok) {
+    $("z-result").className = "err";
+    $("z-result").textContent = out.message;
+  }
 };
 $("z-date").onchange = () => loadDailyReport();
 $("btn-z-print").onclick = async () => {
@@ -1873,35 +1936,49 @@ async function showSettingsList() {
 
 $("btn-go-live").onclick = async () => {
   if (!confirm("Začít doopravdy prodávat? Od teď budou účtenky platné a budou se posílat na finanční úřad.")) return;
-  const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
-    body: JSON.stringify({ mode: "production" }) });
-  const d = await r.json();
-  if (!r.ok) { $("live-result").className = "err"; $("live-result").textContent = d.error; return; }
-  $("btn-go-live").disabled = true;
-  $("live-result").className = "ok";
-  $("live-result").textContent = "Pokladna se znovu spouští. Počkejte asi minutu…";
-  restartAndReload();
+  const out = await posAction($("btn-go-live"), { busy: "Přepínám…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/modeset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ mode: "production" }),
+    }, signal);
+    return { ok, message: ok ? "Pokladna se znovu spouští. Počkejte asi minutu…" : (data.error || "Přepnutí se nepovedlo.") };
+  });
+  if (!out) return;
+  $("live-result").className = out.ok ? "ok" : "err";
+  $("live-result").textContent = out.message;
+  if (out.ok) { $("btn-go-live").disabled = true; restartAndReload(); }
 };
 $("btn-go-demo").onclick = async () => {
   if (!confirm("Zapnout zkušební režim? Účtenky pak nebudou platné, dokud nepřepnete zpět.")) return;
-  const r = await fetch("/api/admin/modeset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
-    body: JSON.stringify({ mode: "playground" }) });
-  const d = await r.json();
-  if (!r.ok) { $("live-result").className = "err"; $("live-result").textContent = d.error; return; }
-  $("btn-go-demo").disabled = true;
-  $("live-result").className = "ok";
-  $("live-result").textContent = "Pokladna se znovu spouští. Počkejte asi minutu…";
-  restartAndReload();
+  const out = await posAction($("btn-go-demo"), { busy: "Přepínám…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/modeset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ mode: "playground" }),
+    }, signal);
+    return { ok, message: ok ? "Pokladna se znovu spouští. Počkejte asi minutu…" : (data.error || "Přepnutí se nepovedlo.") };
+  });
+  if (!out) return;
+  $("live-result").className = out.ok ? "ok" : "err";
+  $("live-result").textContent = out.message;
+  if (out.ok) { $("btn-go-demo").disabled = true; restartAndReload(); }
 };
 $("btn-vat-save").onclick = async () => {
   const basic = Number($("vat-basic").value), reduced = Number($("vat-reduced").value);
   if (!confirm(`Nastavit DPH ${basic} % a ${reduced} %? Pokladna se restartuje.`)) return;
-  const r = await fetch("/api/admin/vat", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
-    body: JSON.stringify({ basic_rate: basic, reduced_rate: reduced }) });
-  const d = await r.json().catch(() => ({}));
-  $("vat-result").className = r.ok ? "ok" : "err";
-  $("vat-result").textContent = r.ok ? "Uloženo. Pokladna se restartuje…" : (d.error || "Zadejte celá čísla.");
-  if (r.ok) restartAndReload();
+  const out = await posAction($("btn-vat-save"), { busy: "Ukládám…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/vat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({ basic_rate: basic, reduced_rate: reduced }),
+    }, signal);
+    return { ok, message: ok ? "Uloženo. Pokladna se restartuje…" : (data.error || "Zadejte celá čísla.") };
+  });
+  if (!out) return;
+  $("vat-result").className = out.ok ? "ok" : "err";
+  $("vat-result").textContent = out.message;
+  if (out.ok) restartAndReload();
 };
 addEventListener("hashchange", showView);
 showView();
@@ -1938,7 +2015,11 @@ loadDailyReport();
 refreshLive();
 setInterval(() => {
   refreshLive();
-  loadDailyReport();
+  // Preserve keyboard focus inside the receipt table during periodic redraws (Sec 3.4).
+  const ae = document.activeElement;
+  if (!ae || !$("z-receipts")?.contains(ae)) {
+    loadDailyReport();
+  }
 }, 10000);
 </script>
 </body>

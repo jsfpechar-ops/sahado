@@ -990,5 +990,10 @@ window.POS_VI = {
 "Měsíční uzávěrku se nepodařilo vytisknout. Zkontrolujte tiskárnu a papír.": "Không in được tổng kết tháng. Kiểm tra máy in và giấy.",
 "Měsíční uzávěrka za {0} odeslána na tiskárnu.": "Đã gửi tổng kết tháng {0} ra máy in.",
 "pozice tlačítka musí být kladné číslo (zadáno {0})": "vị trí nút phải là số dương (đã nhập {0})",
-"Chyba tisku: {0}": "Lỗi in: {0}"
+"Chyba tisku: {0}": "Lỗi in: {0}",
+"Zkontrolujte kabel a zapnutí": "Kiểm tra dây cáp và nguồn điện",
+"Kopie prodejů do cloudu": "Bản sao bán hàng lên cloud",
+"Adresa provozovny": "Địa chỉ cửa hàng",
+"Storno účtenky č. {0} — vraťte hotovost": "Hủy hóa đơn số {0} — trả lại tiền mặt",
+"Storno účtenky č. {0} — vrácení na kartu": "Hủy hóa đơn số {0} — hoàn tiền vào thẻ"
 };
