@@ -157,7 +157,7 @@ function Add-TrialCrash {
     try {
         $t = Get-Content -LiteralPath $trial -Raw | ConvertFrom-Json
         $since = [DateTime]::ParseExact([string]$t.since, "yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture)
-        if (((Get-Date).Date - $since).TotalDays -ge $trialDays -or -not (Test-Path $old)) {
+        if (((Get-Date).ToUniversalTime().Date - $since).TotalDays -ge $trialDays -or -not (Test-Path $old)) {
             Remove-Item -LiteralPath $trial -Force -ErrorAction SilentlyContinue
             return $null
         }
@@ -245,7 +245,7 @@ while ($true) {
                     if ($m.swapped -eq $true) {
                         if ($readyInfo.version -eq $m.version) {
                             Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
-                            Save-Trial -tag ([string]$m.tag) -since (Get-Date).ToString("yyyy-MM-dd") -crashes 0
+                            Save-Trial -tag ([string]$m.tag) -since (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd") -crashes 0
                             Write-WatchdogLog "confirmed OTA update to $($m.tag) (version $($readyInfo.version)) after /api/ready + cashier UI passed"
                         } else {
                             Write-WatchdogLog "OTA version mismatch: marker expected $($m.version), /api/ready reported $($readyInfo.version); triggering rollback"

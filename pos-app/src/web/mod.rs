@@ -297,21 +297,38 @@ fn production_blockers(
 
 /// Real selling starts by itself at the next start once company, certificate
 /// and hardware are all real. A mode somebody chose in /admin is never changed.
-fn go_live_when_ready(s: &AppState) {
+/// Returns `true` when `server.mode = "production"` was just persisted.
+fn go_live_when_ready(s: &AppState) -> bool {
     let signer = s.read_signer().ok().and_then(|g| g.clone());
-    let Ok(mut cfg) = s.write_cfg() else {
-        return;
-    };
-    if !cfg.is_playground() || cfg.settings_lost || cfg.saved_mode().is_some() {
-        return;
-    }
-    let mock = cfg.saved_server_flag("mock_hardware").unwrap_or(cfg.server.mock_hardware);
-    let ready = production_blockers(&cfg, signer.as_ref(), mock).is_empty();
-    if ready {
-        if let Err(e) = cfg.save_overrides(&json!({"server": {"mode": "production"}})) {
-            tracing::warn!("automatic switch to real mode not saved: {e}");
+    let switched = {
+        let Ok(mut cfg) = s.write_cfg() else {
+            return false;
+        };
+        if !cfg.is_playground() || cfg.settings_lost || cfg.saved_mode().is_some() {
+            return false;
         }
+        let mock = cfg.saved_server_flag("mock_hardware").unwrap_or(cfg.server.mock_hardware);
+        if !production_blockers(&cfg, signer.as_ref(), mock).is_empty() {
+            return false;
+        }
+        match cfg.save_overrides(&json!({"server": {"mode": "production"}})) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("automatic switch to real mode not saved: {e}");
+                false
+            }
+        }
+    };
+    if switched {
+        crate::ops::record(
+            s,
+            "info",
+            "MODE_PENDING_RESTART",
+            "mode",
+            "připraven ostrý provoz — aktivuje se po restartu pokladny",
+        );
     }
+    switched
 }
 
 #[derive(Deserialize)]
@@ -2878,8 +2895,8 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
     };
     match saved {
         Ok(()) => {
-            go_live_when_ready(&s);
-            Json(json!({"ok": true})).into_response()
+            let switched = go_live_when_ready(&s);
+            Json(json!({"ok": true, "restart_required": switched})).into_response()
         }
         Err(e) => save_err_response(e),
     }
@@ -3796,7 +3813,7 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
             return save_err_response(e);
         }
     }
-    go_live_when_ready(&s);
+    let switched = go_live_when_ready(&s);
     let mock = s.read_cfg().map(|c| c.server.mock_hardware).unwrap_or(false);
     s.hardware.reload_config(&candidate);
     s.scanner.reconfigure(&candidate, !mock);
@@ -3804,8 +3821,9 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
         "ok": true,
         "hardware": candidate,
         "mock_hardware": mock,
-        "note": if mock {
-            "Uloženo. Skutečná tiskárna a zásuvka se začnou používat po restartu pokladny."
+        "restart_required": mock || switched,
+        "note": if mock || switched {
+            "Uloženo. Změny se začnou používat po restartu pokladny."
         } else {
             "Uloženo. Můžete hned zkusit tisk."
         }

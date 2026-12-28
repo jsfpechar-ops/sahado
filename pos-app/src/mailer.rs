@@ -702,8 +702,18 @@ fn completed_periods_back(today: Date, quarterly: bool, count: usize) -> Vec<(St
     out
 }
 
+fn report_key_exists(conn: &Connection, key: &str) -> DbResult<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM sent_reports WHERE report_key=?1) + (SELECT COUNT(*) FROM pending_reports WHERE report_key=?1)",
+        params![key],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
 /// Closed reporting periods (up to 12 months / 4 quarters back) that have sales
-/// and are neither in `sent_reports` nor in `pending_reports`.
+/// and are neither in `sent_reports` nor in `pending_reports` (including under
+/// the other cadence after a monthly <-> quarterly switch).
 pub fn missing_closed_periods(
     conn: &Connection,
     today: Date,
@@ -713,16 +723,31 @@ pub fn missing_closed_periods(
     let candidates = completed_periods_back(today, quarterly, count);
     let mut missing = Vec::new();
     for (key, months, label) in candidates {
-        let already: i64 = conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM sent_reports WHERE report_key=?1) + (SELECT COUNT(*) FROM pending_reports WHERE report_key=?1)",
-            params![key],
-            |r| r.get(0),
-        )?;
-        if already > 0 {
+        if report_key_exists(conn, &key)? {
             continue;
         }
-        if period_has_sales(conn, &months)? {
-            missing.push((key, months, label));
+        let uncovered_months: Vec<(i32, u8)> = if quarterly {
+            // Skip any month already sent/queued under the monthly cadence.
+            let mut rest = Vec::new();
+            for &(y, m) in &months {
+                if !report_key_exists(conn, &format!("monthly_{y:04}-{m:02}"))? {
+                    rest.push((y, m));
+                }
+            }
+            rest
+        } else {
+            // Skip a month if its containing quarter was already sent/queued.
+            let mut rest = Vec::new();
+            for &(y, m) in &months {
+                let q = (m.saturating_sub(1)) / 3 + 1;
+                if !report_key_exists(conn, &format!("quarterly_{y:04}-Q{q}"))? {
+                    rest.push((y, m));
+                }
+            }
+            rest
+        };
+        if !uncovered_months.is_empty() && period_has_sales(conn, &uncovered_months)? {
+            missing.push((key, uncovered_months, label));
         }
     }
     Ok(missing)
@@ -2005,5 +2030,40 @@ mod tests {
         assert_eq!(ok.len(), 1);
         assert_eq!(ok[0].0, "a.csv");
         assert_eq!(ok[0].1, b"x;y\n");
+    }
+
+    #[test]
+    fn cadence_switch_does_not_duplicate_already_sent_months_or_quarters() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        // Insert sales in April and May 2026 (Q2).
+        for (no, ts) in [(1, "2026-04-15T10:00:00+02:00"), (2, "2026-05-10T10:00:00+02:00")] {
+            conn.execute(
+                "INSERT INTO sales (receipt_no, ts, payment, total_hale, paid_hale, change_hale, bkp, pkp) VALUES (?1, ?2, 'cash', 10000, 10000, 0, 'b', 'p')",
+                params![no, ts],
+            )
+            .unwrap();
+        }
+        // April was already sent under monthly cadence.
+        conn.execute(
+            "INSERT INTO sent_reports (report_key, sent_at, recipient) VALUES ('monthly_2026-04', '2026-05-01T00:00:00Z', 'a@b.cz')",
+            [],
+        )
+        .unwrap();
+
+        let today = Date::from_calendar_date(2026, Month::July, 5).unwrap();
+        let q_missing = missing_closed_periods(&conn, today, true).unwrap();
+        assert_eq!(q_missing.len(), 1);
+        assert_eq!(q_missing[0].0, "quarterly_2026-Q2");
+        assert_eq!(q_missing[0].1, vec![(2026, 5), (2026, 6)], "April already sent monthly must not be re-included");
+
+        // Now mark Q2 sent and switch back to monthly: neither April nor May should re-queue.
+        conn.execute(
+            "INSERT INTO sent_reports (report_key, sent_at, recipient) VALUES ('quarterly_2026-Q2', '2026-07-05T00:00:00Z', 'a@b.cz')",
+            [],
+        )
+        .unwrap();
+        let m_missing = missing_closed_periods(&conn, today, false).unwrap();
+        assert!(m_missing.is_empty(), "months covered by quarterly_2026-Q2 must not re-queue: {m_missing:?}");
     }
 }
