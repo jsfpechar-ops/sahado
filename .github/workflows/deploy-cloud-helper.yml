@@ -1,0 +1,87 @@
+# Auto-deploy cloud-helper (Cloudflare Worker) on pushes to main touching cloud-helper/**,
+# or on demand via GitHub -> Actions -> Deploy cloud-helper -> "Run workflow".
+#
+# Required GitHub Secrets:
+#   CLOUDFLARE_API_TOKEN      (Workers Scripts: Edit, D1: Read — or Edit)
+#   CLOUDFLARE_ACCOUNT_ID
+# Optional GitHub Secret:
+#   CLOUDFLARE_D1_DATABASE_ID (auto-discovered from `wrangler d1 list` if omitted)
+
+name: Deploy cloud-helper
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "cloud-helper/**"
+
+concurrency:
+  group: deploy-cloud-helper
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      # NOTE: actions/checkout cannot be used here — this repo uses the
+      # sha256 object format and the stock runner git is sha1-only.
+      - name: Download source tarball
+        run: |
+          curl -sL "https://codeload.github.com/${{ github.repository }}/tar.gz/${{ github.sha }}" -o src.tgz
+          tar -xzf src.tgz
+          src=$(find . -maxdepth 1 -mindepth 1 -type d | head -n 1)
+          mv "$src"/* "$src"/.[!.]* . 2>/dev/null || true
+          rm -rf "$src" src.tgz
+
+      - name: Check and test cloud-helper
+        working-directory: cloud-helper
+        run: |
+          npm run check
+          npm test
+
+      - name: Deploy cloud-helper Worker to Cloudflare
+        working-directory: cloud-helper
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "Error: CLOUDFLARE_API_TOKEN secret is not set." >&2
+              exit 1
+            fi
+            echo "CLOUDFLARE_API_TOKEN secret not set — skipping remote cloud-helper deploy."
+            exit 0
+          fi
+
+          npm install --no-fund --no-audit
+
+          DB_ID="${CLOUDFLARE_D1_DATABASE_ID:-}"
+          if [ -z "$DB_ID" ]; then
+            DB_ID="$(./node_modules/.bin/wrangler d1 list --json | node -e '
+              const arr = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              const hit = arr.find((d) => d.name === "pos-helper-db");
+              if (hit && hit.uuid) process.stdout.write(hit.uuid);
+            ')"
+          fi
+          if [ -z "$DB_ID" ]; then
+            echo "Error: could not resolve D1 database_id for pos-helper-db (set CLOUDFLARE_D1_DATABASE_ID or grant D1:Read to CLOUDFLARE_API_TOKEN)." >&2
+            exit 1
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const id = process.argv[1];
+            const src = fs.readFileSync("wrangler.toml", "utf8");
+            const out = src.replace(/database_id\s*=\s*"[^"]*"/, `database_id = "${id}"`);
+            if (!out.includes(`database_id = "${id}"`)) {
+              console.error("Could not update database_id in wrangler.toml");
+              process.exit(1);
+            }
+            fs.writeFileSync("wrangler.toml", out, "utf8");
+          ' "$DB_ID"
+
+          ./node_modules/.bin/wrangler deploy

@@ -252,6 +252,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
             echo "CLOUDFLARE_API_TOKEN secret not set — skipping remote cloud-helper deploy."
@@ -259,4 +260,27 @@ jobs:
           fi
           cd cloud-helper
           npm install --no-fund --no-audit
+          DB_ID="${CLOUDFLARE_D1_DATABASE_ID:-}"
+          if [ -z "$DB_ID" ]; then
+            DB_ID="$(./node_modules/.bin/wrangler d1 list --json | node -e '
+              const arr = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              const hit = arr.find((d) => d.name === "pos-helper-db");
+              if (hit && hit.uuid) process.stdout.write(hit.uuid);
+            ')"
+          fi
+          if [ -z "$DB_ID" ]; then
+            echo "Error: could not resolve D1 database_id for pos-helper-db (set CLOUDFLARE_D1_DATABASE_ID or grant D1:Read to CLOUDFLARE_API_TOKEN)." >&2
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const id = process.argv[1];
+            const src = fs.readFileSync("wrangler.toml", "utf8");
+            const out = src.replace(/database_id\s*=\s*"[^"]*"/, `database_id = "${id}"`);
+            if (!out.includes(`database_id = "${id}"`)) {
+              console.error("Could not update database_id in wrangler.toml");
+              process.exit(1);
+            }
+            fs.writeFileSync("wrangler.toml", out, "utf8");
+          ' "$DB_ID"
           ./node_modules/.bin/wrangler deploy
