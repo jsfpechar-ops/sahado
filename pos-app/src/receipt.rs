@@ -31,6 +31,15 @@ pub fn doc_kind(sale: &Sale) -> DocKind {
 /// `K ÚHRADĚ:` line is enlarged by `build_receipt_bytes` on thermal printers.
 /// In playground mode every receipt is watermarked.
 pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
+    render_receipt_inner(cfg, sale, false)
+}
+
+/// Render a manual reprint clearly marked as a copy (P3).
+pub fn render_receipt_copy(cfg: &Config, sale: &Sale) -> String {
+    render_receipt_inner(cfg, sale, true)
+}
+
+fn render_receipt_inner(cfg: &Config, sale: &Sale, is_copy: bool) -> String {
     let w = cfg.hardware.printer_cols.clamp(28, 48);
     let kind = doc_kind(sale);
     let mut lines: Vec<String> = Vec::new();
@@ -58,7 +67,13 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
     }
 
     // --- Seller (§ 29/1a,b ZDPH, § 435 OZ) ---
-    let shop = &cfg.shop;
+    // P2-5: use the seller snapshot stored with the sale when available so historical
+    // reprints keep the company identity from when the receipt was issued.
+    let snap_shop: Option<crate::config::ShopCfg> = sale
+        .seller_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok());
+    let shop = snap_shop.as_ref().unwrap_or(&cfg.shop);
     centered(&mut lines, &shop.name);
     let seat = if shop.sidlo.trim().is_empty() { &shop.address } else { &shop.sidlo };
     centered(&mut lines, seat);
@@ -87,6 +102,9 @@ pub fn render_receipt(cfg: &Config, sale: &Sale) -> String {
         centered(&mut lines, "(Neslouží jako daňový doklad)");
     }
     centered(&mut lines, &format!("Číslo: {}", sale.receipt_no));
+    if is_copy {
+        centered(&mut lines, "*** KOPIE ***");
+    }
     if let Some(orig) = sale.storno_of.filter(|_| sale.is_storno) {
         centered(&mut lines, &format!("K dokladu č.: {orig}"));
         let reason = sale.storno_reason.as_deref().unwrap_or(crate::db::STORNO_REASONS[0]);
@@ -403,18 +421,29 @@ fn render_period_report(
     out.push('\n');
 
     out.push_str("Rozpis DPH (čistý):\n");
-    out.push_str(&format!(
-        "  {}% zákl: {}  DPH: {}\n",
-        cfg.vat.basic_rate,
-        fmt_czk_comma(report.vat.zaklad_basic),
-        fmt_czk_comma(report.vat.dph_basic)
-    ));
-    out.push_str(&format!(
-        "  {}% zákl: {}  DPH: {}\n",
-        cfg.vat.reduced_rate,
-        fmt_czk_comma(report.vat.zaklad_reduced),
-        fmt_czk_comma(report.vat.dph_reduced)
-    ));
+    if !report.vat_by_rate.is_empty() {
+        for b in &report.vat_by_rate {
+            out.push_str(&format!(
+                "  {}% zákl: {}  DPH: {}\n",
+                b.rate,
+                fmt_czk_comma(b.zaklad_hale),
+                fmt_czk_comma(b.dph_hale)
+            ));
+        }
+    } else {
+        out.push_str(&format!(
+            "  {}% zákl: {}  DPH: {}\n",
+            cfg.vat.basic_rate,
+            fmt_czk_comma(report.vat.zaklad_basic),
+            fmt_czk_comma(report.vat.dph_basic)
+        ));
+        out.push_str(&format!(
+            "  {}% zákl: {}  DPH: {}\n",
+            cfg.vat.reduced_rate,
+            fmt_czk_comma(report.vat.zaklad_reduced),
+            fmt_czk_comma(report.vat.dph_reduced)
+        ));
+    }
     if report.vat.osvobozeno != 0 {
         out.push_str(&format!(
             "  0% osvobozeno: {}\n",
@@ -599,6 +628,7 @@ mod tests {
             stored_received_hale: None,
             rate_pair: crate::db::RatePair { basic: Some(21), reduced: None },
             qr_vs: None,
+            seller_json: None,
         }
     }
 
@@ -807,6 +837,7 @@ mod tests {
                 osvobozeno: 0,
                 celkem: 225_000,
             },
+            vat_by_rate: Vec::new(),
             eet_sent_count: 11,
             eet_pending_count: 0,
         };
@@ -912,6 +943,7 @@ mod tests {
                 osvobozeno: 0,
                 celkem: 12_400_000,
             },
+            vat_by_rate: Vec::new(),
             eet_sent_count: 122,
             eet_pending_count: 0,
         };
@@ -973,5 +1005,68 @@ mod tests {
         assert!(full.contains("Celkem sleva s DPH:"), "{full}");
         assert!(full.contains("-40,00 Kč"), "{full}");
         assert!(full.contains("160,00 Kč"), "{full}");
+    }
+
+    #[test]
+    fn reprint_uses_stored_seller_snapshot_and_marks_kopie() {
+        let mut cfg = test_cfg();
+        let mut sale = test_sale(10_000);
+        let mut old_shop = cfg.shop.clone();
+        old_shop.name = "Starý Obchod s.r.o.".into();
+        old_shop.ico = "11111111".into();
+        sale.seller_json = Some(serde_json::to_string(&old_shop).unwrap());
+
+        cfg.shop.name = "Nový Obchod a.s.".into();
+        cfg.shop.ico = "22222222".into();
+
+        let orig = render_receipt(&cfg, &sale);
+        assert!(orig.contains("Starý Obchod s.r.o."), "{orig}");
+        assert!(orig.contains("11111111"), "{orig}");
+        assert!(!orig.contains("Nový Obchod"), "{orig}");
+        assert!(!orig.contains("KOPIE"), "{orig}");
+
+        let copy = render_receipt_copy(&cfg, &sale);
+        assert!(copy.contains("*** KOPIE ***"), "{copy}");
+        assert!(copy.contains("Starý Obchod s.r.o."), "{copy}");
+    }
+
+    #[test]
+    fn z_report_renders_historical_vat_rates_not_todays_config() {
+        let mut cfg = test_cfg();
+        cfg.vat.basic_rate = 23;
+        let rep = crate::db::DailyReport {
+            date: "2026-01-15".into(),
+            sale_count: 1,
+            storno_count: 0,
+            first_receipt_no: Some(1),
+            last_receipt_no: Some(1),
+            cash_sales_hale: 12_100,
+            cash_storno_hale: 0,
+            cash_net_hale: 12_100,
+            cash_rounding_hale: 0,
+            card_sales_hale: 0,
+            card_storno_hale: 0,
+            card_net_hale: 0,
+            qr_net_hale: 0,
+            total_net_hale: 12_100,
+            vat: VatSummary {
+                zaklad_basic: 10_000,
+                dph_basic: 2_100,
+                zaklad_reduced: 0,
+                dph_reduced: 0,
+                osvobozeno: 0,
+                celkem: 12_100,
+            },
+            vat_by_rate: vec![crate::db::VatRateBucket {
+                rate: 21,
+                zaklad_hale: 10_000,
+                dph_hale: 2_100,
+            }],
+            eet_sent_count: 1,
+            eet_pending_count: 0,
+        };
+        let txt = render_z_report(&cfg, &rep);
+        assert!(txt.contains("21% zákl:"), "{txt}");
+        assert!(!txt.contains("23% zákl:"), "{txt}");
     }
 }

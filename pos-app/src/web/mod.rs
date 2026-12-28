@@ -986,6 +986,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             checkout_id: Some(checkout_id),
             request_fingerprint: Some(fingerprint),
             qr_vs: req.qr_vs,
+            seller_json: serde_json::to_string(&cfg.shop).ok(),
         };
         let print_spec = db::PrintJobSpec {
             should_print: cfg.server.printer_enabled,
@@ -1416,6 +1417,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
             checkout_id: Some(checkout_id),
             request_fingerprint: Some(fingerprint),
             qr_vs: None,
+            seller_json: serde_json::to_string(&cfg.shop).ok(),
         };
         let print_spec = db::PrintJobSpec {
             should_print: cfg.server.printer_enabled,
@@ -2037,8 +2039,8 @@ async fn api_rollback_cert(State(s): State<Arc<AppState>>) -> Response {
 async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
     // H-10: a test sale in production would pollute the live DB and Finanční
     // správa — refuse outside playground mode.
-    let basic_rate = match s.read_cfg() {
-        Ok(cfg) if cfg.is_playground() => cfg.vat.basic_rate,
+    let (basic_rate, seller_json) = match s.read_cfg() {
+        Ok(cfg) if cfg.is_playground() => (cfg.vat.basic_rate, serde_json::to_string(&cfg.shop).ok()),
         Ok(_) => {
             return (
                 StatusCode::FORBIDDEN,
@@ -2073,6 +2075,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
         is_storno: false,
         storno_of: None,
         checkout_id: None,
+        seller_json,
         ..Default::default()
     };
     let sale = {
@@ -2871,7 +2874,7 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
         let cfg = state_c
             .read_cfg()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Ok(render_receipt(&cfg, &sale))
+        Ok(crate::receipt::render_receipt_copy(&cfg, &sale))
     })
     .await;
 

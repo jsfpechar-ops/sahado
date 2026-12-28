@@ -438,7 +438,7 @@ pub struct PathsCfg {
     pub cert_dir: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct ShopCfg {
     pub name: String,
     pub address: String,

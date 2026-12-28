@@ -681,6 +681,32 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
         sql.push_str("PRAGMA user_version = 24;\n");
         run_migration(conn, &sql)?;
     }
+    // v25: seller identity snapshot on sales (P2-5), exact partial indexes for
+    // print/drawer queues (P2-3), and sales(ts) index for period reports & clock checks.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 25 {
+        let has_col: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name = 'seller_json'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut sql = String::new();
+        if has_col == 0 {
+            sql.push_str("ALTER TABLE sales ADD COLUMN seller_json TEXT;\n");
+        }
+        sql.push_str(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_print_jobs_status_pending
+                ON print_jobs(id) WHERE status = 'pending';
+            CREATE INDEX IF NOT EXISTS idx_print_jobs_drawer_pending
+                ON print_jobs(id) WHERE drawer_status = 'pending';
+            CREATE INDEX IF NOT EXISTS idx_sales_ts
+                ON sales(ts);
+            PRAGMA user_version = 25;
+            "#,
+        );
+        run_migration(conn, &sql)?;
+    }
     Ok(())
 }
 
@@ -1390,6 +1416,9 @@ pub struct SaleInput {
     pub request_fingerprint: Option<String>,
     /// Reserved bank variable symbol for QR payments.
     pub qr_vs: Option<i64>,
+    /// JSON snapshot of `ShopCfg` at the time of sale so historical reprints
+    /// keep the seller identity from when the receipt was issued (P2-5).
+    pub seller_json: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1421,6 +1450,8 @@ pub struct Sale {
     pub rate_pair: RatePair,
     /// Reserved QR bank variable symbol (`sales.qr_vs`).
     pub qr_vs: Option<i64>,
+    /// JSON snapshot of `ShopCfg` stored with the sale (None on pre-v25 rows).
+    pub seller_json: Option<String>,
 }
 
 /// The VAT rates behind a document's basic and reduced buckets. `None` means
@@ -2004,32 +2035,58 @@ fn load_orig_line_ledgers(conn: &Connection, receipt_no: i64) -> DbResult<Vec<Or
         r#"SELECT i.id, i.position, i.label, i.vat_rate, i.qty, i.line_hale,
                   i.dph_hale, i.recycling_fee_hale,
                   COALESCE((SELECT -SUM(r.line_hale) FROM sale_items r WHERE r.orig_item_id = i.id), 0),
-                  COALESCE((SELECT -SUM(COALESCE(r.dph_hale, 0)) FROM sale_items r WHERE r.orig_item_id = i.id), 0),
                   COALESCE((SELECT -SUM(r.recycling_fee_hale) FROM sale_items r WHERE r.orig_item_id = i.id), 0)
            FROM sale_items i JOIN sales s ON s.id = i.sale_id
            WHERE s.receipt_no = ?1 ORDER BY i.id"#,
     )?;
-    let rows = stmt.query_map(params![receipt_no], |r| {
-        let rate_raw: i64 = r.get(3)?;
-        let vat_rate = u8::try_from(rate_raw).unwrap_or(0);
-        let orig_gross: i64 = r.get(5)?;
-        let stored_dph: Option<i64> = r.get(6)?;
-        let orig_dph = stored_dph.unwrap_or_else(|| crate::vat::split_vat_inclusive(orig_gross, vat_rate).1);
-        Ok(OrigLineLedger {
-            item_id: r.get(0)?,
-            position: r.get(1)?,
-            label: r.get(2)?,
-            vat_rate,
-            qty: r.get(4)?,
-            orig_gross,
-            orig_dph,
-            orig_fee: r.get(7)?,
-            prior_gross: r.get(8)?,
-            prior_dph: r.get(9)?,
-            prior_fee: r.get(10)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut refund_stmt = conn.prepare(
+        "SELECT r.line_hale, r.vat_rate, r.dph_hale FROM sale_items r WHERE r.orig_item_id = ?1",
+    )?;
+    let base_rows = stmt
+        .query_map(params![receipt_no], |r| {
+            let rate_raw: i64 = r.get(3)?;
+            let vat_rate = u8::try_from(rate_raw).unwrap_or(0);
+            let orig_gross: i64 = r.get(5)?;
+            let stored_dph: Option<i64> = r.get(6)?;
+            let orig_dph = stored_dph.unwrap_or_else(|| crate::vat::split_vat_inclusive(orig_gross, vat_rate).1);
+            Ok(OrigLineLedger {
+                item_id: r.get(0)?,
+                position: r.get(1)?,
+                label: r.get(2)?,
+                vat_rate,
+                qty: r.get(4)?,
+                orig_gross,
+                orig_dph,
+                orig_fee: r.get(7)?,
+                prior_gross: r.get(8)?,
+                prior_dph: 0,
+                prior_fee: r.get(9)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut ledgers = Vec::with_capacity(base_rows.len());
+    for mut ledger in base_rows {
+        // Compute missing prior refund VAT from each prior refund line (P2-13) so a
+        // rollback/upgrade leaving NULL dph_hale does not over-refund VAT on the next half.
+        let mut prior_dph = 0i64;
+        let prior_rows = refund_stmt.query_map(params![ledger.item_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))
+        })?;
+        for row in prior_rows {
+            let (line_hale, rate_raw, dph_opt) = row?;
+            let r_dph = match dph_opt {
+                Some(d) => -d,
+                None => {
+                    let rate = u8::try_from(rate_raw).unwrap_or(ledger.vat_rate);
+                    crate::vat::split_vat_inclusive(-line_hale, rate).1
+                }
+            };
+            prior_dph = prior_dph.saturating_add(r_dph);
+        }
+        ledger.prior_dph = prior_dph;
+        ledgers.push(ledger);
+    }
+    Ok(ledgers)
 }
 
 fn allocate_one_refund_line(orig: &OrigLineLedger, requested_gross: i64) -> DbResult<SaleItemInput> {
@@ -2544,6 +2601,31 @@ pub fn commit_sale_with_print_job(
     let receipt_no = next_receipt_no(&tx)?;
     let ts = now_rfc3339();
 
+    // P2-10: guard against a dead CMOS battery or clock rolled back before the
+    // last recorded sale (allow 5 minutes of NTP jitter).
+    let last_ts: Option<String> = match tx.query_row(
+        "SELECT ts FROM sales ORDER BY id DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(prev) = last_ts {
+        if let (Ok(now_dt), Ok(prev_dt)) = (
+            OffsetDateTime::parse(&ts, &time::format_description::well_known::Rfc3339),
+            OffsetDateTime::parse(&prev, &time::format_description::well_known::Rfc3339),
+        ) {
+            if now_dt < prev_dt - time::Duration::minutes(5) {
+                return Err(DbError::Conflict(
+                    "Systémové hodiny pokladny jdou pozadu oproti poslední účtence — zkontrolujte datum a čas v počítači."
+                        .into(),
+                ));
+            }
+        }
+    }
+
     // A refund keeps the rates of the receipt it returns, even if config changed since.
     let rate_pair = match &original {
         Some(orig) => orig.rate_pair,
@@ -2559,8 +2641,8 @@ pub fn commit_sale_with_print_job(
             zaklad21_hale, dph21_hale, zaklad12_hale, dph12_hale, osvobozeno0_hale,
             buyer_ico, buyer_dic, is_storno, kh_section, storno_of, checkout_id,
             buyer_name, buyer_address, storno_reason, cash_given_hale, is_qr, refund_account,
-            received_hale, vat_basic_rate, vat_reduced_rate, request_fingerprint, qr_vs)
-           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)"#,
+            received_hale, vat_basic_rate, vat_reduced_rate, request_fingerprint, qr_vs, seller_json)
+           VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)"#,
         params![
             receipt_no,
             ts,
@@ -2588,6 +2670,7 @@ pub fn commit_sale_with_print_job(
             rate_pair.reduced.map(i64::from),
             input.request_fingerprint,
             qr_vs,
+            input.seller_json,
         ],
     )?;
     let sale_id = tx.last_insert_rowid();
@@ -2717,6 +2800,7 @@ pub fn commit_sale_with_print_job(
             stored_received_hale: Some(received),
             rate_pair,
             qr_vs,
+            seller_json: input.seller_json.clone(),
         },
         false,
         print_job,
@@ -2752,7 +2836,7 @@ fn sale_select() -> String {
                   COALESCE(storno_of, storno_of_archived),
                   buyer_name, buyer_address, storno_reason, cash_given_hale,
                   (SELECT o.total_hale FROM sales o WHERE o.receipt_no = sales.storno_of),
-                  refund_account, received_hale, vat_basic_rate, vat_reduced_rate, qr_vs
+                  refund_account, received_hale, vat_basic_rate, vat_reduced_rate, qr_vs, seller_json
            FROM sales"#
     )
 }
@@ -2816,6 +2900,7 @@ fn sale_from_row(row: &rusqlite::Row, items: Vec<SaleItemInput>) -> rusqlite::Re
         stored_received_hale: row.get(22)?,
         rate_pair,
         qr_vs: row.get(25)?,
+        seller_json: row.get(26)?,
     })
 }
 
@@ -2873,6 +2958,13 @@ pub fn get_sale_by_id(conn: &Connection, id: i64) -> DbResult<Option<Sale>> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VatRateBucket {
+    pub rate: u8,
+    pub zaklad_hale: i64,
+    pub dph_hale: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DailyReport {
     pub date: String,
     pub sale_count: i64,
@@ -2892,6 +2984,9 @@ pub struct DailyReport {
     pub qr_net_hale: i64,
     pub total_net_hale: i64,
     pub vat: VatSummary,
+    /// VAT totals grouped by the exact rates stored on each sale (P2-4), sorted
+    /// descending by rate so historical closures never show today's rate label.
+    pub vat_by_rate: Vec<VatRateBucket>,
     pub eet_sent_count: i64,
     pub eet_pending_count: i64,
 }
@@ -3002,12 +3097,42 @@ fn period_report(conn: &Connection, prefix_len: usize, period: &str) -> DbResult
                     osvobozeno: r.get(12)?,
                     celkem: total_net,
                 },
+                vat_by_rate: Vec::new(),
                 eet_sent_count: r.get(14)?,
                 eet_pending_count: r.get(15)?,
             })
         },
     )?;
-    Ok(row)
+    let mut by_rate: std::collections::BTreeMap<u8, (i64, i64)> = std::collections::BTreeMap::new();
+    for (rate_col, z_col, d_col, default_rate) in [
+        ("vat_basic_rate", "zaklad21_hale", "dph21_hale", 21i64),
+        ("vat_reduced_rate", "zaklad12_hale", "dph12_hale", 12i64),
+    ] {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT COALESCE({rate_col}, {default_rate}), COALESCE(SUM({z_col}), 0), COALESCE(SUM({d_col}), 0) \
+             FROM sales WHERE substr(ts, 1, {prefix_len}) = ?1 AND ({z_col} != 0 OR {d_col} != 0) \
+             GROUP BY COALESCE({rate_col}, {default_rate})"
+        ))?;
+        let rows = stmt.query_map(params![period], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        for r in rows {
+            let (rate_raw, z, d) = r?;
+            if let Ok(rate) = u8::try_from(rate_raw) {
+                let entry = by_rate.entry(rate).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(z);
+                entry.1 = entry.1.saturating_add(d);
+            }
+        }
+    }
+    let mut report = row;
+    report.vat_by_rate = by_rate
+        .into_iter()
+        .rev()
+        .filter(|(_, (z, d))| *z != 0 || *d != 0)
+        .map(|(rate, (zaklad_hale, dph_hale))| VatRateBucket { rate, zaklad_hale, dph_hale })
+        .collect();
+    Ok(report)
 }
 
 /// Recent receipts list (newest first), optionally filtered to one Prague
@@ -3114,11 +3239,9 @@ pub fn verified_backup_to(
         return Err(e);
     }
 
-    let zipped = std::fs::read(&tmp)
-        .map_err(|e| e.to_string())
-        .and_then(|data| crate::archive::zip_bytes(&format!("pos_{tag}.db"), &data));
+    // P2-2: stream directly from disk to disk instead of loading the entire DB into RAM.
     let part = backup_dir.join(format!("pos_{tag}.db.part"));
-    let written = zipped.and_then(|z| std::fs::write(&part, z).map_err(|e| e.to_string()));
+    let written = crate::archive::zip_file(&format!("pos_{tag}.db"), &tmp, &part);
     let _ = std::fs::remove_file(&tmp);
     written
         .and_then(|_| std::fs::rename(&part, &target).map_err(|e| e.to_string()))
@@ -3669,7 +3792,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         let stored: Option<i64> = conn
             .query_row("SELECT received_hale FROM sales WHERE receipt_no = 1", [], |r| r.get(0))
             .unwrap();
@@ -3743,7 +3866,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -3812,7 +3935,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(
@@ -4531,5 +4654,65 @@ mod tests {
         let attn = list_attention_print_jobs(&conn, 10).unwrap();
         assert_eq!(attn.len(), 1);
         assert_eq!(attn[0].receipt_no, sale.receipt_no);
+    }
+
+    #[test]
+    fn clock_behind_last_sale_blocks_new_sale_p2_10() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let sale = commit_sale(&mut conn, &sale_input(10_000), &rates).unwrap();
+        // Move last sale far into the future to simulate CMOS battery clock reset.
+        conn.execute(
+            "UPDATE sales SET ts = '2099-01-01T12:00:00+01:00' WHERE id = ?1",
+            params![sale.id],
+        )
+        .unwrap();
+        let res = commit_sale(&mut conn, &sale_input(5_000), &rates);
+        assert!(matches!(res, Err(DbError::Conflict(ref m)) if m.contains("hodiny")));
+    }
+
+    #[test]
+    fn partial_refund_after_null_dph_prior_refund_computes_vat_correctly_p2_13() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        // Original card sale: 121.00 Kč at 21% (VAT = 21.00 Kč).
+        let mut orig_in = sale_input(12_100);
+        orig_in.payment_method = "card".into();
+        let orig = commit_sale(&mut conn, &orig_in, &rates).unwrap();
+        let item_id: i64 = conn
+            .query_row("SELECT id FROM sale_items WHERE sale_id = ?1", params![orig.id], |r| r.get(0))
+            .unwrap();
+        // First half refund: 60.50 Kč.
+        let q1 = quote_refund(
+            &conn,
+            orig.receipt_no,
+            &RefundSelection::Parts(vec![RefundPartInput { item_id, amount_hale: 6_050 }]),
+            &rates,
+        )
+        .unwrap();
+        let r1 = commit_sale(
+            &mut conn,
+            &SaleInput {
+                items: q1.items,
+                payment_method: "card".into(),
+                is_storno: true,
+                storno_of: Some(orig.receipt_no),
+                ..Default::default()
+            },
+            &rates,
+        )
+        .unwrap();
+        // Simulate rollback to pre-v23 leaving NULL dph_hale on the first refund line.
+        conn.execute("UPDATE sale_items SET dph_hale = NULL WHERE sale_id = ?1", params![r1.id])
+            .unwrap();
+        // Second half refund: 60.50 Kč must refund 10.50 Kč VAT, not 21.00 Kč.
+        let q2 = quote_refund(
+            &conn,
+            orig.receipt_no,
+            &RefundSelection::Parts(vec![RefundPartInput { item_id, amount_hale: 6_050 }]),
+            &rates,
+        )
+        .unwrap();
+        assert_eq!(q2.vat.dph_basic, -1_050);
     }
 }
