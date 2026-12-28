@@ -5,6 +5,7 @@
 
 mod archive;
 mod ares;
+mod clock;
 mod cloud;
 mod config;
 mod db;
@@ -398,6 +399,9 @@ async fn async_main(lowspec: bool, config: Config) {
     let mode = if config.is_playground() { "PLAYGROUND" } else { "PRODUCTION" };
     tracing::info!("starting POS in {mode} mode, mock_hardware={}", config.server.mock_hardware);
 
+    // Runs while the database opens, so that dates are right before the first sale.
+    let clock_check = tokio::spawn(clock::check_and_fix());
+
     // --- storage ---
     // Bind HTTP early with a "starting" state so the watchdog and cashier see a
     // live process during slow schema migrations on large databases (P1-4).
@@ -571,6 +575,9 @@ async fn async_main(lowspec: bool, config: Config) {
         pole_slot: Mutex::new(None),
         pole_notify: Arc::new(tokio::sync::Notify::new()),
     });
+    if let Ok(Some(check)) = clock_check.await {
+        clock::report(&state, &check);
+    }
     reload_signer(&state);
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's
     // updated_at, so /api/admin/ops response shape stays unchanged (brief 02).

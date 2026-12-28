@@ -729,6 +729,7 @@ window.POS_VI = {
 "disk selhává": "ổ đĩa đang hỏng",
 "stav disku se nepodařilo zjistit": "không kiểm tra được ổ đĩa",
 "čas v počítači je správně": "giờ trên máy đúng",
+"čas v počítači byl mimo o {0} min, pokladna ho opravila": "giờ trên máy lệch {0} phút, máy đã tự sửa",
 "čas v počítači je mimo o {0} min": "giờ trên máy lệch {0} phút",
 "záloha jde obnovit ({sales} účtenek)": "bản sao lưu khôi phục được ({0} hóa đơn)",
 "v záloze chybí účtenky (záloha {a}, pokladna {b})": "bản sao lưu thiếu hóa đơn (bản sao {0}, máy {1})",

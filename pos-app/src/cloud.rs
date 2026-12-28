@@ -1626,8 +1626,6 @@ pub async fn push_health(state: &Arc<AppState>) -> Result<(), String> {
         req = req.header(k, v);
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
-    let server_date = resp.headers().get(reqwest::header::DATE).and_then(|v| v.to_str().ok());
-    crate::ops::check_clock(state, server_date, OffsetDateTime::now_utc().unix_timestamp());
     if !resp.status().is_success() {
         return Err(format!("worker {}", resp.status()));
     }
@@ -1652,6 +1650,7 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
     let mut last_archive_sync = String::new();
     let mut last_sales_date = String::new();
     let mut last_sales_attempt = 0i64;
+    let mut last_tick = 0i64;
     let mut was_enabled = false;
     // Brief 06: 30 s tick normally, relaxed to 120 s under POS_LOWSPEC=1.
     let tick_secs = if crate::ops::lowspec() { 120 } else { 30 };
@@ -1672,6 +1671,14 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
             last_sales_attempt = 0;
         }
         let now = OffsetDateTime::now_utc().unix_timestamp();
+        if now < last_tick {
+            // The clock was moved back.
+            last_health = 0;
+            last_backup_attempt = 0;
+            last_restore_test = 0;
+            last_sales_attempt = 0;
+        }
+        last_tick = now;
         let Ok(cfg) = state.read_cfg().map(|c| c.clone()) else {
             continue;
         };

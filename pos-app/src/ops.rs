@@ -544,30 +544,6 @@ async fn check_disk_health(state: &AppState) {
     set_status(state, "disk_health", level, None, msg);
 }
 
-const CLOCK_TOLERANCE_SECS: i64 = 5 * 60;
-
-/// Compares the PC clock with the `Date` header of a server that has just answered.
-pub fn check_clock(state: &AppState, server_date: Option<&str>, now_unix: i64) {
-    let Some(server) = server_date
-        .and_then(|d| OffsetDateTime::parse(d, &time::format_description::well_known::Rfc2822).ok())
-    else {
-        return;
-    };
-    let off = now_unix - server.unix_timestamp();
-    if off.abs() > CLOCK_TOLERANCE_SECS {
-        set_status(state, "clock", "warn", None, &format!("čas v počítači je mimo o {} min", off.abs() / 60));
-    } else {
-        set_status(state, "clock", "ok", None, "čas v počítači je správně");
-    }
-}
-
-/// Works without internet: the PC claims it is earlier than the last receipt.
-fn clock_is_behind(last_sale_ts: Option<&str>, now_unix: i64) -> bool {
-    last_sale_ts
-        .and_then(|ts| OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339).ok())
-        .is_some_and(|last| now_unix < last.unix_timestamp() - CLOCK_TOLERANCE_SECS)
-}
-
 /// Quiet notes for the light. None of them stops selling, so none may hide a red one.
 fn background_warning(
     level: &str,
@@ -847,7 +823,7 @@ pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
                 db.query_row("SELECT ts FROM sales ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).ok();
             (
                 level_of("clock") != "ok"
-                    || clock_is_behind(last_sale.as_deref(), OffsetDateTime::now_utc().unix_timestamp()),
+                    || crate::clock::looks_behind(last_sale.as_deref(), OffsetDateTime::now_utc().unix_timestamp()),
                 level_of("disk_health") != "ok",
                 level_of("backup_test") == "error",
             )
@@ -1891,10 +1867,22 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     let mut last_auto_monthly_attempt = 0i64;
     let mut last_archive_day = String::new();
     let mut last_disk_health_day = String::new();
+    let mut last_tick = 0i64;
+    let mut clock_checked: Option<std::time::Instant> = None;
     // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
     probe_eet_connectivity(&state).await;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+
+        if clock_checked.is_none_or(|t| t.elapsed().as_secs() >= 3600) {
+            if let Some(check) = crate::clock::check_and_fix().await {
+                clock_checked = Some(std::time::Instant::now());
+                crate::clock::report(&state, &check);
+            }
+        }
+        if let Ok(db) = state.lock_db() {
+            let _ = crate::clock::release_far_waits(&db, OffsetDateTime::now_utc());
+        }
 
         // 1. refresh eet outbox counts, available RAM, and live EET internet reachability
         crate::eet::worker::refresh_outbox_ops_status(&state);
@@ -1906,6 +1894,15 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
         //     while new sales arrive; never blocks startup or checkout).
         let now_utc = OffsetDateTime::now_utc();
         let now = now_utc.unix_timestamp();
+        if now < last_tick {
+            // The clock was moved back: what was tried "later" must not hold anything up.
+            last_update_check = 0;
+            last_local_backup_attempt = 0;
+            last_auto_z_attempt = 0;
+            last_auto_email_attempt = 0;
+            last_auto_monthly_attempt = 0;
+        }
+        last_tick = now;
         let today = crate::db::prague_today_ymd();
         if last_disk_health_day != today {
             last_disk_health_day = today.clone();
@@ -3058,19 +3055,15 @@ mod tests {
         *state.signer.write().unwrap() = Some(
             crate::eet::signer::Signer::from_p12(&std::fs::read("testdata/legacy.p12").unwrap(), "aaaa1111").unwrap(),
         );
-        let server = "Mon, 28 Dec 2026 17:00:00 GMT";
-        let right = 1_798_477_200;
-        check_clock(&state, Some(server), right + 4 * 60);
+        let check = |off_secs, fixed| crate::clock::report(&state, &crate::clock::Check::new(off_secs, fixed));
+        check(30, false);
         assert_ne!(label(), NOTE);
-        for wrong in [right + 6 * 60, right - 86_400] {
-            check_clock(&state, Some(server), wrong);
-            assert_eq!(label(), NOTE);
+        for wrong in [120, -86_400] {
+            check(wrong, false);
+            assert_eq!(label(), NOTE, "the clock could not be set");
+            check(wrong, true);
+            assert_ne!(label(), NOTE, "it corrected itself");
         }
-        check_clock(&state, None, right);
-        assert_eq!(label(), NOTE, "no answer proves nothing");
-        check_clock(&state, Some(server), right);
-        assert_ne!(label(), NOTE);
-
         // Without internet: earlier than the last receipt.
         state
             .lock_db()
