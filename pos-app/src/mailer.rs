@@ -2039,7 +2039,7 @@ mod tests {
         // Insert sales in April and May 2026 (Q2).
         for (no, ts) in [(1, "2026-04-15T10:00:00+02:00"), (2, "2026-05-10T10:00:00+02:00")] {
             conn.execute(
-                "INSERT INTO sales (receipt_no, ts, payment, total_hale, paid_hale, change_hale, bkp, pkp) VALUES (?1, ?2, 'cash', 10000, 10000, 0, 'b', 'p')",
+                "INSERT INTO sales (receipt_no, ts, payment_method, total_hale) VALUES (?1, ?2, 'cash', 10000)",
                 params![no, ts],
             )
             .unwrap();
