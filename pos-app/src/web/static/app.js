@@ -146,15 +146,19 @@ function showBanner() {
 }
 
 // Every window opens below the visible warnings (see --banner-stack-h in style.css).
-// On short / 150% DPI screens, show one highest-priority warning at a time so the pay bar never clips.
+// On short / 150% DPI screens, the critical warnings (test mode or stop-selling, and the print-retry bar)
+// stay together; the other notices collapse so the pay bar never clips.
+const CRITICAL_BANNER_IDS = ["banner", "print-fail-bar"];
 function syncHeaderStack() {
   const stack = $("header-stack");
-  const ids = ["print-fail-bar", "hw-alert", "banner", "update-bar"];
+  const ids = ["banner", "print-fail-bar", "hw-alert", "update-bar", "prod-ready-bar"];
   const els = ids.map((id) => $(id)).filter(Boolean);
   for (const el of els) el.classList.remove("banner-collapsed");
-  if (window.innerHeight <= 560 || els.filter((el) => !el.classList.contains("hidden")).length >= 3) {
-    const active = els.filter((el) => !el.classList.contains("hidden"));
-    for (let i = 1; i < active.length; i++) active[i].classList.add("banner-collapsed");
+  const active = els.filter((el) => !el.classList.contains("hidden"));
+  if (window.innerHeight <= 560 || active.length >= 3) {
+    const critical = active.filter((el) => CRITICAL_BANNER_IDS.includes(el.id));
+    const keep = critical.length ? critical : active.slice(0, 1);
+    for (const el of active) if (!keep.includes(el)) el.classList.add("banner-collapsed");
   }
   document.documentElement.style.setProperty("--banner-stack-h", stack.offsetHeight + "px");
 }
