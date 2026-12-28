@@ -43,24 +43,38 @@ export function fakeD1(schemaSql = readFileSync(new URL("../schema.sql", import.
 }
 
 // R2 in memory. failPut(key) -> true makes that write fail, to simulate a dropped upload.
+// customMetadata is kept per key and returned by head/get, and by list when asked for, as R2 does.
 export function fakeBucket({ failPut = () => false } = {}) {
   const m = new Map();
-  const object = (value) => ({ body: value, arrayBuffer: async () => value });
+  const meta = new Map();
+  const object = (key) => ({ body: m.get(key), arrayBuffer: async () => m.get(key), customMetadata: meta.get(key) });
   return {
     m,
-    put: async (key, value) => {
+    meta,
+    put: async (key, value, options = {}) => {
       if (failPut(key)) throw new Error(`injected put failure for ${key}`);
       m.set(key, value);
+      if (options.customMetadata) meta.set(key, options.customMetadata);
+      else meta.delete(key);
     },
-    delete: async (key) => void m.delete(key),
-    get: async (key) => (m.has(key) ? object(m.get(key)) : null),
-    head: async (key) => (m.has(key) ? object(m.get(key)) : null),
-    list: async ({ prefix }) => ({ objects: [...m.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })) }),
+    delete: async (key) => {
+      m.delete(key);
+      meta.delete(key);
+    },
+    get: async (key) => (m.has(key) ? object(key) : null),
+    head: async (key) => (m.has(key) ? object(key) : null),
+    list: async ({ prefix, include = [] }) => ({
+      objects: [...m.keys()]
+        .filter((k) => k.startsWith(prefix))
+        .map((key) => (include.includes("customMetadata") && meta.has(key)
+          ? { key, customMetadata: meta.get(key) }
+          : { key })),
+    }),
   };
 }
 
-export function fakeEnv(extra = {}) {
-  const DB = fakeD1();
+export function fakeEnv(extra = {}, schemaSql = undefined) {
+  const DB = fakeD1(schemaSql);
   return { DB, db: DB.db, DEVICE_KEY: "master-secret", ...extra };
 }
 

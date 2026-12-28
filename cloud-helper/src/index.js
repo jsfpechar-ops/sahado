@@ -21,6 +21,8 @@
 // Backup bodies are zipped SQLite databases, not encrypted by the register (the
 // shop has no password to forget). Only the shop's device key can read them.
 
+import { upgradeDatabase } from "./schema.js";
+
 const JSON_CT = "application/json; charset=utf-8";
 const OCTET_CT = "application/octet-stream";
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -34,6 +36,8 @@ const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const STAGING_TTL_MS = 24 * 60 * 60 * 1000;
 const BACKUPS_KEPT = 30;
+const METRIC_COLUMNS = "device_id, ts, cpu_pct, ram_total_mb, ram_avail_mb, process_rss_mb, process_handles, " +
+  "disk_free_mb, disk_total_mb, db_size_kb, db_wal_kb, uptime_secs, os_uptime_secs, sales_today";
 
 // ---------- helpers ----------
 
@@ -960,19 +964,35 @@ async function handleSalesLogPost(request, env, deviceId) {
        VALUES (?, ?, ?, ?, ?, ?)`
     ).bind(deviceId, mode, install, sale.receipt_no, JSON.stringify(sale.record), now).run();
   }
-  // P1-11a: Only prune sales_log rows that are BOTH older than BACKUPS_KEPT days
-  // AND already covered by a committed full backup for this device/mode/install.
-  // If no backup exists yet, keep every sale copy.
-  const latestForInstall = await latestBackup(env, deviceId, mode, install);
-  const coveringBackup = latestForInstall ?? (await latestBackup(env, deviceId, mode));
-  if (coveringBackup?.uploaded_at) {
+  // Only a copy older than BACKUPS_KEPT days AND holding a sale that the newest restore point
+  // of this same installation verifiably contains is pruned. Another installation's backup,
+  // an upload time, or a manifest without coverage proves nothing, so the copy is kept.
+  const coverage = snapshotCoverage(await latestBackup(env, deviceId, mode, install), deviceId, mode, install);
+  if (coverage) {
     const cutoff = new Date(Date.now() - BACKUPS_KEPT * 86400000).toISOString();
-    const safeBefore = coveringBackup.uploaded_at < cutoff ? coveringBackup.uploaded_at : cutoff;
     await env.DB.prepare(
-      "DELETE FROM sales_log WHERE device_id = ? AND mode = ? AND install_id = ? AND uploaded_at < ?"
-    ).bind(deviceId, mode, install, safeBefore).run();
+      `DELETE FROM sales_log
+       WHERE device_id = ? AND mode = ? AND install_id = ? AND receipt_no <= ? AND uploaded_at < ?`
+    ).bind(deviceId, mode, install, coverage.lastReceiptNo, cutoff).run();
   }
   return json({ ok: true, stored: sales.length });
+}
+
+// The newest sale receipt number a committed restore point holds, or null. Only a chunked
+// manifest that names its install, its newest receipt and its capture time proves coverage.
+function snapshotCoverage(row, deviceId, mode, install) {
+  if (!row || row.format !== "chunked" || !row.manifest_json) return null;
+  let manifest;
+  try {
+    manifest = JSON.parse(row.manifest_json);
+  } catch (_) {
+    return null;
+  }
+  const lastReceiptNo = manifest?.last_receipt_no;
+  if (!Number.isSafeInteger(lastReceiptNo) || lastReceiptNo < 0) return null;
+  if (typeof manifest.captured_at !== "string" || Number.isNaN(Date.parse(manifest.captured_at))) return null;
+  if (installIdFromBackup(row, deviceId, mode) !== install) return null;
+  return { lastReceiptNo };
 }
 
 async function handleSalesLogGet(url, env, deviceId) {
@@ -1005,9 +1025,26 @@ async function handleArchivePost(request, url, env, deviceId) {
   const body = await request.arrayBuffer();
   if (body.byteLength === 0) return err(400, "empty archive");
   if (body.byteLength > MAX_BACKUP_BYTES) return err(413, "archive exceeds 50 MB limit");
-  // The first upload wins: a stored year can never be replaced.
-  if (!(await bucket.get(archiveKey(deviceId, name)))) await bucket.put(archiveKey(deviceId, name), body);
-  return json({ ok: true, name });
+  // A year is never replaced. The same bytes again are a harmless retry; other bytes under
+  // the same name are refused, so the register keeps its copy and says so.
+  const key = archiveKey(deviceId, name);
+  const sha256 = await sha256Hex(body);
+  const stored = await bucket.head(key);
+  if (stored) {
+    const have = await storedArchiveDigest(bucket, key, stored);
+    if (have === sha256) return json({ ok: true, name, sha256, replay: true });
+    return json({ error: "archive name already stored with different content", name, sha256: have }, 409);
+  }
+  await bucket.put(key, body, { customMetadata: { sha256 } });
+  return json({ ok: true, name, sha256 });
+}
+
+// Archives stored before digests were recorded carry no metadata, so their digest is computed
+// from the stored bytes.
+async function storedArchiveDigest(bucket, key, stored) {
+  if (stored.customMetadata?.sha256) return stored.customMetadata.sha256;
+  const object = await bucket.get(key);
+  return sha256Hex(await object.arrayBuffer());
 }
 
 async function handleArchiveGet(url, env, deviceId) {
@@ -1020,12 +1057,21 @@ async function handleArchiveGet(url, env, deviceId) {
   return new Response(object.body, { status: 200, headers: { "Content-Type": OCTET_CT } });
 }
 
+// `digests` maps each archive whose SHA-256 was recorded to that digest. An archive without
+// one is compared by its bytes instead.
 async function handleArchiveList(env, deviceId) {
   const bucket = bucketFor(env, deviceId);
   if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
   const prefix = archiveKey(deviceId, "");
-  const listed = await bucket.list({ prefix });
-  return json({ archives: listed.objects.map((o) => o.key.slice(prefix.length)) });
+  const listed = await bucket.list({ prefix, include: ["customMetadata"] });
+  const archives = [];
+  const digests = {};
+  for (const o of listed.objects) {
+    const name = o.key.slice(prefix.length);
+    archives.push(name);
+    if (o.customMetadata?.sha256) digests[name] = o.customMetadata.sha256;
+  }
+  return json({ archives, digests });
 }
 
 const EMAIL_RE = /^[^\s@,;<>"'\r\n]+@[^\s@,;<>"'\r\n]+\.[^\s@,;<>"'\r\n]+$/;
@@ -1240,25 +1286,29 @@ async function handleDashboard(env, url) {
     diagRows = diag.results ?? [];
   } catch (_) {}
 
+  // Per register, not per fleet: a global row cap would cut off the newest hours of every
+  // register. The chart keeps at most one sample per 5 minutes (288 in 24 h) and the latest
+  // reading is queried on its own, so it is always the register's actual newest sample.
   const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
-  let metricRows = [];
-  try {
-    const m = await env.DB.prepare(
-      `SELECT device_id, ts, cpu_pct, ram_total_mb, ram_avail_mb, process_rss_mb, process_handles,
-              disk_free_mb, disk_total_mb, db_size_kb, db_wal_kb, uptime_secs, os_uptime_secs, sales_today
-       FROM device_metrics WHERE ts >= ? ORDER BY ts ASC LIMIT 2000`
-    ).bind(since24h).all();
-    metricRows = m.results ?? [];
-  } catch (_) {}
-
+  const METRIC_BUCKET_SECS = 300;
   const metricsByDevice = new Map();
-  for (const r of metricRows) {
-    let arr = metricsByDevice.get(r.device_id);
-    if (!arr) {
-      arr = [];
-      metricsByDevice.set(r.device_id, arr);
-    }
-    arr.push(r);
+  for (const d of devices.results ?? []) {
+    try {
+      const series = await env.DB.prepare(
+        `SELECT ${METRIC_COLUMNS} FROM device_metrics
+         WHERE id IN (
+           SELECT MAX(id) FROM device_metrics
+           WHERE device_id = ? AND ts >= ?
+           GROUP BY CAST(strftime('%s', ts) AS INTEGER) / ?
+         )
+         ORDER BY ts ASC`
+      ).bind(d.device_id, since24h, METRIC_BUCKET_SECS).all();
+      const latest = await env.DB.prepare(
+        `SELECT ${METRIC_COLUMNS} FROM device_metrics
+         WHERE device_id = ? AND ts >= ? ORDER BY ts DESC, id DESC LIMIT 1`
+      ).bind(d.device_id, since24h).first();
+      metricsByDevice.set(d.device_id, { series: series.results ?? [], latest: latest ?? null });
+    } catch (_) {}
   }
 
   let historyEvents = [];
@@ -1321,11 +1371,10 @@ async function handleDashboard(env, url) {
   ].join(" ");
 
   const perfRows = deviceIds.map((id) => {
-    const arr = metricsByDevice.get(id) ?? [];
-    if (!arr.length) {
+    const { series: arr = [], latest } = metricsByDevice.get(id) ?? {};
+    if (!arr.length || !latest) {
       return `<tr><td>${esc(id)}</td><td colspan="9" class="muted">No performance samples in last 24h</td></tr>`;
     }
-    const latest = arr[arr.length - 1];
     const cpuVals = arr.map((x) => x.cpu_pct).filter((v) => typeof v === "number");
     const ramUsedPcts = arr
       .filter((x) => x.ram_total_mb > 0 && x.ram_avail_mb != null)
@@ -1388,8 +1437,7 @@ async function handleDashboard(env, url) {
 <th>ram / lowspec</th><th>pos.exe rss</th><th>uptime</th><th>rollback</th><th>cert_days_left</th><th>outbox_pending</th><th>outbox_retry</th><th>waiting_for_cert</th></tr>
 ${(devices.results ?? []).map((d) => {
   const dg = diagById.get(d.device_id);
-  const mArr = metricsByDevice.get(d.device_id);
-  const lm = mArr?.length ? mArr[mArr.length - 1] : null;
+  const lm = metricsByDevice.get(d.device_id)?.latest ?? null;
   const h = dg?.health_level || "—";
   const ramTotal = dg?.ram_mb ?? lm?.ram_total_mb;
   const ram = ramTotal
@@ -1443,88 +1491,36 @@ ${(backups.results ?? []).map((b) => row([b.device_id, b.name, b.size_bytes, b.u
 
 // ---------- router ----------
 
-// Automatically apply incremental schema upgrades once per Worker isolate so
-// remote deploys via GitHub Actions never need a manual D1 migration step.
-let schemaUpgraded = false;
-async function ensureSchemaUpgrades(env) {
-  if (schemaUpgraded || !env?.DB) return;
+// The schema is upgraded before the first request of each database in a Worker isolate
+// (and before the first cron run). A database that still cannot be brought to the
+// required schema answers 503 with the missing parts, instead of failing later with
+// "no such column". Upgrades are retried on the next request until they succeed.
+const upgradedDatabases = new WeakSet();
+
+export function upgradeSchema(env) {
+  return upgradeDatabase({
+    query: async (sql) => (await env.DB.prepare(sql).all()).results ?? [],
+    exec: async (statements) => {
+      for (const statement of statements) await env.DB.prepare(statement).run();
+    },
+  });
+}
+
+async function ensureSchema(env) {
+  if (!env?.DB) return "the DB binding is missing";
+  if (upgradedDatabases.has(env.DB)) return null;
   try {
-    await env.DB.prepare(
-      `CREATE TABLE IF NOT EXISTS mail_quota (
-         device_id TEXT NOT NULL,
-         day       TEXT NOT NULL,
-         sent      INTEGER NOT NULL DEFAULT 0,
-         PRIMARY KEY (device_id, day)
-       )`
-    ).run();
-    await env.DB.prepare(
-      `CREATE TABLE IF NOT EXISTS device_events (
-         id          INTEGER PRIMARY KEY AUTOINCREMENT,
-         device_id   TEXT NOT NULL,
-         ts          TEXT NOT NULL,
-         level       TEXT NOT NULL,
-         code        TEXT NOT NULL,
-         subsystem   TEXT NOT NULL,
-         message     TEXT NOT NULL,
-         received_at TEXT NOT NULL,
-         UNIQUE(device_id, ts, code, subsystem)
-       )`
-    ).run();
-    await env.DB.prepare(
-      `CREATE TABLE IF NOT EXISTS device_metrics (
-         id              INTEGER PRIMARY KEY AUTOINCREMENT,
-         device_id       TEXT NOT NULL,
-         ts              TEXT NOT NULL,
-         cpu_pct         REAL,
-         ram_total_mb    INTEGER,
-         ram_avail_mb    INTEGER,
-         process_rss_mb  INTEGER,
-         process_handles INTEGER,
-         disk_free_mb    INTEGER,
-         disk_total_mb   INTEGER,
-         db_size_kb      INTEGER,
-         db_wal_kb       INTEGER,
-         uptime_secs     INTEGER,
-         os_uptime_secs  INTEGER,
-         sales_today     INTEGER,
-         outbox_pending  INTEGER NOT NULL DEFAULT 0,
-         outbox_retry    INTEGER NOT NULL DEFAULT 0,
-         outbox_failed   INTEGER NOT NULL DEFAULT 0,
-         health_level    TEXT NOT NULL DEFAULT 'ok'
-       )`
-    ).run();
-    for (const col of [
-      "cpu_pct REAL",
-      "process_handles INTEGER",
-      "disk_free_mb INTEGER",
-      "disk_total_mb INTEGER",
-      "db_wal_kb INTEGER",
-      "os_uptime_secs INTEGER",
-      "sales_today INTEGER",
-      "outbox_failed INTEGER NOT NULL DEFAULT 0",
-    ]) {
-      try {
-        await env.DB.prepare(`ALTER TABLE device_metrics ADD COLUMN ${col}`).run();
-      } catch (_) {}
-    }
-    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_events_device_ts ON device_events (device_id, ts DESC)").run();
-    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_events_received ON device_events (received_at)").run();
-    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_metrics_device_ts ON device_metrics (device_id, ts DESC)").run();
-    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_metrics_ts ON device_metrics (ts)").run();
-    try {
-      await env.DB.prepare("ALTER TABLE alerts ADD COLUMN notified INTEGER NOT NULL DEFAULT 0").run();
-    } catch (_) {
-      // Column already exists on fresh or previously migrated databases.
-    }
-    schemaUpgraded = true;
+    await upgradeSchema(env);
+    upgradedDatabases.add(env.DB);
+    return null;
   } catch (e) {
-    console.error("ensureSchemaUpgrades failed:", e);
+    console.error("schema upgrade failed:", e?.message ?? e);
+    return e?.message ?? String(e);
   }
 }
 
 export default {
   async fetch(request, env, ctx) {
-    await ensureSchemaUpgrades(env);
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
@@ -1532,6 +1528,8 @@ export default {
     if (method === "OPTIONS") {
       return new Response(null, { status: 204 });
     }
+    const schemaProblem = await ensureSchema(env);
+    if (schemaProblem) return err(503, `database schema is not ready: ${schemaProblem}`);
 
     if (path === "/" && method === "GET") {
       const authResp = await authenticateDashboard(request, env);
@@ -1597,7 +1595,11 @@ export default {
   // one alert per (device, kind) while it stays unacknowledged.
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
-      await ensureSchemaUpgrades(env);
+      const schemaProblem = await ensureSchema(env);
+      if (schemaProblem) {
+        console.error("watchdog skipped:", schemaProblem);
+        return;
+      }
       const now = Date.now();
       const { results: rows } = await env.DB.prepare(
         `SELECT d.device_id, d.last_seen, h.cert_days_left, h.outbox_retry,
