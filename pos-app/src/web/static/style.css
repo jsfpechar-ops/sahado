@@ -72,6 +72,11 @@ a.topbar-icon-btn { text-decoration: none; }
 .topbar-icon-btn.on .pr-slash { display: none; }
 .topbar-icon-btn.off { background: #991b1b; border-color: #f87171; color: #ffffff; }
 .topbar-icon-btn.off .pr-slash { display: block; stroke: #fecaca; stroke-width: 2.5; }
+.fs-exit { display: none; }
+@media (display-mode: fullscreen) {
+  .fs-enter { display: none; }
+  .fs-exit { display: inline; }
+}
 
 .pos-layout {
   flex: 1; min-height: 0; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr) 430px;

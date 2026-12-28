@@ -10,7 +10,7 @@
 #   5. vytvoří jednoho zástupce na ploše: "Pokladna" s ikonou v Program Files
 #      (Edge/Chrome v režimu --app = čisté okno bez adresního řádku; starého
 #      zástupce "Pokladna – Admin" odstraní, nastavení je dostupné přímo z pokladny)
-#   6. po přihlášení do Windows se okno pokladny otevře samo
+#   6. po přihlášení do Windows se okno pokladny otevře samo na celou obrazovku (F11 ji ukončí)
 $ErrorActionPreference = "Stop"
 
 $exe      = "C:\POS\pos.exe"
@@ -158,7 +158,7 @@ function New-AppShortcut([string]$Name, [string]$Link, [string]$Browser) {
     $ws = New-Object -ComObject WScript.Shell
     $sc = $ws.CreateShortcut($path)
     $sc.TargetPath = $Browser
-    $sc.Arguments = "--app=$Link --window-size=1280,800"
+    $sc.Arguments = "--app=$Link --start-fullscreen"
     $sc.IconLocation = if (Test-Path $publicIcon) { "$publicIcon,0" } else { "$Browser,0" }
     $sc.Description = "POS — místní pokladna"
     $sc.Save()
@@ -201,7 +201,7 @@ while ((Get-Date) -lt $end) {
     Start-Sleep -Seconds 1
 }
 if ($Browser) {
-    Start-Process -FilePath $Browser -ArgumentList "--app=$Url/", "--start-maximized"
+    Start-Process -FilePath $Browser -ArgumentList "--app=$Url/", "--start-fullscreen"
 } else {
     Start-Process "$Url/"
 }
@@ -217,7 +217,7 @@ $sc.WindowStyle = 7
 $sc.IconLocation = if (Test-Path $publicIcon) { "$publicIcon,0" } elseif ($browser) { "$browser,0" } else { "$env:WINDIR\System32\SHELL32.dll,14" }
 $sc.Description = "POS — otevřít pokladnu po zapnutí počítače"
 $sc.Save()
-Write-Host "Pokladna se po zapnutí počítače otevře sama."
+Write-Host "Pokladna se po zapnutí počítače otevře sama na celou obrazovku (F11 ji ukončí)."
 
 Write-Host ""
 Write-Host "Hotovo. Otevřete: $url  (nebo klikněte na ploše na 'Pokladna')"

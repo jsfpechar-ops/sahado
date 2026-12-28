@@ -10,8 +10,11 @@ jako samostatné okno bez adresního řádku (Edge/Chrome `--app`); nastavení j
    auto-restarting POS service, and creates the **Pokladna** desktop shortcut with its logo icon.
 3. **EN:** Double-click **Pokladna** and finish provisioning in
    `http://pokladna.local/setup` (EET cert, SMTP, shop identity).
-   In the morning the shop only turns the PC on: the register window opens by itself.
-   (A PC installed earlier needs `install.ps1` run once more for this.)
+   In the morning the shop only turns the PC on: the register opens by itself in full screen
+   (F11 leaves and enters it).
+   (A PC installed earlier needs the `install.ps1` from the newest setup zip run once more
+   for this. Run it from any folder except `C:\POS`, and do not copy the zip over `C:\POS`:
+   its `config.toml` would replace the shop's settings.)
 4. **EN:** Health check any time at `http://pokladna.local/admin` (green card = all good).
 5. **EN:** To remove: run `uninstall.ps1` as Administrator.
 6. **CZ:** Zkopírujte tuto složku do `C:\POS` na prodejním PC. Žádný soubor se neupravuje.
@@ -20,8 +23,11 @@ jako samostatné okno bez adresního řádku (Edge/Chrome `--app`); nastavení j
    a vytvoří na ploše jednoho zástupce **Pokladna** s ikonou.
 8. **CZ:** Dvakrát klikněte na **Pokladna** a dokončete nastavení na
    `http://pokladna.local/setup` (EET certifikát, SMTP, údaje provozovny).
-   Ráno stačí zapnout počítač, okno pokladny se otevře samo.
-   (Na dříve nainstalovaném PC je kvůli tomu potřeba jednou znovu spustit `install.ps1`.)
+   Ráno stačí zapnout počítač, pokladna se otevře sama na celou obrazovku
+   (klávesa F11 ji vypne a zapne).
+   (Na dříve nainstalovaném PC je kvůli tomu potřeba jednou znovu spustit `install.ps1`
+   z nejnovějšího instalačního zipu. Spusťte ho z jiné složky než `C:\POS` a zip do `C:\POS`
+   nekopírujte: jeho `config.toml` by přepsal nastavení prodejny.)
 9. **CZ:** Stav kdykoli na `http://pokladna.local/admin` (zelená karta = vše v pořádku).
 10. **CZ:** Odinstalace: `uninstall.ps1` jako Administrátor.
 
