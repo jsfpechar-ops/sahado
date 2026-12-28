@@ -493,6 +493,15 @@ async fn send_email_via_cloud_worker(
     Ok(())
 }
 
+fn subject_with_firm(shop_name: &str, subject: &str) -> String {
+    let name = shop_name.trim();
+    if name.is_empty() || subject.contains(name) {
+        subject.to_string()
+    } else {
+        format!("{name} — {subject}")
+    }
+}
+
 async fn send_email_to(
     cfg: &Config,
     recipient: &str,
@@ -503,6 +512,7 @@ async fn send_email_to(
     // Subjekt blok: identita provozovny v těle mailu + jako subjekt.txt příloha
     // (CSV zůstává strojově čisté pro účetní software).
     let s = &cfg.shop;
+    let full_subject = subject_with_firm(&s.name, subject);
     let subjekt = format!(
         "Subjekt:\n  Název: {name}\n  Adresa: {address}\n  IČO: {ico}\n  DIČ: {dic}\n  Provozovatel: {pr}\n  Provozovna č.: {pc}\n\n{body}",
         name = s.name, address = s.address, ico = s.ico, dic = s.dic,
@@ -522,7 +532,7 @@ async fn send_email_to(
             let mut all_atts = Vec::with_capacity(attachments.len() + 1);
             all_atts.push(("subjekt.txt".to_string(), subjekt_txt.into_bytes()));
             all_atts.extend(attachments);
-            return send_email_via_cloud_worker(cfg, recipient, subject, &subjekt, all_atts).await;
+            return send_email_via_cloud_worker(cfg, recipient, &full_subject, &subjekt, all_atts).await;
         }
         return Err(
             "Chybí nastavení odesílání e-mailů. Zapněte cloud (Zálohy) nebo zadejte e-mail na Seznamu a heslo pro aplikace."
@@ -547,7 +557,7 @@ async fn send_email_to(
     let msg = Message::builder()
         .from(from.parse().map_err(|_| "Váš e-mail není napsaný správně. Opravte ho v Nastavení, E-mail účetní.")?)
         .to(recipient.parse().map_err(|_| "E-mail příjemce není napsaný správně. Opravte ho v Nastavení, E-mail účetní.")?)
-        .subject(subject)
+        .subject(&full_subject)
         .multipart(multi)
         .map_err(|e| e.to_string())?;
     let transport = build_transport(cfg)?;
@@ -667,24 +677,6 @@ pub fn retry_backoff_secs(attempts: i64) -> i64 {
     }
 }
 
-/// All past sales dates within `[today - lookback_days, today)` that have at
-/// least one sale and are not yet recorded in `sent_reports` or `pending_reports`.
-pub fn missing_sales_days(conn: &Connection, today: Date, lookback_days: i64) -> DbResult<Vec<String>> {
-    let today_s = ymd(today);
-    let min_date_s = ymd(today - time::Duration::days(lookback_days.max(1)));
-    let mut stmt = conn.prepare(
-        r#"SELECT DISTINCT substr(s.ts, 1, 10) AS d
-           FROM sales s
-           WHERE substr(s.ts, 1, 10) >= ?1
-             AND substr(s.ts, 1, 10) < ?2
-             AND NOT EXISTS (SELECT 1 FROM sent_reports sr WHERE sr.report_key = 'daily_' || substr(s.ts, 1, 10))
-             AND NOT EXISTS (SELECT 1 FROM pending_reports pr WHERE pr.report_key = 'daily_' || substr(s.ts, 1, 10))
-           ORDER BY d ASC"#,
-    )?;
-    let rows = stmt.query_map(params![min_date_s, today_s], |r| r.get::<_, String>(0))?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
-}
-
 /// Previous completed periods up to `count` periods back, ordered oldest-first.
 fn completed_periods_back(today: Date, quarterly: bool, count: usize) -> Vec<(String, Vec<(i32, u8)>, String)> {
     let mut out = Vec::new();
@@ -744,11 +736,11 @@ pub struct PlannedReport {
     attachments_json: String,
 }
 
-/// Builds the CSV packages of every missing past sales day and closed reporting
-/// period. Read-only, so it can run on a snapshot while checkout keeps selling.
+/// Builds the CSV packages of every missing closed reporting period (monthly or
+/// quarterly). Read-only, so it can run on a snapshot while checkout keeps selling.
 pub fn plan_missing_reports(conn: &Connection, today: Date, quarterly: bool) -> DbResult<Vec<PlannedReport>> {
     let mut planned = Vec::new();
-    // P2-12: if accountant mail was turned on at a known date, skip sales/periods
+    // P2-12: if accountant mail was turned on at a known date, skip periods
     // strictly before activation so enabling mail after months of sales does not
     // flood the accountant with historical e-mails.
     let activated_date: Option<String> = crate::db::get_meta(conn, "mailer_activated_date")
@@ -756,33 +748,7 @@ pub fn plan_missing_reports(conn: &Connection, today: Date, quarterly: bool) -> 
         .flatten()
         .filter(|s| s.len() >= 10);
 
-    // 1. Missing daily reports (up to 90 days back, strictly before today).
-    for day_str in missing_sales_days(conn, today, 90)? {
-        if let Some(ref act) = activated_date {
-            if day_str.as_str() < act.as_str() {
-                continue;
-            }
-        }
-        let parts: Vec<&str> = day_str.split('-').collect();
-        let [y_str, m_str, _] = parts.as_slice() else {
-            continue;
-        };
-        let Ok(y) = y_str.parse::<i32>() else { continue };
-        let Ok(m) = m_str.parse::<u8>() else { continue };
-        let csv = build_prehled_dph_csv(conn, y, m)?;
-        let attachments = vec![StoredAttachment {
-            name: format!("prehled_DPH_{y:04}-{m:02}.csv"),
-            content_utf8: csv,
-        }];
-        planned.push(PlannedReport {
-            report_key: format!("daily_{day_str}"),
-            subject: format!("POS denní přehled DPH {y:04}-{m:02} ({day_str})"),
-            body: "V příloze denní přehled DPH.".into(),
-            attachments_json: serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into()),
-        });
-    }
-
-    // 2. Missing closed periodic packages (monthly or quarterly).
+    // Missing closed periodic packages (monthly or quarterly).
     let cadence = if quarterly { "čtvrtletní" } else { "měsíční" };
     for (period_key, months, period_label) in missing_closed_periods(conn, today, quarterly)? {
         if let Some(act_ym) = activated_date.as_deref().and_then(|s| s.get(..7)) {
@@ -947,6 +913,7 @@ pub fn refresh_mail_queue_ops_status(state: &Arc<crate::AppState>) {
     );
 }
 
+#[cfg(test)]
 fn ymd(d: Date) -> String {
     d.format(&time::macros::format_description!("[year]-[month]-[day]"))
         .unwrap_or_else(|_| format!("{:04}-{:02}-{:02}", d.year(), d.month() as u8, d.day()))
@@ -1672,17 +1639,17 @@ mod tests {
 
         let today = date!(2026 - 7 - 5);
         let enqueued = enqueue_missing_reports(&conn, today, false).unwrap();
-        // Expect 3 daily reports (06-29, 06-30, 07-02) + 1 closed monthly report (2026-06).
-        assert_eq!(enqueued, 4);
+        // Accountant mail is periodic-only: expect only the 1 closed monthly report (2026-06), no daily emails.
+        assert_eq!(enqueued, 1);
         // Re-running enqueue is idempotent (already queued -> 0 new rows).
         assert_eq!(enqueue_missing_reports(&conn, today, false).unwrap(), 0);
 
-        // Simulate an SMTP failure on daily_2026-06-29 -> attempts=1, next_retry_at pushed +5 min.
+        // Simulate an SMTP failure on monthly_2026-06 -> attempts=1, next_retry_at pushed +5 min.
         let t0 = OffsetDateTime::parse("2026-07-05T08:00:00Z", &Rfc3339).unwrap();
-        record_pending_report_failure(&conn, "daily_2026-06-29", "SMTP timeout", t0).unwrap();
+        record_pending_report_failure(&conn, "monthly_2026-06", "SMTP timeout", t0).unwrap();
         let (attempts, err, next_retry): (i64, String, String) = conn
             .query_row(
-                "SELECT attempts, last_error, next_retry_at FROM pending_reports WHERE report_key='daily_2026-06-29'",
+                "SELECT attempts, last_error, next_retry_at FROM pending_reports WHERE report_key='monthly_2026-06'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -1692,10 +1659,10 @@ mod tests {
         assert_eq!(next_retry, "2026-07-05T08:05:00Z");
 
         // Second failure pushes backoff to +15 min.
-        record_pending_report_failure(&conn, "daily_2026-06-29", "SMTP timeout 2", t0).unwrap();
+        record_pending_report_failure(&conn, "monthly_2026-06", "SMTP timeout 2", t0).unwrap();
         let next_retry2: String = conn
             .query_row(
-                "SELECT next_retry_at FROM pending_reports WHERE report_key='daily_2026-06-29'",
+                "SELECT next_retry_at FROM pending_reports WHERE report_key='monthly_2026-06'",
                 [],
                 |r| r.get(0),
             )
@@ -1713,7 +1680,7 @@ mod tests {
         let remaining: i64 = conn
             .query_row("SELECT COUNT(*) FROM pending_reports", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(remaining, 3);
+        assert_eq!(remaining, 0);
         let sent: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sent_reports WHERE report_key='monthly_2026-06'",
@@ -1968,6 +1935,7 @@ mod tests {
         });
 
         let mut cfg = Config::load().unwrap();
+        cfg.shop.name = "Večerka U Mostu".into();
         cfg.server.mode = "production".into();
         cfg.mail.smtp_user.clear();
         cfg.mail.smtp_password.clear();
@@ -1990,7 +1958,7 @@ mod tests {
         assert_eq!(id, "shop-01");
         assert_eq!(key, "dev-secret-key");
         assert_eq!(body["to"], "ucetni@example.cz");
-        assert_eq!(body["subject"], "Podklady 2026-11");
+        assert_eq!(body["subject"], "Večerka U Mostu — Podklady 2026-11");
         assert!(body["text"].as_str().unwrap().contains("Subjekt:"));
         assert!(body["text"].as_str().unwrap().contains("Telo zpravy"));
         let atts = body["attachments"].as_array().unwrap();
