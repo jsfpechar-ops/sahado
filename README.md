@@ -61,6 +61,8 @@ All of these persist at runtime to `settings_overrides.json` (next to the db).
 - Every sale is also copied to the cloud seconds after it is made. Without
   internet the copies wait on the PC, with no time limit. A restore adds them on
   top of the last full backup.
+- Once a week the newest internet backup is downloaded and opened the way a real
+  restore does, without touching the register (`backup_test` status).
 - An empty register is never uploaded, so a replacement PC cannot hide the old
   copies. Sales not yet sent when a PC dies are lost, and their receipt numbers
   would be used again: tell the accountant.

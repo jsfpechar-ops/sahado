@@ -2603,31 +2603,6 @@ pub fn commit_sale_with_print_job(
     let receipt_no = next_receipt_no(&tx)?;
     let ts = now_rfc3339();
 
-    // P2-10: guard against a dead CMOS battery or clock rolled back before the
-    // last recorded sale (allow 5 minutes of NTP jitter).
-    let last_ts: Option<String> = match tx.query_row(
-        "SELECT ts FROM sales ORDER BY id DESC LIMIT 1",
-        [],
-        |r| r.get(0),
-    ) {
-        Ok(v) => Some(v),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(prev) = last_ts {
-        if let (Ok(now_dt), Ok(prev_dt)) = (
-            OffsetDateTime::parse(&ts, &time::format_description::well_known::Rfc3339),
-            OffsetDateTime::parse(&prev, &time::format_description::well_known::Rfc3339),
-        ) {
-            if now_dt < prev_dt - time::Duration::minutes(5) {
-                return Err(DbError::Conflict(
-                    "Systémové hodiny pokladny jdou pozadu oproti poslední účtence — zkontrolujte datum a čas v počítači."
-                        .into(),
-                ));
-            }
-        }
-    }
-
     // A refund keeps the rates of the receipt it returns, even if config changed since.
     let rate_pair = match &original {
         Some(orig) => orig.rate_pair,
@@ -4659,7 +4634,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_behind_last_sale_blocks_new_sale_p2_10() {
+    fn clock_behind_last_sale_never_blocks_selling() {
         let mut conn = test_conn();
         let rates = VatRates::default();
         let sale = commit_sale(&mut conn, &sale_input(10_000), &rates).unwrap();
@@ -4669,8 +4644,8 @@ mod tests {
             params![sale.id],
         )
         .unwrap();
-        let res = commit_sale(&mut conn, &sale_input(5_000), &rates);
-        assert!(matches!(res, Err(DbError::Conflict(ref m)) if m.contains("hodiny")));
+        let next = commit_sale(&mut conn, &sale_input(5_000), &rates).unwrap();
+        assert_eq!(next.receipt_no, sale.receipt_no + 1);
     }
 
     #[test]

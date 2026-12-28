@@ -120,7 +120,7 @@ pub fn operator_message(raw: &str, failed: &str) -> String {
 }
 
 fn is_technical(raw: &str) -> bool {
-    ["worker ", "://", "os error", "error sending", "timed out", "HTTP", "dns", "connect", "reqwest"]
+    ["worker ", "://", "os error", "error sending", "timed out", "response body", "HTTP", "dns", "connect", "reqwest"]
         .iter()
         .any(|marker| raw.contains(marker))
 }
@@ -1065,6 +1065,84 @@ pub async fn preview_local_restore(state: &Arc<AppState>, name: &str) -> Result<
     .map_err(|e| e.to_string())?
 }
 
+/// Everything a restore needs from the file: undamaged, readable by this version, right mode.
+fn open_restore_point(path: &Path, copies: &[Value], mode: &str) -> Result<DbSummary, String> {
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    let quick_check: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if quick_check != "ok" {
+        return Err(format!(
+            "Kontrola integrity zálohy (PRAGMA quick_check) selhala: {quick_check}"
+        ));
+    }
+    db::migrate(&conn).map_err(|e| e.to_string())?;
+    crate::salelog::apply(&conn, copies)?;
+    let summary = inspect_db(&conn)?;
+    check_snapshot_mode(summary.backup_mode.as_deref(), mode)?;
+    Ok(summary)
+}
+
+const RESTORE_TEST_EVERY_SECS: i64 = 7 * 86_400;
+const RESTORE_TEST_META: &str = "last_restore_test_unix";
+
+/// Rehearses a restore without touching the register: downloads the newest internet
+/// backup, opens it the way a restore does and compares it with the sales on this PC.
+/// Returns how many sales it holds.
+async fn rehearse_restore(state: &Arc<AppState>) -> Result<i64, String> {
+    let _job = state.cloud_jobs.lock().await;
+    let (backup_dir, mode) = {
+        let cfg = state.read_cfg()?;
+        (cfg.backup_dir(), backup_mode_tag(&cfg).to_string())
+    };
+    let job = JobDir::create(&backup_dir)?;
+    let (zip_path, _) = download_latest(state, job.path()).await?;
+    let plain = job.path().join("restore.db");
+    let backup = tokio::task::spawn_blocking(move || {
+        crate::archive::unpack_to_file(&zip_path, &plain)?;
+        open_restore_point(&plain, &[], &mode)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    // Older years may have moved to the archive since the backup, so it can hold more, never less.
+    let here: i64 = state
+        .lock_db()?
+        .query_row("SELECT COUNT(*) FROM sales WHERE receipt_no <= ?1", [backup.last_receipt_no], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if backup.sale_count == 0 || backup.sale_count < here {
+        return Err(format!("v záloze chybí účtenky (záloha {}, pokladna {here})", backup.sale_count));
+    }
+    Ok(backup.sale_count)
+}
+
+async fn run_restore_test(state: &Arc<AppState>, now: i64) {
+    match rehearse_restore(state).await {
+        Ok(sales) => {
+            if let Ok(db) = state.lock_db() {
+                let _ = db::set_meta(&db, RESTORE_TEST_META, &now.to_string());
+            }
+            crate::ops::set_status(state, "backup_test", "ok", None, &format!("záloha jde obnovit ({sales} účtenek)"));
+        }
+        Err(e) => {
+            // No internet says nothing about the backup, so it must not alarm the shop.
+            let level = if is_technical(&e) { "warn" } else { "error" };
+            let code = crate::ops::Code::CloudRestoreFail.as_str();
+            crate::ops::record(state, level, code, "cloud", &format!("zkouška obnovy zálohy se nepodařila: {e}"));
+            crate::ops::set_status(state, "backup_test", level, Some(code), &format!("zkouška obnovy zálohy se nepodařila: {e}"));
+        }
+    }
+}
+
+fn restore_test_due(state: &AppState, now: i64) -> bool {
+    let Ok(db) = state.lock_db() else { return false };
+    // Nothing uploaded yet: nothing to test.
+    if db::get_meta(&db, "last_cloud_backup_ts").ok().flatten().is_none() {
+        return false;
+    }
+    let last: Option<i64> = db::get_meta(&db, RESTORE_TEST_META).ok().flatten().and_then(|v| v.parse().ok());
+    last.is_none_or(|t| (now - t).abs() >= RESTORE_TEST_EVERY_SECS)
+}
+
 /// Checks a restore point (a plain SQLite file), stages a copy of it and compares it
 /// with the live database. The staged copy is kept for the confirming second step.
 fn stage_restore(
@@ -1089,23 +1167,7 @@ fn stage_restore(
     cleanup_staging_files(&staging);
     std::fs::copy(plain, &staging).map_err(|e| e.to_string())?;
 
-    let inspect_res = (|| -> Result<DbSummary, String> {
-        let staging_conn = Connection::open(&staging).map_err(|e| e.to_string())?;
-        let quick_check: String = staging_conn
-            .query_row("PRAGMA quick_check", [], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        if quick_check != "ok" {
-            return Err(format!(
-                "Kontrola integrity zálohy (PRAGMA quick_check) selhala: {quick_check}"
-            ));
-        }
-        db::migrate(&staging_conn).map_err(|e| e.to_string())?;
-        crate::salelog::apply(&staging_conn, copies)?;
-        let summary = inspect_db(&staging_conn)?;
-        check_snapshot_mode(summary.backup_mode.as_deref(), &mode)?;
-        Ok(summary)
-    })();
-    let snapshot = match inspect_res {
+    let snapshot = match open_restore_point(&staging, copies, &mode) {
         Ok(s) => s,
         Err(e) => {
             cleanup_staging_files(&staging);
@@ -1564,6 +1626,8 @@ pub async fn push_health(state: &Arc<AppState>) -> Result<(), String> {
         req = req.header(k, v);
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
+    let server_date = resp.headers().get(reqwest::header::DATE).and_then(|v| v.to_str().ok());
+    crate::ops::check_clock(state, server_date, OffsetDateTime::now_utc().unix_timestamp());
     if !resp.status().is_success() {
         return Err(format!("worker {}", resp.status()));
     }
@@ -1584,6 +1648,7 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
     // via /admin; re-check cloud_enabled() on every tick.
     let mut last_health = 0i64;
     let mut last_backup_attempt = 0i64;
+    let mut last_restore_test = 0i64;
     let mut last_archive_sync = String::new();
     let mut last_sales_date = String::new();
     let mut last_sales_attempt = 0i64;
@@ -1718,6 +1783,11 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
                     crate::ops::set_status(&state, "last_backup", "error", Some(crate::ops::Code::CloudBackupFail.as_str()), &format!("záloha selhala: {e}"));
                 }
             }
+        }
+
+        if now - last_restore_test >= 6 * 3600 && restore_test_due(&state, now) {
+            last_restore_test = now;
+            run_restore_test(&state, now).await;
         }
     }
 }
@@ -2152,6 +2222,46 @@ mod tests {
         let joined: Vec<u8> = plan.parts.iter().flat_map(|p| read_part(&path, p).unwrap()).collect();
         assert_eq!(joined, data);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_weekly_rehearsal_proves_the_internet_backup_and_reports_missing_sales() {
+        let cloud = Loopback::start("shop-01");
+        let root = test_dir("rehearsal");
+        let shop = register(&root.join("shop"), &cloud, "production");
+        let level = || -> String {
+            let db = shop.db.lock().unwrap();
+            db.query_row("SELECT level FROM ops_status WHERE key='backup_test'", [], |r| r.get(0)).unwrap()
+        };
+        let now = 1_800_000_000;
+        add_sales(&shop, 3);
+        assert!(!restore_test_due(&shop, now), "nothing uploaded yet");
+        block(upload_backup(&shop)).unwrap();
+        assert!(restore_test_due(&shop, now));
+
+        // Sales made after the backup are not missing from it.
+        add_sales(&shop, 2);
+        assert_eq!(block(rehearse_restore(&shop)).unwrap(), 3);
+        block(run_restore_test(&shop, now));
+        assert_eq!(level(), "ok");
+        assert!(!restore_test_due(&shop, now + 6 * 86_400));
+        assert!(restore_test_due(&shop, now + 7 * 86_400));
+        assert_eq!(inspect_db(&shop.db.lock().unwrap()).unwrap().sale_count, 5, "the register is untouched");
+        assert!(shop.pending_restore.lock().unwrap().is_none());
+
+        // Another register's shorter history under the same name: receipts are missing.
+        let other = register(&root.join("other"), &cloud, "production");
+        add_sales(&other, 5);
+        other.db.lock().unwrap().execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM sales WHERE receipt_no = 2;").unwrap();
+        block(upload_backup(&other)).unwrap();
+        block(run_restore_test(&shop, now));
+        assert_eq!(level(), "error");
+
+        // No internet is not a broken backup.
+        shop.config.write().unwrap().cloud.worker_url = "http://127.0.0.1:1".into();
+        block(run_restore_test(&shop, now));
+        assert_eq!(level(), "warn");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
