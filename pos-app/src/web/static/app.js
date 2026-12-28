@@ -65,6 +65,13 @@ $("btn-sound").onclick = () => {
 };
 renderSoundButton();
 
+$("btn-fullscreen").onclick = () => {
+  if (document.fullscreenElement) { document.exitFullscreen(); return; }
+  // Opened full screen by Windows or with F11: a page is not allowed to end that.
+  if (matchMedia("(display-mode: fullscreen)").matches) { toast("Celou obrazovku ukončíte klávesou F11."); return; }
+  document.documentElement.requestFullscreen().catch(() => toast("Celou obrazovku zapnete klávesou F11.", true));
+};
+
 let toastTimer = null;
 function toast(msg, isErr) {
   if (isErr) playSound("error");
