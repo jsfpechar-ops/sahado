@@ -591,7 +591,13 @@ impl Config {
                 self.ops.auto_z_report_hour
             )));
         }
+        if self.shop.name.trim().is_empty() {
+            return Err(v("Název provozovny nesmí být prázdný".into()));
+        }
         validate_shop_identity(&self.shop.ico, &self.shop.dic).map_err(v)?;
+        if !self.cloud.worker_url.trim().is_empty() {
+            validate_cloud_url(&self.cloud.worker_url).map_err(v)?;
+        }
         if !self.eet.eic.is_empty() {
             validate_eic(&self.eet.eic).map_err(v)?;
         }
@@ -774,9 +780,11 @@ impl Config {
             SavedSettings::Good(v) | SavedSettings::FromBackup(v) => v,
             SavedSettings::Missing => serde_json::json!({}),
             SavedSettings::Damaged => {
-                // Keep the damaged file for support before starting over.
-                let _ = std::fs::copy(&p, p.with_extension("json.damaged"));
-                serde_json::json!({})
+                // P2-14: never silently wipe damaged settings and reopen in test mode.
+                return Err(ConfigError::Validate(
+                    "Soubor nastavení i jeho záložní kopie jsou poškozené — nejprve obnovte nastavení ze zálohy na stránce /recovery."
+                        .into(),
+                ));
             }
         };
         let mut patch = patch.clone();
@@ -1116,11 +1124,26 @@ pub fn validate_pokladni_zarizeni(v: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate IČO (8 digits) and DIČ (CZ + 8..10 digits) formats.
+/// Validate Czech IČO (8 digits + modulo-11 check digit) and DIČ (CZ + 8..10 digits).
 pub fn validate_shop_identity(ico: &str, dic: &str) -> Result<(), String> {
     let ico_ok = ico.len() == 8 && ico.chars().all(|c| c.is_ascii_digit());
     if !ico_ok {
         return Err("IČO musí mít přesně 8 číslic".into());
+    }
+    let digits: Vec<u32> = ico.bytes().map(|b| (b - b'0') as u32).collect();
+    let sum: u32 = digits[..7]
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| d * (8 - i as u32))
+        .sum();
+    let rem = sum % 11;
+    let expected = match rem {
+        0 => 1,
+        1 => 0,
+        _ => 11 - rem,
+    };
+    if digits[7] != expected {
+        return Err("IČO má neplatnou kontrolní číslici — zkontrolujte překlep".into());
     }
     let d = match dic.strip_prefix("CZ") {
         Some(d) => d,
@@ -1131,6 +1154,24 @@ pub fn validate_shop_identity(ico: &str, dic: &str) -> Result<(), String> {
         return Err("DIČ musí být ve formátu CZ + 8 až 10 číslic".into());
     }
     Ok(())
+}
+
+/// Validate cloud worker URL: require `https://` (allow `http://` only for loopback tests).
+pub fn validate_cloud_url(url: &str) -> Result<(), String> {
+    let u = url.trim();
+    if u.starts_with("https://") && u.len() > "https://".len() {
+        return Ok(());
+    }
+    if let Some(rest) = u.strip_prefix("http://") {
+        let host = rest.split('/').next().unwrap_or("");
+        if host.starts_with("127.0.0.1")
+            || host.starts_with("localhost")
+            || host.starts_with("[::1]")
+        {
+            return Ok(());
+        }
+    }
+    Err("Adresa cloudu musí začínat https://".into())
 }
 
 #[cfg(test)]
@@ -1241,8 +1282,9 @@ mod tests {
 
     #[test]
     fn valid_identity() {
-        assert!(validate_shop_identity("12345678", "CZ12345678").is_ok());
+        assert!(validate_shop_identity("12345679", "CZ12345679").is_ok());
         assert!(validate_shop_identity("00000019", "CZ00000019").is_ok());
+        assert!(validate_shop_identity("12345678", "CZ12345678").is_err()); // bad check digit
     }
 
     #[test]

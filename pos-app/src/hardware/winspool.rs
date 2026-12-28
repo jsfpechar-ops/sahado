@@ -112,6 +112,13 @@ mod imp {
             p_default: *const c_void,
         ) -> i32;
         fn ClosePrinter(h_printer: *mut c_void) -> i32;
+        fn GetPrinterW(
+            h_printer: *mut c_void,
+            level: u32,
+            p_printer: *mut u8,
+            cb_buf: u32,
+            pcb_needed: *mut u32,
+        ) -> i32;
         fn StartDocPrinterW(
             h_printer: *mut c_void,
             level: u32,
@@ -248,6 +255,57 @@ mod imp {
         }
     }
 
+    /// Check Windows Print Spooler status bits (paper out, jam, offline, door open)
+    /// so we surface real device faults instead of blindly reporting "printed" (P2-18).
+    fn check_printer_status(handle: *mut c_void, printer_name: &str) -> Result<(), HardwareError> {
+        const PRINTER_STATUS_ERROR: u32 = 0x0000_0002;
+        const PRINTER_STATUS_PAPER_JAM: u32 = 0x0000_0008;
+        const PRINTER_STATUS_PAPER_OUT: u32 = 0x0000_0010;
+        const PRINTER_STATUS_OFFLINE: u32 = 0x0000_0080;
+        const PRINTER_STATUS_DOOR_OPEN: u32 = 0x0040_0000;
+        let mut needed: u32 = 0;
+        unsafe {
+            GetPrinterW(handle, 2, std::ptr::null_mut(), 0, &mut needed);
+        }
+        if needed < std::mem::size_of::<PrinterInfo2W>() as u32 {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe { GetPrinterW(handle, 2, buf.as_mut_ptr(), needed, &mut needed) };
+        if ok == 0 {
+            return Ok(());
+        }
+        let info = unsafe { &*(buf.as_ptr() as *const PrinterInfo2W) };
+        if info.status & PRINTER_STATUS_PAPER_OUT != 0 {
+            return Err(HardwareError::Spooler(format!(
+                "tiskárna '{printer_name}' hlásí: došel papír"
+            )));
+        }
+        if info.status & PRINTER_STATUS_PAPER_JAM != 0 {
+            return Err(HardwareError::Spooler(format!(
+                "tiskárna '{printer_name}' hlásí: zaseknutý papír"
+            )));
+        }
+        if info.status & PRINTER_STATUS_DOOR_OPEN != 0 {
+            return Err(HardwareError::Spooler(format!(
+                "tiskárna '{printer_name}' hlásí: otevřený kryt"
+            )));
+        }
+        if (info.status & PRINTER_STATUS_OFFLINE != 0)
+            || (info.attributes & PRINTER_ATTRIBUTE_WORK_OFFLINE != 0)
+        {
+            return Err(HardwareError::Spooler(format!(
+                "tiskárna '{printer_name}' je offline — zkontrolujte kabel a zapnutí"
+            )));
+        }
+        if info.status & PRINTER_STATUS_ERROR != 0 {
+            return Err(HardwareError::Spooler(format!(
+                "tiskárna '{printer_name}' hlásí chybu zařízení"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn write_raw_to_printer(
         printer_name: &str,
         doc_name: &str,
@@ -266,6 +324,7 @@ mod imp {
             )));
         }
         let _guard = PrinterGuard(handle);
+        check_printer_status(handle, printer_name)?;
 
         let mut wide_doc = to_wide(doc_name);
         let mut wide_raw = to_wide("RAW");

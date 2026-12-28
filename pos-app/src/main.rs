@@ -123,7 +123,8 @@ impl AppState {
         self.eet_notify.notify_one();
     }
     pub fn wake_printer(&self) {
-        self.print_notify.notify_one();
+        // Wake both independent printer and cash-drawer worker loops (P2-18).
+        self.print_notify.notify_waiters();
     }
 }
 

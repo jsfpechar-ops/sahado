@@ -1340,6 +1340,8 @@ pub fn import_barcodes_csv(
 }
 
 fn csv_escape_semi(s: &str) -> String {
+    // P2-7: drop leading spreadsheet formula characters, matching mailer::csv_text.
+    let s = s.trim_start_matches(['=', '+', '-', '@', '\t', '\r']);
     if s.contains(';') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {

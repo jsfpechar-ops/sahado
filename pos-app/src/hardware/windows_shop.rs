@@ -70,33 +70,44 @@ fn encode_char(c: char, win1250: bool) -> u8 {
         ('Ö', true) => 0xD6, ('ö', true) => 0xF6, ('Ü', true) => 0xDC, ('ü', true) => 0xFC,
         ('Ĺ', true) => 0xC5, ('ĺ', true) => 0xE5, ('Ľ', true) => 0xBC, ('ľ', true) => 0xBE,
         ('Ô', true) => 0xD4, ('ô', true) => 0xF4,
-        ('—', _) | ('–', _) => b'-',
-        _ => b'?',
+        ('€', true) => 0x80,
+        _ => fold_ascii_char(c),
     }
 }
 
-/// Strip Czech/Slovak diacritics to pure 7-bit ASCII (1 byte per char) — the
-/// guaranteed-readable fallback for legacy pole displays or printers with
-/// unknown hardware DIP-switch codepages.
+/// Strip Czech/Slovak/Vietnamese/extended-Latin diacritics and typographic punctuation
+/// to pure 7-bit ASCII (1 byte per char) — avoids printing '?' for common shop text (P2-19).
 fn fold_ascii_char(c: char) -> u8 {
     match c {
         '\t' | '\n' | '\r' => c as u8,
         ' '..='~' => c as u8,
-        'Á' | 'Ä' => b'A', 'á' | 'ä' => b'a',
-        'Č' => b'C', 'č' => b'c',
-        'Ď' => b'D', 'ď' => b'd',
-        'É' | 'Ě' => b'E', 'é' | 'ě' => b'e',
-        'Í' => b'I', 'í' => b'i',
-        'Ĺ' | 'Ľ' => b'L', 'ĺ' | 'ľ' => b'l',
-        'Ň' => b'N', 'ň' => b'n',
-        'Ó' | 'Ô' | 'Ö' => b'O', 'ó' | 'ô' | 'ö' => b'o',
+        'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' | 'Ă' | 'Ả' | 'Ạ' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ' | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' => b'A',
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' | 'ả' | 'ạ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' => b'a',
+        'Č' | 'Ć' | 'Ç' => b'C', 'č' | 'ć' | 'ç' => b'c',
+        'Ď' | 'Đ' => b'D', 'ď' | 'đ' => b'd',
+        'É' | 'È' | 'Ê' | 'Ë' | 'Ě' | 'Ẻ' | 'Ẽ' | 'Ẹ' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => b'E',
+        'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ẻ' | 'ẽ' | 'ẹ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => b'e',
+        'Í' | 'Ì' | 'Î' | 'Ï' | 'Ỉ' | 'Ĩ' | 'Ị' => b'I',
+        'í' | 'ì' | 'î' | 'ï' | 'ỉ' | 'ĩ' | 'ị' => b'i',
+        'Ĺ' | 'Ľ' | 'Ł' => b'L', 'ĺ' | 'ľ' | 'ł' => b'l',
+        'Ň' | 'Ń' | 'Ñ' => b'N', 'ň' | 'ń' | 'ñ' => b'n',
+        'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ő' | 'Ơ' | 'Ỏ' | 'Ọ' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => b'O',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ő' | 'ơ' | 'ỏ' | 'ọ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở' | 'ỡ' | 'ợ' => b'o',
         'Ř' | 'Ŕ' => b'R', 'ř' | 'ŕ' => b'r',
-        'Š' => b'S', 'š' => b's',
+        'Š' | 'Ś' => b'S', 'š' | 'ś' => b's',
         'Ť' => b'T', 'ť' => b't',
-        'Ú' | 'Ů' | 'Ü' => b'U', 'ú' | 'ů' | 'ü' => b'u',
-        'Ý' => b'Y', 'ý' => b'y',
-        'Ž' => b'Z', 'ž' => b'z',
-        '—' | '–' => b'-',
+        'Ú' | 'Ù' | 'Û' | 'Ü' | 'Ů' | 'Ű' | 'Ư' | 'Ủ' | 'Ũ' | 'Ụ' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => b'U',
+        'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' | 'ư' | 'ủ' | 'ũ' | 'ụ' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => b'u',
+        'Ý' | 'Ỳ' | 'Ỷ' | 'Ỹ' | 'Ỵ' => b'Y',
+        'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => b'y',
+        'Ž' | 'Ź' | 'Ż' => b'Z', 'ž' | 'ź' | 'ż' => b'z',
+        '—' | '–' | '−' => b'-',
+        '×' => b'x',
+        '€' => b'E',
+        '„' | '“' | '”' | '«' | '»' => b'"',
+        '‚' | '‘' | '’' => b'\'',
+        '…' => b'.',
+        '\u{00A0}' => b' ',
         _ => b'?',
     }
 }
@@ -730,8 +741,12 @@ mod tests {
         assert_eq!(encode_czech("ÚúČč", true), vec![0xDA, 0xFA, 0xC8, 0xE8]);
         assert_eq!(encode_czech("ĚěŠš", false), vec![0xB7, 0xD8, 0xE6, 0xE7]);
         assert_eq!(encode_czech("ĚěŠš", true), vec![0xCC, 0xEC, 0x8A, 0x9A]);
-        // dashes -> '-', unmapped non-ASCII -> '?', ASCII verbatim
-        assert_eq!(encode_czech("a—b–c€", false), b"a-b-c?".to_vec());
+        // P2-19: dashes -> '-', € -> 'E' (or 0x80 in Win1250), × -> 'x', quotes -> '"',
+        // Vietnamese accents stripped to base ASCII, truly unmapped symbols -> '?'.
+        assert_eq!(encode_czech("a—b–c€×„“", false), b"a-b-cEx\"\"".to_vec());
+        assert_eq!(encode_czech("€", true), vec![0x80]);
+        assert_eq!(encode_czech("Phở bò Đắk Lắk", false), b"Pho bo Dak Lak".to_vec());
+        assert_eq!(encode_czech("ok😀", false), b"ok?".to_vec());
         assert_eq!(encode_czech("Abc 123\n", false), b"Abc 123\n".to_vec());
     }
 

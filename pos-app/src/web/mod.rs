@@ -2635,8 +2635,19 @@ async fn api_mail_post(State(s): State<Arc<AppState>>, Json(req): Json<MailPost>
         Ok(c) => c,
         Err(e) => return lock_err_response(e),
     };
+    let was_enabled = cfg.mail.enabled;
     match cfg.save_overrides(&patch) {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            // P2-12: record activation date when accountant mail turns on so we
+            // don't backfill up to 90 days of historical sales on day one.
+            if !was_enabled && cfg.mail.enabled {
+                if let Ok(db) = s.lock_db() {
+                    let today = crate::db::prague_today_ymd();
+                    let _ = crate::db::set_meta(&db, "mailer_activated_date", &today);
+                }
+            }
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => save_err_response(e),
     }
 }
@@ -3992,9 +4003,9 @@ mod tests {
         let test_signer = crate::eet::signer::Signer::from_p12(&p12, "aaaa1111").unwrap();
         // Everything shipped by default is blocked: identity + test shop name/address + cert + simulation.
         assert_eq!(super::production_blockers(&cfg, Some(&test_signer), true).len(), 4);
-        cfg.shop.ico = "12345678".into();
-        cfg.shop.dic = "CZ12345678".into();
-        cfg.eet.eic = "CZ12345678".into();
+        cfg.shop.ico = "12345679".into();
+        cfg.shop.dic = "CZ12345679".into();
+        cfg.eet.eic = "CZ12345679".into();
         // Still blocked by test shop name/address AND playground cert.
         assert_eq!(super::production_blockers(&cfg, Some(&test_signer), false).len(), 2);
         cfg.shop.name = "Obchod u Nováků".into();
@@ -4218,9 +4229,9 @@ mod tests {
         let mut cfg = dev_cfg();
         cfg.server.mode = "production".into();
         cfg.server.mock_hardware = false;
-        cfg.shop.ico = "12345678".into();
-        cfg.shop.dic = "CZ12345678".into();
-        cfg.eet.eic = "CZ12345678".into();
+        cfg.shop.ico = "12345679".into();
+        cfg.shop.dic = "CZ12345679".into();
+        cfg.eet.eic = "CZ12345679".into();
         cfg.mail.enabled = true;
         cfg.mail.smtp_user = "pos@seznam.cz".into();
         cfg.mail.smtp_password = "x".into();

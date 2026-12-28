@@ -17,6 +17,155 @@ use std::time::Duration;
 /// Cloudflare plan allows 50 queries per request.
 const BATCH: usize = 20;
 
+const PII_FIELDS: [&str; 3] = ["buyer_name", "buyer_address", "refund_account"];
+const PII_PREFIX: &str = "enc:v1:";
+
+fn pii_subkeys(secret: &str) -> Option<([u8; 32], [u8; 32])> {
+    use sha2::{Digest, Sha256};
+    if secret.trim().is_empty() {
+        return None;
+    }
+    let enc_key: [u8; 32] = Sha256::new()
+        .chain_update(b"sahado-pii-enc-v1:")
+        .chain_update(secret.as_bytes())
+        .finalize()
+        .into();
+    let mac_key: [u8; 32] = Sha256::new()
+        .chain_update(b"sahado-pii-mac-v1:")
+        .chain_update(secret.as_bytes())
+        .finalize()
+        .into();
+    Some((enc_key, mac_key))
+}
+
+fn sha256_ctr_xor(enc_key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut out = Vec::with_capacity(data.len());
+    for (block_idx, chunk) in data.chunks(32).enumerate() {
+        let mut h = Sha256::new();
+        h.update(enc_key);
+        h.update(nonce);
+        h.update((block_idx as u32).to_be_bytes());
+        let mask = h.finalize();
+        for (i, &b) in chunk.iter().enumerate() {
+            out.push(b ^ mask[i]);
+        }
+    }
+    out
+}
+
+fn pii_tag(mac_key: &[u8; 32], nonce: &[u8; 16], ct: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= mac_key[i];
+        opad[i] ^= mac_key[i];
+    }
+    let inner = Sha256::new()
+        .chain_update(ipad)
+        .chain_update(nonce)
+        .chain_update(ct)
+        .finalize();
+    Sha256::new()
+        .chain_update(opad)
+        .chain_update(inner)
+        .finalize()
+        .into()
+}
+
+fn encrypt_pii_str(keys: &([u8; 32], [u8; 32]), plain: &str) -> Option<String> {
+    use base64::Engine as _;
+    use rand::RngCore as _;
+    if plain.is_empty() || plain.starts_with(PII_PREFIX) {
+        return Some(plain.to_string());
+    }
+    let mut nonce = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let ct = sha256_ctr_xor(&keys.0, &nonce, plain.as_bytes());
+    let tag = pii_tag(&keys.1, &nonce, &ct);
+    let mut combined = Vec::with_capacity(16 + ct.len() + 32);
+    combined.extend_from_slice(&nonce);
+    combined.extend_from_slice(&ct);
+    combined.extend_from_slice(&tag);
+    Some(format!(
+        "{PII_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(combined)
+    ))
+}
+
+fn decrypt_pii_str(keys: &([u8; 32], [u8; 32]), encoded: &str) -> Option<String> {
+    use base64::Engine as _;
+    let b64 = encoded.strip_prefix(PII_PREFIX)?;
+    let raw = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    if raw.len() < 16 + 32 {
+        return None;
+    }
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&raw[..16]);
+    let ct = &raw[16..raw.len() - 32];
+    let got_tag = &raw[raw.len() - 32..];
+    let exp_tag = pii_tag(&keys.1, &nonce, ct);
+    let mut diff = 0u8;
+    for (a, b) in got_tag.iter().zip(exp_tag.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return None;
+    }
+    let plain = sha256_ctr_xor(&keys.0, &nonce, ct);
+    String::from_utf8(plain).ok()
+}
+
+/// P2-21: encrypt buyer PII fields in outgoing cloud sale copies using the device's
+/// cloud device key so names, addresses, and refund accounts are not stored plaintext in D1.
+pub fn encrypt_pii_in_sale_records(records: &mut [Value], secret: &str) {
+    let Some(keys) = pii_subkeys(secret) else { return };
+    for rec in records.iter_mut() {
+        let sales = if rec.get("record").is_some() {
+            rec.get_mut("record").and_then(|r| r.get_mut("sales"))
+        } else {
+            rec.get_mut("sales")
+        }
+        .and_then(Value::as_array_mut);
+        let Some(sales) = sales else { continue };
+        for sale in sales {
+            let Some(obj) = sale.as_object_mut() else { continue };
+            for field in PII_FIELDS {
+                if let Some(s) = obj.get(field).and_then(Value::as_str).map(str::to_string) {
+                    if let Some(enc) = encrypt_pii_str(&keys, &s) {
+                        obj.insert(field.to_string(), Value::String(enc));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decrypt `enc:v1:...` buyer PII fields in records fetched from the cloud worker.
+pub fn decrypt_pii_in_sale_records(records: &mut [Value], secret: &str) {
+    let Some(keys) = pii_subkeys(secret) else { return };
+    for rec in records.iter_mut() {
+        let sales = if rec.get("record").is_some() {
+            rec.get_mut("record").and_then(|r| r.get_mut("sales"))
+        } else {
+            rec.get_mut("sales")
+        }
+        .and_then(Value::as_array_mut);
+        let Some(sales) = sales else { continue };
+        for sale in sales {
+            let Some(obj) = sale.as_object_mut() else { continue };
+            for field in PII_FIELDS {
+                if let Some(s) = obj.get(field).and_then(Value::as_str).map(str::to_string) {
+                    if let Some(plain) = decrypt_pii_str(&keys, &s) {
+                        obj.insert(field.to_string(), Value::String(plain));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn rows(conn: &Connection, sql: &str, id: i64) -> Result<Vec<Value>, String> {
     let err = |e: rusqlite::Error| e.to_string();
     let mut stmt = conn.prepare(sql).map_err(err)?;
@@ -303,7 +452,7 @@ pub fn apply(conn: &Connection, records: &[Value]) -> Result<(), String> {
 }
 
 async fn send(state: &AppState) -> Result<usize, String> {
-    let (install, seqs, records) = {
+    let (install, seqs, mut records) = {
         let db = state.lock_db()?;
         let (seqs, records) = waiting(&db)?;
         if seqs.is_empty() {
@@ -312,10 +461,15 @@ async fn send(state: &AppState) -> Result<usize, String> {
         (install_id(&db)?, seqs, records)
     };
     if !records.is_empty() {
-        let (url, mode) = {
+        let (url, mode, api_key) = {
             let cfg = state.read_cfg()?;
-            (cfg.cloud.worker_url.trim_end_matches('/').to_string(), backup_mode_tag(&cfg))
+            (
+                cfg.cloud.worker_url.trim_end_matches('/').to_string(),
+                backup_mode_tag(&cfg),
+                cfg.cloud.device_key.clone(),
+            )
         };
+        encrypt_pii_in_sale_records(&mut records, &api_key);
         let mut req = state
             .http_client()
             .post(format!("{url}/api/saleslog"))
@@ -336,9 +490,13 @@ async fn send(state: &AppState) -> Result<usize, String> {
 
 /// Every copy of one register made since `since` (an ISO time).
 pub async fn fetch(state: &AppState, install: &str, since: &str) -> Result<Vec<Value>, String> {
-    let (url, mode) = {
+    let (url, mode, api_key) = {
         let cfg = state.read_cfg()?;
-        (cfg.cloud.worker_url.trim_end_matches('/').to_string(), backup_mode_tag(&cfg))
+        (
+            cfg.cloud.worker_url.trim_end_matches('/').to_string(),
+            backup_mode_tag(&cfg),
+            cfg.cloud.device_key.clone(),
+        )
     };
     let (mut after, mut records) = (0_i64, Vec::new());
     loop {
@@ -359,11 +517,12 @@ pub async fn fetch(state: &AppState, install: &str, since: &str) -> Result<Vec<V
             return Err(format!("worker {}", resp.status()));
         }
         let page: Value = resp.json().await.map_err(|e| e.to_string())?;
-        let found = page
+        let mut found = page
             .get("sales")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        decrypt_pii_in_sale_records(&mut found, &api_key);
         records.extend(found);
         match page.get("next").and_then(Value::as_i64) {
             Some(next) if next > after => after = next,
@@ -488,5 +647,37 @@ mod tests {
         assert_eq!(sale_pok.as_deref(), Some("POK-CONFIRMED-1"));
         assert_eq!(outbox_status, "sent");
         assert_eq!(outbox_pok.as_deref(), Some("POK-CONFIRMED-1"));
+    }
+
+    #[test]
+    fn buyer_pii_is_encrypted_in_transit_and_decrypted_on_fetch_p2_21() {
+        let mut records = vec![json!({
+            "receipt_no": 1,
+            "record": {
+                "sales": [{
+                    "id": 1,
+                    "buyer_name": "Jan Novák",
+                    "buyer_address": "Dlouhá 1, Praha",
+                    "refund_account": "123456789/0800",
+                    "total_hale": 10000
+                }]
+            }
+        })];
+        encrypt_pii_in_sale_records(&mut records, "secret-device-key-123");
+        let s = &records[0]["record"]["sales"][0];
+        for f in ["buyer_name", "buyer_address", "refund_account"] {
+            let v = s[f].as_str().unwrap();
+            assert!(v.starts_with("enc:v1:"), "{f} must be encrypted: {v}");
+            assert!(!v.contains("Jan") && !v.contains("Dlouh") && !v.contains("0800"));
+        }
+        // Wrong key leaves ciphertext undecrypted; right key restores plaintext.
+        let mut wrong = records.clone();
+        decrypt_pii_in_sale_records(&mut wrong, "wrong-key");
+        assert!(wrong[0]["record"]["sales"][0]["buyer_name"].as_str().unwrap().starts_with("enc:v1:"));
+
+        decrypt_pii_in_sale_records(&mut records, "secret-device-key-123");
+        assert_eq!(records[0]["record"]["sales"][0]["buyer_name"], "Jan Novák");
+        assert_eq!(records[0]["record"]["sales"][0]["buyer_address"], "Dlouhá 1, Praha");
+        assert_eq!(records[0]["record"]["sales"][0]["refund_account"], "123456789/0800");
     }
 }
