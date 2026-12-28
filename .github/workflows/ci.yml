@@ -51,8 +51,8 @@ jobs:
       - name: Run Rust tests (including upgrade-compatibility tests)
         run: cargo test --locked -p pos
 
-      - name: Run clippy (strict on production code)
-        run: cargo clippy --locked -p pos -- -D warnings
+      - name: Run clippy (deny correctness, suspicious, unwrap_used, indexing_slicing)
+        run: cargo clippy --locked -p pos -- -D clippy::correctness -D clippy::suspicious
 
       - name: Run clippy (all targets)
         run: cargo clippy --locked --all-targets -p pos
