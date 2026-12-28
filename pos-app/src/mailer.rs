@@ -2051,7 +2051,7 @@ mod tests {
         )
         .unwrap();
 
-        let today = Date::from_calendar_date(2026, Month::July, 5).unwrap();
+        let today = Date::from_calendar_date(2026, time::Month::July, 5).unwrap();
         let q_missing = missing_closed_periods(&conn, today, true).unwrap();
         assert_eq!(q_missing.len(), 1);
         assert_eq!(q_missing[0].0, "quarterly_2026-Q2");
