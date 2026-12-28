@@ -398,8 +398,13 @@ fn init_logging(service_mode: bool, log_dir: std::path::PathBuf, file_name: &str
 /// Owns all non-core background automation (cloud backups, salelog, mail,
 /// yearly archive, OTA updater, clock check, automatic EET cert renewal).
 /// Never binds HTTP and never touches physical shop hardware.
-async fn async_ops_worker(config: Config) {
+async fn async_ops_worker(mut config: Config) {
     supervisor::spawn_parent_exit_guard();
+    let args: Vec<String> = std::env::args().collect();
+    if let Err(e) = supervisor::apply_and_verify_core_identity(&mut config, &args) {
+        tracing::error!("ops worker refused to start: {e}");
+        std::process::exit(1);
+    }
     let db_path = config.db_path();
     let conn = match db::open(&db_path) {
         Ok(c) => c,

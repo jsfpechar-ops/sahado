@@ -212,13 +212,15 @@ fn install(
     if new.is_playground_cert() || not_after <= current_not_after || not_before > now {
         return Err(other("stažený certifikát nemá očekávanou platnost"));
     }
-    // Somebody may have uploaded another certificate while we were downloading.
-    let unchanged = state.read_signer().map_err(other)?.as_ref().is_some_and(|s| s.cert_der == current.cert_der);
-    if !unchanged {
-        return Err(other("certifikát se mezitím změnil"));
-    }
-    let (expires, _) = crate::web::install_cert(state, &p12, &download.password, eic, now)
-        .map_err(|e| other(e.to_string()))?;
+    let (expires, _) = crate::web::install_renewed_cert(
+        state,
+        &p12,
+        &download.password,
+        eic,
+        now,
+        &current.cert_der,
+    )
+    .map_err(|e| other(e.to_string()))?;
     let until = expires.get(..10).unwrap_or_default();
     set_ok(state, &format!("certifikát se sám obnovil, platí do {until}"));
     crate::ops::record(state, "info", "EET_CERT_RENEWED", "eet", &format!("certifikát se sám obnovil, platí do {until}"));

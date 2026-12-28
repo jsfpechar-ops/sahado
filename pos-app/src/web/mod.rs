@@ -1828,9 +1828,54 @@ impl std::fmt::Display for InstallError {
     }
 }
 
+struct CertLockGuard {
+    path: std::path::PathBuf,
+}
+
+impl Drop for CertLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Cross-process single-writer lock (`<cert_dir>/.cert.lock`) shared by manual
+/// uploads, manual rollback, and automatic EET certificate renewal across Core
+/// and `--ops-worker`.
+fn acquire_cert_lock(cert_dir: &std::path::Path) -> Result<CertLockGuard, String> {
+    use std::io::Write;
+    const STALE_SECS: u64 = 2 * 60;
+    std::fs::create_dir_all(cert_dir).map_err(|e| e.to_string())?;
+    let path = cert_dir.join(".cert.lock");
+    for attempt in 0..2 {
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(CertLockGuard { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let is_stale = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age.as_secs() >= STALE_SECS);
+                if attempt == 0 && is_stale {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                return Err("právě probíhá jiná změna EET certifikátu — zkuste to za chvíli".into());
+            }
+            Err(e) => return Err(format!("zámek certifikátu: {e}")),
+        }
+    }
+    Err("právě probíhá jiná změna EET certifikátu — zkuste to za chvíli".into())
+}
+
 /// Makes a .p12 the active EET certificate and keeps the previous one for rollback.
-/// Shared by the admin upload and the automatic renewal. Once this returns `Ok`, the
-/// file, its password and the settings are on disk. Returns the RFC 3339 expiry too.
+/// Used by manual admin upload; leaves the running certificate untouched on any failure.
 pub(crate) fn install_cert(
     s: &AppState,
     bytes: &[u8],
@@ -1838,6 +1883,66 @@ pub(crate) fn install_cert(
     eic: &str,
     now: i64,
 ) -> Result<(String, crate::eet::p12val::CertInfo), InstallError> {
+    install_cert_inner(s, bytes, pw, eic, now, None)
+}
+
+/// Validates, writes and activates an automatically renewed certificate under
+/// the cross-process cert lock, re-checking at commit time that the on-disk
+/// active certificate still matches `expected_active_cert_der` and that
+/// `eet_renewal` was not cleared by a manual rollback.
+pub(crate) fn install_renewed_cert(
+    s: &AppState,
+    bytes: &[u8],
+    pw: &str,
+    eic: &str,
+    now: i64,
+    expected_active_cert_der: &[u8],
+) -> Result<(String, crate::eet::p12val::CertInfo), InstallError> {
+    install_cert_inner(s, bytes, pw, eic, now, Some(expected_active_cert_der))
+}
+
+fn install_cert_inner(
+    s: &AppState,
+    bytes: &[u8],
+    pw: &str,
+    eic: &str,
+    now: i64,
+    expected_active_cert_der: Option<&[u8]>,
+) -> Result<(String, crate::eet::p12val::CertInfo), InstallError> {
+    let cert_dir = {
+        let cfg = s.read_cfg().map_err(InstallError::Internal)?;
+        cfg.resolve_path(&cfg.paths.cert_dir)
+    };
+    let _cert_lock = acquire_cert_lock(&cert_dir).map_err(InstallError::Internal)?;
+
+    if let Some(expected_der) = expected_active_cert_der {
+        // Re-check both the latest on-disk active cert and `eet_renewal` meta
+        // under the single-writer lock so an in-flight renewal can never undo
+        // a manual rollback performed in Core.
+        let has_renewal_meta = s
+            .lock_db()
+            .ok()
+            .and_then(|db| db::get_meta(&db, "eet_renewal").ok().flatten())
+            .is_some();
+        if !has_renewal_meta {
+            return Err(InstallError::Rejected(
+                "obnova certifikátu byla zrušena ruční změnou nebo vrácením certifikátu".into(),
+            ));
+        }
+        let mut disk_cfg = s.read_cfg().map_err(InstallError::Internal)?.clone();
+        disk_cfg.apply_overrides_file();
+        let active_path = disk_cfg.resolve_path(&disk_cfg.eet.cert_path);
+        let active_bytes = std::fs::read(&active_path)
+            .map_err(|_| InstallError::Rejected("aktivní certifikát se mezitím změnil".into()))?;
+        let active_signer = crate::eet::signer::Signer::from_p12(&active_bytes, &disk_cfg.eet.cert_password)
+            .map_err(|_| InstallError::Rejected("aktivní certifikát se mezitím změnil".into()))?;
+        if active_signer.cert_der != expected_der {
+            return Err(InstallError::Rejected(
+                "certifikát byl mezitím ručně změněn nebo vrácen — automatická obnova zrušena".into(),
+            ));
+        }
+    }
+
     let info = crate::eet::p12val::validate_for_swap(bytes, pw, eic, now)
         .map_err(|e| InstallError::Rejected(e.to_string()))?;
     // Stage & verify the actual EET Signer BEFORE writing to disk or touching
@@ -1964,6 +2069,14 @@ fn prune_old_certs(s: &AppState) {
 /// POST /api/admin/cert/rollback — restore the previously working EET
 /// certificate file together with its matching password and EIČ.
 async fn api_rollback_cert(State(s): State<Arc<AppState>>) -> Response {
+    let cert_dir = match s.read_cfg() {
+        Ok(c) => c.resolve_path(&c.paths.cert_dir),
+        Err(e) => return lock_err_response(e),
+    };
+    let _cert_lock = match acquire_cert_lock(&cert_dir) {
+        Ok(g) => g,
+        Err(e) => return (StatusCode::CONFLICT, Json(json!({"error": e}))).into_response(),
+    };
     let (prev_path_rel, prev_path_abs, prev_pw, prev_eic, cur_path, cur_pw, cur_eic) = {
         let cfg = match s.read_cfg() {
             Ok(c) => c,

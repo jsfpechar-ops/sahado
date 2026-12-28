@@ -37,10 +37,27 @@ share an OS process with POS checkout or EET sending (`pos-app/src/supervisor.rs
     Core checkpoints SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and exits
     `42` so `watchdog.ps1` starts the new `pos.exe`.
 - **Cross-process state (SQLite WAL + atomic files, zero extra sockets):**
-  - `settings_overrides.json` mtime watcher in `--ops-worker` reloads `/admin`
-    changes live (preserving running `server.mode` and `mock_hardware`).
+  - Core passes `--core-mode`, `--core-mock-hardware`, and `--core-db` on every
+    `--ops-worker` spawn; the worker applies and verifies them before opening
+    SQLite so a respawned worker can never switch DBs while Core stays on its
+    boot mode.
+  - `settings_overrides.json` mtime watcher in `--ops-worker` reloads live
+    `/admin` changes while preserving **all** restart-only fields (`server.mode`,
+    `server.mock_hardware`, `server.bind`, `server.port`, `vat`).
   - `app_meta.eet_cert_updated_seq` tells Core's supervisor to hot-reload
-    config + EET signer when `--ops-worker` auto-renews a certificate.
+    **only** certificate fields (`reload_cert_only`) + EET signer — never
+    activating pending VAT rates or mode changes mid-shift.
+  - Certificate writes (`install_cert`, `install_renewed_cert`, `api_rollback_cert`)
+    share a cross-process `<cert_dir>/.cert.lock`; automatic renewal re-verifies
+    both the on-disk active certificate DER and `app_meta.eet_renewal` under the
+    lock so an in-flight renewal can never overwrite a manual rollback.
+  - OTA operations (`download_staged`, `apply_staged`, `apply_update`, `rollback`)
+    share a cross-process `update.lock`, and `swap_staged_at` uses an atomic
+    write-ahead `swapped=true` marker before renaming binaries so every crash
+    point is recoverable by `watchdog.ps1`.
+  - `archive::remove_archived_year` deletes archived rows in bounded batches of
+    200 sales per short `IMMEDIATE` transaction so Ops never holds SQLite's
+    write lock long enough to stall Core checkout.
   - `app_meta.cloud_status_json` shares cloud loop status with Core's `/admin`.
   - `app_meta.restore_preview_until` pauses `--ops-worker` OTA swaps and cloud
     backups while an operator holds a restore preview in Core.
