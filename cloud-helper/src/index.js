@@ -1113,8 +1113,34 @@ ${(backups.results ?? []).map((b) => row([b.device_id, b.name, b.size_bytes, b.u
 
 // ---------- router ----------
 
+// Automatically apply incremental schema upgrades (migration 0003) once per Worker
+// isolate so remote deploys via GitHub Actions never need a manual D1 migration step.
+let schemaUpgraded = false;
+async function ensureSchemaUpgrades(env) {
+  if (schemaUpgraded || !env?.DB) return;
+  try {
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS mail_quota (
+         device_id TEXT NOT NULL,
+         day       TEXT NOT NULL,
+         sent      INTEGER NOT NULL DEFAULT 0,
+         PRIMARY KEY (device_id, day)
+       )`
+    ).run();
+    try {
+      await env.DB.prepare("ALTER TABLE alerts ADD COLUMN notified INTEGER NOT NULL DEFAULT 0").run();
+    } catch (_) {
+      // Column already exists on fresh or previously migrated databases.
+    }
+    schemaUpgraded = true;
+  } catch (e) {
+    console.error("ensureSchemaUpgrades failed:", e);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
+    await ensureSchemaUpgrades(env);
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
@@ -1187,6 +1213,7 @@ export default {
   // one alert per (device, kind) while it stays unacknowledged.
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
+      await ensureSchemaUpgrades(env);
       const now = Date.now();
       const { results: rows } = await env.DB.prepare(
         `SELECT d.device_id, d.last_seen, h.cert_days_left, h.outbox_retry,
