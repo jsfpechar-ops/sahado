@@ -146,8 +146,17 @@ function showBanner() {
 }
 
 // Every window opens below the visible warnings (see --banner-stack-h in style.css).
+// On short / 150% DPI screens, show one highest-priority warning at a time so the pay bar never clips.
 function syncHeaderStack() {
-  document.documentElement.style.setProperty("--banner-stack-h", $("header-stack").offsetHeight + "px");
+  const stack = $("header-stack");
+  const ids = ["print-fail-bar", "hw-alert", "banner", "update-bar"];
+  const els = ids.map((id) => $(id)).filter(Boolean);
+  for (const el of els) el.classList.remove("banner-collapsed");
+  if (window.innerHeight <= 560 || els.filter((el) => !el.classList.contains("hidden")).length >= 3) {
+    const active = els.filter((el) => !el.classList.contains("hidden"));
+    for (let i = 1; i < active.length; i++) active[i].classList.add("banner-collapsed");
+  }
+  document.documentElement.style.setProperty("--banner-stack-h", stack.offsetHeight + "px");
 }
 new ResizeObserver(syncHeaderStack).observe($("header-stack"));
 window.addEventListener("resize", syncHeaderStack);
@@ -309,7 +318,32 @@ function fmtItemCount(n) {
   return `${n} položek`;
 }
 
+// P2-1: persist the unpaid cart across page reload, browser crash, or accidental gear tap.
+const DRAFT_CART_KEY = "pos_draft_cart";
+function saveDraftCart() {
+  try {
+    if (!state.cart.length) {
+      localStorage.removeItem(DRAFT_CART_KEY);
+      return;
+    }
+    localStorage.setItem(DRAFT_CART_KEY, JSON.stringify({ cart: state.cart, buyer: getBuyer() }));
+  } catch (e) {}
+}
+function restoreDraftCart() {
+  if (state.cart.length) return;
+  try {
+    const raw = localStorage.getItem(DRAFT_CART_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed?.cart) && parsed.cart.length) {
+      state.cart = parsed.cart;
+      if (parsed.buyer) setBuyer(parsed.buyer);
+    }
+  } catch (e) {}
+}
+
 function renderCart() {
+  saveDraftCart();
   const c = $("cart");
   c.innerHTML = "";
   if (!state.cart.length) {
@@ -2059,7 +2093,8 @@ document.addEventListener("keydown", (e) => {
   if (scannerEnabled && (e.key === "Enter" || e.key === "Tab")) {
     const duration = now - scanFirstTs;
     const avgGap = scanBuf.length > 1 ? duration / (scanBuf.length - 1) : 999;
-    if (scanBuf.length >= 6 && duration < 1000 && avgGap < 70) {
+    // P2-16: match catalogue minimum barcode length (3 chars) on fast scanner bursts.
+    if (scanBuf.length >= 3 && duration < 1000 && avgGap < 70) {
       const code = scanBuf;
       scanBuf = "";
       e.preventDefault();
@@ -2293,14 +2328,26 @@ function applyCompletedStorno(data, fallbackAccount, checkoutId) {
   stornoSubmittedPayload = null;
   setStornoInputsLocked(false);
   $("storno-modal").classList.add("hidden");
-  if (data.payment_method === "qr") {
-    $("refund-amount").textContent = fmtCzk(Math.abs(data.received_hale));
+  // Keep refund payout amount visible in a confirmation modal until cashier taps Rozumím (Sec 3.4).
+  const isQr = data.payment_method === "qr";
+  const isCash = data.payment_method === "cash";
+  $("refund-title").textContent = isQr
+    ? "Teď pošlete peníze z banky"
+    : isCash
+      ? `Storno účtenky č. ${data.storno_of} — vraťte hotovost`
+      : `Storno účtenky č. ${data.storno_of} — vrácení na kartu`;
+  $("refund-amount").textContent = fmtCzk(Math.abs(data.received_hale));
+  $("refund-to-row").classList.toggle("hidden", !isQr);
+  $("refund-vs-row").classList.toggle("hidden", !isQr);
+  if (isQr) {
     $("refund-to").textContent = fallbackAccount || "zjistěte v bance u platby zákazníka";
     $("refund-vs").textContent = String(data.receipt_no);
-    $("refund-modal").classList.remove("hidden");
+    $("refund-note").textContent = "Pokladna peníze sama neposílá. Údaje jsou i na vytištěném dokladu.";
   } else {
+    $("refund-note").textContent = formatPayoutSentence(data);
     toast(`Hotovo, účtenka č. ${data.storno_of} je stornovaná. ${formatPayoutSentence(data)}`);
   }
+  $("refund-modal").classList.remove("hidden");
   playSound("sold");
   setLastReceiptNo(data.receipt_no);
   if (data.print_failed || data.print_status === "failed" || data.print_status === "unknown") {
@@ -2506,6 +2553,7 @@ function runSplash() {
 const splashLoaded = runSplash();
 
 Promise.all([loadConfig(), loadButtons()]).finally(splashLoaded).then(() => {
+  restoreDraftCart();
   renderCart();
   syncPriceInput();
   renderParkedButton();

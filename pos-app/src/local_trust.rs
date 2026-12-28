@@ -72,7 +72,57 @@ pub async fn guard(req: Request, next: Next) -> Response {
                 .into_response();
         }
     }
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    // P2-9: block clickjacking by forbidding framing on every route.
+    let headers = resp.headers_mut();
+    headers
+        .entry(header::HeaderName::from_static("content-security-policy"))
+        .or_insert_with(|| header::HeaderValue::from_static("frame-ancestors 'none'"));
+    headers
+        .entry(header::HeaderName::from_static("x-frame-options"))
+        .or_insert_with(|| header::HeaderValue::from_static("DENY"));
+
+    // P3: translate Axum's raw English JsonRejection plain-text errors into Czech JSON.
+    let status = resp.status();
+    if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY) {
+        let is_plain = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/plain"));
+        if is_plain {
+            let (parts, body) = resp.into_parts();
+            return match axum::body::to_bytes(body, 16 * 1024).await {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if text.starts_with("Failed to deserialize")
+                        || text.starts_with("Failed to parse")
+                        || text.starts_with("EOF while parsing")
+                        || text.starts_with("Expected request with `Content-Type: application/json`")
+                    {
+                        let mut out = (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "Neplatný formát požadavku."})),
+                        )
+                            .into_response();
+                        out.headers_mut().insert(
+                            header::HeaderName::from_static("content-security-policy"),
+                            header::HeaderValue::from_static("frame-ancestors 'none'"),
+                        );
+                        out.headers_mut().insert(
+                            header::HeaderName::from_static("x-frame-options"),
+                            header::HeaderValue::from_static("DENY"),
+                        );
+                        out
+                    } else {
+                        Response::from_parts(parts, axum::body::Body::from(bytes))
+                    }
+                }
+                Err(_) => Response::from_parts(parts, axum::body::Body::empty()),
+            };
+        }
+    }
+    resp
 }
 
 #[cfg(test)]

@@ -237,14 +237,14 @@
   </div>
 </div>
 
-<!-- After a refund of a QR payment: the money has to be sent from the bank -->
+<!-- After a refund (cash, card, or QR bank transfer): keep the payout visible until confirmed -->
 <div id="refund-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="refund-title">
   <div class="modal-box">
     <h2 id="refund-title">Teď pošlete peníze z banky</h2>
     <div class="pr-line"><span>Částka:</span><b id="refund-amount"></b></div>
-    <div class="pr-line"><span>Na účet:</span><b id="refund-to"></b></div>
-    <div class="pr-line"><span>Variabilní symbol:</span><b id="refund-vs"></b></div>
-    <p class="muted">Pokladna peníze sama neposílá. Údaje jsou i na vytištěném dokladu.</p>
+    <div class="pr-line" id="refund-to-row"><span>Na účet:</span><b id="refund-to"></b></div>
+    <div class="pr-line" id="refund-vs-row"><span>Variabilní symbol:</span><b id="refund-vs"></b></div>
+    <p class="muted" id="refund-note">Pokladna peníze sama neposílá. Údaje jsou i na vytištěném dokladu.</p>
     <div class="modal-actions">
       <button id="refund-ok" class="primary" data-back>Rozumím</button>
     </div>

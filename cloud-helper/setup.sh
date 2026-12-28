@@ -5,15 +5,16 @@
 # handles all shops (zizkov-01, shop-02, ...) on the $0 free tier — shopkeepers
 # never create a Cloudflare account or run any commands.
 #
-# Re-running with `--keep-secrets` updates the schema & Worker code without
-# rotating DEVICE_KEY / DASHBOARD_KEY.
+# Re-running updates the schema & Worker code WITHOUT rotating existing
+# DEVICE_KEY / DASHBOARD_KEY (pass `--rotate-secrets` only if you intentionally
+# want to replace keys on every shop).
 
 set -euo pipefail
 cd "$(dirname "$0")"
 
-KEEP_SECRETS=0
-if [[ "${1:-}" == "--keep-secrets" ]]; then
-  KEEP_SECRETS=1
+ROTATE_SECRETS=0
+if [[ "${1:-}" == "--rotate-secrets" ]]; then
+  ROTATE_SECRETS=1
 fi
 
 command -v node >/dev/null 2>&1 || { echo "Error: node is required (install Node.js 18+)." >&2; exit 1; }
@@ -69,9 +70,23 @@ node -e '
 echo "==> Applying D1 schema (schema.sql, idempotent)..."
 "$WRANGLER" d1 execute pos-helper-db --remote --yes --file=schema.sql
 
-echo "==> Upgrading backup columns (migrations/0002, skipped when already applied)..."
-"$WRANGLER" d1 execute pos-helper-db --remote --yes --file=migrations/0002_chunked_backups.sql \
-  || echo "    already applied (duplicate column) or fresh schema; continuing."
+run_migration() {
+  local file="$1"
+  echo "==> Applying migration $file..."
+  local out
+  if ! out="$("$WRANGLER" d1 execute pos-helper-db --remote --yes --file="$file" 2>&1)"; then
+    if echo "$out" | grep -qiE "duplicate column|already exists"; then
+      echo "    already applied; continuing."
+    else
+      echo "$out" >&2
+      echo "Error: migration $file failed!" >&2
+      exit 1
+    fi
+  fi
+}
+
+run_migration "migrations/0002_chunked_backups.sql"
+run_migration "migrations/0003_alerts_notified_and_mail_quota.sql"
 
 for BUCKET in $(grep -Eo '^bucket_name = "[^"]+"' wrangler.toml | cut -d'"' -f2); do
   echo "==> Ensuring R2 bucket '$BUCKET' exists..."
@@ -91,14 +106,19 @@ done
 
 DEVICE_KEY=""
 DASHBOARD_KEY=""
-if [[ "$KEEP_SECRETS" -eq 0 ]]; then
+EXISTING_SECRETS="$("$WRANGLER" secret list --format json 2>/dev/null || echo '[]')"
+HAS_DEVICE_KEY=0
+if echo "$EXISTING_SECRETS" | grep -q '"DEVICE_KEY"'; then
+  HAS_DEVICE_KEY=1
+fi
+if [[ "$HAS_DEVICE_KEY" -eq 0 || "$ROTATE_SECRETS" -eq 1 ]]; then
   echo "==> Generating & uploading DEVICE_KEY and DASHBOARD_KEY..."
   DEVICE_KEY="$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("base64url"))')"
   DASHBOARD_KEY="$(node -e 'process.stdout.write(require("crypto").randomBytes(18).toString("base64url"))')"
   printf '%s' "$DEVICE_KEY"    | "$WRANGLER" secret put DEVICE_KEY
   printf '%s' "$DASHBOARD_KEY" | "$WRANGLER" secret put DASHBOARD_KEY
 else
-  echo "==> Keeping existing DEVICE_KEY / DASHBOARD_KEY (--keep-secrets)."
+  echo "==> Keeping existing DEVICE_KEY / DASHBOARD_KEY (pass --rotate-secrets to replace)."
 fi
 
 echo "==> Deploying pos-helper Worker..."

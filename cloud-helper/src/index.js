@@ -315,6 +315,10 @@ async function handleSalesSummaryPost(request, env, deviceId) {
   if (typeof date !== "string" || !DATE_RE.test(date)) {
     return err(400, "date must be YYYY-MM-DD");
   }
+  // P2-22: training/playground sales must never overwrite real production totals.
+  if (body.mode && body.mode !== "production") {
+    return json({ ok: true, skipped: "non-production" });
+  }
   // H-13: pos-app sends exact haléře in *_hale AND whole korunas in *_czk.
   // Prefer *_hale (converted) so old 100×-inflated payloads can't poison totals.
   const toCzk = (hale, czk) =>
@@ -1198,27 +1202,45 @@ export default {
       const staleMs = staleHours * 60 * 60 * 1000;
       const staleBackupHours = Math.max(1, Number(env.STALE_BACKUP_HOURS || 36));
       const staleBackupMs = staleBackupHours * 60 * 60 * 1000;
+      // P2-22: skip stale/backup alarms on configured closed weekdays (default Sunday = 0,
+      // set CLOSED_DAYS="" to disable) and isolate per-device errors so one failing shop
+      // never stops the rest of the loop.
+      const closedDays = new Set(
+        String(env.CLOSED_DAYS ?? "0")
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s !== "")
+          .map(Number)
+          .filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
+      );
+      const isClosedDay = closedDays.has(new Date(now).getUTCDay());
 
       for (const r of rows ?? []) {
-        const bucket = bucketFor(env, r.device_id);
-        if (bucket) await sweepStaging(env, bucket, r.device_id).catch(() => {});
-        const lastSeenMs = r.last_seen ? Date.parse(r.last_seen) : NaN;
-        if (Number.isNaN(lastSeenMs) || now - lastSeenMs > staleMs) {
-          await raise(r.device_id, "stale", `last_seen ${r.last_seen ?? "never"} (> ${staleHours}h ago)`);
-        }
-        const lastBackupMs = r.last_backup_at ? Date.parse(r.last_backup_at) : NaN;
-        if (Number.isNaN(lastBackupMs) || now - lastBackupMs > staleBackupMs) {
-          await raise(
-            r.device_id,
-            "backup_stale",
-            `last_backup ${r.last_backup_at ?? "never"} (> ${staleBackupHours}h ago)`
-          );
-        }
-        if (r.cert_days_left != null && r.cert_days_left < 14) {
-          await raise(r.device_id, "cert_expiring", `EET certificate expires in ${r.cert_days_left} days (<14)`);
-        }
-        if ((r.outbox_retry ?? 0) > 0) {
-          await raise(r.device_id, "outbox_stuck", `${r.outbox_retry} receipt(s) stuck in retry outbox`);
+        try {
+          const bucket = bucketFor(env, r.device_id);
+          if (bucket) await sweepStaging(env, bucket, r.device_id).catch(() => {});
+          if (!isClosedDay) {
+            const lastSeenMs = r.last_seen ? Date.parse(r.last_seen) : NaN;
+            if (Number.isNaN(lastSeenMs) || now - lastSeenMs > staleMs) {
+              await raise(r.device_id, "stale", `last_seen ${r.last_seen ?? "never"} (> ${staleHours}h ago)`);
+            }
+            const lastBackupMs = r.last_backup_at ? Date.parse(r.last_backup_at) : NaN;
+            if (Number.isNaN(lastBackupMs) || now - lastBackupMs > staleBackupMs) {
+              await raise(
+                r.device_id,
+                "backup_stale",
+                `last_backup ${r.last_backup_at ?? "never"} (> ${staleBackupHours}h ago)`
+              );
+            }
+          }
+          if (r.cert_days_left != null && r.cert_days_left < 14) {
+            await raise(r.device_id, "cert_expiring", `EET certificate expires in ${r.cert_days_left} days (<14)`);
+          }
+          if ((r.outbox_retry ?? 0) > 0) {
+            await raise(r.device_id, "outbox_stuck", `${r.outbox_retry} receipt(s) stuck in retry outbox`);
+          }
+        } catch (e) {
+          console.error("scheduled check failed for", r.device_id, e);
         }
       }
 

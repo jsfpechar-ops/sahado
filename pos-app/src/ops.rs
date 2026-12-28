@@ -2436,7 +2436,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(
@@ -2911,6 +2911,7 @@ mod tests {
             qr_net_hale: 0,
             total_net_hale: 140_000,
             vat: Default::default(),
+            vat_by_rate: Vec::new(),
             eet_sent_count: 13,
             eet_pending_count: 0,
         };

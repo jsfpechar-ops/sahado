@@ -24,12 +24,20 @@ pub async fn process_one_drawer_job(state: &Arc<AppState>) -> bool {
     };
 
     let hw = state.hardware.clone();
-    let kick_res = tokio::task::spawn_blocking(move || hw.kick_drawer()).await;
+    // P2-18: bounded timeout so a hung USB/serial device never stalls the drawer worker forever.
+    let kick_res = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || hw.kick_drawer()),
+    )
+    .await;
     let outcome = match kick_res {
-        Ok(res) => res,
-        Err(e) => Err(super::HardwareError::Printer(format!(
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(super::HardwareError::Printer(format!(
             "úloha zásuvky přerušena: {e}"
         ))),
+        Err(_) => Err(super::HardwareError::Printer(
+            "otevření zásuvky vypršelo po 15 s (zařízení neodpovídá)".into(),
+        )),
     };
 
     let state_c = state.clone();
@@ -89,12 +97,19 @@ pub async fn process_one_print_job(state: &Arc<AppState>) -> bool {
 
     let (job, receipt) = claimed;
     let hw = state.hardware.clone();
-    let print_res = tokio::task::spawn_blocking(move || hw.print_receipt_with_job_id(&receipt)).await;
+    let print_res = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || hw.print_receipt_with_job_id(&receipt)),
+    )
+    .await;
     let outcome = match print_res {
-        Ok(res) => res,
-        Err(e) => Err(super::HardwareError::Printer(format!(
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(super::HardwareError::Printer(format!(
             "tisková úloha přerušena: {e}"
         ))),
+        Err(_) => Err(super::HardwareError::Printer(
+            "tiskárna neodpověděla do 15 s — zkontrolujte kabel, papír a zapnutí".into(),
+        )),
     };
 
     let state_c = state.clone();
@@ -132,18 +147,32 @@ pub async fn process_one_print_job(state: &Arc<AppState>) -> bool {
     true
 }
 
-/// Background device worker: wakes immediately on `print_notify` after sale/storno
-/// commit (and periodically polls SQLite as a safety net so work always drains).
+/// Background device workers: printer and cash drawer run in separate concurrent
+/// loops so a hung printer never blocks opening the cash drawer (P2-18).
 pub async fn run_device_worker(state: Arc<AppState>) {
     let poll = Duration::from_secs(2);
-    loop {
-        while process_one_drawer_job(&state).await {}
-        while process_one_print_job(&state).await {}
-        tokio::select! {
-            _ = state.print_notify.notified() => {}
-            _ = tokio::time::sleep(poll) => {}
+    let drawer_loop = {
+        let state = state.clone();
+        async move {
+            loop {
+                while process_one_drawer_job(&state).await {}
+                tokio::select! {
+                    _ = state.print_notify.notified() => {}
+                    _ = tokio::time::sleep(poll) => {}
+                }
+            }
         }
-    }
+    };
+    let print_loop = async move {
+        loop {
+            while process_one_print_job(&state).await {}
+            tokio::select! {
+                _ = state.print_notify.notified() => {}
+                _ = tokio::time::sleep(poll) => {}
+            }
+        }
+    };
+    tokio::join!(drawer_loop, print_loop);
 }
 
 /// Dedicated coalescing worker for the customer pole display: always writes only

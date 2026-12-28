@@ -14,16 +14,27 @@ after(async () => { await c?.browser.close(); await app?.stop(); });
 
 const POK = /POK:\s+[0-9a-f]{8}-/;
 
+async function waitForPok(timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const text = await app.lastText();
+    if (POK.test(text)) return text;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return app.lastText();
+}
+
 test("official EET test server confirms a sale and its storno", async () => {
   await c.add("81,60");
   await c.page.click("#btn-pay");
   const t = await c.pay("cash");
   assert.match(t, /Evidovaná částka: 82,00 Kč/);
-  assert.match(t, POK);
+  assert.match(await waitForPok(), POK);
   await c.pickStorno(1);
   await c.confirmStorno();
-  assert.match(await app.lastText(), /VRÁCENO:\s+-82,00[\s\S]*/);
-  assert.match(await app.lastText(), POK);
+  const stornoText = await waitForPok();
+  assert.match(stornoText, /VRÁCENO:\s+-82,00[\s\S]*/);
+  assert.match(stornoText, POK);
 });
 
 test("live ARES fills in the company, and says so when it does not exist", async () => {

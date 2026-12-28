@@ -225,7 +225,7 @@ test("a QR refund goes by bank transfer and says where", async () => {
   await c.page.waitForFunction(() => /nesouhlasí/.test(document.getElementById("toast").textContent));
   assert.equal((await app.receipts())[0].receipt_no, no, "a typo refunds nothing");
   await c.page.fill("#storno-account", "19-2000145399/0800");
-  await c.confirmStorno();
+  await c.confirmStorno({ keepRefundModal: true });
   await c.shown("refund-modal");
   assert.equal(await c.page.textContent("#refund-vs"), String(no + 1));
   await c.page.click("#refund-ok");
@@ -497,6 +497,9 @@ test("P0: lost refund response locks edits and renders payout from saved server 
   await c.page.unroute("**/api/sale/by-checkout/*");
   await c.page.click("#storno-confirm");
   await c.page.waitForSelector("#storno-modal", { state: "hidden" });
+  await c.shown("refund-modal");
+  assert.match(await c.page.textContent("#refund-amount"), /40,00 Kč/);
+  await c.page.click("#refund-ok");
   const toastText = await c.page.textContent("#toast");
   assert.match(toastText, /40,00 Kč/);
   const stornos = (await app.receipts()).filter((r) => r.storno_of === receiptNo);

@@ -1,8 +1,7 @@
-// Vietnamese (default) or Czech. The pages are written in Czech; this swaps the
-// text on screen and leaves the code, stored data and printed receipts in Czech.
+// Czech (default, per UX_REQUIREMENTS rule 7) or Vietnamese.
 (() => {
   const read = () => { try { return localStorage.getItem("pos_lang"); } catch (e) { return null; } };
-  let lang = read() === "cs" ? "cs" : "vi";
+  let lang = read() === "vi" ? "vi" : "cs";
 
   const norm = (s) => s.replace(/\s+/g, " ").trim();
   const exact = new Map();

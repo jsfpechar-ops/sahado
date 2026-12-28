@@ -101,7 +101,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/hardware/setup-usb-printer", post(api_hw_setup_usb_printer))
         .route("/api/admin/buttons", get(api_admin_buttons_get).post(api_admin_buttons_post))
         .route("/api/admin/barcodes", get(api_barcodes_list).post(api_barcodes_upsert))
-        .route("/api/admin/barcodes/import", post(api_barcodes_import))
+        .route(
+            "/api/admin/barcodes/import",
+            post(api_barcodes_import).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/api/admin/barcodes/export.csv", get(api_barcodes_export))
         .route("/api/admin/barcodes/{code}", delete(api_barcodes_delete))
         .route("/api/admin/daily-report", get(api_daily_report))
@@ -986,6 +989,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             checkout_id: Some(checkout_id),
             request_fingerprint: Some(fingerprint),
             qr_vs: req.qr_vs,
+            seller_json: serde_json::to_string(&cfg.shop).ok(),
         };
         let print_spec = db::PrintJobSpec {
             should_print: cfg.server.printer_enabled,
@@ -1416,6 +1420,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
             checkout_id: Some(checkout_id),
             request_fingerprint: Some(fingerprint),
             qr_vs: None,
+            seller_json: serde_json::to_string(&cfg.shop).ok(),
         };
         let print_spec = db::PrintJobSpec {
             should_print: cfg.server.printer_enabled,
@@ -2037,8 +2042,8 @@ async fn api_rollback_cert(State(s): State<Arc<AppState>>) -> Response {
 async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
     // H-10: a test sale in production would pollute the live DB and Finanční
     // správa — refuse outside playground mode.
-    let basic_rate = match s.read_cfg() {
-        Ok(cfg) if cfg.is_playground() => cfg.vat.basic_rate,
+    let (basic_rate, seller_json) = match s.read_cfg() {
+        Ok(cfg) if cfg.is_playground() => (cfg.vat.basic_rate, serde_json::to_string(&cfg.shop).ok()),
         Ok(_) => {
             return (
                 StatusCode::FORBIDDEN,
@@ -2073,6 +2078,7 @@ async fn api_test_sale(State(s): State<Arc<AppState>>) -> Response {
         is_storno: false,
         storno_of: None,
         checkout_id: None,
+        seller_json,
         ..Default::default()
     };
     let sale = {
@@ -2632,8 +2638,19 @@ async fn api_mail_post(State(s): State<Arc<AppState>>, Json(req): Json<MailPost>
         Ok(c) => c,
         Err(e) => return lock_err_response(e),
     };
+    let was_enabled = cfg.mail.enabled;
     match cfg.save_overrides(&patch) {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            // P2-12: record activation date when accountant mail turns on so we
+            // don't backfill up to 90 days of historical sales on day one.
+            if !was_enabled && cfg.mail.enabled {
+                if let Ok(db) = s.lock_db() {
+                    let today = crate::db::prague_today_ymd();
+                    let _ = crate::db::set_meta(&db, "mailer_activated_date", &today);
+                }
+            }
+            Json(json!({"ok": true})).into_response()
+        }
         Err(e) => save_err_response(e),
     }
 }
@@ -2871,7 +2888,7 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
         let cfg = state_c
             .read_cfg()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Ok(render_receipt(&cfg, &sale))
+        Ok(crate::receipt::render_receipt_copy(&cfg, &sale))
     })
     .await;
 
@@ -3989,9 +4006,9 @@ mod tests {
         let test_signer = crate::eet::signer::Signer::from_p12(&p12, "aaaa1111").unwrap();
         // Everything shipped by default is blocked: identity + test shop name/address + cert + simulation.
         assert_eq!(super::production_blockers(&cfg, Some(&test_signer), true).len(), 4);
-        cfg.shop.ico = "12345678".into();
-        cfg.shop.dic = "CZ12345678".into();
-        cfg.eet.eic = "CZ12345678".into();
+        cfg.shop.ico = "12345679".into();
+        cfg.shop.dic = "CZ12345679".into();
+        cfg.eet.eic = "CZ12345679".into();
         // Still blocked by test shop name/address AND playground cert.
         assert_eq!(super::production_blockers(&cfg, Some(&test_signer), false).len(), 2);
         cfg.shop.name = "Obchod u Nováků".into();
@@ -4215,9 +4232,9 @@ mod tests {
         let mut cfg = dev_cfg();
         cfg.server.mode = "production".into();
         cfg.server.mock_hardware = false;
-        cfg.shop.ico = "12345678".into();
-        cfg.shop.dic = "CZ12345678".into();
-        cfg.eet.eic = "CZ12345678".into();
+        cfg.shop.ico = "12345679".into();
+        cfg.shop.dic = "CZ12345679".into();
+        cfg.eet.eic = "CZ12345679".into();
         cfg.mail.enabled = true;
         cfg.mail.smtp_user = "pos@seznam.cz".into();
         cfg.mail.smtp_password = "x".into();

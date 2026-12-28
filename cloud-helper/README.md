@@ -61,15 +61,22 @@ wrangler d1 execute pos-helper-db --remote --file=migrations/0002_chunked_backup
 ## Deploy (1-command setup)
 
 Run **once** on your own laptop under your single free Cloudflare account — one
-Worker serves all shops (`zizkov-01`, `shop-02`, …); shopkeepers never create a
-Cloudflare account:
+Worker serves all shops (`shop-01`, `shop-02`, …, matching the R2 buckets in
+`wrangler.toml`); shopkeepers never create a Cloudflare account:
 
 ```sh
 cd cloud-helper
-./setup.sh                    # login, create D1 + R2, apply schema, set secrets, deploy
-# For later code/schema updates without rotating keys:
-./setup.sh --keep-secrets
+./setup.sh                    # login, create D1 + R2, apply schema, keep existing secrets, deploy
+# To intentionally rotate DEVICE_KEY / DASHBOARD_KEY (requires updating every shop):
+./setup.sh --rotate-secrets
 ```
+
+### Privacy of cloud sale copies
+
+`/api/saleslog` stores recent sale rows in D1 for crash recovery. Buyer personal
+data (`buyer_name`, `buyer_address`, `refund_account`) is encrypted client-side
+(`enc:v1:…`) using the register's `cloud.device_key` before upload and decrypted
+on restore.
 
 Manual steps (what `setup.sh` runs under the hood):
 

@@ -748,9 +748,21 @@ pub struct PlannedReport {
 /// period. Read-only, so it can run on a snapshot while checkout keeps selling.
 pub fn plan_missing_reports(conn: &Connection, today: Date, quarterly: bool) -> DbResult<Vec<PlannedReport>> {
     let mut planned = Vec::new();
+    // P2-12: if accountant mail was turned on at a known date, skip sales/periods
+    // strictly before activation so enabling mail after months of sales does not
+    // flood the accountant with historical e-mails.
+    let activated_date: Option<String> = crate::db::get_meta(conn, "mailer_activated_date")
+        .ok()
+        .flatten()
+        .filter(|s| s.len() >= 10);
 
     // 1. Missing daily reports (up to 90 days back, strictly before today).
     for day_str in missing_sales_days(conn, today, 90)? {
+        if let Some(ref act) = activated_date {
+            if day_str.as_str() < act.as_str() {
+                continue;
+            }
+        }
         let parts: Vec<&str> = day_str.split('-').collect();
         let [y_str, m_str, _] = parts.as_slice() else {
             continue;
@@ -773,6 +785,15 @@ pub fn plan_missing_reports(conn: &Connection, today: Date, quarterly: bool) -> 
     // 2. Missing closed periodic packages (monthly or quarterly).
     let cadence = if quarterly { "čtvrtletní" } else { "měsíční" };
     for (period_key, months, period_label) in missing_closed_periods(conn, today, quarterly)? {
+        if let Some(act_ym) = activated_date.as_deref().and_then(|s| s.get(..7)) {
+            let last_ym = months
+                .last()
+                .map(|(y, m)| format!("{y:04}-{m:02}"))
+                .unwrap_or_default();
+            if last_ym.as_str() < act_ym {
+                continue;
+            }
+        }
         let mut attachments = Vec::new();
         for &(py, pm) in &months {
             let a = build_prehled_dph_csv(conn, py, pm)?;

@@ -1334,11 +1334,20 @@ pub async fn commit_staged_restore(
 }
 
 pub async fn push_sales_summary(state: &Arc<AppState>, date: &str) -> Result<(), String> {
-    let summary = {
+    let mut summary = {
         let db = state.lock_db()?;
         daily_summary(&db, date)
     };
-    let url = format!("{}/api/sales/summary", state.read_cfg()?.cloud.worker_url.trim_end_matches('/'));
+    let (url, mode) = {
+        let cfg = state.read_cfg()?;
+        (
+            format!("{}/api/sales/summary", cfg.cloud.worker_url.trim_end_matches('/')),
+            cfg.server.mode.clone(),
+        )
+    };
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("mode".into(), json!(mode));
+    }
     let mut req = state.http_client().post(&url).json(&summary);
     for (k, v) in auth_headers(state) {
         req = req.header(k, v);
