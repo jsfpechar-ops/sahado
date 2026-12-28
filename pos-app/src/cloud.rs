@@ -448,7 +448,7 @@ impl JobDir {
         // never delete each other's active backup/restore temp directory.
         if let Ok(entries) = std::fs::read_dir(&root) {
             let cutoff = std::time::SystemTime::now()
-                .checked_sub(Duration::from_secs(2 * 3600));
+                .checked_sub(std::time::Duration::from_secs(2 * 3600));
             for entry in entries.flatten() {
                 let is_stale = cutoff.is_some_and(|c| {
                     entry
