@@ -66,7 +66,7 @@ test("damaged config.toml without a port line still opens the emergency page on 
   assert.equal(page.status, 200);
   assert.match(await page.text(), /Pokladnu se nepodařilo spustit/);
   await run.stop();
-  fs.rmSync(f.dir, { recursive: true, force: true });
+  fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test("failed, delayed and retried restores keep Restore usable; the newest good backup is restored", async (t) => {
@@ -136,5 +136,5 @@ test("failed, delayed and retried restores keep Restore usable; the newest good 
   assert.ok(fs.readdirSync(f.dir).some((n) => n.startsWith("pos_playground.db.damaged-")), "damaged DB is kept");
   assert.equal(fs.existsSync(path.join(backups, "pos_recovery_check.tmp")), false, "no scratch file is left");
   assert.deepEqual(errors, []);
-  fs.rmSync(f.dir, { recursive: true, force: true });
+  fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });

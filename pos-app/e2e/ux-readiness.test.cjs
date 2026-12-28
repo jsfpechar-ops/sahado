@@ -201,7 +201,7 @@ async function startDamagedSettingsApp() {
     const gone = new Promise((r) => child.once("exit", r));
     child.kill();
     await gone;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   };
   const receipts = async () => (await (await fetch(url + "/api/receipts?limit=100")).json()).receipts;
   return { url, stop, receipts };
