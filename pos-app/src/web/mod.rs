@@ -1785,34 +1785,52 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
     if let Err(e) = crate::config::validate_eic(&eic) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let info = match crate::eet::p12val::validate_for_swap(&bytes, &pw, &eic, now) {
-        Ok(info) => info,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response()
+    match install_cert(&s, &bytes, &pw, &eic, time::OffsetDateTime::now_utc().unix_timestamp()) {
+        Ok((na, info)) => Json(json!({"ok": true, "not_after": na, "cn": info.subject_cn})).into_response(),
+        Err(InstallError::Rejected(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        Err(InstallError::Save(e)) => save_err_response(e),
+        Err(InstallError::Internal(e)) => lock_err_response(e),
+    }
+}
+
+pub(crate) enum InstallError {
+    /// The certificate itself is unusable.
+    Rejected(String),
+    Save(crate::config::ConfigError),
+    Internal(String),
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InstallError::Rejected(e) | InstallError::Internal(e) => f.write_str(e),
+            InstallError::Save(e) => e.fmt(f),
         }
-    };
+    }
+}
+
+/// Makes a .p12 the active EET certificate and keeps the previous one for rollback.
+/// Shared by the admin upload and the automatic renewal. Once this returns `Ok`, the
+/// file, its password and the settings are on disk. Returns the RFC 3339 expiry too.
+pub(crate) fn install_cert(
+    s: &AppState,
+    bytes: &[u8],
+    pw: &str,
+    eic: &str,
+    now: i64,
+) -> Result<(String, crate::eet::p12val::CertInfo), InstallError> {
+    let info = crate::eet::p12val::validate_for_swap(bytes, pw, eic, now)
+        .map_err(|e| InstallError::Rejected(e.to_string()))?;
     // Stage & verify the actual EET Signer BEFORE writing to disk or touching
     // the active certificate and password.
-    let verified_signer = match crate::eet::signer::Signer::from_p12(&bytes, &pw) {
-        Ok(signer) => signer,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("Certifikát se nepodařilo načíst pro podpis EET: {e}")})),
-            )
-                .into_response()
-        }
-    };
+    let verified_signer = crate::eet::signer::Signer::from_p12(bytes, pw)
+        .map_err(|e| InstallError::Rejected(format!("Certifikát se nepodařilo načíst pro podpis EET: {e}")))?;
 
     // Write into a unique versioned filename (never overwrite the active .p12 in
     // place, so the previous working file stays intact alongside its password).
     let (rel_cert, cert_path, prev_working) = {
         let had_working_signer = s.read_signer().is_ok_and(|g| g.is_some());
-        let cfg = match s.read_cfg() {
-            Ok(c) => c,
-            Err(e) => return lock_err_response(e),
-        };
+        let cfg = s.read_cfg().map_err(InstallError::Internal)?;
         let stamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
         let rel = format!(
             "{}/eet_{}_{}.p12",
@@ -1839,15 +1857,10 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
     if let Some(parent) = cert_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let tmp_path = cert_path.with_extension("p12.tmp");
-    if let Err(e) = std::fs::write(&tmp_path, &bytes) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, &cert_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response();
-    }
+    crate::config::write_file_durably(&cert_path, bytes).map_err(|e| {
+        let _ = std::fs::remove_file(cert_path.with_extension("p12.tmp"));
+        InstallError::Internal(e.to_string())
+    })?;
 
     // Atomically persist new (eic, cert_path, cert_password) together with the
     // previous working triple for rollback. On failure, delete the newly staged
@@ -1862,20 +1875,14 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
         set_json_key(&mut eet_patch, "prev_cert_password", json!(prev_pw));
         set_json_key(&mut eet_patch, "prev_eic", json!(prev_eic));
     }
-    {
-        let mut cfg = match s.write_cfg() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = std::fs::remove_file(&cert_path);
-                return lock_err_response(e);
-            }
-        };
-        if let Err(e) = cfg.save_overrides(&json!({"eet": eet_patch})) {
-            let _ = std::fs::remove_file(&cert_path);
-            return save_err_response(e);
-        }
+    let saved = s.write_cfg().map_err(InstallError::Internal).and_then(|mut cfg| {
+        cfg.save_overrides(&json!({"eet": eet_patch})).map_err(InstallError::Save)
+    });
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&cert_path);
+        return Err(e);
     }
-    prune_old_certs(&s);
+    prune_old_certs(s);
 
     let na = time::OffsetDateTime::from_unix_timestamp(info.not_after_unix)
         .ok()
@@ -1896,7 +1903,7 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
     if let Ok(mut w) = s.write_signer() {
         *w = Some(verified_signer);
     }
-    go_live_when_ready(&s);
+    go_live_when_ready(s);
     // Reset queued waiting_for_cert rows so they send immediately.
     if let Ok(db) = s.lock_db() {
         let _ = db.execute(
@@ -1905,18 +1912,18 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
         );
     }
     s.wake_eet();
-    crate::ops::set_status(&s, "eet_signer", "ok", None, "certifikát nahrán a ověřen");
+    crate::ops::set_status(s, "eet_signer", "ok", None, "certifikát nahrán a ověřen");
     let days_left = (info.not_after_unix - now) / 86400;
-    if days_left > 30 {
+    if days_left > crate::eet::renewal::WARN_DAYS {
         crate::ops::set_status(
-            &s,
+            s,
             "eet_cert_expiry",
             "ok",
             None,
             &format!("certifikát {eic} platný ještě {days_left} dní"),
         );
     }
-    Json(json!({"ok": true, "not_after": na, "cn": info.subject_cn})).into_response()
+    Ok((na, info))
 }
 
 /// Deletes uploaded certificate files that are neither the active nor the rollback

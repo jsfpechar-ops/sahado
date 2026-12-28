@@ -4,6 +4,7 @@
 
 pub mod certs;
 pub mod p12val;
+pub mod renewal;
 pub mod signer;
 pub mod worker;
 pub mod xml;

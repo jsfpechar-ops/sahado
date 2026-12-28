@@ -93,8 +93,10 @@ provozovatel. Entered once in the bootstrap wizard, stored in
 ## Yearly checklist (the only expected maintenance)
 
 1. **Rollback drill** on the dev machine: apply update → roll back → confirm.
-2. **EET certificate renewal** — Finanční správa certs expire; swap via
-   `/admin` safe cert upload, run a test sale (POK), check cert-expiry banner.
+2. **EET certificate** — renews itself about 3 weeks before it expires
+   (`src/eet/renewal.rs`). Check in `/admin` that "Automatická obnova certifikátu
+   EET" is OK. Only if the register warns 14 days before the end: upload a new
+   `.p12` in `/admin` by hand.
 3. **Review ops status + logs** once, confirm backups are landing in R2.
 
 Anything requiring attention more often than this is a design failure, not a

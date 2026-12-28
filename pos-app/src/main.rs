@@ -636,6 +636,7 @@ async fn async_main(lowspec: bool, config: Config) {
 
     // --- background workers ---
     tokio::spawn(eet::worker::run_outbox_worker(state.clone()));
+    tokio::spawn(eet::renewal::run_renewal_loop(state.clone()));
     tokio::spawn(hardware::worker::run_device_worker(state.clone()));
     tokio::spawn(hardware::worker::run_pole_worker(state.clone()));
     tokio::spawn(mailer::run_mail_scheduler(state.clone()));
