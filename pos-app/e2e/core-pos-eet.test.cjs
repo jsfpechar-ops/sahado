@@ -71,9 +71,9 @@ async function createMockEet() {
             amount: attr("celk_trzba"),
             first: attr("prvni_zaslani"),
             uuid: attr("uuid_zpravy"),
-            hasSignature: body.includes("Signature") && body.includes("DigestValue"),
-            hasPkp: body.includes("<pkp") || body.includes(":pkp"),
-            hasBkp: body.includes("<bkp") || body.includes(":bkp"),
+            eic: attr("eic"),
+            hasSignature: body.includes("ds:Signature") && body.includes("ds:DigestValue"),
+            hasCertToken: body.includes("BinarySecurityToken"),
           });
           const pok = `POK-${no}-`.padEnd(39, "0");
           res.writeHead(200, { "Content-Type": "text/xml; charset=utf-8" });
@@ -169,9 +169,9 @@ test("core POS + EET contract holds end-to-end on the compiled binary", async ()
     assert.equal(msg1.amount, "100.00");
     assert.equal(msg1.first, "true");
     assert.ok(msg1.uuid && msg1.uuid.length >= 32, "EET message must carry uuid_zpravy");
-    assert.equal(msg1.hasSignature, true, "EET message must carry XMLDSig signature");
-    assert.equal(msg1.hasPkp, true, "EET message must carry PKP");
-    assert.equal(msg1.hasBkp, true, "EET message must carry BKP");
+    assert.ok(msg1.eic && msg1.eic.startsWith("CZ"), "EET v4 message must carry eic");
+    assert.equal(msg1.hasSignature, true, "EET v4 message must carry XMLDSig signature");
+    assert.equal(msg1.hasCertToken, true, "EET v4 message must carry WS-Security BinarySecurityToken");
 
     let r1;
     for (let i = 0; i < 40; i++) {
