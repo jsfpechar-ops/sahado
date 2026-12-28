@@ -136,45 +136,15 @@ async function authenticateDashboard(request, env) {
   return unauthorized();
 }
 
-// Alert kinds worth waking a person for. Others stay on the dashboard only.
-const NOTIFY_KINDS = new Set(["stale", "backup_stale", "cert_expiring", "eet_blocked"]);
-
-// Send one message to ALERT_WEBHOOK_URL (ntfy.sh topic, Slack or Discord webhook).
-// Returns true only when the webhook accepts the request (2xx), so failed deliveries
-// can be retried on subsequent checks instead of being lost (P1-11b).
-async function notify(env, text) {
-  if (!env.ALERT_WEBHOOK_URL) return false;
-  const plain = env.ALERT_WEBHOOK_URL.includes("ntfy");
-  try {
-    const resp = await fetch(env.ALERT_WEBHOOK_URL, {
-      method: "POST",
-      headers: { "Content-Type": plain ? "text/plain; charset=utf-8" : JSON_CT },
-      body: plain ? text : JSON.stringify({ text, content: text }),
-    });
-    return Boolean(resp && resp.ok);
-  } catch (_) {
-    return false;
-  }
-}
-
-// One open alert per (device, kind). Notifies when the alert is still unnotified
-// and marks it notified only after the webhook succeeds (P1-11b).
+// One open alert per (device, kind), shown on the / dashboard and auto-cleared on recovery.
 async function raiseAlert(env, deviceId, kind, detail) {
   await env.DB.prepare(
-    `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at, notified)
-     SELECT ?, ?, ?, ?, 0
+    `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at)
+     SELECT ?, ?, ?, ?
      WHERE NOT EXISTS (
        SELECT 1 FROM alerts WHERE device_id = ? AND kind = ? AND acknowledged = 0
      )`
   ).bind(deviceId, kind, detail, nowIso(), deviceId, kind).run();
-  if (!NOTIFY_KINDS.has(kind) || !env.ALERT_WEBHOOK_URL) return;
-  const open = await env.DB.prepare(
-    "SELECT id, detail FROM alerts WHERE device_id = ? AND kind = ? AND acknowledged = 0 AND notified = 0 ORDER BY id DESC LIMIT 1"
-  ).bind(deviceId, kind).first();
-  if (!open) return;
-  if (await notify(env, `Pokladna ${deviceId}: ${open.detail ?? detail}`)) {
-    await env.DB.prepare("UPDATE alerts SET notified = 1 WHERE id = ?").bind(open.id).run();
-  }
 }
 
 // Each shop has its OWN R2 bucket: device "shop-01" uses the binding
@@ -193,7 +163,139 @@ async function ensureDevice(env, deviceId) {
 
 // ---------- endpoint handlers ----------
 
-async function handleHealth(request, env, deviceId) {
+function numOrNull(v) {
+  return typeof v === "number" && Number.isFinite(v) ? Math.round(v) : null;
+}
+
+function floatOrNull(v) {
+  return typeof v === "number" && Number.isFinite(v) ? Math.round(v * 10) / 10 : null;
+}
+
+function grafanaAuthHeader(user, apiKey) {
+  return user ? `Basic ${btoa(`${user}:${apiKey}`)}` : `Bearer ${apiKey}`;
+}
+
+async function forwardLogsToLoki(env, deviceId, mode, version, events) {
+  if (!env.GRAFANA_LOKI_URL || !env.GRAFANA_API_KEY || !events.length) return;
+  const base = String(env.GRAFANA_LOKI_URL).replace(/\/+$/, "");
+  const url = base.endsWith("/push") ? base : `${base}/loki/api/v1/push`;
+  const byStream = new Map();
+  for (const e of events) {
+    const level = String(e.level || "warn");
+    const subsystem = String(e.subsystem || "app");
+    const key = `${level}\0${subsystem}`;
+    let values = byStream.get(key);
+    if (!values) {
+      values = [];
+      byStream.set(key, values);
+    }
+    const ms = Date.parse(e.ts);
+    const ns = String(BigInt(Number.isFinite(ms) ? ms : Date.now()) * 1000000n);
+    values.push([ns, `[${e.code || "EVENT"}] ${e.message || ""}`]);
+  }
+  const streams = [];
+  for (const [key, values] of byStream) {
+    const [level, subsystem] = key.split("\0");
+    streams.push({
+      stream: {
+        app: "sahado-pos",
+        device: deviceId,
+        mode: mode || "unknown",
+        version: version || "unknown",
+        level,
+        subsystem,
+      },
+      values,
+    });
+  }
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: grafanaAuthHeader(env.GRAFANA_LOKI_USER, env.GRAFANA_API_KEY),
+      },
+      body: JSON.stringify({ streams }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) console.error("Grafana Loki push failed:", resp.status);
+  } catch (e) {
+    console.error("Grafana Loki push error:", e?.message || e);
+  }
+}
+
+async function forwardMetricsToOtlp(env, deviceId, mode, version, sample) {
+  if (!env.GRAFANA_OTLP_URL || !env.GRAFANA_API_KEY) return;
+  const base = String(env.GRAFANA_OTLP_URL).replace(/\/+$/, "");
+  const url = base.endsWith("/v1/metrics") ? base : `${base}/v1/metrics`;
+  const timeUnixNano = String(BigInt(Date.now()) * 1000000n);
+  const ramUsedPct =
+    sample.ram_total_mb > 0 && sample.ram_avail_mb != null
+      ? Math.round(((sample.ram_total_mb - sample.ram_avail_mb) / sample.ram_total_mb) * 1000) / 10
+      : null;
+  const diskUsedPct =
+    sample.disk_total_mb > 0 && sample.disk_free_mb != null
+      ? Math.round(((sample.disk_total_mb - sample.disk_free_mb) / sample.disk_total_mb) * 1000) / 10
+      : null;
+  const pairs = [
+    ["pos_cpu_pct", sample.cpu_pct],
+    ["pos_ram_total_mb", sample.ram_total_mb],
+    ["pos_ram_avail_mb", sample.ram_avail_mb],
+    ["pos_ram_used_pct", ramUsedPct],
+    ["pos_process_rss_mb", sample.process_rss_mb],
+    ["pos_process_handles", sample.process_handles],
+    ["pos_disk_free_mb", sample.disk_free_mb],
+    ["pos_disk_total_mb", sample.disk_total_mb],
+    ["pos_disk_used_pct", diskUsedPct],
+    ["pos_db_size_kb", sample.db_size_kb],
+    ["pos_db_wal_kb", sample.db_wal_kb],
+    ["pos_uptime_secs", sample.uptime_secs],
+    ["pos_os_uptime_secs", sample.os_uptime_secs],
+    ["pos_sales_today", sample.sales_today],
+    ["pos_outbox_pending", sample.outbox_pending],
+    ["pos_outbox_retry", sample.outbox_retry],
+    ["pos_outbox_failed", sample.outbox_failed],
+    ["pos_cert_days_left", sample.cert_days_left],
+  ];
+  const metrics = pairs
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+    .map(([name, value]) => ({
+      name,
+      gauge: { dataPoints: [{ timeUnixNano, asDouble: value }] },
+    }));
+  if (!metrics.length) return;
+  const payload = {
+    resourceMetrics: [
+      {
+        resource: {
+          attributes: [
+            { key: "service.name", value: { stringValue: "sahado-pos" } },
+            { key: "service.version", value: { stringValue: String(version || "unknown") } },
+            { key: "device.id", value: { stringValue: deviceId } },
+            { key: "deployment.environment", value: { stringValue: String(mode || "unknown") } },
+          ],
+        },
+        scopeMetrics: [{ scope: { name: "pos-helper" }, metrics }],
+      },
+    ],
+  };
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: grafanaAuthHeader(env.GRAFANA_OTLP_USER, env.GRAFANA_API_KEY),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) console.error("Grafana OTLP push failed:", resp.status);
+  } catch (e) {
+    console.error("Grafana OTLP push error:", e?.message || e);
+  }
+}
+
+async function handleHealth(request, env, deviceId, ctx) {
   let body;
   try {
     body = await request.json();
@@ -255,12 +357,12 @@ async function handleHealth(request, env, deviceId) {
     ).bind(deviceId).run();
   }
   // Store latest subsystem health + recent warn/error ops_events for remote
-  // visibility on GET / (no separate Grafana stack needed). Silently skipped if
-  // an existing D1 database hasn't applied the new table yet.
+  // visibility on GET /, plus append-only 30-day history in device_events and
+  // time-series RAM/perf samples in device_metrics.
+  const healthLevel = ["ok", "warn", "error"].includes(body.health) ? body.health : "ok";
+  const events = Array.isArray(body.recent_events) ? body.recent_events.slice(0, 25) : [];
   if (Array.isArray(body.statuses) || Array.isArray(body.recent_events) || typeof body.health === "string") {
-    const healthLevel = ["ok", "warn", "error"].includes(body.health) ? body.health : "ok";
     const statuses = Array.isArray(body.statuses) ? body.statuses.slice(0, 30) : [];
-    const events = Array.isArray(body.recent_events) ? body.recent_events.slice(0, 25) : [];
     const statusesJson = JSON.stringify(statuses).slice(0, 16000);
     const eventsJson = JSON.stringify(events).slice(0, 32000);
     try {
@@ -277,7 +379,7 @@ async function handleHealth(request, env, deviceId) {
         deviceId,
         healthLevel,
         body.lowspec ? 1 : 0,
-        typeof body.ram_mb === "number" ? Math.round(body.ram_mb) : null,
+        numOrNull(body.ram_mb),
         body.has_rollback ? 1 : 0,
         statusesJson,
         eventsJson,
@@ -299,6 +401,88 @@ async function handleHealth(request, env, deviceId) {
       await env.DB.prepare(
         "UPDATE alerts SET acknowledged = 1 WHERE device_id = ? AND kind = 'hardware' AND acknowledged = 0"
       ).bind(deviceId).run();
+    }
+  }
+
+  // Append newly seen events to the 30-day device_events history table.
+  const newEvents = [];
+  for (const e of events) {
+    if (!e || typeof e !== "object") continue;
+    const evTs = String(e.ts || now).slice(0, 40);
+    const evLevel = String(e.level || "warn").slice(0, 16);
+    const evCode = String(e.code || "EVENT").slice(0, 64);
+    const evSub = String(e.subsystem || "app").slice(0, 32);
+    const evMsg = String(e.message || "").slice(0, 500);
+    try {
+      const res = await env.DB.prepare(
+        `INSERT OR IGNORE INTO device_events
+           (device_id, ts, level, code, subsystem, message, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).bind(deviceId, evTs, evLevel, evCode, evSub, evMsg, now).run();
+      if ((res?.meta?.changes ?? 0) > 0) {
+        newEvents.push({ ts: evTs, level: evLevel, code: evCode, subsystem: evSub, message: evMsg });
+      }
+    } catch (_) {}
+  }
+
+  // Record a time-series PC & app metrics sample.
+  const sample = {
+    cpu_pct: floatOrNull(body.cpu_pct),
+    ram_total_mb: numOrNull(body.ram_mb),
+    ram_avail_mb: numOrNull(body.ram_avail_mb),
+    process_rss_mb: numOrNull(body.process_rss_mb),
+    process_handles: numOrNull(body.process_handles),
+    disk_free_mb: numOrNull(body.disk_free_mb),
+    disk_total_mb: numOrNull(body.disk_total_mb),
+    db_size_kb: numOrNull(body.db_size_kb),
+    db_wal_kb: numOrNull(body.db_wal_kb),
+    uptime_secs: numOrNull(body.uptime_secs),
+    os_uptime_secs: numOrNull(body.os_uptime_secs),
+    sales_today: numOrNull(body.sales_today),
+    outbox_pending: numOrNull(body.outbox_pending) ?? 0,
+    outbox_retry: numOrNull(body.outbox_retry) ?? 0,
+    outbox_failed: numOrNull(body.outbox_failed) ?? 0,
+    cert_days_left: numOrNull(body.cert_days_left),
+  };
+  try {
+    await env.DB.prepare(
+      `INSERT INTO device_metrics
+         (device_id, ts, cpu_pct, ram_total_mb, ram_avail_mb, process_rss_mb, process_handles,
+          disk_free_mb, disk_total_mb, db_size_kb, db_wal_kb, uptime_secs, os_uptime_secs,
+          sales_today, outbox_pending, outbox_retry, outbox_failed, health_level)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      deviceId,
+      now,
+      sample.cpu_pct,
+      sample.ram_total_mb,
+      sample.ram_avail_mb,
+      sample.process_rss_mb,
+      sample.process_handles,
+      sample.disk_free_mb,
+      sample.disk_total_mb,
+      sample.db_size_kb,
+      sample.db_wal_kb,
+      sample.uptime_secs,
+      sample.os_uptime_secs,
+      sample.sales_today,
+      sample.outbox_pending,
+      sample.outbox_retry,
+      sample.outbox_failed,
+      healthLevel
+    ).run();
+  } catch (_) {}
+
+  // Optional non-blocking forwarding to Grafana Cloud (Loki + OTLP Metrics).
+  if (env.GRAFANA_API_KEY && (env.GRAFANA_LOKI_URL || env.GRAFANA_OTLP_URL)) {
+    const forward = Promise.allSettled([
+      forwardLogsToLoki(env, deviceId, body.mode, body.version, newEvents),
+      forwardMetricsToOtlp(env, deviceId, body.mode, body.version, sample),
+    ]);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(forward);
+    } else {
+      await forward;
     }
   }
   return json({ ok: true });
@@ -1001,7 +1185,34 @@ function esc(s) {
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-async function handleDashboard(env) {
+function formatUptime(secs) {
+  if (typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) return "—";
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function renderSparkline(values, { min = 0, max = null, color = "#60a5fa", width = 140, height = 26 } = {}) {
+  const pts = values.filter((v) => typeof v === "number" && Number.isFinite(v));
+  if (pts.length < 2) return '<span class="muted">—</span>';
+  const lo = min != null ? min : Math.min(...pts);
+  const hi = Math.max(lo + 1, max != null ? max : Math.max(...pts));
+  const step = width / (pts.length - 1);
+  const coords = pts.map((v, i) => {
+    const x = (i * step).toFixed(1);
+    const y = (height - 2 - ((v - lo) / (hi - lo)) * (height - 4)).toFixed(1);
+    return `${x},${y}`;
+  }).join(" ");
+  return `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="vertical-align:middle">` +
+    `<polyline fill="none" stroke="${color}" stroke-width="1.5" points="${coords}"/></svg>`;
+}
+
+async function handleDashboard(env, url) {
+  const filterDevice = url?.searchParams?.get("device")?.trim() || "";
+  const filterLevel = url?.searchParams?.get("level")?.trim() || "";
   const [devices, sales, backups, alerts] = await Promise.all([
     env.DB.prepare(
       `SELECT d.device_id, d.last_seen, h.version, h.mode, h.cert_days_left,
@@ -1028,6 +1239,42 @@ async function handleDashboard(env) {
     ).all();
     diagRows = diag.results ?? [];
   } catch (_) {}
+
+  const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  let metricRows = [];
+  try {
+    const m = await env.DB.prepare(
+      `SELECT device_id, ts, cpu_pct, ram_total_mb, ram_avail_mb, process_rss_mb, process_handles,
+              disk_free_mb, disk_total_mb, db_size_kb, db_wal_kb, uptime_secs, os_uptime_secs, sales_today
+       FROM device_metrics WHERE ts >= ? ORDER BY ts ASC LIMIT 2000`
+    ).bind(since24h).all();
+    metricRows = m.results ?? [];
+  } catch (_) {}
+
+  const metricsByDevice = new Map();
+  for (const r of metricRows) {
+    let arr = metricsByDevice.get(r.device_id);
+    if (!arr) {
+      arr = [];
+      metricsByDevice.set(r.device_id, arr);
+    }
+    arr.push(r);
+  }
+
+  let historyEvents = [];
+  try {
+    const where = [];
+    const binds = [];
+    if (filterDevice) { where.push("device_id = ?"); binds.push(filterDevice); }
+    if (filterLevel === "error" || filterLevel === "warn") { where.push("level = ?"); binds.push(filterLevel); }
+    const sql =
+      `SELECT device_id, ts, level, code, subsystem, message FROM device_events` +
+      (where.length ? ` WHERE ${where.join(" AND ")}` : "") +
+      ` ORDER BY ts DESC LIMIT 200`;
+    const ev = await env.DB.prepare(sql).bind(...binds).all();
+    historyEvents = ev.results ?? [];
+  } catch (_) {}
+
   const diagById = new Map(diagRows.map((r) => [r.device_id, r]));
   const parseArr = (s) => { try { const v = JSON.parse(s || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
   const lvlCls = (l) => (l === "error" ? "err" : l === "warn" ? "warn" : "ok");
@@ -1043,14 +1290,79 @@ async function handleDashboard(env) {
         `<td>${esc(s.code || "—")}</td><td>${esc(s.message)}</td><td>${esc(s.updated_at)}</td></tr>`
       );
     }
-    for (const e of parseArr(r.events_json)) {
+  }
+  if (historyEvents.length > 0) {
+    for (const e of historyEvents) {
       logRows.push(
-        `<tr><td>${esc(r.device_id)}</td><td>${esc(e.ts)}</td>` +
+        `<tr><td>${esc(e.device_id)}</td><td>${esc(e.ts)}</td>` +
         `<td class="${lvlCls(e.level)}"><b>${esc(e.level)}</b></td>` +
         `<td>${esc(e.code)}</td><td>${esc(e.subsystem)}</td><td>${esc(e.message)}</td></tr>`
       );
     }
+  } else if (!filterDevice && !filterLevel) {
+    for (const r of diagRows) {
+      for (const e of parseArr(r.events_json)) {
+        logRows.push(
+          `<tr><td>${esc(r.device_id)}</td><td>${esc(e.ts)}</td>` +
+          `<td class="${lvlCls(e.level)}"><b>${esc(e.level)}</b></td>` +
+          `<td>${esc(e.code)}</td><td>${esc(e.subsystem)}</td><td>${esc(e.message)}</td></tr>`
+        );
+      }
+    }
   }
+
+  const deviceIds = (devices.results ?? []).map((d) => d.device_id);
+  const filterLinks = [
+    `<a href="/" class="${!filterDevice && !filterLevel ? "active" : ""}">All</a>`,
+    `<a href="/?level=error${filterDevice ? `&device=${encodeURIComponent(filterDevice)}` : ""}" class="${filterLevel === "error" ? "active" : ""}">Errors only</a>`,
+    ...deviceIds.map((id) =>
+      `<a href="/?device=${encodeURIComponent(id)}${filterLevel ? `&level=${encodeURIComponent(filterLevel)}` : ""}" class="${filterDevice === id ? "active" : ""}">${esc(id)}</a>`
+    ),
+  ].join(" ");
+
+  const perfRows = deviceIds.map((id) => {
+    const arr = metricsByDevice.get(id) ?? [];
+    if (!arr.length) {
+      return `<tr><td>${esc(id)}</td><td colspan="9" class="muted">No performance samples in last 24h</td></tr>`;
+    }
+    const latest = arr[arr.length - 1];
+    const cpuVals = arr.map((x) => x.cpu_pct).filter((v) => typeof v === "number");
+    const ramUsedPcts = arr
+      .filter((x) => x.ram_total_mb > 0 && x.ram_avail_mb != null)
+      .map((x) => Math.round(((x.ram_total_mb - x.ram_avail_mb) / x.ram_total_mb) * 100));
+    const rssVals = arr.map((x) => x.process_rss_mb).filter((v) => typeof v === "number");
+    const minAvail = arr.map((x) => x.ram_avail_mb).filter((v) => typeof v === "number");
+    const maxCpu = cpuVals.length ? Math.max(...cpuVals) : null;
+    const maxRss = rssVals.length ? Math.max(...rssVals) : null;
+    const latestCpu = latest.cpu_pct != null ? `${latest.cpu_pct}% (max ${maxCpu}%)` : "—";
+    const minAvailText = minAvail.length ? `${Math.min(...minAvail)} MB` : "—";
+    const latestAvail = latest.ram_avail_mb != null ? `${latest.ram_avail_mb} MB` : "—";
+    const latestRss = latest.process_rss_mb != null
+      ? `${latest.process_rss_mb} MB (max ${maxRss} MB)${latest.process_handles != null ? ` · ${latest.process_handles} hdl` : ""}`
+      : "—";
+    const diskText = latest.disk_free_mb != null && latest.disk_total_mb > 0
+      ? `${(latest.disk_free_mb / 1024).toFixed(1)} / ${(latest.disk_total_mb / 1024).toFixed(0)} GB free`
+      : "—";
+    const dbSize = latest.db_size_kb != null
+      ? `${(latest.db_size_kb / 1024).toFixed(1)} MB${latest.db_wal_kb != null ? ` (+${latest.db_wal_kb} KB WAL)` : ""}`
+      : "—";
+    const uptimes = `${formatUptime(latest.uptime_secs)} / PC ${formatUptime(latest.os_uptime_secs)}`;
+    const salesToday = latest.sales_today != null ? String(latest.sales_today) : "—";
+    return `<tr><td>${esc(id)}</td>` +
+      `<td>${esc(latestCpu)}</td>` +
+      `<td>${renderSparkline(cpuVals, { min: 0, max: 100, color: "#f87171" })}</td>` +
+      `<td>${esc(latestAvail)} (min ${esc(minAvailText)})</td>` +
+      `<td>${renderSparkline(ramUsedPcts, { min: 0, max: 100, color: "#facc15" })}</td>` +
+      `<td>${esc(latestRss)}</td>` +
+      `<td>${renderSparkline(rssVals, { min: 0, color: "#60a5fa" })}</td>` +
+      `<td>${esc(diskText)}</td>` +
+      `<td>${esc(dbSize)}</td>` +
+      `<td>${esc(uptimes)} · ${esc(salesToday)} sales</td></tr>`;
+  });
+
+  const grafanaNote = env.GRAFANA_API_KEY && (env.GRAFANA_LOKI_URL || env.GRAFANA_OTLP_URL)
+    ? " · Grafana Cloud forwarding active"
+    : "";
 
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -1064,22 +1376,39 @@ async function handleDashboard(env) {
  th{background:#1e293b}
  .muted{color:#64748b;font-size:.75rem}
  .ok{color:#4ade80} .warn{color:#facc15} .err{color:#f87171}
+ .filters{margin:.3rem 0 .6rem;font-size:.78rem}
+ .filters a{color:#93c5fd;margin-right:.6rem;text-decoration:none;padding:.15rem .4rem;border:1px solid #334155;border-radius:4px}
+ .filters a.active{background:#1e293b;color:#fff;border-color:#60a5fa}
 </style></head><body>
 <h1>pos-helper dashboard</h1>
-<p class="muted">Read-only remote ops view (no Grafana needed). Refreshed on each load. Times are UTC ISO-8601.</p>
+<p class="muted">Read-only remote ops view (30-day D1 logs &amp; metrics${grafanaNote}). Refreshed on each load. Times are UTC ISO-8601.</p>
 
 <h2>Devices</h2>
 <table><tr><th>device_id</th><th>health</th><th>last_seen</th><th>version</th><th>mode</th>
-<th>ram / lowspec</th><th>rollback</th><th>cert_days_left</th><th>outbox_pending</th><th>outbox_retry</th><th>waiting_for_cert</th></tr>
+<th>ram / lowspec</th><th>pos.exe rss</th><th>uptime</th><th>rollback</th><th>cert_days_left</th><th>outbox_pending</th><th>outbox_retry</th><th>waiting_for_cert</th></tr>
 ${(devices.results ?? []).map((d) => {
   const dg = diagById.get(d.device_id);
+  const mArr = metricsByDevice.get(d.device_id);
+  const lm = mArr?.length ? mArr[mArr.length - 1] : null;
   const h = dg?.health_level || "—";
-  const ram = dg?.ram_mb ? `${(dg.ram_mb / 1024).toFixed(1)} GB${dg.lowspec ? " (low)" : ""}` : "—";
+  const ramTotal = dg?.ram_mb ?? lm?.ram_total_mb;
+  const ram = ramTotal
+    ? (lm?.ram_avail_mb != null
+      ? `${lm.ram_avail_mb} MB free / ${(ramTotal / 1024).toFixed(1)} GB${dg?.lowspec ? " (low)" : ""}`
+      : `${(ramTotal / 1024).toFixed(1)} GB${dg?.lowspec ? " (low)" : ""}`)
+    : "—";
+  const rss = lm?.process_rss_mb != null ? `${lm.process_rss_mb} MB` : "—";
+  const up = formatUptime(lm?.uptime_secs);
   const rb = dg ? (dg.has_rollback ? "yes" : "no") : "—";
   return `<tr><td>${esc(d.device_id)}</td><td class="${lvlCls(h)}"><b>${esc(h)}</b></td>` +
-    [d.last_seen, d.version, d.mode, ram, rb, d.cert_days_left, d.outbox_pending, d.outbox_retry, d.outbox_waiting_for_cert]
+    [d.last_seen, d.version, d.mode, ram, rss, up, rb, d.cert_days_left, d.outbox_pending, d.outbox_retry, d.outbox_waiting_for_cert]
       .map((c) => `<td>${esc(c)}</td>`).join("") + `</tr>`;
 }).join("\n")}
+</table>
+
+<h2>PC &amp; app performance history (last 24h)</h2>
+<table><tr><th>device_id</th><th>CPU</th><th>CPU trend</th><th>free RAM (24h min)</th><th>RAM used % trend</th><th>pos.exe RSS / handles</th><th>RSS trend</th><th>disk</th><th>DB (+WAL)</th><th>app / PC uptime · sales</th></tr>
+${perfRows.join("\n") || '<tr><td colspan="10" class="muted">No devices yet</td></tr>'}
 </table>
 
 <h2>Subsystem health (live snapshot)</h2>
@@ -1087,9 +1416,10 @@ ${(devices.results ?? []).map((d) => {
 ${statusRows.join("\n") || '<tr><td colspan="6" class="muted">No subsystem snapshots yet</td></tr>'}
 </table>
 
-<h2>Recent warnings &amp; errors (remote logs)</h2>
+<h2>Log history (30 days, warn &amp; error)</h2>
+<div class="filters">${filterLinks}</div>
 <table><tr><th>device_id</th><th>ts</th><th>level</th><th>code</th><th>subsystem</th><th>message</th></tr>
-${logRows.join("\n") || '<tr><td colspan="6" class="muted">No recent warnings or errors</td></tr>'}
+${logRows.join("\n") || '<tr><td colspan="6" class="muted">No matching warnings or errors</td></tr>'}
 </table>
 
 <h2>Unacknowledged alerts</h2>
@@ -1113,8 +1443,8 @@ ${(backups.results ?? []).map((b) => row([b.device_id, b.name, b.size_bytes, b.u
 
 // ---------- router ----------
 
-// Automatically apply incremental schema upgrades (migration 0003) once per Worker
-// isolate so remote deploys via GitHub Actions never need a manual D1 migration step.
+// Automatically apply incremental schema upgrades once per Worker isolate so
+// remote deploys via GitHub Actions never need a manual D1 migration step.
 let schemaUpgraded = false;
 async function ensureSchemaUpgrades(env) {
   if (schemaUpgraded || !env?.DB) return;
@@ -1127,6 +1457,60 @@ async function ensureSchemaUpgrades(env) {
          PRIMARY KEY (device_id, day)
        )`
     ).run();
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS device_events (
+         id          INTEGER PRIMARY KEY AUTOINCREMENT,
+         device_id   TEXT NOT NULL,
+         ts          TEXT NOT NULL,
+         level       TEXT NOT NULL,
+         code        TEXT NOT NULL,
+         subsystem   TEXT NOT NULL,
+         message     TEXT NOT NULL,
+         received_at TEXT NOT NULL,
+         UNIQUE(device_id, ts, code, subsystem)
+       )`
+    ).run();
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS device_metrics (
+         id              INTEGER PRIMARY KEY AUTOINCREMENT,
+         device_id       TEXT NOT NULL,
+         ts              TEXT NOT NULL,
+         cpu_pct         REAL,
+         ram_total_mb    INTEGER,
+         ram_avail_mb    INTEGER,
+         process_rss_mb  INTEGER,
+         process_handles INTEGER,
+         disk_free_mb    INTEGER,
+         disk_total_mb   INTEGER,
+         db_size_kb      INTEGER,
+         db_wal_kb       INTEGER,
+         uptime_secs     INTEGER,
+         os_uptime_secs  INTEGER,
+         sales_today     INTEGER,
+         outbox_pending  INTEGER NOT NULL DEFAULT 0,
+         outbox_retry    INTEGER NOT NULL DEFAULT 0,
+         outbox_failed   INTEGER NOT NULL DEFAULT 0,
+         health_level    TEXT NOT NULL DEFAULT 'ok'
+       )`
+    ).run();
+    for (const col of [
+      "cpu_pct REAL",
+      "process_handles INTEGER",
+      "disk_free_mb INTEGER",
+      "disk_total_mb INTEGER",
+      "db_wal_kb INTEGER",
+      "os_uptime_secs INTEGER",
+      "sales_today INTEGER",
+      "outbox_failed INTEGER NOT NULL DEFAULT 0",
+    ]) {
+      try {
+        await env.DB.prepare(`ALTER TABLE device_metrics ADD COLUMN ${col}`).run();
+      } catch (_) {}
+    }
+    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_events_device_ts ON device_events (device_id, ts DESC)").run();
+    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_events_received ON device_events (received_at)").run();
+    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_metrics_device_ts ON device_metrics (device_id, ts DESC)").run();
+    await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_metrics_ts ON device_metrics (ts)").run();
     try {
       await env.DB.prepare("ALTER TABLE alerts ADD COLUMN notified INTEGER NOT NULL DEFAULT 0").run();
     } catch (_) {
@@ -1153,7 +1537,7 @@ export default {
       const authResp = await authenticateDashboard(request, env);
       if (authResp) return authResp;
       try {
-        return await handleDashboard(env);
+        return await handleDashboard(env, url);
       } catch (e) {
         return err(500, `dashboard error: ${e.message}`);
       }
@@ -1167,7 +1551,7 @@ export default {
         await ensureDevice(env, deviceId);
         switch (`${method} ${path}`) {
           case "POST /api/health":
-            return await handleHealth(request, env, deviceId);
+            return await handleHealth(request, env, deviceId, ctx);
           case "POST /api/sales/summary":
             return await handleSalesSummaryPost(request, env, deviceId);
           case "GET /api/sales":
@@ -1271,18 +1655,10 @@ export default {
         }
       }
 
-      // P1-11b: retry any open alerts whose previous webhook delivery failed.
-      if (env.ALERT_WEBHOOK_URL) {
-        const { results: pendingAlerts } = await env.DB.prepare(
-          "SELECT id, device_id, kind, detail FROM alerts WHERE acknowledged = 0 AND notified = 0"
-        ).all();
-        for (const a of pendingAlerts ?? []) {
-          if (!NOTIFY_KINDS.has(a.kind)) continue;
-          if (await notify(env, `Pokladna ${a.device_id}: ${a.detail ?? a.kind}`)) {
-            await env.DB.prepare("UPDATE alerts SET notified = 1 WHERE id = ?").bind(a.id).run();
-          }
-        }
-      }
+      // Prune 30-day log & performance metric history so D1 stays tiny.
+      const cutoff30d = new Date(now - 30 * 86400 * 1000).toISOString();
+      await env.DB.prepare("DELETE FROM device_events WHERE received_at < ?").bind(cutoff30d).run().catch(() => {});
+      await env.DB.prepare("DELETE FROM device_metrics WHERE ts < ?").bind(cutoff30d).run().catch(() => {});
     })());
   },
 };

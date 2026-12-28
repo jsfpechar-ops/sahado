@@ -1366,7 +1366,7 @@ pub fn build_health_payload(state: &AppState) -> Value {
         .read_cfg()
         .map(|c| c.server.mode.clone())
         .unwrap_or_else(|_| "unknown".into());
-    let (pending, retry, waiting, failed, last_pok, cert_days, recent_events, version) = {
+    let (pending, retry, waiting, failed, last_pok, cert_days, recent_events, version, sales_today) = {
         if let Ok(db) = state.lock_db() {
             let q = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
             let last_pok: Option<String> = db
@@ -1398,6 +1398,14 @@ pub fn build_health_payload(state: &AppState) -> Value {
                     .map(|rows| rows.filter_map(Result::ok).collect())
                 })
                 .unwrap_or_default();
+            let today = crate::db::prague_today_ymd();
+            let sales_today: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM sales WHERE substr(ts, 1, 10) = ?1",
+                    [&today],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
             (
                 q("SELECT COUNT(*) FROM eet_outbox WHERE status='pending'"),
                 q("SELECT COUNT(*) FROM eet_outbox WHERE status='retry'"),
@@ -1407,19 +1415,56 @@ pub fn build_health_payload(state: &AppState) -> Value {
                 days,
                 recent_events,
                 env!("CARGO_PKG_VERSION").to_string(),
+                sales_today,
             )
         } else {
-            (0, 0, 0, 0, None, None, Vec::new(), env!("CARGO_PKG_VERSION").to_string())
+            (0, 0, 0, 0, None, None, Vec::new(), env!("CARGO_PKG_VERSION").to_string(), 0)
         }
     };
     let health = crate::ops::overall_health(state);
     let statuses = crate::ops::status_snapshot(state);
     let ram_mb = crate::ops::total_ram_bytes().map(|b| b / (1024 * 1024));
+    let ram_avail_mb = crate::ops::available_ram_bytes().map(|b| b / (1024 * 1024));
+    let process_rss_mb = crate::ops::process_rss_bytes().map(|b| b / (1024 * 1024));
+    let cpu_pct = crate::ops::cpu_usage_pct().map(|p| (p * 10.0).round() / 10.0);
+    let db_path = state.read_cfg().ok().map(|c| c.db_path());
+    let db_size_kb = db_path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len() / 1024);
+    let db_wal_kb = db_path
+        .as_ref()
+        .map(|p| {
+            let mut s = p.as_os_str().to_os_string();
+            s.push("-wal");
+            std::path::PathBuf::from(s)
+        })
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len() / 1024);
+    let disk = db_path
+        .as_deref()
+        .and_then(crate::ops::disk_space_bytes);
+    let disk_free_mb = disk.map(|(f, _)| f / (1024 * 1024));
+    let disk_total_mb = disk.map(|(_, t)| t / (1024 * 1024));
+    let uptime_secs = crate::ops::uptime_secs();
+    let os_uptime_secs = crate::ops::os_uptime_secs();
+    let process_handles = crate::ops::process_handle_count();
     json!({
         "version": version, "mode": mode,
         "health": health,
         "lowspec": crate::ops::lowspec(),
+        "cpu_pct": cpu_pct,
         "ram_mb": ram_mb,
+        "ram_avail_mb": ram_avail_mb,
+        "process_rss_mb": process_rss_mb,
+        "process_handles": process_handles,
+        "disk_free_mb": disk_free_mb,
+        "disk_total_mb": disk_total_mb,
+        "db_size_kb": db_size_kb,
+        "db_wal_kb": db_wal_kb,
+        "uptime_secs": uptime_secs,
+        "os_uptime_secs": os_uptime_secs,
+        "sales_today": sales_today,
         "has_rollback": crate::updater::has_rollback(),
         "outbox_pending": pending, "outbox_retry": retry, "outbox_waiting_for_cert": waiting,
         "outbox_failed": failed,

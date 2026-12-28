@@ -228,8 +228,9 @@ pub fn setup_completeness(cfg: &crate::config::Config, signer_loaded: bool) -> V
     let mail_ok = cfg.mail.enabled && cfg.can_send_mail() && recipient_ok;
     let cloud_ok = cfg.has_cloud_credentials();
     let cloud_ever_configured = cfg.cloud.enabled
-        || !cfg.cloud.worker_url.is_empty()
-        || !cfg.cloud.device_key.is_empty();
+        || !cfg.cloud.device_key.is_empty()
+        || (!cfg.cloud.worker_url.is_empty()
+            && cfg.cloud.worker_url != crate::config::DEFAULT_WORKER_URL);
     // In production the shipped test identity or simulated hardware is NOT "done".
     let production_ok = cfg.is_playground() || (!cfg.has_test_identity() && !cfg.server.mock_hardware);
     let complete = shop_identity_ok && eet_cert_ok && production_ok;

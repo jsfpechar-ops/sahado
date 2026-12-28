@@ -120,18 +120,27 @@ npx wrangler secret put MAIL_FROM       # e.g. SAHADO POS <pokladna@seznam.cz>
 npx wrangler secret put BREVO_API_KEY   # or: npx wrangler secret put RESEND_API_KEY
 ```
 
-### Alerts on your phone (`ALERT_WEBHOOK_URL`)
+### Logs, performance history & optional Grafana Cloud
 
-Without this, alerts are visible only on the dashboard. Set it once:
+Every heartbeat stores a 30-day append-only warn/error log (`device_events`) and
+PC/app metrics time-series (`device_metrics`: CPU %, RAM free/total, `pos.exe` RSS
+& OS handle count, disk free/total, SQLite DB + WAL size, app & OS uptime, today's
+sales, and EET outbox counts) in D1, visible on the `/` dashboard with inline 24h
+sparklines and log filters.
+
+To also stream logs and metrics to **Grafana Cloud Free Tier** (from the Worker,
+with zero extra agent on the shop PC), set these optional Worker secrets:
 
 ```sh
-npx wrangler secret put ALERT_WEBHOOK_URL
+npx wrangler secret put GRAFANA_API_KEY     # Grafana Cloud Access Policy token (logs:write, metrics:write)
+npx wrangler secret put GRAFANA_LOKI_URL    # e.g. https://logs-prod-012.grafana.net
+npx wrangler secret put GRAFANA_LOKI_USER   # Loki numeric instance ID
+npx wrangler secret put GRAFANA_OTLP_URL    # e.g. https://otlp-gateway-prod-eu-west-2.grafana.net/otlp
+npx wrangler secret put GRAFANA_OTLP_USER   # Grafana Cloud numeric instance ID
 ```
 
-Paste a private ntfy.sh topic URL (use a long random topic name), or a Slack or
-Discord webhook URL. Sent for: silent shop, old backup, expiring certificate, and
-EET receipts that were rejected or cannot be signed. Each problem is sent once.
-The message contains the device id and counts, never sales data.
+If any of these are unset, forwarding is skipped and the built-in D1 dashboard
+works on its own.
 
 ### Watchdog tuning (`STALE_HOURS`)
 

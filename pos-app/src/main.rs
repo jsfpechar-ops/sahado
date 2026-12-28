@@ -574,6 +574,7 @@ async fn async_main(lowspec: bool, config: Config) {
     reload_signer(&state);
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's
     // updated_at, so /api/admin/ops response shape stays unchanged (brief 02).
+    ops::init_boot_time();
     ops::set_status(&state, "boot", "ok", None, "pos.exe start");
     let (settings_problem, settings_lost) = state
         .read_cfg()

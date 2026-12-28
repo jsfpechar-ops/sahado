@@ -399,11 +399,13 @@ pub struct CloudCfg {
     pub auto_update: bool,
 }
 
+pub const DEFAULT_WORKER_URL: &str = "https://pos-helper.pokladna-c800c1.workers.dev";
+
 impl Default for CloudCfg {
     fn default() -> Self {
         CloudCfg {
             enabled: false,
-            worker_url: String::new(),
+            worker_url: DEFAULT_WORKER_URL.into(),
             device_id: "pos-01".into(),
             device_key: String::new(),
             push_sales: true,
@@ -542,6 +544,9 @@ impl Config {
         }
         let mut cfg = cfg.unwrap_or_else(|| toml::from_str(include_str!("../config.toml")).expect("embedded config.toml must parse"));
         cfg.apply_env_overrides();
+        if cfg.cloud.worker_url.trim().is_empty() {
+            cfg.cloud.worker_url = DEFAULT_WORKER_URL.into();
+        }
         Ok(cfg)
     }
 
@@ -937,6 +942,9 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
         if let Some(x) = get("cloud", key) {
             if let Some(s) = x.as_str() { *dst = s.into(); }
         }
+    }
+    if cfg.cloud.worker_url.trim().is_empty() {
+        cfg.cloud.worker_url = DEFAULT_WORKER_URL.into();
     }
     // Secret guard (H-4): an empty string never overwrites a saved secret.
     if let Some(x) = get("mail", "smtp_password") {
