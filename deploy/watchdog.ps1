@@ -71,6 +71,17 @@ function Get-PosReadyInfo([int]$port) {
         }
         return $null
     } catch {
+        # HTTP 503 during slow DB migration carries {"ok":false,"starting":true} (P1-4).
+        try {
+            $errResp = $_.Exception.Response
+            if ($null -ne $errResp -and [int]$errResp.StatusCode -eq 503) {
+                $reader = New-Object System.IO.StreamReader($errResp.GetResponseStream())
+                $raw = $reader.ReadToEnd()
+                $reader.Close()
+                $body = $raw | ConvertFrom-Json
+                if ($body.starting -eq $true) { return $body }
+            }
+        } catch {}
         return $null
     }
 }
@@ -192,16 +203,30 @@ while ($true) {
         # Access .Handle so Windows PowerShell 5.1 always caches ExitCode after WaitForExit().
         $null = $proc.Handle
 
-        # Wait up to 30s for BOTH /api/ready (SQLite ok) AND / (cashier UI) to answer HTTP 200.
+        # Wait up to 30s for HTTP to open. If /api/ready reports starting=true
+        # (large DB migration), allow up to 600s for full readiness without killing
+        # or rolling back a healthy slow start (P1-4).
         $readyInfo = $null
         $ready = $false
+        $sawStarting = $false
         $deadline = (Get-Date).AddSeconds(30)
+        $maxStartingDeadline = (Get-Date).AddSeconds(600)
         while (-not $proc.HasExited -and (Get-Date) -lt $deadline) {
             $info = Get-PosReadyInfo $port
-            if ($null -ne $info -and (Test-PosCashierPage $port)) {
-                $readyInfo = $info
-                $ready = $true
-                break
+            if ($null -ne $info) {
+                if ($info.starting -eq $true) {
+                    if (-not $sawStarting) {
+                        $sawStarting = $true
+                        Write-WatchdogLog "pos.exe (PID $($proc.Id)) is starting (database migration/check in progress); extending startup wait"
+                    }
+                    $nextDeadline = (Get-Date).AddSeconds(30)
+                    if ($nextDeadline -gt $maxStartingDeadline) { $nextDeadline = $maxStartingDeadline }
+                    if ($nextDeadline -gt $deadline) { $deadline = $nextDeadline }
+                } elseif (Test-PosCashierPage $port) {
+                    $readyInfo = $info
+                    $ready = $true
+                    break
+                }
             }
             Start-Sleep -Seconds 2
         }

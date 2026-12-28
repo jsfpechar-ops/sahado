@@ -271,9 +271,18 @@ fn production_blockers(
     if crate::config::validate_shop_identity(&cfg.shop.ico, &cfg.shop.dic).is_err() || cfg.has_test_identity() {
         missing.push("vyplňte skutečné IČO, DIČ a EIČ (teď jsou tam testovací)");
     }
+    if cfg.has_test_shop_name_or_address() {
+        missing.push("vyplňte skutečný název a adresu provozovny (teď jsou prázdné nebo testovací)");
+    }
+    if crate::config::validate_evidencni_jednotka(&cfg.eet.evidencni_jednotka).is_err()
+        || crate::config::validate_pokladni_zarizeni(&cfg.eet.pokladni_zarizeni).is_err()
+    {
+        missing.push("vyplňte platnou evidenční jednotku (1–999999999) a pokladní zařízení (1–20 znaků)");
+    }
     match signer {
         None => missing.push("nahrajte EET certifikát"),
         Some(s) if s.is_playground_cert() => missing.push("nahrajte ostrý EET certifikát (teď je tam testovací)"),
+        Some(s) if !s.matches_eic(&cfg.eet.eic) => missing.push("EIČ v nastavení neodpovídá nahranému EET certifikátu"),
         Some(_) => {}
     }
     if mock_hardware {
@@ -1527,6 +1536,8 @@ struct ResolveOutboxReq {
     action: String,
     #[serde(default)]
     note: String,
+    #[serde(default)]
+    use_current_identity: bool,
 }
 
 /// POST /api/admin/outbox/{id}/resolve — allow support to either re-queue
@@ -1537,32 +1548,74 @@ async fn api_outbox_resolve(
     Path(outbox_id): Path<i64>,
     Json(req): Json<ResolveOutboxReq>,
 ) -> Response {
-    let res = {
+    let current_id = match s.read_cfg() {
+        Ok(cfg) => (
+            cfg.eet.eic.trim().to_string(),
+            cfg.eet.evidencni_jednotka.trim().to_string(),
+            cfg.eet.pokladni_zarizeni.trim().to_string(),
+        ),
+        Err(e) => return lock_err_response(e),
+    };
+    let res: Result<Option<String>, String> = {
         let mut db = match s.lock_db() {
             Ok(db) => db,
             Err(e) => return lock_err_response(e),
         };
         match req.action.as_str() {
-            "retry" => eet_worker::retry_failed_outbox_row(&mut db, outbox_id),
-            "resolve" => eet_worker::resolve_failed_outbox_row(&mut db, outbox_id, &req.note),
+            "retry" => {
+                // Also auto-replace the row's stored identity if it fails EET schema validation.
+                let stored_invalid = db
+                    .query_row(
+                        "SELECT eic, evidencni_jednotka, pokladni_zarizeni FROM eet_outbox WHERE id = ?1 AND status = 'failed'",
+                        rusqlite::params![outbox_id],
+                        |r| {
+                            Ok((
+                                r.get::<_, Option<String>>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                            ))
+                        },
+                    )
+                    .ok()
+                    .is_some_and(|(eic, ej, pz)| {
+                        eic.as_deref().is_some_and(|v| crate::config::validate_eic(v).is_err())
+                            || ej.as_deref().is_some_and(|v| crate::config::validate_evidencni_jednotka(v).is_err())
+                            || pz.as_deref().is_some_and(|v| crate::config::validate_pokladni_zarizeni(v).is_err())
+                    });
+                if req.use_current_identity || stored_invalid {
+                    if let Err(e) = crate::config::validate_eic(&current_id.0)
+                        .and_then(|_| crate::config::validate_evidencni_jednotka(&current_id.1))
+                        .and_then(|_| crate::config::validate_pokladni_zarizeni(&current_id.2))
+                    {
+                        Err(format!("Nejprve opravte a uložte nastavení EET: {e}"))
+                    } else {
+                        eet_worker::retry_failed_outbox_row_with_identity(
+                            &mut db,
+                            outbox_id,
+                            Some((&current_id.0, &current_id.1, &current_id.2)),
+                        )
+                    }
+                } else {
+                    eet_worker::retry_failed_outbox_row_with_identity(&mut db, outbox_id, None)
+                }
+            }
+            "resolve" => eet_worker::resolve_failed_outbox_row(&mut db, outbox_id, &req.note).map(|()| None),
             _ => Err("neplatná akce (povoleno 'retry' nebo 'resolve')".into()),
         }
     };
     match res {
-        Ok(()) => {
-            crate::ops::record(
-                &s,
-                "info",
-                "EET_OUTBOX_RESOLVED",
-                "eet",
-                &format!(
-                    "outbox #{outbox_id}: akce={} {}",
-                    req.action,
-                    req.note.trim()
-                ),
-            );
+        Ok(identity_audit) => {
+            let mut detail = format!("outbox #{outbox_id}: akce={}", req.action);
+            if let Some(a) = &identity_audit {
+                detail.push_str(&format!(" ({a})"));
+            }
+            if !req.note.trim().is_empty() {
+                detail.push_str(&format!(" {}", req.note.trim()));
+            }
+            crate::ops::record(&s, "info", "EET_OUTBOX_RESOLVED", "eet", &detail);
             eet_worker::refresh_outbox_ops_status(&s);
-            Json(json!({"ok": true, "outbox_id": outbox_id, "action": req.action})).into_response()
+            s.wake_eet();
+            Json(json!({"ok": true, "outbox_id": outbox_id, "action": req.action, "identity_updated": identity_audit.is_some()})).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
     }
@@ -1621,28 +1674,56 @@ async fn api_post_settings(State(s): State<Arc<AppState>>, Json(req): Json<Setti
     if let Err(e) = crate::config::validate_eic(&eic) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
+    if let Err(e) = crate::config::validate_evidencni_jednotka(&ej) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
+    if let Err(e) = crate::config::validate_pokladni_zarizeni(&pz) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
+    }
     let mut eet_patch = json!({
         "eic": eic,
         "evidencni_jednotka": ej,
         "pokladni_zarizeni": pz,
     });
-    if let Some(pw) = req.cert_password.as_deref().filter(|p| !p.is_empty()) {
-        // Try the password on the installed certificate BEFORE saving it. A typo
-        // must never replace a working password and stop EET signing.
+    // Check the installed certificate's CN against the requested EIČ so a shop
+    // can never silently register sales under someone else's tax ID (P0-1).
+    let candidate_signer = if let Some(pw) = req.cert_password.as_deref().filter(|p| !p.is_empty()) {
         let cert_path = match s.read_cfg() {
             Ok(cfg) => cfg.resolve_path(&cfg.eet.cert_path),
             Err(e) => return lock_err_response(e),
         };
-        if let Ok(bytes) = std::fs::read(&cert_path) {
-            if let Err(e) = crate::eet::signer::Signer::from_p12(&bytes, pw) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": format!("Heslo k certifikátu nesedí, nic nebylo uloženo ({e}).")})),
-                )
-                    .into_response();
+        let verified = if let Ok(bytes) = std::fs::read(&cert_path) {
+            match crate::eet::signer::Signer::from_p12(&bytes, pw) {
+                Ok(signer) => Some(signer),
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": format!("Heslo k certifikátu nesedí, nic nebylo uloženo ({e}).")})),
+                    )
+                        .into_response();
+                }
             }
-        }
+        } else {
+            None
+        };
         set_json_key(&mut eet_patch, "cert_password", json!(pw));
+        verified
+    } else {
+        s.read_signer().ok().and_then(|g| g.clone())
+    };
+    if let Some(signer) = candidate_signer.as_ref() {
+        if !signer.matches_eic(&eic) {
+            let cn = signer.subject_cn().unwrap_or_else(|| "neznámé".into());
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!(
+                        "EIČ ({eic}) neodpovídá nahranému certifikátu ({cn}). Nejprve nahrajte certifikát pro toto EIČ, nebo ponechte EIČ {cn}."
+                    )
+                })),
+            )
+                .into_response();
+        }
     }
     // Persist to the overrides file FIRST (validated atomically inside
     // save_overrides), then mirror to SQLite — never the other way round (C-9).
@@ -3906,13 +3987,32 @@ mod tests {
         let mut cfg = dev_cfg();
         let p12 = std::fs::read("docs/eet2/CA_EET-Playground-CZ00000019.p12").unwrap();
         let test_signer = crate::eet::signer::Signer::from_p12(&p12, "aaaa1111").unwrap();
-        // Everything shipped by default is blocked: identity + cert + simulation.
-        assert_eq!(super::production_blockers(&cfg, Some(&test_signer), true).len(), 3);
+        // Everything shipped by default is blocked: identity + test shop name/address + cert + simulation.
+        assert_eq!(super::production_blockers(&cfg, Some(&test_signer), true).len(), 4);
         cfg.shop.ico = "12345678".into();
         cfg.shop.dic = "CZ12345678".into();
         cfg.eet.eic = "CZ12345678".into();
+        // Still blocked by test shop name/address AND playground cert.
+        assert_eq!(super::production_blockers(&cfg, Some(&test_signer), false).len(), 2);
+        cfg.shop.name = "Obchod u Nováků".into();
+        cfg.shop.address = "Hlavní 10, 110 00 Praha".into();
         assert_eq!(super::production_blockers(&cfg, Some(&test_signer), false).len(), 1);
         assert_eq!(super::production_blockers(&cfg, None, false).len(), 1);
+
+        // Empty/invalid EET unit or device must also block go-live (P1-6).
+        cfg.eet.evidencni_jednotka = "".into();
+        assert_eq!(super::production_blockers(&cfg, None, false).len(), 2);
+        cfg.eet.evidencni_jednotka = "181".into();
+        cfg.eet.pokladni_zarizeni = "<script>".into();
+        assert_eq!(super::production_blockers(&cfg, None, false).len(), 2);
+
+        // Non-playground cert whose CN mismatches configured EIČ must block go-live (P0-1).
+        let non_pg_p12 = std::fs::read("testdata/modern-pbes2.p12").unwrap();
+        let non_pg_signer = crate::eet::signer::Signer::from_p12(&non_pg_p12, "aaaa1111").unwrap();
+        cfg.eet.pokladni_zarizeni = "POS-01".into();
+        let mismatch_blockers = super::production_blockers(&cfg, Some(&non_pg_signer), false);
+        assert_eq!(mismatch_blockers.len(), 1);
+        assert!(mismatch_blockers[0].contains("EIČ"));
 
         // Already in production with test values -> never reported as complete.
         let mut prod = dev_cfg();

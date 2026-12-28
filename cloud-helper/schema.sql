@@ -79,7 +79,15 @@ CREATE TABLE IF NOT EXISTS alerts (
   kind         TEXT NOT NULL,          -- 'stale' | 'cert_expiring' | 'outbox_stuck' | 'hardware' | 'device_error'
   detail       TEXT,
   created_at   TEXT NOT NULL,
-  acknowledged INTEGER NOT NULL DEFAULT 0
+  acknowledged INTEGER NOT NULL DEFAULT 0,
+  notified     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS mail_quota (
+  device_id TEXT NOT NULL,
+  day       TEXT NOT NULL,
+  sent      INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (device_id, day)
 );
 
 CREATE TABLE IF NOT EXISTS device_diagnostics (

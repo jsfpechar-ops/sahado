@@ -140,30 +140,40 @@ async function authenticateDashboard(request, env) {
 const NOTIFY_KINDS = new Set(["stale", "backup_stale", "cert_expiring", "eet_blocked"]);
 
 // Send one message to ALERT_WEBHOOK_URL (ntfy.sh topic, Slack or Discord webhook).
-// Never throws: a broken webhook must not break health pings.
+// Returns true only when the webhook accepts the request (2xx), so failed deliveries
+// can be retried on subsequent checks instead of being lost (P1-11b).
 async function notify(env, text) {
-  if (!env.ALERT_WEBHOOK_URL) return;
+  if (!env.ALERT_WEBHOOK_URL) return false;
   const plain = env.ALERT_WEBHOOK_URL.includes("ntfy");
   try {
-    await fetch(env.ALERT_WEBHOOK_URL, {
+    const resp = await fetch(env.ALERT_WEBHOOK_URL, {
       method: "POST",
       headers: { "Content-Type": plain ? "text/plain; charset=utf-8" : JSON_CT },
       body: plain ? text : JSON.stringify({ text, content: text }),
     });
-  } catch (_) {}
+    return Boolean(resp && resp.ok);
+  } catch (_) {
+    return false;
+  }
 }
 
-// One open alert per (device, kind). Notifies only when the alert is NEW.
+// One open alert per (device, kind). Notifies when the alert is still unnotified
+// and marks it notified only after the webhook succeeds (P1-11b).
 async function raiseAlert(env, deviceId, kind, detail) {
-  const res = await env.DB.prepare(
-    `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at)
-     SELECT ?, ?, ?, ?
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at, notified)
+     SELECT ?, ?, ?, ?, 0
      WHERE NOT EXISTS (
        SELECT 1 FROM alerts WHERE device_id = ? AND kind = ? AND acknowledged = 0
      )`
   ).bind(deviceId, kind, detail, nowIso(), deviceId, kind).run();
-  if ((res?.meta?.changes ?? 0) > 0 && NOTIFY_KINDS.has(kind)) {
-    await notify(env, `Pokladna ${deviceId}: ${detail}`);
+  if (!NOTIFY_KINDS.has(kind) || !env.ALERT_WEBHOOK_URL) return;
+  const open = await env.DB.prepare(
+    "SELECT id, detail FROM alerts WHERE device_id = ? AND kind = ? AND acknowledged = 0 AND notified = 0 ORDER BY id DESC LIMIT 1"
+  ).bind(deviceId, kind).first();
+  if (!open) return;
+  if (await notify(env, `Pokladna ${deviceId}: ${open.detail ?? detail}`)) {
+    await env.DB.prepare("UPDATE alerts SET notified = 1 WHERE id = ?").bind(open.id).run();
   }
 }
 
@@ -372,9 +382,34 @@ async function objectExists(bucket, key) {
   return found !== null && found !== undefined;
 }
 
-async function latestBackup(env, deviceId, mode) {
+function installIdFromBackup(row, deviceId, mode) {
+  if (row.manifest_json) {
+    try {
+      const m = JSON.parse(row.manifest_json);
+      if (typeof m.install_id === "string" && m.install_id.trim()) {
+        return m.install_id.trim();
+      }
+    } catch (_) {}
+  }
+  const prefix = `${deviceId}_${mode}_`;
+  let rest = typeof row.name === "string" && row.name.startsWith(prefix)
+    ? row.name.slice(prefix.length)
+    : "";
+  rest = rest.replace(/(\.db)?\.zip$/i, "");
+  const match = rest.match(/^\d{4}-\d{2}-\d{2}_([A-Za-z0-9._-]+)$/);
+  return match ? match[1] : "";
+}
+
+async function latestBackup(env, deviceId, mode, installFilter = "") {
+  if (installFilter) {
+    const { results } = await env.DB.prepare(
+      `SELECT id, name, size_bytes, sha256, format, upload_id, manifest_json, uploaded_at
+       FROM backups WHERE device_id = ? AND mode = ? ORDER BY id DESC`
+    ).bind(deviceId, mode).all();
+    return (results ?? []).find((r) => installIdFromBackup(r, deviceId, mode) === installFilter) ?? null;
+  }
   return env.DB.prepare(
-    `SELECT id, name, size_bytes, sha256, format, upload_id, manifest_json
+    `SELECT id, name, size_bytes, sha256, format, upload_id, manifest_json, uploaded_at
      FROM backups WHERE device_id = ? AND mode = ? ORDER BY id DESC LIMIT 1`
   ).bind(deviceId, mode).first();
 }
@@ -468,14 +503,29 @@ async function removeBackup(env, bucket, deviceId, row) {
     .bind(deviceId, row.upload_id).run();
 }
 
-// Keeps the newest BACKUPS_KEPT restore points of one mode.
+// Keeps up to BACKUPS_KEPT restore points PER INSTALLATION of one mode, and
+// NEVER deletes the last remaining backup of any installation so a replacement
+// PC can never push out and erase an older PC's backups (P1-10).
 async function pruneBackups(env, bucket, deviceId, mode) {
   const { results } = await env.DB.prepare(
-    "SELECT id, name, format, upload_id FROM backups WHERE device_id = ? AND mode = ? ORDER BY id DESC"
+    "SELECT id, name, format, upload_id, manifest_json FROM backups WHERE device_id = ? AND mode = ? ORDER BY id DESC"
   ).bind(deviceId, mode).all();
-  for (const row of (results ?? []).slice(BACKUPS_KEPT)) {
-    await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
-    await removeBackup(env, bucket, deviceId, row);
+  const byInstall = new Map();
+  for (const row of results ?? []) {
+    const key = installIdFromBackup(row, deviceId, mode);
+    let list = byInstall.get(key);
+    if (!list) {
+      list = [];
+      byInstall.set(key, list);
+    }
+    list.push(row);
+  }
+  const keepPerInstall = Math.max(1, BACKUPS_KEPT);
+  for (const group of byInstall.values()) {
+    for (const row of group.slice(keepPerInstall)) {
+      await env.DB.prepare("DELETE FROM backups WHERE id = ?").bind(row.id).run();
+      await removeBackup(env, bucket, deviceId, row);
+    }
   }
 }
 
@@ -624,7 +674,8 @@ async function handleBackupLatest(url, env, deviceId) {
   if (!bucket) return err(409, `no backup bucket configured for device ${deviceId}`);
   const mode = parseMode(url.searchParams.get("mode"));
   if (!mode) return err(400, "query param mode must be playground or production");
-  const row = await latestBackup(env, deviceId, mode);
+  const installFilter = (url.searchParams.get("install") ?? "").trim();
+  const row = await latestBackup(env, deviceId, mode, installFilter);
   if (!row) return err(404, `no ${mode} backups for this device`);
   const headers = { "Content-Type": OCTET_CT, "X-Backup-Name": row.name, "X-Backup-Sha256": row.sha256 };
   if (row.format !== "chunked") {
@@ -645,7 +696,8 @@ async function handleBackupLatest(url, env, deviceId) {
 async function handleBackupManifest(url, env, deviceId) {
   const mode = parseMode(url.searchParams.get("mode"));
   if (!mode) return err(400, "query param mode must be playground or production");
-  const row = await latestBackup(env, deviceId, mode);
+  const installFilter = (url.searchParams.get("install") ?? "").trim();
+  const row = await latestBackup(env, deviceId, mode, installFilter);
   if (!row) return err(404, `no ${mode} backups for this device`);
   if (row.format !== "chunked") {
     return json({ format: "object", name: row.name, size: row.size_bytes, sha256: row.sha256 });
@@ -682,9 +734,15 @@ async function handleBackupsList(url, env, deviceId) {
   const mode = parseMode(url.searchParams.get("mode"));
   if (!mode) return err(400, "query param mode must be playground or production");
   const { results } = await env.DB.prepare(
-    "SELECT name, size_bytes AS size, uploaded_at FROM backups WHERE device_id = ? AND mode = ? ORDER BY uploaded_at DESC"
+    "SELECT name, size_bytes AS size, uploaded_at, manifest_json FROM backups WHERE device_id = ? AND mode = ? ORDER BY uploaded_at DESC"
   ).bind(deviceId, mode).all();
-  return json({ backups: results ?? [] });
+  const backups = (results ?? []).map((r) => ({
+    name: r.name,
+    size: r.size,
+    uploaded_at: r.uploaded_at,
+    install_id: installIdFromBackup(r, deviceId, mode) || undefined,
+  }));
+  return json({ backups });
 }
 
 // A copy of each sale, sent seconds after it is made; a restore adds them to the
@@ -714,9 +772,18 @@ async function handleSalesLogPost(request, env, deviceId) {
        VALUES (?, ?, ?, ?, ?, ?)`
     ).bind(deviceId, mode, install, sale.receipt_no, JSON.stringify(sale.record), now).run();
   }
-  // The full backups cover anything this old.
-  const cutoff = new Date(Date.now() - BACKUPS_KEPT * 86400000).toISOString();
-  await env.DB.prepare("DELETE FROM sales_log WHERE device_id = ? AND uploaded_at < ?").bind(deviceId, cutoff).run();
+  // P1-11a: Only prune sales_log rows that are BOTH older than BACKUPS_KEPT days
+  // AND already covered by a committed full backup for this device/mode/install.
+  // If no backup exists yet, keep every sale copy.
+  const latestForInstall = await latestBackup(env, deviceId, mode, install);
+  const coveringBackup = latestForInstall ?? (await latestBackup(env, deviceId, mode));
+  if (coveringBackup?.uploaded_at) {
+    const cutoff = new Date(Date.now() - BACKUPS_KEPT * 86400000).toISOString();
+    const safeBefore = coveringBackup.uploaded_at < cutoff ? coveringBackup.uploaded_at : cutoff;
+    await env.DB.prepare(
+      "DELETE FROM sales_log WHERE device_id = ? AND mode = ? AND install_id = ? AND uploaded_at < ?"
+    ).bind(deviceId, mode, install, safeBefore).run();
+  }
   return json({ ok: true, stored: sales.length });
 }
 
@@ -790,6 +857,21 @@ function parseMailFrom(raw) {
   return EMAIL_RE.test(s) ? { email: s } : null;
 }
 
+function isRecipientAllowed(to, env, deviceId) {
+  const perDeviceKey = "MAIL_ALLOWLIST_" + deviceId.toUpperCase().replace(/[^A-Z0-9]/g, "_");
+  const raw = String(env[perDeviceKey] ?? env.MAIL_ALLOWLIST ?? "").trim();
+  if (!raw) return true;
+  const target = to.toLowerCase();
+  const entries = raw
+    .split(/[,;\s]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (entries.length === 0) return true;
+  return entries.some((entry) =>
+    entry.startsWith("@") ? target.endsWith(entry) : target === entry
+  );
+}
+
 async function handleMailSend(request, env, deviceId) {
   const mailFrom = String(env.MAIL_FROM || "").trim();
   const sender = parseMailFrom(mailFrom);
@@ -810,6 +892,22 @@ async function handleMailSend(request, env, deviceId) {
   const to = String(body?.to || "").trim();
   if (!to || to.length > 254 || !EMAIL_RE.test(to)) {
     return err(400, "invalid recipient email");
+  }
+  // P1-11c: enforce recipient allowlist (when configured) and per-device daily cap.
+  if (!isRecipientAllowed(to, env, deviceId)) {
+    return err(403, "recipient email is not allowed for this device");
+  }
+  const dailyLimit = env.MAIL_DAILY_LIMIT === undefined || env.MAIL_DAILY_LIMIT === ""
+    ? 20
+    : Number(env.MAIL_DAILY_LIMIT);
+  const day = nowIso().slice(0, 10);
+  if (Number.isFinite(dailyLimit) && dailyLimit > 0) {
+    const quota = await env.DB.prepare(
+      "SELECT sent FROM mail_quota WHERE device_id = ? AND day = ?"
+    ).bind(deviceId, day).first();
+    if ((quota?.sent ?? 0) >= dailyLimit) {
+      return err(429, `daily email limit (${dailyLimit}) reached for this device`);
+    }
   }
   const subject = String(body?.subject || "").trim();
   if (!subject || subject.length > 200 || /[\r\n]/.test(subject)) {
@@ -882,6 +980,12 @@ async function handleMailSend(request, env, deviceId) {
   if (!resp.ok) {
     const detail = (await resp.text().catch(() => "")).slice(0, 300);
     return err(502, `${provider} rejected email (${resp.status}): ${detail}`);
+  }
+  if (Number.isFinite(dailyLimit) && dailyLimit > 0) {
+    await env.DB.prepare(
+      `INSERT INTO mail_quota (device_id, day, sent) VALUES (?, ?, 1)
+       ON CONFLICT(device_id, day) DO UPDATE SET sent = sent + 1`
+    ).bind(deviceId, day).run();
   }
   return json({ ok: true, provider });
 }
@@ -1115,6 +1219,19 @@ export default {
         }
         if ((r.outbox_retry ?? 0) > 0) {
           await raise(r.device_id, "outbox_stuck", `${r.outbox_retry} receipt(s) stuck in retry outbox`);
+        }
+      }
+
+      // P1-11b: retry any open alerts whose previous webhook delivery failed.
+      if (env.ALERT_WEBHOOK_URL) {
+        const { results: pendingAlerts } = await env.DB.prepare(
+          "SELECT id, device_id, kind, detail FROM alerts WHERE acknowledged = 0 AND notified = 0"
+        ).all();
+        for (const a of pendingAlerts ?? []) {
+          if (!NOTIFY_KINDS.has(a.kind)) continue;
+          if (await notify(env, `Pokladna ${a.device_id}: ${a.detail ?? a.kind}`)) {
+            await env.DB.prepare("UPDATE alerts SET notified = 1 WHERE id = ?").bind(a.id).run();
+          }
         }
       }
     })());

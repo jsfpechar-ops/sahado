@@ -622,3 +622,79 @@ test("default scanner_mode=none hides scanner prompts/controls while manual keyp
     await noScanApp.stop();
   }
 });
+
+test("switching payment method after a lost checkout answer never books a double sale (P1-1)", async () => {
+  await c.add("50", 2);
+  const before = (await app.receipts()).length;
+
+  // Simulate a lost response: let the POST /api/sale reach the server and commit,
+  // but abort the browser response so the cashier never sees the confirmation.
+  let droppedOnce = false;
+  await c.page.route("**/api/sale", async (route) => {
+    if (!droppedOnce && route.request().method() === "POST") {
+      droppedOnce = true;
+      await fetch(route.request().url(), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "pos-ui",
+        },
+        body: route.request().postData(),
+      });
+      await route.abort("failed");
+      return;
+    }
+    await route.continue();
+  });
+
+  try {
+    // First attempt: cash (response lost after server committed).
+    await c.page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await c.page.click("#pay-confirm");
+    await c.page.waitForTimeout(300);
+
+    // Second attempt: cashier switches to CARD for the same cart.
+    await c.page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await c.page.keyboard.press("k");
+    assert.equal(await c.page.evaluate(() => state.pendingPay.method), "card");
+    await c.page.click("#pay-confirm");
+    await c.shown("done-modal");
+    await c.page.keyboard.press("Enter");
+  } finally {
+    await c.page.unroute("**/api/sale");
+  }
+
+  const after = (await app.receipts()).length;
+  assert.equal(after - before, 1, "must book exactly 1 receipt, not 2");
+});
+
+test("double-tapping save on an unknown barcode adds the item only once (P1-2)", async () => {
+  // Slow down POST /api/admin/barcodes slightly so a double-tap lands mid-flight.
+  await c.page.route("**/api/admin/barcodes", async (route) => {
+    if (route.request().method() === "POST") {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    await route.continue();
+  });
+
+  await c.scan("8590000123456");
+  await c.shown("barcode-modal");
+  await c.page.fill("#bc-label", "Rohlík");
+  await c.page.fill("#bc-price", "35");
+  await c.page.selectOption("#bc-button", { index: 1 });
+
+  // Fire two rapid clicks on #bc-save-add.
+  await c.page.evaluate(() => {
+    const btn = document.getElementById("bc-save-add");
+    btn.click();
+    btn.click();
+  });
+  await c.page.waitForSelector("#barcode-modal", { state: "hidden" });
+  await c.page.unroute("**/api/admin/barcodes");
+
+  assert.deepEqual(await c.cart(), ["Rohlík"], "cart must contain only one row, not two");
+  assert.equal(await c.page.evaluate(() => cartTotalHale()), 3500);
+  await c.page.click(".row-del");
+});

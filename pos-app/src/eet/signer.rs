@@ -38,6 +38,28 @@ impl Signer {
             .unwrap_or(false)
     }
 
+    /// Subject Common Name (CN) of the leaf certificate — for EET certs this is the EIČ.
+    pub fn subject_cn(&self) -> Option<String> {
+        use x509_parser::prelude::{FromDer, X509Certificate};
+        X509Certificate::from_der(&self.cert_der).ok().and_then(|(_, c)| {
+            c.subject()
+                .iter_common_name()
+                .next()
+                .and_then(|atv| atv.as_str().ok())
+                .map(|s| s.to_string())
+        })
+    }
+
+    /// True when the leaf certificate's CN matches the given EIČ (case-insensitively).
+    pub fn matches_eic(&self, eic: &str) -> bool {
+        let trimmed = eic.trim();
+        !trimmed.is_empty()
+            && self
+                .subject_cn()
+                .as_deref()
+                .is_some_and(|cn| cn.eq_ignore_ascii_case(trimmed))
+    }
+
     /// Build the complete signed SOAP envelope for a Trzba payload.
     /// `body_id_hex` / `suffix` are the 32-hex-char ids used in wsu:Id attributes.
     pub fn sign_envelope(

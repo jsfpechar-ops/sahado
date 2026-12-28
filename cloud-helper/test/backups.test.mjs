@@ -298,3 +298,68 @@ test("a commit that lands clears the backup-stale alert", async () => {
   await uploadRestorePoint(ctx, { data: randomBytes(500), partSize: 256 });
   assert.equal(ctx.env.db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE kind = 'backup_stale' AND acknowledged = 0").get().n, 0);
 });
+
+test("replacement PC uploads never prune an older installation's backups (P1-10)", async () => {
+  const ctx = setup();
+  const oldBytes = randomBytes(400);
+  const oldName = `${DEVICE}_production_2026-10-01_oldpc01.zip`;
+  const rOld = await uploadRestorePoint(ctx, { name: oldName, data: oldBytes, partSize: 200 });
+  assert.equal(rOld.commit.status, 200);
+
+  // New replacement PC uploads 32 backups of its own.
+  for (let day = 1; day <= 32; day++) {
+    const m = day <= 30 ? "11" : "12";
+    const d = day <= 30 ? day : day - 30;
+    const name = `${DEVICE}_production_2026-${m}-${String(d).padStart(2, "0")}_newpc02.zip`;
+    const r = await uploadRestorePoint(ctx, { name, data: randomBytes(300), partSize: 150 });
+    assert.equal(r.commit.status, 200);
+  }
+
+  // Old PC's backup must still exist and be downloadable by install filter.
+  const oldRow = ctx.env.db.prepare("SELECT name FROM backups WHERE name = ?").get(oldName);
+  assert.ok(oldRow, "old installation backup must survive replacement PC pruning");
+  const oldLatest = await call(ctx, "GET", "/api/backup/latest?mode=production&install=oldpc01");
+  assert.equal(oldLatest.status, 200);
+  assert.deepEqual(Buffer.from(await oldLatest.arrayBuffer()), oldBytes);
+
+  // New PC is still pruned to 30.
+  const total = Number(ctx.env.db.prepare("SELECT COUNT(*) AS n FROM backups WHERE mode = 'production'").get().n);
+  assert.equal(total, 31, "30 for newpc02 + 1 kept for oldpc01");
+});
+
+test("sales_log keeps old copies when no backup covers them and prunes once covered (P1-11a)", async () => {
+  const ctx = setup();
+  // Seed an old sale copy from 60 days ago with NO backups yet.
+  ctx.env.db.prepare(
+    `INSERT INTO sales_log (device_id, mode, install_id, receipt_no, record, uploaded_at)
+     VALUES (?, 'production', 'pc1', 1, '{"receipt_no":1}', '2020-01-01T00:00:00Z')`
+  ).run(DEVICE);
+
+  const post1 = await call(
+    ctx,
+    "POST",
+    "/api/saleslog",
+    JSON.stringify({ mode: "production", install: "pc1", sales: [{ receipt_no: 2, record: { receipt_no: 2 } }] })
+  );
+  assert.equal(post1.status, 200);
+  assert.equal(
+    Number(ctx.env.db.prepare("SELECT COUNT(*) AS n FROM sales_log WHERE receipt_no = 1").get().n),
+    1,
+    "old sale copy must NOT be deleted when no backup exists"
+  );
+
+  // Now commit a backup covering pc1; next saleslog post may prune the 2020 row.
+  await uploadRestorePoint(ctx, { name: `${DEVICE}_production_2026-12-01_pc1.zip`, data: randomBytes(300), partSize: 150 });
+  const post2 = await call(
+    ctx,
+    "POST",
+    "/api/saleslog",
+    JSON.stringify({ mode: "production", install: "pc1", sales: [{ receipt_no: 3, record: { receipt_no: 3 } }] })
+  );
+  assert.equal(post2.status, 200);
+  assert.equal(
+    Number(ctx.env.db.prepare("SELECT COUNT(*) AS n FROM sales_log WHERE receipt_no = 1").get().n),
+    0,
+    "old sale copy covered by a backup is pruned"
+  );
+});

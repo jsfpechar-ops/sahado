@@ -1006,8 +1006,9 @@ $("bc-cancel").onclick = () => {
   pendingUnknownCode = null;
 };
 
+let bcSaveInFlight = false;
 $("bc-save-add").onclick = async () => {
-  if (!pendingUnknownCode) return;
+  if (!pendingUnknownCode || bcSaveInFlight) return;
   const label = $("bc-label").value.trim() || `Kód ${pendingUnknownCode}`;
   const priceRaw = $("bc-price").value.trim();
   const hale = czkToHale(priceRaw);
@@ -1024,32 +1025,49 @@ $("bc-save-add").onclick = async () => {
   const [posStr, vatStr] = $("bc-button").value.split(":");
   const position = parseInt(posStr, 10) || 1;
   const vat_rate = parseInt(vatStr, 10) || 0;
-  const r = await fetch("/api/admin/barcodes", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-    body: JSON.stringify({
-      code: pendingUnknownCode,
-      label,
-      vat_rate,
-      price_czk: priceRaw,
-      button_position: position,
-    }),
-  });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    toast(d.error || "Zboží se neuložilo. Zkuste to znovu.", true);
-    return;
-  }
   const code = pendingUnknownCode;
-  pendingUnknownCode = null;
-  $("barcode-modal").classList.add("hidden");
-  const priceStr = fmtPriceInput(hale);
-  playSound("item");
-  state.cart.push({ position, label, vat_rate, price_czk: priceStr, barcode: code });
-  $("display-line1").textContent = `Naskenováno: ${label}`;
-  renderCart();
-  updatePoleDisplay(label, fmtCzk(cartTotalHale()));
-  toast(`Uloženo a přidáno: ${label} (${priceStr} Kč)`);
+  bcSaveInFlight = true;
+  const saveBtn = $("bc-save-add");
+  const cancelBtn = $("bc-cancel");
+  saveBtn.disabled = true;
+  cancelBtn.disabled = true;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const r = await fetch("/api/admin/barcodes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({
+        code,
+        label,
+        vat_rate,
+        price_czk: priceRaw,
+        button_position: position,
+      }),
+      signal: ctrl.signal,
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      toast(d.error || "Zboží se neuložilo. Zkuste to znovu.", true);
+      return;
+    }
+    pendingUnknownCode = null;
+    $("barcode-modal").classList.add("hidden");
+    const priceStr = fmtPriceInput(hale);
+    playSound("item");
+    state.cart.push({ position, label, vat_rate, price_czk: priceStr, barcode: code });
+    $("display-line1").textContent = `Naskenováno: ${label}`;
+    renderCart();
+    updatePoleDisplay(label, fmtCzk(cartTotalHale()));
+    toast(`Uloženo a přidáno: ${label} (${priceStr} Kč)`);
+  } catch (e) {
+    toast("Pokladna neodpovídá. Zboží se neuložilo, zkuste to znovu.", true);
+  } finally {
+    clearTimeout(timer);
+    bcSaveInFlight = false;
+    saveBtn.disabled = false;
+    cancelBtn.disabled = false;
+  }
 };
 
 let serialScanSeq = 0;
@@ -1446,6 +1464,22 @@ function makeCheckoutId() {
   return "chk-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
 }
 
+function goodsSignature(cart, buyer) {
+  return JSON.stringify({
+    items: (cart || []).map((it) => [
+      it.position,
+      it.price_czk,
+      it.qty || 1,
+      it.vat_rate,
+      it.barcode || "",
+      it.label_suffix || "",
+      it.discount ? it.discount.discHale : 0,
+      it.discount ? it.discount.label : "",
+    ]),
+    buyer: Object.keys(BUYER_FIELDS).map((k) => (buyer && buyer[k]) || ""),
+  });
+}
+
 function cartSignature(cart, buyer, paymentMethod, qrVs, cashGivenHale) {
   return JSON.stringify({
     items: (cart || []).map((it) => [
@@ -1673,7 +1707,9 @@ async function reconcilePendingCheckout(restoreCart = false) {
       const data = await resp.json();
       if (data.found) {
         const currentSig = cartSignature(state.cart, pending, pending.payment_method, pending.qr_no, pending.cash_given_hale);
-        if (!state.cart.length || currentSig === pending.sig) {
+        const currentGoodsSig = goodsSignature(state.cart, getBuyer());
+        const pendingGoodsSig = pending.goods_sig || goodsSignature(pending.cart, pending);
+        if (!state.cart.length || currentSig === pending.sig || currentGoodsSig === pendingGoodsSig) {
           showCompletedSale(data, true, pending.checkout_id, pending);
         } else {
           // The cashier is already serving the next customer — keep that cart and clear only this settled ID.
@@ -1713,12 +1749,61 @@ async function commitSale() {
   const buyer = getBuyer();
   const qrVs = p.method === "qr" ? p.qrNo : null;
   const cashGivenHale = p.method === "cash" && p.tapped ? p.received : null;
+  const goods_sig = goodsSignature(state.cart, buyer);
   const sig = cartSignature(state.cart, buyer, p.method, qrVs, cashGivenHale);
+  const pendingList = loadPendingCheckouts();
+  const sameGoodsOther = pendingList.filter(
+    (x) => x.sig !== sig && (x.goods_sig || goodsSignature(x.cart, x)) === goods_sig
+  );
+  // P1-1: If an unanswered checkout exists for the same goods (e.g. cashier switched
+  // payment method or cash given after a lost response), verify it with the server
+  // first and block creating a new checkout_id until the server answers.
+  for (const prev of sameGoodsOther) {
+    const checkCtrl = new AbortController();
+    const checkTimer = setTimeout(() => checkCtrl.abort(), 8000);
+    try {
+      const checkResp = await fetch(`/api/sale/by-checkout/${encodeURIComponent(prev.checkout_id)}`, {
+        signal: checkCtrl.signal,
+      });
+      if (!checkResp.ok) {
+        toast("Předchozí platba za stejný košík zatím nemá odpověď. Počkejte na ověření.", true);
+        setTimeout(() => reconcilePendingCheckout(), 2000);
+        saleInFlight = false;
+        state.pendingPay = null;
+        $("pay-confirm").disabled = false;
+        renderCart();
+        return;
+      }
+      const checkData = await checkResp.json();
+      if (checkData.found) {
+        showCompletedSale(checkData, true, prev.checkout_id, prev);
+        toast(`Předchozí prodej byl uložen — účtenka č. ${checkData.receipt_no}`);
+        saleInFlight = false;
+        state.pendingPay = null;
+        $("pay-confirm").disabled = false;
+        renderCart();
+        return;
+      }
+      // Confirmed not saved on server — safe to drop the stale unanswered attempt.
+      clearPendingCheckoutById(prev.checkout_id);
+    } catch (e) {
+      toast("Pokladna neodpovídá. Počkejte na ověření předchozí platby, aby se prodej neuložil dvakrát.", true);
+      setTimeout(() => reconcilePendingCheckout(), 2000);
+      saleInFlight = false;
+      state.pendingPay = null;
+      $("pay-confirm").disabled = false;
+      renderCart();
+      return;
+    } finally {
+      clearTimeout(checkTimer);
+    }
+  }
   const existing = loadPendingCheckouts().find((x) => x.sig === sig);
   const checkout_id = existing ? existing.checkout_id : makeCheckoutId();
   const pendingRecord = {
     checkout_id,
     sig,
+    goods_sig,
     cart: state.cart.slice(),
     payment_method: p.method,
     qr_no: qrVs,
