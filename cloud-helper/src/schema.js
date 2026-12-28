@@ -197,14 +197,15 @@ export const REQUIRED_COLUMNS = {
 export class SchemaError extends Error {}
 
 // Columns that exist now, per required table. A missing table has no entry.
+// Uses standard `PRAGMA table_info(table)` (not the `pragma_table_info()` table-valued
+// function, which Cloudflare D1 rejects).
 export async function readColumns(query) {
-  const sql = Object.keys(REQUIRED_COLUMNS)
-    .map((t) => `SELECT '${t}' AS table_name, name AS column_name FROM pragma_table_info('${t}')`)
-    .join(" UNION ALL ");
   const columns = new Map();
-  for (const row of await query(sql)) {
-    if (!columns.has(row.table_name)) columns.set(row.table_name, new Set());
-    columns.get(row.table_name).add(row.column_name);
+  for (const t of Object.keys(REQUIRED_COLUMNS)) {
+    const rows = await query(`PRAGMA table_info(${t})`);
+    if (rows.length > 0) {
+      columns.set(t, new Set(rows.map((r) => r.name)));
+    }
   }
   return columns;
 }

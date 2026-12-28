@@ -47,6 +47,7 @@ try {
   });
   console.log(`D1 ${database}: schema is current (${added} column(s) added).`);
 } catch (e) {
-  console.error(`D1 ${database}: ${e?.message ?? e}`);
+  const detail = [e?.message ?? e, e?.stderr, e?.stdout].filter(Boolean).join("\n");
+  console.error(`D1 ${database}: ${detail}`);
   process.exit(1);
 }
