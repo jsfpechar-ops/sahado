@@ -913,7 +913,6 @@ pub fn refresh_mail_queue_ops_status(state: &Arc<crate::AppState>) {
     );
 }
 
-#[cfg(test)]
 fn ymd(d: Date) -> String {
     d.format(&time::macros::format_description!("[year]-[month]-[day]"))
         .unwrap_or_else(|_| format!("{:04}-{:02}-{:02}", d.year(), d.month() as u8, d.day()))
