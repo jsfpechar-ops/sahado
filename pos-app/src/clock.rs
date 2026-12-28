@@ -15,7 +15,7 @@ const TOLERANCE_SECS: i64 = 60;
 /// Plain http on purpose: with a badly wrong clock every https certificate looks invalid.
 /// Two unrelated companies have to agree, and both answer 204, which the login or error
 /// page of a router does not.
-const TIME_SOURCES: [&str; 2] = ["http://cp.cloudflare.com/generate_204", "http://www.gstatic.com/generate_204"];
+pub const TIME_SOURCES: [&str; 2] = ["http://cp.cloudflare.com/generate_204", "http://www.gstatic.com/generate_204"];
 
 /// The time can't be earlier than this version of the program (2026-12-28).
 const EARLIEST_UNIX: i64 = 1_798_416_000;
@@ -37,14 +37,25 @@ async fn ask(client: &reqwest::Client, url: &str) -> Option<i64> {
     OffsetDateTime::parse(date, &Rfc2822).ok().map(OffsetDateTime::unix_timestamp)
 }
 
-async fn internet_time(sources: [&str; 2]) -> Option<i64> {
-    let client = reqwest::Client::builder()
+async fn ask_both([first, second]: [&str; 2]) -> (Option<i64>, Option<i64>) {
+    let Ok(client) = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()
-        .ok()?;
-    let [first, second] = sources;
-    let (a, b) = tokio::join!(ask(&client, first), ask(&client, second));
+    else {
+        return (None, None);
+    };
+    tokio::join!(ask(&client, first), ask(&client, second))
+}
+
+/// One answer is enough here: it only tells "no internet" from "the EET server is down".
+pub async fn internet_works(sources: [&str; 2]) -> bool {
+    let (a, b) = ask_both(sources).await;
+    a.or(b).is_some()
+}
+
+async fn internet_time(sources: [&str; 2]) -> Option<i64> {
+    let (a, b) = ask_both(sources).await;
     let (a, b) = (a?, b?);
     (a.abs_diff(b) <= 5 && a.min(b) >= EARLIEST_UNIX).then_some(a.max(b))
 }
@@ -178,6 +189,8 @@ mod tests {
         assert_eq!(internet_time([&good, &router]).await, None, "a router page is not an answer");
         assert_eq!(internet_time([&ancient, &ancient]).await, None, "earlier than this program");
         assert_eq!(internet_time([&good, "http://127.0.0.1:1/"]).await, None, "one answer is not enough");
+        assert!(internet_works([&good, "http://127.0.0.1:1/"]).await);
+        assert!(!internet_works([&router, "http://127.0.0.1:1/"]).await);
     }
 
     #[test]

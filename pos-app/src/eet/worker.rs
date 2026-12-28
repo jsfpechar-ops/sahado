@@ -50,6 +50,17 @@ fn note_eet_network_result(reachable: bool) {
     CHECKOUT_SKIP_UNTIL.store(until, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The last receipt reached the EET server, but the server did not process it.
+static SERVER_TROUBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn server_trouble() -> bool {
+    SERVER_TROUBLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn note_server_trouble(trouble: bool) {
+    SERVER_TROUBLE.store(trouble, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn backoff_seconds(attempts: i64) -> i64 {
     // Cap the exponent: 30 * 2^7 = 3840 s already exceeds the 1 h ceiling.
     // Without the cap the multiplication overflows from attempt 59 and aborts
@@ -714,6 +725,7 @@ pub async fn send_outbox_row(
             }
             Err(e) => {
                 note_eet_network_result(false);
+                note_server_trouble(true);
                 let msg = e.to_string();
                 if let Ok(mut db) = state.lock_db() {
                     let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, &msg);
@@ -730,6 +742,7 @@ pub async fn send_outbox_row(
         },
         Err(e) => {
             note_eet_network_result(false);
+            note_server_trouble(!e.is_connect());
             let msg = e.to_string();
             if let Ok(mut db) = state.lock_db() {
                 let _ = release_outbox_retry(&mut db, outbox_id, &claimed.claim_token, &msg);
@@ -746,6 +759,7 @@ pub async fn send_outbox_row(
     };
 
     if let Some(pok) = xml::extract_pok(&text) {
+        note_server_trouble(false);
         let ack_res = match state.lock_db() {
             Ok(mut db) => commit_outbox_ack(
                 &mut db,
@@ -814,6 +828,7 @@ pub async fn send_outbox_row(
     }
 
     if let Some((kod, msg)) = xml::extract_error(&text) {
+        note_server_trouble(kod < 0);
         // `prev_attempts` is the PRE-increment count: ambiguous code 8 gets up to
         // 3 total tries per EET 2.0 spec; negative codes are transient.
         // Permanent GFŘ rejections (2, 3, 4, 6, 7, …) move to 'failed' (H-11).
@@ -850,6 +865,7 @@ pub async fn send_outbox_row(
         return Err(crate::eet::EetError::Server(kod, msg));
     }
 
+    note_server_trouble(true);
     if let Ok(mut db) = state.lock_db() {
         let _ = release_outbox_retry(
             &mut db,

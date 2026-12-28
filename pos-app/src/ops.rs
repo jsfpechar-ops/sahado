@@ -606,9 +606,33 @@ pub fn parse_endpoint_host_port(url: &str) -> Option<String> {
     }
 }
 
-/// Lightweight 3 s TCP connectivity probe to the configured EET host so the
-/// cashier traffic-light shows "Bez internetu (EET)" immediately if Ethernet
-/// drops even before the next sale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EetLink {
+    Ok,
+    ServerDown,
+    NoInternet,
+}
+
+/// `server_trouble`: the server accepts connections but did not process the last receipt.
+async fn eet_link(host_port: &str, server_trouble: bool, internet: [&str; 2]) -> EetLink {
+    let connected = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::net::TcpStream::connect(host_port),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    match (connected, server_trouble) {
+        (true, false) => EetLink::Ok,
+        (true, true) => EetLink::ServerDown,
+        (false, _) if crate::clock::internet_works(internet).await => EetLink::ServerDown,
+        (false, _) => EetLink::NoInternet,
+    }
+}
+
+/// Connectivity check of the configured EET host, so the cashier's status label
+/// tells about an outage even before the next sale.
 pub async fn probe_eet_connectivity(state: &Arc<AppState>) -> bool {
     let Ok(endpoint) = state.read_cfg().map(|c| c.eet_endpoint().to_string()) else {
         return false;
@@ -616,26 +640,22 @@ pub async fn probe_eet_connectivity(state: &Arc<AppState>) -> bool {
     let Some(host_port) = parse_endpoint_host_port(&endpoint) else {
         return false;
     };
-    let ok = matches!(
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            tokio::net::TcpStream::connect(&host_port),
-        )
-        .await,
-        Ok(Ok(_))
-    );
-    if ok {
-        set_status(state, "eet_online", "ok", None, &format!("připojení k EET OK ({host_port})"));
-    } else {
-        set_status(
-            state,
-            "eet_online",
+    let link = eet_link(&host_port, crate::eet::worker::server_trouble(), crate::clock::TIME_SOURCES).await;
+    let (level, code, msg) = match link {
+        EetLink::Ok => ("ok", None, format!("připojení k EET OK ({host_port})")),
+        EetLink::ServerDown => (
             "warn",
-            Some(Code::EetSendFail.as_str()),
-            &format!("bez internetu nebo EET server nedostupný ({host_port})"),
-        );
-    }
-    ok
+            Some(Code::EetServerDown.as_str()),
+            format!("internet funguje, server EET neodpovídá ({host_port})"),
+        ),
+        EetLink::NoInternet => {
+            // What failed without internet says nothing about the server.
+            crate::eet::worker::note_server_trouble(false);
+            ("warn", Some(Code::EetSendFail.as_str()), format!("internet nefunguje ({host_port})"))
+        }
+    };
+    set_status(state, "eet_online", level, code, &msg);
+    link == EetLink::Ok
 }
 
 /// Pure traffic-light decision for the cashier top-bar pill (easy to unit-test).
@@ -645,7 +665,7 @@ pub fn evaluate_traffic_light(
     unsent_count: i64,
     failed_count: i64,
     hours_left_48h: Option<i64>,
-    eet_online: Option<bool>,
+    link: EetLink,
     db_level: &str,
     ram_level: &str,
     disk_level: &str,
@@ -680,6 +700,13 @@ pub fn evaluate_traffic_light(
         );
     }
     if let Some(h) = hours_left_48h {
+        if h <= 6 && link == EetLink::ServerDown {
+            return (
+                "error",
+                format!("Server EET nejde, zbývá {h} h"),
+                format!("Internet funguje, ale server finančního úřadu neodpovídá. Účtenky čekají na odeslání: {unsent_count}. Zavolejte technika."),
+            );
+        }
         if h <= 6 {
             return (
                 "error",
@@ -692,13 +719,27 @@ pub fn evaluate_traffic_light(
     // --- AMBER: 48h offline clock running or non-fatal warning ---
     if unsent_count > 0 {
         let h = hours_left_48h.unwrap_or(48);
+        if link == EetLink::ServerDown {
+            return (
+                "warn",
+                "Server EET nejde, prodávejte dál".into(),
+                format!("Prodávejte dál. Internet funguje, ale server finančního úřadu neodpovídá. Účtenky čekají na odeslání: {unsent_count}. Odešlou se samy, zbývá {h} h."),
+            );
+        }
         return (
             "warn",
-            if eet_online == Some(false) { "Internet nejde, prodávejte dál".into() } else { format!("Odesílám účtenky: {unsent_count}") },
+            if link == EetLink::NoInternet { "Internet nejde, prodávejte dál".into() } else { format!("Odesílám účtenky: {unsent_count}") },
             format!("Prodávejte dál. Účtenky čekají na odeslání: {unsent_count}. Odešlou se samy, zbývá {h} h. Zkontrolujte internet."),
         );
     }
-    if eet_online == Some(false) {
+    if link == EetLink::ServerDown {
+        return (
+            "warn",
+            "Server EET nejde, prodávejte dál".into(),
+            "Prodávejte dál. Internet funguje, ale server finančního úřadu neodpovídá. Účtenky se odešlou samy, až zase půjde.".into(),
+        );
+    }
+    if link == EetLink::NoInternet {
         return (
             "warn",
             "Internet nejde, prodávejte dál".into(),
@@ -763,8 +804,11 @@ pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .ok();
+        let server_down = db
+            .query_row("SELECT code FROM ops_status WHERE key='eet_online'", [], |r| r.get::<_, Option<String>>(0))
+            .is_ok_and(|c| c.as_deref() == Some(Code::EetServerDown.as_str()));
         let lvls = (
-            get_lvl("eet_online"),
+            (get_lvl("eet_online"), server_down),
             get_lvl("db").unwrap_or_else(|| "ok".into()),
             get_lvl("ram").unwrap_or_else(|| "ok".into()),
             get_lvl("disk").unwrap_or_else(|| "ok".into()),
@@ -788,13 +832,18 @@ pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
         None
     };
 
-    let eet_online = levels.0.as_deref().map(|l| l == "ok");
+    let eet_online = levels.0 .0.as_deref().map(|l| l == "ok");
+    let link = match (eet_online, levels.0 .1) {
+        (Some(false), true) => EetLink::ServerDown,
+        (Some(false), false) => EetLink::NoInternet,
+        _ => EetLink::Ok,
+    };
     let (mut level, mut label, mut detail) = evaluate_traffic_light(
         signer_loaded,
         unsent_count,
         failed_count,
         hours_left_48h,
-        eet_online,
+        link,
         &levels.1,
         &levels.2,
         &levels.3,
@@ -2442,6 +2491,7 @@ pub const EVENTS_RETENTION: i64 = 2000;
 #[allow(dead_code)]
 pub enum Code {
     EetSendFail,
+    EetServerDown,
     EetWarning,
     EetCertMissing,
     EetCertExpiry,
@@ -2465,6 +2515,7 @@ impl Code {
     pub fn as_str(&self) -> &'static str {
         match self {
             Code::EetSendFail => "EET_SEND_FAIL",
+            Code::EetServerDown => "EET_SERVER_DOWN",
             Code::EetWarning => "EET_WARNING",
             Code::EetCertMissing => "EET_CERT_MISSING",
             Code::EetCertExpiry => "EET_CERT_EXPIRY",
@@ -2996,32 +3047,77 @@ mod tests {
     #[test]
     fn traffic_light_reports_green_48h_amber_and_red_compliance_states() {
         // Everything healthy -> green
-        let (lvl, lbl, _) = evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "ok", "ok", "ok", "ok");
+        let (lvl, lbl, _) = evaluate_traffic_light(true, 0, 0, None, EetLink::Ok, "ok", "ok", "ok", "ok", "ok");
         assert_eq!((lvl, lbl.as_str()), ("ok", "Vše v pořádku"));
 
         // Internet down with 0 queued -> amber
-        let (lvl, lbl, _) = evaluate_traffic_light(true, 0, 0, None, Some(false), "ok", "ok", "ok", "ok", "ok");
+        let (lvl, lbl, _) = evaluate_traffic_light(true, 0, 0, None, EetLink::NoInternet, "ok", "ok", "ok", "ok", "ok");
         assert_eq!(lvl, "warn");
         assert!(lbl.contains("Internet nejde"));
 
         // 3 receipts queued offline with 46h left -> amber with countdown
-        let (lvl, _, detail) = evaluate_traffic_light(true, 3, 0, Some(46), Some(false), "ok", "ok", "ok", "ok", "ok");
+        let (lvl, _, detail) = evaluate_traffic_light(true, 3, 0, Some(46), EetLink::NoInternet, "ok", "ok", "ok", "ok", "ok");
         assert_eq!(lvl, "warn");
         assert!(detail.contains("46 h") && detail.contains("3"));
 
         // <= 6h left on 48h window -> RED urgent warning
-        let (lvl, lbl, _) = evaluate_traffic_light(true, 2, 0, Some(4), Some(false), "ok", "ok", "ok", "ok", "ok");
+        let (lvl, lbl, _) = evaluate_traffic_light(true, 2, 0, Some(4), EetLink::NoInternet, "ok", "ok", "ok", "ok", "ok");
         assert_eq!(lvl, "error");
         assert!(lbl.contains("internet") && lbl.contains("4 h"));
 
         // Missing EET cert -> RED
-        let (lvl, lbl, _) = evaluate_traffic_light(false, 0, 0, None, Some(true), "ok", "ok", "ok", "ok", "error");
+        let (lvl, lbl, _) = evaluate_traffic_light(false, 0, 0, None, EetLink::Ok, "ok", "ok", "ok", "ok", "error");
         assert_eq!(lvl, "error");
         assert!(lbl.contains("certifikát"));
 
         // Critical RAM -> RED; low RAM -> AMBER
-        assert_eq!(evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "error", "ok", "ok", "ok").0, "error");
-        assert_eq!(evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "warn", "ok", "ok", "ok").0, "warn");
+        assert_eq!(evaluate_traffic_light(true, 0, 0, None, EetLink::Ok, "ok", "error", "ok", "ok", "ok").0, "error");
+        assert_eq!(evaluate_traffic_light(true, 0, 0, None, EetLink::Ok, "ok", "warn", "ok", "ok", "ok").0, "warn");
+    }
+
+    #[test]
+    fn an_outage_of_the_tax_office_server_is_not_blamed_on_the_internet() {
+        let light = |unsent, hours| {
+            evaluate_traffic_light(true, unsent, 0, hours, EetLink::ServerDown, "ok", "ok", "ok", "ok", "ok")
+        };
+        for (unsent, hours, level) in [(0, None, "warn"), (3, Some(46), "warn"), (3, Some(4), "error")] {
+            let (lvl, label, detail) = light(unsent, hours);
+            assert_eq!(lvl, level);
+            assert!(label.starts_with("Server EET nejde"), "{label}");
+            assert!(detail.contains("Internet funguje"), "{detail}");
+        }
+
+        let state = test_state();
+        *state.signer.write().unwrap() = Some(
+            crate::eet::signer::Signer::from_p12(&std::fs::read("testdata/legacy.p12").unwrap(), "aaaa1111").unwrap(),
+        );
+        let label = |code: Code| {
+            set_status(&state, "eet_online", "warn", Some(code.as_str()), "x");
+            traffic_light_signal(&state)["label"].as_str().unwrap().to_string()
+        };
+        assert_eq!(label(Code::EetServerDown), "Server EET nejde, prodávejte dál");
+        assert_eq!(label(Code::EetSendFail), "Internet nejde, prodávejte dál");
+    }
+
+    #[tokio::test]
+    async fn no_internet_and_a_dead_server_are_told_apart() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const DEAD: &str = "http://127.0.0.1:1/";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alive = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let _ = s.read(&mut [0u8; 1024]).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 204 No Content\r\nDate: Mon, 28 Dec 2026 17:00:00 GMT\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let web = format!("http://{alive}/");
+        assert_eq!(eet_link(&alive, false, [DEAD, DEAD]).await, EetLink::Ok);
+        assert_eq!(eet_link(&alive, true, [DEAD, DEAD]).await, EetLink::ServerDown);
+        assert_eq!(eet_link("127.0.0.1:1", false, [DEAD, &web]).await, EetLink::ServerDown);
+        assert_eq!(eet_link("127.0.0.1:1", true, [DEAD, DEAD]).await, EetLink::NoInternet);
     }
 
     #[test]
