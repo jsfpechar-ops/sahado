@@ -118,7 +118,7 @@ pub fn process_rss_bytes() -> Option<u64> {
     (ok != 0 && pmc.working_set_size > 0).then_some(pmc.working_set_size as u64)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn process_rss_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in text.lines() {
@@ -126,6 +126,11 @@ pub fn process_rss_bytes() -> Option<u64> {
             return rest.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb * 1024);
         }
     }
+    None
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn process_rss_bytes() -> Option<u64> {
     None
 }
 
@@ -186,15 +191,12 @@ pub fn cpu_usage_pct() -> Option<f64> {
     Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn cpu_usage_pct() -> Option<f64> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
     let line = text.lines().next()?.strip_prefix("cpu ")?;
     let nums: Vec<u64> = line.split_whitespace().filter_map(|s| s.parse().ok()).collect();
-    if nums.len() < 4 {
-        return None;
-    }
-    let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
+    let idle = nums.get(3).copied()?.saturating_add(nums.get(4).copied().unwrap_or(0));
     let total: u64 = nums.iter().copied().sum();
     static PREV: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
     let prev = {
@@ -210,6 +212,11 @@ pub fn cpu_usage_pct() -> Option<f64> {
     }
     let busy = d_total.saturating_sub(d_idle);
     Some(((busy as f64 / d_total as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn cpu_usage_pct() -> Option<f64> {
+    None
 }
 
 /// Free and total disk space `(free_bytes, total_bytes)` for the volume holding `path`.
@@ -517,10 +524,8 @@ pub fn check_memory_health(state: &Arc<AppState>) {
 pub fn parse_endpoint_host_port(url: &str) -> Option<String> {
     let (default_port, rest) = if let Some(r) = url.trim().strip_prefix("https://") {
         (443u16, r)
-    } else if let Some(r) = url.trim().strip_prefix("http://") {
-        (80u16, r)
     } else {
-        return None;
+        (80u16, url.trim().strip_prefix("http://")?)
     };
     let authority = rest.split('/').next()?.trim();
     if authority.is_empty() {
@@ -566,6 +571,7 @@ pub async fn probe_eet_connectivity(state: &Arc<AppState>) -> bool {
 }
 
 /// Pure traffic-light decision for the cashier top-bar pill (easy to unit-test).
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_traffic_light(
     signer_loaded: bool,
     unsent_count: i64,
@@ -1674,10 +1680,7 @@ pub fn should_apply_auto_update(
     if restore_session_active {
         return false;
     }
-    match last_sale_age_secs {
-        Some(age) if age < AUTO_UPDATE_IDLE_SECS => false,
-        _ => true,
-    }
+    !matches!(last_sale_age_secs, Some(age) if age < AUTO_UPDATE_IDLE_SECS)
 }
 
 /// May a waiting update be installed now, at the start of the shop's day?
@@ -2000,6 +2003,7 @@ pub fn has_configured_printer(cfg: &crate::config::Config) -> bool {
 /// Prints at most once per Prague calendar day when `enabled`, once the local
 /// hour reaches `target_hour`, and only if the shop had at least one sale or
 /// storno that day. On printer error, retries after a 10-minute cooldown.
+#[allow(clippy::too_many_arguments)]
 pub fn should_run_auto_z_report(
     enabled: bool,
     target_hour: u8,
@@ -2748,14 +2752,16 @@ mod tests {
 
     #[test]
     fn hardware_health_detects_present_and_missing_devices() {
-        let mut hw = crate::config::HardwareCfg::default();
-        hw.printer_transport = "windows_spooler".into();
-        hw.printer_port = "XP-80C".into();
-        hw.pole_transport = "serial".into();
-        hw.pole_port = "COM4".into();
-        hw.pole_usb_vid = Some(0x10C4);
-        hw.pole_usb_pid = Some(0xEA60);
-        hw.scanner_mode = "keyboard_wedge".into();
+        let mut hw = crate::config::HardwareCfg {
+            printer_transport: "windows_spooler".into(),
+            printer_port: "XP-80C".into(),
+            pole_transport: "serial".into(),
+            pole_port: "COM4".into(),
+            pole_usb_vid: Some(0x10C4),
+            pole_usb_pid: Some(0xEA60),
+            scanner_mode: "keyboard_wedge".into(),
+            ..Default::default()
+        };
 
         // Mock mode is always OK.
         let empty_scan = crate::hardware::discovery::HardwareScanResult {
@@ -3136,15 +3142,23 @@ mod tests {
     #[test]
     fn process_rss_and_uptime_report_valid_metrics() {
         init_boot_time();
-        let rss = process_rss_bytes().expect("process_rss_bytes should succeed on Windows/Linux");
-        assert!(rss > 0, "working set must be > 0 bytes");
         assert!(uptime_secs() < 3600);
         let _ = cpu_usage_pct(); // primes baseline
         if let Some(pct) = cpu_usage_pct() {
             assert!((0.0..=100.0).contains(&pct));
         }
-        assert!(os_uptime_secs().is_some());
-        assert!(process_handle_count().unwrap_or(0) > 0);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let rss = process_rss_bytes().expect("process RSS is readable on Windows and Linux");
+            assert!(rss > 0, "working set must be > 0 bytes");
+            assert!(os_uptime_secs().is_some());
+            assert!(process_handle_count().unwrap_or(0) > 0);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            assert!(process_rss_bytes().is_none(), "no RSS reading without a supported OS path");
+            assert!(cpu_usage_pct().is_none(), "no CPU reading without a supported OS path");
+        }
         #[cfg(windows)]
         {
             let (free, total) = disk_space_bytes(std::path::Path::new(".")).expect("disk space on Windows");
