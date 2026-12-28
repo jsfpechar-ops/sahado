@@ -240,6 +240,15 @@ pub fn daily_summary(conn: &Connection, date: &str) -> Value {
     row
 }
 
+/// A restore point ready to upload. `captured_at` is taken before the copy is read, so every
+/// sale committed before it is in the copy; `last_receipt_no` is the newest sale in the copy.
+struct PackedSnapshot {
+    zip: PathBuf,
+    name: String,
+    captured_at: String,
+    last_receipt_no: i64,
+}
+
 fn pack_db_snapshot(
     db_path: &Path,
     job_dir: &Path,
@@ -247,8 +256,9 @@ fn pack_db_snapshot(
     install_id: &str,
     mode: &str,
     config_snapshot: &Value,
-) -> Result<(PathBuf, String), String> {
+) -> Result<PackedSnapshot, String> {
     let tmp = job_dir.join(format!("snapshot_{mode}.db"));
+    let captured_at = db::now_rfc3339();
     let src = db::open(db_path).map_err(|e| e.to_string())?;
     let escaped = tmp.to_string_lossy().replace('\'', "''");
     src.execute_batch(&format!("VACUUM INTO '{escaped}'"))
@@ -258,16 +268,17 @@ fn pack_db_snapshot(
     // Stamp mode + non-secret shop/hardware snapshot into the isolated copy
     // (never touches the live DB) and fold back to DELETE journal mode so the
     // zipped file is a single self-contained SQLite image.
-    let created_at = db::now_rfc3339();
-    {
+    let last_receipt_no = {
         let snap = Connection::open(&tmp).map_err(|e| e.to_string())?;
         db::migrate(&snap).map_err(|e| e.to_string())?;
         db::set_meta(&snap, "backup_mode", mode).map_err(|e| e.to_string())?;
-        db::set_meta(&snap, "backup_created_at", &created_at).map_err(|e| e.to_string())?;
+        db::set_meta(&snap, "backup_created_at", &captured_at).map_err(|e| e.to_string())?;
         db::set_meta(&snap, "config_snapshot", &config_snapshot.to_string())
             .map_err(|e| e.to_string())?;
+        let last_receipt_no = inspect_db(&snap)?.last_receipt_no;
         let _ = snap.execute_batch("PRAGMA journal_mode=DELETE;");
-    }
+        last_receipt_no
+    };
 
     let zipped = job_dir.join("restore_point.zip");
     let zipping = crate::archive::zip_file("pos.db", &tmp, &zipped);
@@ -277,7 +288,12 @@ fn pack_db_snapshot(
     // keeps days, not the last few hours. The install id keeps a replacement PC
     // from writing over the old PC's copies.
     let day = db::prague_today_ymd();
-    Ok((zipped, format!("{device_id}_{mode}_{day}_{install_id}.zip")))
+    Ok(PackedSnapshot {
+        zip: zipped,
+        name: format!("{device_id}_{mode}_{day}_{install_id}.zip"),
+        captured_at,
+        last_receipt_no,
+    })
 }
 
 /// Size of one uploaded part. Each part is its own request, so it stays well under
@@ -532,11 +548,17 @@ async fn upload_backup_in_parts(state: &Arc<AppState>, part_bytes: usize) -> Res
     let job_dir = job.path().to_path_buf();
     let mode_c = mode.clone();
     let install_id_bg = install_id.clone();
-    let (zip_path, name) = tokio::task::spawn_blocking(move || {
+    let packed = tokio::task::spawn_blocking(move || {
         pack_db_snapshot(&db_path, &job_dir, &device_id, &install_id_bg, &mode_c, &config_snapshot)
     })
     .await
     .map_err(|e| e.to_string())??;
+    let PackedSnapshot {
+        zip: zip_path,
+        name,
+        captured_at,
+        last_receipt_no,
+    } = packed;
     let zip_len = std::fs::metadata(&zip_path).map_err(|e| e.to_string())?.len() as usize;
     let (size_level, size_code, size_msg) = classify_backup_size(zip_len);
     crate::ops::set_status(state, "backup_size", size_level, size_code, &size_msg);
@@ -568,7 +590,7 @@ async fn upload_backup_in_parts(state: &Arc<AppState>, part_bytes: usize) -> Res
     let upload_id = random_token_hex();
     if upload_parts(state, &base, &mode, &upload_id, &zip_path, &plan).await? {
         let url = format!("{base}/api/backup/commit?upload={upload_id}&mode={mode}");
-        let manifest = manifest_json(&name, &mode, &install_id, &plan);
+        let manifest = manifest_json(&name, &mode, &install_id, &plan, &captured_at, last_receipt_no);
         let (status, text) =
             send_backup_bytes(state, &url, "application/json", manifest.into_bytes()).await?;
         if !status.is_success() {
@@ -632,12 +654,21 @@ async fn upload_parts(
     Ok(true)
 }
 
-fn manifest_json(name: &str, mode: &str, install_id: &str, plan: &UploadPlan) -> String {
+fn manifest_json(
+    name: &str,
+    mode: &str,
+    install_id: &str,
+    plan: &UploadPlan,
+    captured_at: &str,
+    last_receipt_no: i64,
+) -> String {
     json!({
         "format_version": 1,
         "mode": mode,
         "name": name,
         "install_id": install_id,
+        "captured_at": captured_at,
+        "last_receipt_no": last_receipt_no,
         "total_size": plan.total_size,
         "sha256": plan.sha256,
         "parts": plan
@@ -724,18 +755,68 @@ pub async fn sync_archives(state: &Arc<AppState>) -> Result<(usize, usize), Stri
         .filter(|n| n.starts_with(&prefix) && n.ends_with(".db.zip") && !n.contains(['/', '\\']))
         .map(String::from)
         .collect();
+    // An archive counts as synced only when the cloud holds the same bytes under its name.
+    // Same name, other bytes: nothing is uploaded or overwritten, and the PC reports it.
+    let mut remote_digests = std::collections::HashMap::new();
+    if let Some(map) = list.get("digests").and_then(Value::as_object) {
+        for (name, digest) in map {
+            if let Some(d) = digest.as_str() {
+                remote_digests.insert(name.clone(), d.to_ascii_lowercase());
+            }
+        }
+    }
     let local = crate::archive::archive_files(&dir, &mode);
     let (mut sent, mut fetched) = (0, 0);
-    for name in local.iter().filter(|n| !remote.contains(n)) {
-        let blob = std::fs::read(dir.join(name)).map_err(|e| e.to_string())?;
-        send(client.post(format!("{worker_url}/api/archive?name={name}&mode={mode}")).body(blob)).await?;
-        sent += 1;
+    let mut conflicts: Vec<String> = Vec::new();
+    for name in &local {
+        let path = dir.join(name);
+        let local_digest = sha256_file(&path)?;
+        if remote.contains(name) {
+            let remote_digest = match remote_digests.get(name) {
+                Some(d) => d.clone(),
+                None => hex_string(&Sha256::digest(
+                    send(client.get(format!("{worker_url}/api/archive?name={name}"))).await?,
+                )),
+            };
+            if remote_digest != local_digest {
+                conflicts.push(name.clone());
+            }
+            continue;
+        }
+        let blob = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let mut req = client
+            .post(format!("{worker_url}/api/archive?name={name}&mode={mode}"))
+            .timeout(crate::BIG_TRANSFER_TIMEOUT)
+            .body(blob);
+        for (k, v) in auth_headers(state) {
+            req = req.header(k, v);
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        if resp.status() == reqwest::StatusCode::CONFLICT {
+            conflicts.push(name.clone());
+            continue;
+        }
+        if !resp.status().is_success() {
+            return Err(format!("worker {}", resp.status()));
+        }
+        let stored: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if stored.get("sha256").and_then(Value::as_str) == Some(local_digest.as_str()) {
+            sent += 1;
+        } else {
+            conflicts.push(name.clone());
+        }
     }
     for name in remote.iter().filter(|n| !local.contains(n)) {
         let data = send(client.get(format!("{worker_url}/api/archive?name={name}"))).await?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         std::fs::write(dir.join(name), data).map_err(|e| e.to_string())?;
         fetched += 1;
+    }
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "archivy se neshodují s internetem, nebyly odeslány: {} — místní kopie zůstává na tomto PC, zkontrolujte je",
+            conflicts.join(", ")
+        ));
     }
     Ok((sent, fetched))
 }
@@ -1753,7 +1834,9 @@ mod tests {
 
         let job = dir.join("job");
         std::fs::create_dir_all(&job).unwrap();
-        let (zip, name) = pack_db_snapshot(&db_path, &job, "pokladna-01", "abc123", "production", &cfg_snap).unwrap();
+        let packed = pack_db_snapshot(&db_path, &job, "pokladna-01", "abc123", "production", &cfg_snap).unwrap();
+        assert_eq!(packed.last_receipt_no, 1);
+        let (zip, name) = (packed.zip, packed.name);
         assert!(name.starts_with("pokladna-01_production_"));
         assert!(name.ends_with("_abc123.zip"));
 
@@ -2180,7 +2263,7 @@ mod tests {
         let job = root.join("job");
         std::fs::create_dir_all(&job).unwrap();
         let install = install_id(&old.db.lock().unwrap()).unwrap();
-        let (zip, name) = pack_db_snapshot(
+        let packed = pack_db_snapshot(
             &old.read_cfg().unwrap().db_path(),
             &job,
             "shop-01",
@@ -2189,6 +2272,7 @@ mod tests {
             &build_non_secret_config_snapshot(&old.read_cfg().unwrap()),
         )
         .unwrap();
+        let (zip, name) = (packed.zip, packed.name);
         let url = format!("{}/api/backup?name={name}&mode=production", cloud.url);
         let body = std::fs::read(&zip).unwrap();
         assert!(block(post_raw(&old, url, body)).status().is_success());
@@ -2198,6 +2282,52 @@ mod tests {
         assert_eq!(preview["snapshot"]["sale_count"], 4);
         block(commit_staged_restore(&fresh, restore_options(&preview))).unwrap();
         assert_eq!(inspect_db(&fresh.db.lock().unwrap()).unwrap().sale_count, 4);
+    }
+
+    #[test]
+    fn manifest_names_the_install_and_the_snapshot_it_covers() {
+        let plan = UploadPlan {
+            total_size: 3,
+            sha256: "ab".into(),
+            parts: vec![PartPlan {
+                index: 0,
+                offset: 0,
+                size: 3,
+                sha256: "cd".into(),
+            }],
+        };
+        let manifest: Value = serde_json::from_str(&manifest_json(
+            "shop-01_production_2026-12-28_pc1.zip",
+            "production",
+            "pc1",
+            &plan,
+            "2026-12-28T10:00:00+01:00",
+            42,
+        ))
+        .unwrap();
+        assert_eq!(manifest["install_id"], "pc1");
+        assert_eq!(manifest["captured_at"], "2026-12-28T10:00:00+01:00");
+        assert_eq!(manifest["last_receipt_no"], 42);
+    }
+
+    #[test]
+    fn archive_with_other_bytes_under_the_same_name_is_reported_not_synced() {
+        let cloud = Loopback::start("shop-01");
+        let root = test_dir("archive_conflict");
+        let first = register(&root.join("first"), &cloud, "production");
+        let second = register(&root.join("second"), &cloud, "production");
+        let name = "archive_production_2026.db.zip";
+        let archive_dir = |state: &Arc<AppState>| state.read_cfg().unwrap().backup_dir().join("archive");
+        std::fs::create_dir_all(archive_dir(&first)).unwrap();
+        std::fs::write(archive_dir(&first).join(name), b"register A books").unwrap();
+        std::fs::create_dir_all(archive_dir(&second)).unwrap();
+        std::fs::write(archive_dir(&second).join(name), b"register B books").unwrap();
+
+        assert_eq!(block(sync_archives(&first)).unwrap(), (1, 0));
+        let err = block(sync_archives(&second)).expect_err("a different archive must not count as synced");
+        assert!(err.contains(name), "the warning names the archive: {err}");
+        assert_eq!(block(sync_archives(&first)).unwrap(), (0, 0), "the matching copy is already synced");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

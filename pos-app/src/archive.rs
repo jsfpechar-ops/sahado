@@ -222,8 +222,7 @@ pub fn parse_archive_name(name: &str, mode: &str) -> Option<(i32, u32)> {
 pub fn newest_archive_for_year(dir: &Path, mode: &str, year: i32) -> Option<String> {
     archive_files(dir, mode)
         .into_iter()
-        .filter(|n| parse_archive_name(n, mode).is_some_and(|(y, _)| y == year))
-        .next_back()
+        .rfind(|n| parse_archive_name(n, mode).is_some_and(|(y, _)| y == year))
 }
 
 /// Months ("YYYY-MM") with sales in the yearly archives of one mode. Only the
@@ -818,14 +817,21 @@ mod tests {
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
 
-        let this_year = crate::db::prague_now().year();
+        let today = crate::db::prague_now();
+        let this_year = today.year();
+        let recent_end = today.date() - time::Duration::days(1);
+        let recent_export_year = recent_end.year();
+        let recent_export_month = recent_end.month() as u8;
+        let recent_start = (today.date() - time::Duration::days(recent_days))
+            .format(&time::macros::format_description!("[year]-[month]-[day]"))
+            .unwrap();
         let d = dir("checkout_maintenance");
         std::fs::create_dir_all(&d).unwrap();
         let path = d.join("pos.db");
         let conn = db::open(&path).unwrap();
         db::migrate(&conn).unwrap();
         let history = seed_days(&conn, "2021-01-01", 1, history_days, per_day);
-        let recent = seed_days(&conn, &format!("{this_year}-11-01"), history + 1, recent_days, per_day);
+        let recent = seed_days(&conn, &recent_start, history + 1, recent_days, per_day);
         let live = Mutex::new(conn);
         let holds: Mutex<Vec<(&'static str, f64, f64)>> = Mutex::new(Vec::new());
         let checkouts: Mutex<(Vec<f64>, Vec<f64>)> = Mutex::new((Vec::new(), Vec::new()));
@@ -836,6 +842,17 @@ mod tests {
         let rates = crate::config::VatRates { basic: 21, reduced: 12, exempt: 0 };
         let (started, maintenance_on, done, stop) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
         let checkout_count = std::sync::atomic::AtomicI64::new(0);
+
+        // A panicking thread sets both flags so its siblings stop instead of waiting on it.
+        struct HaltOnPanic<'a>(&'a AtomicBool, &'a AtomicBool);
+        impl Drop for HaltOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.store(true, SeqCst);
+                    self.1.store(true, SeqCst);
+                }
+            }
+        }
 
         // Waits for the lock like a checkout does, and records how long it waited and held it.
         fn locked<R>(
@@ -857,6 +874,7 @@ mod tests {
 
         std::thread::scope(|s| {
             s.spawn(|| {
+                let _halt = HaltOnPanic(&stop, &done);
                 let mut n = 0i64;
                 while !stop.load(SeqCst) {
                     let during = maintenance_on.load(SeqCst);
@@ -877,6 +895,7 @@ mod tests {
             });
 
             s.spawn(|| {
+                let _halt = HaltOnPanic(&stop, &done);
                 std::thread::sleep(Duration::from_millis(1500));
                 started.store(true, SeqCst);
                 maintenance_on.store(true, SeqCst);
@@ -912,15 +931,19 @@ mod tests {
             });
 
             s.spawn(|| {
+                let _halt = HaltOnPanic(&stop, &done);
                 while !started.load(SeqCst) {
+                    if stop.load(SeqCst) {
+                        return;
+                    }
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 loop {
                     let t = Instant::now();
                     let snapshot = db::open_read_only(&path).unwrap();
                     with_month(&snapshot, &d.join("archive"), "production", 2021, 1, |c| crate::mailer::build_prehled_dph_csv(c, 2021, 1)).unwrap();
-                    with_month(&snapshot, &d.join("archive"), "production", this_year, 12, |c| {
-                        crate::mailer::build_ucetni_doklady_csv(c, this_year, 12, false)
+                    with_month(&snapshot, &d.join("archive"), "production", recent_export_year, recent_export_month, |c| {
+                        crate::mailer::build_ucetni_doklady_csv(c, recent_export_year, recent_export_month, false)
                     })
                     .unwrap();
                     drop(snapshot);

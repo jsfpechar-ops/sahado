@@ -1,5 +1,7 @@
--- D1 schema for pos-helper. Apply with:
+-- D1 schema for pos-helper, complete for a fresh database. Apply with:
 --   wrangler d1 execute pos-helper-db --file=schema.sql
+-- An existing database is brought up to this schema by upgrade-d1.mjs (src/schema.js),
+-- which must be kept in step with this file.
 
 CREATE TABLE IF NOT EXISTS devices (
   device_id  TEXT PRIMARY KEY,

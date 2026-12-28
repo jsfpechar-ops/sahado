@@ -10,7 +10,7 @@ body { font-family: "Segoe UI", Arial, sans-serif; background: #d5dce6; color: #
 /* Persistent warnings (test bar, print failure, hardware) form one measured stack at the top.
    app.js writes its height to --banner-stack-h; every window starts under it, so no window covers a warning or its button. */
 .header-stack { position: sticky; top: 0; z-index: 60; flex: none; }
-#banner { position: relative; height: 29px; flex: none; white-space: nowrap; overflow: hidden; }
+#banner { position: relative; min-height: 29px; flex: none; overflow: hidden; }
 .ops-banner { background: #f9a825; color: #1c1c1c; }
 .ops-banner a { color: #1c1c1c; }
 #print-fail-bar { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px 10px; }
@@ -531,6 +531,11 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 @media (max-height: 560px) {
   .gk-keypad button { min-height: 44px; padding: 5px 6px; font-size: 1.2rem; }
   .cart-empty { padding: 8px; }
+  /* Test-mode or stop-selling text and the print-retry bar share the header; keep it slim. */
+  .banner { padding: 3px 8px; }
+  #print-fail-bar { padding: 3px 8px; gap: 8px; flex-wrap: nowrap; }
+  #print-fail-bar > span { min-width: 0; }
+  #print-fail-retry { padding: 6px 12px; }
 }
 /* Phone-sized: one column, the page scrolls, Pay stays at the bottom. */
 @media (max-width: 700px) {

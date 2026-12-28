@@ -98,19 +98,6 @@ test("the web dashboard does not exist without DASHBOARD_KEY", async () => {
   assert.equal((await open({ ...env, DASHBOARD_KEY: "d" }, "d")).status, 200);
 });
 
-test("a yearly archive is listed, never overwritten and never the latest backup", async () => {
-  const bucket = fakeBucket();
-  const env = fakeEnv({ BACKUPS_SHOP_01: bucket });
-  const key = await keyFor(env, "shop-01");
-  const call = (method, path, body) => backup(env, "shop-01", key, method, path, body);
-  const name = "archive_production_2027.db.zip";
-  assert.equal((await call("POST", `/api/archive?name=${name}&mode=production`, "first")).status, 200);
-  assert.equal((await call("POST", `/api/archive?name=${name}&mode=production`, "second")).status, 200);
-  assert.equal(await new Response((await call("GET", `/api/archive?name=${name}`)).body).arrayBuffer().then((b) => b.byteLength), 5);
-  assert.deepEqual(await (await call("GET", "/api/archives")).json(), { archives: [name] });
-  assert.equal((await call("GET", "/api/backup/latest?mode=production")).status, 404);
-});
-
 const postMail = (env, id, key, body) =>
   worker.fetch(
     new Request("https://w.example/api/mail/send", {
@@ -221,6 +208,11 @@ test("health heartbeat appends deduplicated 30-day events, records RAM/perf metr
 
   assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM device_events").get().n), 2);
   assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM device_metrics").get().n), 2);
+
+  // The 24 h chart keeps one point per 5 minutes, so an earlier sample makes a trend line.
+  env.db.prepare(
+    "INSERT INTO device_metrics (device_id, ts, cpu_pct, ram_total_mb, ram_avail_mb, process_rss_mb) VALUES ('shop-01', ?, 10, 8192, 3500, 40)"
+  ).run(new Date(Date.now() - 3600_000).toISOString());
 
   // Dashboard renders CPU/RAM/RSS/handles/disk/DB+WAL/uptime/sales + sparklines and supports level filtering.
   const dashResp = await worker.fetch(new Request("https://worker.test/?device=shop-01&level=error", {

@@ -1,7 +1,6 @@
 -- Upgrade for a D1 database created before chunked backups (format version 1).
--- Run ONCE per database; setup.sh runs it and ignores "duplicate column" on re-runs:
---   wrangler d1 execute pos-helper-db --remote --file=migrations/0002_chunked_backups.sql
--- A fresh database gets these columns from schema.sql and does not need this file.
+-- Reference only: src/schema.js applies this step idempotently, in order, and
+-- upgrade-d1.mjs runs it. Do not run this file by hand.
 
 ALTER TABLE backups ADD COLUMN mode TEXT;
 ALTER TABLE backups ADD COLUMN format TEXT NOT NULL DEFAULT 'object';

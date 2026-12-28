@@ -7,22 +7,26 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { spawn } = require("node:child_process");
 const { chromium } = require("playwright");
-const { startApp, fakeEet, openCashier } = require("./helpers.cjs");
+const { startApp, fakeEet, openCashier, configFor, freePort, binary, sleep, APP } = require("./helpers.cjs");
 
 const OUT = path.join(process.env.TEMP || os.tmpdir(), "sahado-handoff", "screenshots-b06");
 fs.mkdirSync(OUT, { recursive: true });
 const report = {};
 const shot = (page, name) => page.screenshot({ path: path.join(OUT, name) });
 
+// CSS viewport sizes as the browser sees them. A 1280x800 display at 150% is 853x533 CSS px,
+// and an 800x600 display at 150% is 533x400, so the scale factor never changes the viewport.
 const SIZES = [
   { name: "1280x800", width: 1280, height: 800, dsf: 1 },
   { name: "1366x768", width: 1366, height: 768, dsf: 1 },
   { name: "1280x720", width: 1280, height: 720, dsf: 1 },
   { name: "1024x768", width: 1024, height: 768, dsf: 1 },
   { name: "800x600", width: 800, height: 600, dsf: 1 },
-  { name: "1280x800@125pct", width: 1280, height: 800, dsf: 1.25 },
-  { name: "1280x800@150pct", width: 1280, height: 800, dsf: 1.5 },
+  { name: "1024x640@125pct", width: 1024, height: 640, dsf: 1.25 },
+  { name: "853x533@150pct", width: 853, height: 533, dsf: 1.5 },
+  { name: "533x400@150pct", width: 533, height: 400, dsf: 1.5 },
 ];
 
 // WCAG 2.x contrast ratio from sRGB channel values.
@@ -53,6 +57,19 @@ const COLOUR_PROBE = (el) => {
     if (b && b.a > 0) bg = b.rgb;
   }
   return { fg, bg: bg || [255, 255, 255] };
+};
+
+// Is the element by this id the top-most thing at its centre, and how big is it?
+const HIT_PROBE = (id) => {
+  const el = document.getElementById(id);
+  const r = el.getBoundingClientRect();
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  return {
+    ok: !!top && el.contains(top),
+    hit: top ? top.id || top.className || top.tagName : null,
+    w: Math.round(r.width * 10) / 10,
+    h: Math.round(r.height * 10) / 10,
+  };
 };
 
 // Smallest rendered box among the visible matches of a selector.
@@ -118,38 +135,36 @@ test("U01: test-mode and print warnings stay visible and clickable when Pay open
         const stack = document.getElementById("header-stack").getBoundingClientRect();
         const v = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--banner-stack-h"));
         const pay = document.getElementById("pay-modal").getBoundingClientRect();
-        const hitInside = (el) => {
-          const r = el.getBoundingClientRect();
-          const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-          return { ok: !!top && el.contains(top), hit: top ? top.id || top.className || top.tagName : null };
-        };
+        const bannerEl = document.getElementById("banner");
         return {
           stackH: Math.round(stack.height * 10) / 10,
           stackVar: v,
           payTop: Math.round(pay.top * 10) / 10,
           overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-          banner: hitInside(document.getElementById("banner")),
-          retry: hitInside(document.getElementById("print-fail-retry")),
-          cash: hitInside(document.getElementById("pm-cash")),
-          card: hitInside(document.getElementById("pm-card")),
+          bannerText: bannerEl.textContent.trim(),
+          bannerClipped: bannerEl.scrollHeight > bannerEl.clientHeight + 1,
         };
       });
+      m.banner = await page.evaluate(HIT_PROBE, "banner");
+      m.retry = await page.evaluate(HIT_PROBE, "print-fail-retry");
+      m.cash = await page.evaluate(HIT_PROBE, "pm-cash");
+      m.card = await page.evaluate(HIT_PROBE, "pm-card");
       await page.locator("#pay-confirm").scrollIntoViewIfNeeded();
-      m.confirm = await page.evaluate(() => {
-        const el = document.getElementById("pay-confirm");
-        const r = el.getBoundingClientRect();
-        const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-        return { ok: !!top && document.getElementById("pay-modal").contains(top) };
-      });
+      m.confirm = await page.evaluate(HIT_PROBE, "pay-confirm");
 
+      const target = (t) => t.w >= 43.5 && t.h >= 43.5;
       assert.ok(Math.abs(m.stackVar - m.stackH) < 1, `${s.name}: --banner-stack-h matches the measured header`);
       assert.ok(m.payTop >= m.stackH - 0.5, `${s.name}: Pay starts below the warnings`);
+      assert.match(m.bannerText, /ZKUŠEBNÍ REŽIM/, `${s.name}: test-mode banner text is shown`);
+      assert.equal(m.bannerClipped, false, `${s.name}: test-mode banner text is not clipped`);
       assert.equal(m.banner.ok, true, `${s.name}: test-mode banner is not covered (hit ${m.banner.hit})`);
       assert.equal(m.retry.ok, true, `${s.name}: print warning button is clickable (hit ${m.retry.hit})`);
+      assert.ok(target(m.retry), `${s.name}: print warning button is ${m.retry.w}x${m.retry.h} px, below 44 px`);
       assert.equal(m.cash.ok, true, `${s.name}: cash pill is reachable`);
       assert.equal(m.card.ok, true, `${s.name}: card pill is reachable`);
       assert.equal(m.confirm.ok, true, `${s.name}: confirm button is reachable`);
-      assert.ok(m.overflowX <= 1, `${s.name}: no horizontal overflow (${m.overflowX}px)`);
+      assert.ok(target(m.confirm), `${s.name}: confirm button is ${m.confirm.w}x${m.confirm.h} px, below 44 px`);
+      assert.equal(m.overflowX, 0, `${s.name}: no horizontal overflow`);
 
       report.u01[s.name] = m;
       await shot(page, `pay-${s.name}.png`);
@@ -159,6 +174,88 @@ test("U01: test-mode and print warnings stay visible and clickable when Pay open
       await c.browser.close();
       throw e;
     }
+  }
+});
+
+// A register whose settings file and its backup are both unreadable, so it starts in stop-selling mode.
+// startApp() cannot do this: it copies a healthy config and starts the register before any damage is possible.
+async function startDamagedSettingsApp() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pos-e2e-damaged-"));
+  const port = await freePort();
+  fs.writeFileSync(path.join(dir, "config.toml"), configFor({ port }));
+  fs.cpSync(path.join(APP, "certs"), path.join(dir, "certs"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "settings_overrides.json"), "{ damaged");
+  fs.writeFileSync(path.join(dir, "settings_overrides.json.bak"), "{ damaged too");
+  const exe = path.join(dir, path.basename(binary()));
+  fs.copyFileSync(binary(), exe);
+  fs.chmodSync(exe, 0o755);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("POS_")));
+  const child = spawn(exe, [], { cwd: dir, stdio: "ignore", env });
+  const url = `http://127.0.0.1:${port}`;
+  for (let i = 0; ; i++) {
+    if (await fetch(url + "/api/ready").then((r) => r.ok, () => false)) break;
+    if (i > 100) throw new Error("the damaged-settings register did not start");
+    await sleep(100);
+  }
+  const stop = async () => {
+    const gone = new Promise((r) => child.once("exit", r));
+    child.kill();
+    await gone;
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  const receipts = async () => (await (await fetch(url + "/api/receipts?limit=100")).json()).receipts;
+  return { url, stop, receipts };
+}
+
+test("U01 damaged settings: the red NEPRODÁVEJTE warning stays visible beside the print warning, and checkout is refused", { timeout: 180000 }, async () => {
+  const broken = await startDamagedSettingsApp();
+  report.damagedSettings = {};
+  try {
+    for (const s of SIZES.filter((x) => ["1280x800", "853x533@150pct"].includes(x.name))) {
+      const c = await openCashier(broken, { viewport: { width: s.width, height: s.height }, deviceScaleFactor: s.dsf });
+      try {
+        const { page } = c;
+        await c.add("10");
+        await page.evaluate(() => setFailedPrintBanner(4242));
+        const receiptsBefore = (await broken.receipts()).length;
+
+        const warning = await page.evaluate(() => {
+          const el = document.getElementById("banner");
+          const r = el.getBoundingClientRect();
+          return {
+            text: el.textContent.trim(),
+            shown: getComputedStyle(el).display !== "none" && r.height > 0,
+            clipped: el.scrollHeight > el.clientHeight + 1,
+          };
+        });
+        const hit = await page.evaluate(HIT_PROBE, "banner");
+        const retry = await page.evaluate(HIT_PROBE, "print-fail-retry");
+        assert.equal(warning.shown, true, `${s.name}: NEPRODÁVEJTE warning is shown`);
+        assert.match(warning.text, /NEPRODÁVEJTE/, `${s.name}: the warning is the stop-selling text`);
+        assert.equal(warning.clipped, false, `${s.name}: the stop-selling text is not clipped`);
+        assert.equal(hit.ok, true, `${s.name}: the stop-selling warning is not covered (hit ${hit.hit})`);
+        assert.equal(retry.ok, true, `${s.name}: print retry is clickable (hit ${retry.hit})`);
+        assert.ok(retry.w >= 43.5 && retry.h >= 43.5, `${s.name}: print retry is ${retry.w}x${retry.h} px`);
+
+        await page.click("#btn-pay");
+        await c.shown("pay-modal");
+        await page.click("#pm-cash");
+        const [sale] = await Promise.all([
+          page.waitForResponse((r) => r.url().endsWith("/api/sale") && r.request().method() === "POST"),
+          page.click("#pay-confirm"),
+        ]);
+        assert.equal(sale.status(), 503, `${s.name}: the server refuses checkout while settings are damaged`);
+        assert.equal(await c.visible("done-modal"), false, `${s.name}: no sale is completed`);
+        assert.equal((await broken.receipts()).length, receiptsBefore, `${s.name}: zero receipts are created`);
+
+        report.damagedSettings[s.name] = { warning: warning.text, warningHit: hit.ok, retry, checkoutStatus: sale.status() };
+        assert.deepEqual(c.errors, [], `${s.name}: no script errors`);
+      } finally {
+        await c.browser.close();
+      }
+    }
+  } finally {
+    await broken.stop();
   }
 });
 

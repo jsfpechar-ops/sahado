@@ -84,4 +84,8 @@ jobs:
             fs.writeFileSync("wrangler.toml", out, "utf8");
           ' "$DB_ID"
 
+          # Upgrades the D1 schema (idempotent) and fails when it is still incomplete,
+          # before the new Worker that depends on it goes live.
+          node upgrade-d1.mjs pos-helper-db
+
           ./node_modules/.bin/wrangler deploy

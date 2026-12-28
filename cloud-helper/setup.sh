@@ -70,23 +70,8 @@ node -e '
 echo "==> Applying D1 schema (schema.sql, idempotent)..."
 "$WRANGLER" d1 execute pos-helper-db --remote --yes --file=schema.sql
 
-run_migration() {
-  local file="$1"
-  echo "==> Applying migration $file..."
-  local out
-  if ! out="$("$WRANGLER" d1 execute pos-helper-db --remote --yes --file="$file" 2>&1)"; then
-    if echo "$out" | grep -qiE "duplicate column|already exists"; then
-      echo "    already applied; continuing."
-    else
-      echo "$out" >&2
-      echo "Error: migration $file failed!" >&2
-      exit 1
-    fi
-  fi
-}
-
-run_migration "migrations/0002_chunked_backups.sql"
-run_migration "migrations/0003_alerts_notified_and_mail_quota.sql"
+echo "==> Upgrading and verifying the D1 schema (upgrade-d1.mjs)..."
+node upgrade-d1.mjs pos-helper-db
 
 for BUCKET in $(grep -Eo '^bucket_name = "[^"]+"' wrangler.toml | cut -d'"' -f2); do
   echo "==> Ensuring R2 bucket '$BUCKET' exists..."

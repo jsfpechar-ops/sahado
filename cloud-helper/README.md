@@ -30,8 +30,8 @@ Unknown device ids are registered in D1 on first sight.
 | `GET /api/backup/part?upload=&index=&mode=` | — | raw bytes of one part |
 | `GET /api/backup/latest?mode=` | — | whole ZIP (streamed) + `X-Backup-Name` + `X-Backup-Sha256` headers |
 | `POST /api/backup?name=&mode=` | raw ZIP (max 50 MB) | legacy single-object upload, stored as one part |
-| `POST /api/archive?name=&mode=` | raw ZIP named `archive_<mode>_<year>.db.zip` | yearly archive; kept for good, never overwritten |
-| `GET /api/archive?name=`, `GET /api/archives` | — | one archive / `{archives:[name]}` |
+| `POST /api/archive?name=&mode=` | raw ZIP named `archive_<mode>_<year>.db.zip` | yearly archive, kept for good. Same bytes again: `200`. Other bytes under the same name: `409` with the stored `sha256`; the first copy is kept |
+| `GET /api/archive?name=`, `GET /api/archives` | — | one archive / `{archives:[name], digests:{name: sha256}}` (`digests` lists archives whose digest was recorded) |
 | `GET /api/backups` | — | `{backups:[{name,size,uploaded_at}]}` |
 | `POST /api/mail/send` | `{to, subject, text, attachments:[{filename, content_base64}]}` | `{ok:true, provider}` (relays via Brevo or Resend; secrets stay in Cloudflare) |
 | `GET /` | `Authorization: Basic <b64(user:password)>` or `X-Device-Key` | read-only HTML dashboard (401 without valid credentials) |
@@ -47,15 +47,23 @@ Unknown device ids are registered in D1 on first sight.
 - A restore point is a ZIP named `<device>_<mode>_<day>_<install>.zip`; `mode` is `production` or `playground` and is sent explicitly, never inferred from the name.
 - The register uploads 16 MiB parts to `/api/backup/part` under a random `upload` id. Each part carries its `sha256`; the Worker rejects a mismatch and stores nothing.
 - `/api/backup/commit` receives the manifest `{format_version:1, mode, name, total_size, sha256, parts:[{index,size,sha256}]}`. The Worker verifies every staged part and publishes the new row and deletes the previous same-name row in one D1 batch. Until then the previous restore point stays intact. Replaying the same commit is harmless.
+- The manifest also carries `install_id`, `captured_at` (when the copy was taken, before the database was read) and `last_receipt_no` (its newest sale). Sale copies in `/api/saleslog` older than 30 days are pruned only when the newest restore point of the same installation holds their receipt; a manifest without these fields, or a restore point of another installation, prunes nothing.
 - Old parts and objects are removed only after the commit. Staging left behind by an interrupted upload is swept after 24 h.
 - Legacy single-object uploads (`POST /api/backup?name=&mode=`, the older register) are stored as one part; rows created before chunking are served as objects.
 
 ## Upgrading an existing database
 
-`setup.sh` applies `schema.sql` and then `migrations/0002_chunked_backups.sql`. The migration adds the `mode`, `format`, `upload_id` and `manifest_json` columns to `backups`; it fails harmlessly with "duplicate column" once applied, which `setup.sh` tolerates. Manual upgrade:
+One ordered, idempotent upgrade (`src/schema.js`) takes every database to the current schema: fresh, the `f7fd1bd` schema of the first chunked-backup release, a partly upgraded one, and the current one. It creates missing tables and indexes, adds missing columns (`backups.mode`, `format`, `upload_id`, `manifest_json`, and the rest), gives legacy restore points their mode from their names, and then checks the required schema. Existing rows are kept.
+
+- `setup.sh` and both deploy workflows run `node upgrade-d1.mjs pos-helper-db` before `wrangler deploy` and fail if the schema is still incomplete.
+- The Worker runs the same upgrade before its first request of each database. Until the schema is complete it answers `503` and names what is missing.
+- `migrations/` keeps the SQL of the earlier steps for reference. Do not run those files by hand: a second run fails on "duplicate column", and a partly applied run leaves the schema incomplete. Use the script.
+
+Manual upgrade:
 
 ```sh
-wrangler d1 execute pos-helper-db --remote --file=migrations/0002_chunked_backups.sql
+cd cloud-helper && npm install
+node upgrade-d1.mjs pos-helper-db
 ```
 
 ## Deploy (1-command setup)
@@ -87,6 +95,7 @@ npm install                      # only devDependency: wrangler
 wrangler login
 wrangler d1 create pos-helper-db          # copy the printed database_id into wrangler.toml
 wrangler d1 execute pos-helper-db --file=schema.sql
+node upgrade-d1.mjs pos-helper-db         # brings an older database to the current schema and verifies it
 wrangler r2 bucket create pos-backups-shop-01   # one per shop, see wrangler.toml
 wrangler secret put DEVICE_KEY           # MASTER key; shops get keys from device-key.mjs
 wrangler secret put DASHBOARD_KEY        # optional: turns the web dashboard on
