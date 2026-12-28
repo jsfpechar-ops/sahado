@@ -28,6 +28,11 @@
     <button type="button" id="update-bar-apply" class="topbar-btn">Aktualizovat teď</button>
     <button type="button" id="update-bar-close" class="hw-alert-close" aria-label="Zavřít upozornění">×</button>
   </div>
+  <div id="prod-ready-bar" class="update-bar hidden" role="status">
+    <span id="prod-ready-text">Pokladna je připravena na ostrý provoz EET</span>
+    <button type="button" id="prod-ready-apply" class="topbar-btn">Přepnout na ostrý EET</button>
+    <button type="button" id="prod-ready-close" class="hw-alert-close" aria-label="Zavřít upozornění">×</button>
+  </div>
   <div id="print-fail-bar" class="banner ops-banner hidden" role="alert">
     <span id="print-fail-text">Prodej uložen. Vytisknout účtenku</span>
     <button type="button" id="print-fail-retry" class="topbar-btn">Vytisknout účtenku</button>
@@ -428,10 +433,52 @@ setInterval(checkOpsHealth, 10000);
 (async function checkSetup() {
   try {
     const st = await (await fetch("/api/setup/status")).json();
-    if (st.mode !== "production" || st.complete) return;
+    if (st.mode !== "production") {
+      if (Array.isArray(st.production_blockers) && st.production_blockers.length === 0
+          && !sessionStorage.getItem("prodReadyDismissed")) {
+        document.getElementById("prod-ready-bar").classList.remove("hidden");
+      }
+      return;
+    }
+    if (st.complete) return;
     document.getElementById("setup-notice").classList.remove("hidden");
   } catch (e) {}
 })();
+document.getElementById("prod-ready-close").onclick = () => {
+  sessionStorage.setItem("prodReadyDismissed", "1");
+  document.getElementById("prod-ready-bar").classList.add("hidden");
+};
+document.getElementById("prod-ready-apply").onclick = async () => {
+  if (typeof window.posHasActiveSale === "function" && window.posHasActiveSale()) {
+    if (typeof window.posToast === "function") {
+      window.posToast("Nejdřív dokončete rozdělaný nákup, pak přepněte na ostrý EET.", true);
+    }
+    return;
+  }
+  if (!confirm("Přepnout na ostrý provoz EET a restartovat pokladnu? Od teď budou účtenky platné a budou se posílat na finanční úřad.")) return;
+  const btn = document.getElementById("prod-ready-apply");
+  const txt = document.getElementById("prod-ready-text");
+  const headers = { "Content-Type": "application/json", "X-Requested-With": "pos-ui" };
+  btn.disabled = true;
+  btn.textContent = "Přepínám…";
+  try {
+    const r = await fetch("/api/admin/modeset", { method: "POST", headers, body: JSON.stringify({ mode: "production" }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      txt.textContent = `Přepnutí selhalo: ${d.error || "zkuste to znovu"}`;
+      btn.disabled = false;
+      btn.textContent = "Přepnout na ostrý EET";
+      return;
+    }
+    txt.textContent = "Pokladna se restartuje do ostrého provozu, chvilku počkejte…";
+    fetch("/api/admin/restart", { method: "POST", headers }).catch(() => {});
+    waitForRestartAndReload("");
+  } catch (e) {
+    txt.textContent = "Nepodařilo se přepnout do ostrého provozu. Zkuste to znovu.";
+    btn.disabled = false;
+    btn.textContent = "Přepnout na ostrý EET";
+  }
+};
 document.getElementById("hw-alert-close").onclick = () => {
   const hw = document.getElementById("hw-alert");
   if (hw.dataset.alert) sessionStorage.setItem("hwAlertDismissed", hw.dataset.alert);
