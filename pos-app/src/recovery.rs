@@ -321,30 +321,41 @@ async fn restore(State(r): State<Arc<Recovery>>) -> Response {
         )
             .into_response();
     }
-    let res = tokio::task::spawn_blocking(move || restore_newest_backup(&db)).await;
-    match res {
-        Ok(Ok(name)) => {
-            tracing::warn!("emergency restore from {name} done; restarting");
-            tokio::spawn(async {
+    // Detach the restore + completion lifecycle so an HTTP client disconnect
+    // (e.g. 30 s browser abort) can never drop the restart or leave `restoring`
+    // stuck at true.
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    let rec_bg = r.clone();
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || restore_newest_backup(&db)).await;
+        match res {
+            Ok(Ok(name)) => {
+                tracing::warn!("emergency restore from {name} done; restarting");
+                let _ = tx.send(Ok(name));
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                 std::process::exit(42);
-            });
-            Json(json!({"ok": true, "backup": name})).into_response()
+            }
+            Ok(Err(e)) => {
+                rec_bg.restoring.store(false, Ordering::SeqCst);
+                tracing::error!("emergency restore failed: {e}");
+                let _ = tx.send(Err(e));
+            }
+            Err(e) => {
+                rec_bg.restoring.store(false, Ordering::SeqCst);
+                let msg = e.to_string();
+                tracing::error!("emergency restore task failed: {msg}");
+                let _ = tx.send(Err(msg));
+            }
         }
-        Ok(Err(e)) => {
-            r.restoring.store(false, Ordering::SeqCst);
-            tracing::error!("emergency restore failed: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response()
-        }
-        Err(e) => {
-            r.restoring.store(false, Ordering::SeqCst);
-            tracing::error!("emergency restore task failed: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+    });
+    match rx.await {
+        Ok(Ok(name)) => Json(json!({"ok": true, "backup": name})).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "úloha obnovení byla přerušena"})),
+        )
+            .into_response(),
     }
 }
 
@@ -629,6 +640,43 @@ mod tests {
         run(async move {
             let resp = restore(State(rec)).await;
             assert_eq!(resp.status(), StatusCode::CONFLICT);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canceled_restore_request_still_clears_restoring_flag_on_failure() {
+        let dir = fixture_dir("cancel_clear");
+        let rec = Arc::new(Recovery::new(
+            "test".into(),
+            8080,
+            Some(DbPaths {
+                db_path: dir.join("pos.db"),
+                backup_dir: dir.join("empty_backups"),
+                mode: "playground".into(),
+            }),
+        ));
+        run(async {
+            // Start restore and immediately drop the HTTP handler future (simulating client abort).
+            let fut = restore(State(rec.clone()));
+            drop(fut);
+            // Actually drive it once then cancel mid-flight via select!
+            let rec2 = rec.clone();
+            tokio::select! {
+                _ = restore(State(rec2)) => {}
+                _ = tokio::task::yield_now() => {}
+            }
+            // Wait briefly for detached background task to finish failing (no backups) and reset flag.
+            for _ in 0..50 {
+                if !rec.restoring.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(
+                !rec.restoring.load(Ordering::SeqCst),
+                "detached restore job must clear restoring flag even when HTTP request is canceled"
+            );
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

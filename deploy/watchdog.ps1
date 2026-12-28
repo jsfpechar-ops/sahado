@@ -247,6 +247,11 @@ while ($true) {
                             Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
                             Save-Trial -tag ([string]$m.tag) -since (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd") -crashes 0
                             Write-WatchdogLog "confirmed OTA update to $($m.tag) (version $($readyInfo.version)) after /api/ready + cashier UI passed"
+                        } elseif (-not (Test-Path $old)) {
+                            # Write-ahead swapped=true marker left by a crash before cur->old rename
+                            # (or already restored from pos.exe.old on startup): old binary is healthy.
+                            Write-WatchdogLog "clearing stale write-ahead update marker for $($m.tag) (no pos.exe.old; running $($readyInfo.version))"
+                            Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
                         } else {
                             Write-WatchdogLog "OTA version mismatch: marker expected $($m.version), /api/ready reported $($readyInfo.version); triggering rollback"
                             $hungOnStart = $true

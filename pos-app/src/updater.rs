@@ -535,6 +535,7 @@ fn write_marker_at(
     old: &Path,
     swapped: bool,
 ) -> Result<(), String> {
+    use std::io::Write;
     let marker = json!({
         "version": format!("{}.{}.{}", release.version.0, release.version.1, release.version.2),
         "tag": release.tag,
@@ -544,7 +545,20 @@ fn write_marker_at(
         "swapped": swapped,
     });
     let text = serde_json::to_string_pretty(&marker).map_err(|e| e.to_string())?;
-    std::fs::write(marker_file, text).map_err(|e| e.to_string())
+    let tmp = marker_file.with_extension("json.tmp");
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, marker_file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// Swap the staged `<exe>.new` over the running exe using the SAME marker +
@@ -561,7 +575,66 @@ fn swap_staged(release: &ReleaseInfo) -> Result<String, String> {
     )
 }
 
-static APPLY_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+static UPDATE_MUTEX: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn update_lock_path() -> PathBuf {
+    exe_dir().join("update.lock")
+}
+
+struct FileLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Cross-process atomic lock file (`update.lock`) shared by stage, apply, and
+/// rollback across Core and `--ops-worker`. Automatically clears stale locks
+/// older than 10 minutes left by a hard power cut.
+fn acquire_file_lock_at(path: &Path) -> Result<FileLockGuard, String> {
+    use std::io::Write;
+    const STALE_SECS: u64 = 10 * 60;
+    for attempt in 0..2 {
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(FileLockGuard {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let is_stale = std::fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age.as_secs() >= STALE_SECS);
+                if attempt == 0 && is_stale {
+                    let _ = std::fs::remove_file(path);
+                    continue;
+                }
+                return Err("aktualizace už probíhá v jiném procesu — zkuste to za chvíli".into());
+            }
+            Err(e) => return Err(format!("update lock {}: {e}", path.display())),
+        }
+    }
+    Err("aktualizace už probíhá v jiném procesu — zkuste to za chvíli".into())
+}
+
+async fn acquire_update_lock() -> Result<(tokio::sync::MutexGuard<'static, ()>, FileLockGuard), String> {
+    let mem = UPDATE_MUTEX
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let file = acquire_file_lock_at(&update_lock_path())?;
+    Ok((mem, file))
+}
 
 fn clear_staged_at(staged: &Path, marker_file: &Path) {
     let _ = std::fs::remove_file(staged);
@@ -576,6 +649,16 @@ fn clear_staged_at(staged: &Path, marker_file: &Path) {
     }
 }
 
+/// Crash-safe write-ahead swap:
+/// 1. Remove any stale `.old` first.
+/// 2. Atomically persist `update_pending.json` with `swapped=true` BEFORE any rename.
+/// 3. Rename `cur -> old`.
+/// 4. Rename `staged -> cur`.
+///
+/// A power cut or kill at any point is recoverable by `watchdog.ps1`:
+/// - Before step 3: `pos.exe` is still old and `.old` is absent -> watchdog clears stale marker.
+/// - Between step 3 and 4: `pos.exe` is absent and `.old` exists -> watchdog restores `.old -> pos.exe`.
+/// - After step 4: `pos.exe` is new, `.old` exists, `swapped=true` -> watchdog rolls back if boot fails.
 fn swap_staged_at(
     cur: &Path,
     staged: &Path,
@@ -588,20 +671,30 @@ fn swap_staged_at(
         return Err("no staged update (<exe>.new) found".into());
     }
     if old.exists() {
-        let _ = std::fs::remove_file(old);
+        std::fs::remove_file(old).map_err(|e| format!("remove previous .old exe: {e}"))?;
     }
-    std::fs::rename(cur, old).map_err(|e| format!("rename current exe: {e}"))?;
+    // Step 2: write-ahead swapped=true marker atomically before touching binaries.
+    write_marker_at(marker_file, release, staged, old, true)
+        .map_err(|e| format!("write swapped marker: {e}"))?;
+    // Step 3: move current exe aside to .old.
+    if let Err(e) = std::fs::rename(cur, old) {
+        let _ = write_marker_at(marker_file, release, staged, old, false);
+        return Err(format!("rename current exe: {e}"));
+    }
+    // Step 4: activate staged exe.
     if let Err(e) = std::fs::rename(staged, cur) {
-        // swap failed — put the old binary back immediately
-        let _ = std::fs::rename(old, cur);
-        return Err(format!("rename staged exe: {e} (old binary restored)"));
-    }
-    // Mark swapped=true so the Windows watchdog knows a startup crash on the
-    // next boot belongs to this OTA update and can auto-roll back to .old.
-    if let Err(e) = write_marker_at(marker_file, release, staged, old, true) {
-        let _ = std::fs::rename(cur, staged);
-        let _ = std::fs::rename(old, cur);
-        return Err(format!("write swapped marker: {e} (old binary restored)"));
+        match std::fs::rename(old, cur) {
+            Ok(()) => {
+                let _ = write_marker_at(marker_file, release, staged, old, false);
+                return Err(format!("rename staged exe: {e} (old binary restored)"));
+            }
+            Err(e2) => {
+                // Keep swapped=true so watchdog restores .old -> cur on next boot.
+                return Err(format!(
+                    "rename staged exe: {e}; failed to restore old binary: {e2}"
+                ));
+            }
+        }
     }
     Ok(format!(
         "updated {} -> {} ({}); restart pos.exe to complete",
@@ -634,6 +727,7 @@ fn marker_release_at(marker_file: &Path) -> Result<ReleaseInfo, String> {
 /// Returns Ok(tag) if a newer release was staged; Ok("up-to-date ...") when
 /// the running binary is already the latest. Refuses any quarantined version.
 pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
+    let _lock = acquire_update_lock().await?;
     let release = check_latest(state)
         .await?
         .ok_or("no release assets found")?;
@@ -663,10 +757,11 @@ pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
 /// via explicit /admin action.
 /// Requires a verified pre-update SQLite backup before swapping binaries.
 pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
-    let _guard = APPLY_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
+    let _lock = acquire_update_lock().await?;
+    apply_staged_locked(state).await
+}
+
+async fn apply_staged_locked(state: &Arc<AppState>) -> Result<String, String> {
     if !has_staged() {
         return Err("no staged update (<exe>.new) found".into());
     }
@@ -713,10 +808,9 @@ pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
     swap_staged(&release)
 }
 
-/// Download + verify + stage + swap. Returns a human-readable result.
-/// Refactored (brief 03) to reuse download_staged/apply_staged; external
-/// behavior and error strings unchanged.
+/// Download + verify + stage + swap under one exclusive cross-process lock.
 pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
+    let _lock = acquire_update_lock().await?;
     let release = check_latest(state)
         .await?
         .ok_or("no release assets found")?;
@@ -724,7 +818,7 @@ pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
         return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
     }
     stage_release(state, &release).await?;
-    apply_staged(state).await
+    apply_staged_locked(state).await
 }
 
 /// Called once at startup (after DB + HTTP listener are healthy). If a pending
@@ -760,6 +854,7 @@ pub fn has_rollback() -> bool {
 /// One-click rollback: swap the previous binary back over the current one and
 /// quarantine the rolled-back version so auto-update does not re-install it.
 pub fn rollback() -> Result<String, String> {
+    let _lock = acquire_file_lock_at(&update_lock_path())?;
     let cur = exe_path();
     let failed = cur.with_extension(if cfg!(windows) { "exe.failed" } else { "failed" });
     let msg = rollback_at(&cur, &old_path(), &failed, &marker_path())?;
@@ -1049,17 +1144,13 @@ mod tests {
     }
 
     #[test]
-    fn swap_staged_rolls_back_when_marker_write_fails() {
+    fn swap_staged_write_ahead_and_failure_recovery_paths() {
         let dir = std::env::temp_dir().join(format!("pos-swap-rollback-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let cur = dir.join("pos.exe");
         let staged = dir.join("pos.exe.new");
         let old = dir.join("pos.exe.old");
-        let marker_dir = dir.join("update_pending.json");
-        std::fs::write(&cur, b"old-bin").unwrap();
-        std::fs::write(&staged, b"new-bin").unwrap();
-        // Make marker_file a directory so writing the swapped=true marker fails.
-        std::fs::create_dir_all(&marker_dir).unwrap();
+        let marker_dir = dir.join("marker_as_dir.json");
         let rel = ReleaseInfo {
             tag: "v0.9.0".into(),
             version: (0, 9, 0),
@@ -1067,11 +1158,46 @@ mod tests {
             asset_url: String::new(),
             sha256: None,
         };
+
+        // 1. Write-ahead marker failure leaves cur and staged completely untouched.
+        std::fs::write(&cur, b"old-bin").unwrap();
+        std::fs::write(&staged, b"new-bin").unwrap();
+        std::fs::create_dir_all(&marker_dir).unwrap();
         let err = swap_staged_at(&cur, &staged, &old, &marker_dir, &rel, "0.4.5").unwrap_err();
-        assert!(err.contains("old binary restored"), "{err}");
+        assert!(err.contains("write swapped marker"), "{err}");
         assert_eq!(std::fs::read(&cur).unwrap(), b"old-bin");
         assert_eq!(std::fs::read(&staged).unwrap(), b"new-bin");
         assert!(!old.exists());
+
+        // 2. Failure at cur -> old reverts write-ahead marker back to swapped=false.
+        let marker = dir.join("update_pending.json");
+        let missing_cur = dir.join("missing.exe");
+        let err2 = swap_staged_at(&missing_cur, &staged, &old, &marker, &rel, "0.4.5").unwrap_err();
+        assert!(err2.contains("rename current exe"), "{err2}");
+        let m2: Value = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(m2["swapped"], json!(false));
+
+        // 3. Normal swap atomically persists swapped=true and moves binaries cleanly.
+        let ok = swap_staged_at(&cur, &staged, &old, &marker, &rel, "0.4.5").unwrap();
+        assert!(ok.contains("v0.9.0"));
+        assert_eq!(std::fs::read(&cur).unwrap(), b"new-bin");
+        assert_eq!(std::fs::read(&old).unwrap(), b"old-bin");
+        assert!(!staged.exists());
+        let m3: Value = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(m3["swapped"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_process_update_lock_blocks_concurrent_holder_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("pos-upd-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = dir.join("update.lock");
+        let g1 = acquire_file_lock_at(&lock).unwrap();
+        assert!(acquire_file_lock_at(&lock).is_err(), "second concurrent acquire must fail");
+        drop(g1);
+        assert!(!lock.exists(), "lock file must be removed on drop");
+        let _g2 = acquire_file_lock_at(&lock).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

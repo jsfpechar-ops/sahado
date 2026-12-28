@@ -12,7 +12,7 @@ Every PR (`.github/workflows/ci.yml`) and every release (`.github/workflows/rele
 directly against the exact `dist/pos.exe` before hashing/publishing) is gated by
 `pos-app/e2e/core-pos-eet.test.cjs`, which proves:
 1. `pos.exe` boots cleanly and serves `/api/ready` + the cashier screen.
-2. Online cash sale commits, signs a valid EET 2.0 SOAP v4 envelope (`ds:Signature`, `BinarySecurityToken`, `eic`, `uuid_zpravy`), and persists `pok_code`.
+2. Online cash sale commits, signs a valid EET 2.0 SOAP v4 envelope (`ds:Signature`, `BinarySecurityToken`, `eic_popl`, `uuid_zpravy`), and persists `pok_code`.
 3. Offline EET never blocks checkout; the sale commits and stays queued in `eet_outbox`.
 4. Storno commits and sends its signed negative EET 2.0 SOAP v4 message with persisted `pok_code`.
 5. All receipts and `pok_code`s survive a full process restart on the same DB directory.

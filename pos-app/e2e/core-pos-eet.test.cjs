@@ -71,7 +71,7 @@ async function createMockEet() {
             amount: attr("celk_trzba"),
             first: attr("prvni_zaslani"),
             uuid: attr("uuid_zpravy"),
-            eic: attr("eic"),
+            eicPopl: attr("eic_popl"),
             hasSignature: body.includes("ds:Signature") && body.includes("ds:DigestValue"),
             hasCertToken: body.includes("BinarySecurityToken"),
           });
@@ -169,7 +169,7 @@ test("core POS + EET contract holds end-to-end on the compiled binary", async ()
     assert.equal(msg1.amount, "100.00");
     assert.equal(msg1.first, "true");
     assert.ok(msg1.uuid && msg1.uuid.length >= 32, "EET message must carry uuid_zpravy");
-    assert.ok(msg1.eic && msg1.eic.startsWith("CZ"), "EET v4 message must carry eic");
+    assert.ok(msg1.eicPopl && msg1.eicPopl.startsWith("CZ"), "EET v4 message must carry eic_popl");
     assert.equal(msg1.hasSignature, true, "EET v4 message must carry XMLDSig signature");
     assert.equal(msg1.hasCertToken, true, "EET v4 message must carry WS-Security BinarySecurityToken");
 
