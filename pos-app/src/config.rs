@@ -1131,8 +1131,9 @@ pub fn validate_shop_identity(ico: &str, dic: &str) -> Result<(), String> {
         return Err("IČO musí mít přesně 8 číslic".into());
     }
     let digits: Vec<u32> = ico.bytes().map(|b| (b - b'0') as u32).collect();
-    let sum: u32 = digits[..7]
+    let sum: u32 = digits
         .iter()
+        .take(7)
         .enumerate()
         .map(|(i, &d)| d * (8 - i as u32))
         .sum();
@@ -1142,7 +1143,7 @@ pub fn validate_shop_identity(ico: &str, dic: &str) -> Result<(), String> {
         1 => 0,
         _ => 11 - rem,
     };
-    if digits[7] != expected {
+    if digits.get(7).copied() != Some(expected) {
         return Err("IČO má neplatnou kontrolní číslici — zkontrolujte překlep".into());
     }
     let d = match dic.strip_prefix("CZ") {

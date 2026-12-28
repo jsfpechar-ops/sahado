@@ -47,8 +47,8 @@ fn sha256_ctr_xor(enc_key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> 
         h.update(nonce);
         h.update((block_idx as u32).to_be_bytes());
         let mask = h.finalize();
-        for (i, &b) in chunk.iter().enumerate() {
-            out.push(b ^ mask[i]);
+        for (&b, &m) in chunk.iter().zip(mask.iter()) {
+            out.push(b ^ m);
         }
     }
     out
@@ -58,9 +58,9 @@ fn pii_tag(mac_key: &[u8; 32], nonce: &[u8; 16], ct: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];
-    for i in 0..32 {
-        ipad[i] ^= mac_key[i];
-        opad[i] ^= mac_key[i];
+    for ((ip, op), &k) in ipad.iter_mut().zip(opad.iter_mut()).zip(mac_key.iter()) {
+        *ip ^= k;
+        *op ^= k;
     }
     let inner = Sha256::new()
         .chain_update(ipad)
@@ -102,9 +102,10 @@ fn decrypt_pii_str(keys: &([u8; 32], [u8; 32]), encoded: &str) -> Option<String>
         return None;
     }
     let mut nonce = [0u8; 16];
-    nonce.copy_from_slice(&raw[..16]);
-    let ct = &raw[16..raw.len() - 32];
-    let got_tag = &raw[raw.len() - 32..];
+    let nonce_slice = raw.get(..16)?;
+    let ct = raw.get(16..raw.len().checked_sub(32)?)?;
+    let got_tag = raw.get(raw.len().checked_sub(32)?..)?;
+    nonce.copy_from_slice(nonce_slice);
     let exp_tag = pii_tag(&keys.1, &nonce, ct);
     let mut diff = 0u8;
     for (a, b) in got_tag.iter().zip(exp_tag.iter()) {

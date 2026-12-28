@@ -178,9 +178,13 @@ async function openCashier(app, { ares = true, lang = "cs", viewport = { width: 
       await page.waitForFunction((n) => stornoReceiptNo === n, receiptNo);
       await page.waitForFunction(() => stornoPreview !== null);
     },
-    async confirmStorno() {
+    async confirmStorno({ keepRefundModal = false } = {}) {
       await page.click("#storno-confirm");
       await page.waitForSelector("#storno-modal", { state: "hidden" });
+      if (!keepRefundModal && (await visible("refund-modal"))) {
+        await page.click("#refund-ok");
+        await page.waitForSelector("#refund-modal", { state: "hidden" });
+      }
     },
     cart: () => page.evaluate(() => state.cart.map((x) => x.label)),
   };

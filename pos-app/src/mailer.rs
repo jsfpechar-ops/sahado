@@ -785,8 +785,7 @@ pub fn plan_missing_reports(conn: &Connection, today: Date, quarterly: bool) -> 
     // 2. Missing closed periodic packages (monthly or quarterly).
     let cadence = if quarterly { "čtvrtletní" } else { "měsíční" };
     for (period_key, months, period_label) in missing_closed_periods(conn, today, quarterly)? {
-        if let Some(ref act) = activated_date {
-            let act_ym = &act[..7];
+        if let Some(act_ym) = activated_date.as_deref().and_then(|s| s.get(..7)) {
             let last_ym = months
                 .last()
                 .map(|(y, m)| format!("{y:04}-{m:02}"))

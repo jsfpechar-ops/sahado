@@ -152,7 +152,7 @@ function syncHeaderStack() {
   const ids = ["print-fail-bar", "hw-alert", "banner", "update-bar"];
   const els = ids.map((id) => $(id)).filter(Boolean);
   for (const el of els) el.classList.remove("banner-collapsed");
-  if (window.innerHeight <= 620) {
+  if (window.innerHeight <= 560 || els.filter((el) => !el.classList.contains("hidden")).length >= 3) {
     const active = els.filter((el) => !el.classList.contains("hidden"));
     for (let i = 1; i < active.length; i++) active[i].classList.add("banner-collapsed");
   }
@@ -2345,6 +2345,7 @@ function applyCompletedStorno(data, fallbackAccount, checkoutId) {
     $("refund-note").textContent = "Pokladna peníze sama neposílá. Údaje jsou i na vytištěném dokladu.";
   } else {
     $("refund-note").textContent = formatPayoutSentence(data);
+    toast(`Hotovo, účtenka č. ${data.storno_of} je stornovaná. ${formatPayoutSentence(data)}`);
   }
   $("refund-modal").classList.remove("hidden");
   playSound("sold");
