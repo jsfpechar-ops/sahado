@@ -20,6 +20,8 @@ mod receipt;
 mod recovery;
 mod salelog;
 mod updater;
+#[cfg(test)]
+mod upgrade_tests;
 mod vat;
 mod web;
 
