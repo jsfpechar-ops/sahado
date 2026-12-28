@@ -268,13 +268,18 @@
     <p>Pokladna se zálohuje sama: každou hodinu, když prodáváte, a po vytištění uzávěrky.</p>
     <details id="backup-tech">
       <summary>Pro technika: připojení záloh</summary>
-    <label><input type="checkbox" id="c-enabled"> Zapnout zálohy na internet</label>
-    <label for="c-url">Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
-    <label for="c-devid">Název této pokladny</label><input id="c-devid">
-    <label for="c-key">Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
-    <label><input type="checkbox" id="c-sales"> Ukládat i denní součty tržeb</label>
-    <label><input type="checkbox" id="c-autoupdate"> Automatické aktualizace</label>
-    <label>Odkud se stahují aktualizace</label><code id="c-repo"></code>
+    <label for="c-pair">Párovací kód (1 řádek z instalace serveru)</label>
+    <input id="c-pair" type="password" placeholder="https://pos-helper.…workers.dev|shop-01|klíč">
+    <details>
+      <summary>Ruční nastavení</summary>
+      <label><input type="checkbox" id="c-enabled"> Zapnout zálohy na internet</label>
+      <label for="c-url">Adresa pro zálohy</label><input id="c-url" placeholder="https://pos-helper.…workers.dev">
+      <label for="c-devid">Název této pokladny</label><input id="c-devid">
+      <label for="c-key">Klíč pokladny (tajný)</label><input id="c-key" type="password" placeholder="ponechte prázdné = beze změny">
+      <label><input type="checkbox" id="c-sales"> Ukládat i denní součty tržeb</label>
+      <label><input type="checkbox" id="c-autoupdate"> Automatické aktualizace</label>
+      <label>Odkud se stahují aktualizace</label><code id="c-repo"></code>
+    </details>
     <button id="btn-cloud-save" class="primary">Uložit nastavení záloh</button>
     <div id="cloudset-result"></div>
     <button id="btn-backups" class="ghost">Ukázat zálohy</button>
@@ -754,13 +759,38 @@ $("btn-mail-test").onclick = async () => {
   });
   if (out) setResult("mail-result", out.ok, out.message);
 };
+function applyPairingCode() {
+  const raw = ($("c-pair") ? $("c-pair").value : "").trim();
+  if (!raw) return true;
+  const parts = raw.split("|").map((s) => s.trim());
+  if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
+    $("c-url").value = parts[0];
+    $("c-devid").value = parts[1];
+    $("c-key").value = parts[2];
+    $("c-enabled").checked = true;
+    return true;
+  }
+  const idx = raw.indexOf(":");
+  if (idx > 0 && !raw.startsWith("http") && raw.slice(idx + 1).trim()) {
+    $("c-devid").value = raw.slice(0, idx).trim();
+    $("c-key").value = raw.slice(idx + 1).trim();
+    $("c-enabled").checked = true;
+    return true;
+  }
+  return false;
+}
 $("btn-cloud-save").onclick = async () => {
+  if (!applyPairingCode()) {
+    $("cloudset-result").textContent = "Neplatný párovací kód (použijte adresa|shop-01|klíč).";
+    return;
+  }
   const out = await posAction($("btn-cloud-save"), { busy: "Ukládám…", fallback: SAVE_FAIL }, async (signal) => {
     const { ok, data } = await posJson("/api/admin/cloudset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
       body: JSON.stringify({ enabled: $("c-enabled").checked, worker_url: $("c-url").value.trim(),
         device_id: $("c-devid").value.trim(), device_key: $("c-key").value,
         push_sales: $("c-sales").checked,
         auto_update: $("c-autoupdate").checked }) }, signal);
+    if (ok && $("c-pair")) $("c-pair").value = "";
     return { ok, message: ok ? "Uloženo." : (data.error || SAVE_FAIL) };
   });
   if (out) $("cloudset-result").textContent = out.message;

@@ -136,45 +136,15 @@ async function authenticateDashboard(request, env) {
   return unauthorized();
 }
 
-// Alert kinds worth waking a person for. Others stay on the dashboard only.
-const NOTIFY_KINDS = new Set(["stale", "backup_stale", "cert_expiring", "eet_blocked"]);
-
-// Send one message to ALERT_WEBHOOK_URL (ntfy.sh topic, Slack or Discord webhook).
-// Returns true only when the webhook accepts the request (2xx), so failed deliveries
-// can be retried on subsequent checks instead of being lost (P1-11b).
-async function notify(env, text) {
-  if (!env.ALERT_WEBHOOK_URL) return false;
-  const plain = env.ALERT_WEBHOOK_URL.includes("ntfy");
-  try {
-    const resp = await fetch(env.ALERT_WEBHOOK_URL, {
-      method: "POST",
-      headers: { "Content-Type": plain ? "text/plain; charset=utf-8" : JSON_CT },
-      body: plain ? text : JSON.stringify({ text, content: text }),
-    });
-    return Boolean(resp && resp.ok);
-  } catch (_) {
-    return false;
-  }
-}
-
-// One open alert per (device, kind). Notifies when the alert is still unnotified
-// and marks it notified only after the webhook succeeds (P1-11b).
+// One open alert per (device, kind), shown on the / dashboard and auto-cleared on recovery.
 async function raiseAlert(env, deviceId, kind, detail) {
   await env.DB.prepare(
-    `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at, notified)
-     SELECT ?, ?, ?, ?, 0
+    `INSERT OR IGNORE INTO alerts (device_id, kind, detail, created_at)
+     SELECT ?, ?, ?, ?
      WHERE NOT EXISTS (
        SELECT 1 FROM alerts WHERE device_id = ? AND kind = ? AND acknowledged = 0
      )`
   ).bind(deviceId, kind, detail, nowIso(), deviceId, kind).run();
-  if (!NOTIFY_KINDS.has(kind) || !env.ALERT_WEBHOOK_URL) return;
-  const open = await env.DB.prepare(
-    "SELECT id, detail FROM alerts WHERE device_id = ? AND kind = ? AND acknowledged = 0 AND notified = 0 ORDER BY id DESC LIMIT 1"
-  ).bind(deviceId, kind).first();
-  if (!open) return;
-  if (await notify(env, `Pokladna ${deviceId}: ${open.detail ?? detail}`)) {
-    await env.DB.prepare("UPDATE alerts SET notified = 1 WHERE id = ?").bind(open.id).run();
-  }
 }
 
 // Each shop has its OWN R2 bucket: device "shop-01" uses the binding
@@ -1689,19 +1659,6 @@ export default {
       const cutoff30d = new Date(now - 30 * 86400 * 1000).toISOString();
       await env.DB.prepare("DELETE FROM device_events WHERE received_at < ?").bind(cutoff30d).run().catch(() => {});
       await env.DB.prepare("DELETE FROM device_metrics WHERE ts < ?").bind(cutoff30d).run().catch(() => {});
-
-      // P1-11b: retry any open alerts whose previous webhook delivery failed.
-      if (env.ALERT_WEBHOOK_URL) {
-        const { results: pendingAlerts } = await env.DB.prepare(
-          "SELECT id, device_id, kind, detail FROM alerts WHERE acknowledged = 0 AND notified = 0"
-        ).all();
-        for (const a of pendingAlerts ?? []) {
-          if (!NOTIFY_KINDS.has(a.kind)) continue;
-          if (await notify(env, `Pokladna ${a.device_id}: ${a.detail ?? a.kind}`)) {
-            await env.DB.prepare("UPDATE alerts SET notified = 1 WHERE id = ?").bind(a.id).run();
-          }
-        }
-      }
     })());
   },
 };

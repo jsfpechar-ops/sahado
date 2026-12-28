@@ -50,35 +50,28 @@ test("a shop key opens only its own shop, and the master key opens none", async 
   assert.equal((await post(env, "shop-01", env.DEVICE_KEY, {})).status, 401);
 });
 
-test("rejected or certificate-blocked receipts send exactly one notification", async (t) => {
-  const sent = captureFetch(t);
-  const env = fakeEnv({ ALERT_WEBHOOK_URL: "https://ntfy.example/shop" });
-  const key = await keyFor(env, "shop-01");
-  assert.equal((await post(env, "shop-01", key, { outbox_failed: 2 })).status, 200);
-  await post(env, "shop-01", key, { outbox_failed: 2 });
-  assert.equal(sent.length, 1);
-  assert.match(sent[0].body, /shop-01/);
-  // Fixed -> acknowledged; a new problem notifies again.
-  await post(env, "shop-01", key, { outbox_failed: 0, outbox_waiting_for_cert: 0 });
-  await post(env, "shop-01", key, { outbox_waiting_for_cert: 1 });
-  assert.equal(sent.length, 2);
-});
-
-test("a silent shop is reported by the cron job once", async (t) => {
-  const sent = captureFetch(t);
-  const env = fakeEnv({ ALERT_WEBHOOK_URL: "https://ntfy.example/shop" });
-  env.db.exec("INSERT INTO devices VALUES ('shop-01','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z')");
-  await cron(env);
-  await cron(env);
-  const stale = sent.filter((s) => /last_seen/.test(s.body));
-  assert.equal(stale.length, 1);
-});
-
-test("without a webhook nothing is sent and nothing breaks", async (t) => {
+test("rejected or certificate-blocked receipts record one open alert and auto-ack on recovery", async (t) => {
   const sent = captureFetch(t);
   const env = fakeEnv();
   const key = await keyFor(env, "shop-01");
-  assert.equal((await post(env, "shop-01", key, { outbox_failed: 1 })).status, 200);
+  assert.equal((await post(env, "shop-01", key, { outbox_failed: 2 })).status, 200);
+  await post(env, "shop-01", key, { outbox_failed: 2 });
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE kind = 'eet_blocked' AND acknowledged = 0").get().n), 1);
+  // Fixed -> acknowledged; a new problem opens a fresh alert.
+  await post(env, "shop-01", key, { outbox_failed: 0, outbox_waiting_for_cert: 0 });
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE kind = 'eet_blocked' AND acknowledged = 0").get().n), 0);
+  await post(env, "shop-01", key, { outbox_waiting_for_cert: 1 });
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE kind = 'eet_blocked' AND acknowledged = 0").get().n), 1);
+  assert.equal(sent.length, 0);
+});
+
+test("a silent shop opens one stale alert in the cron job", async (t) => {
+  const sent = captureFetch(t);
+  const env = fakeEnv();
+  env.db.exec("INSERT INTO devices VALUES ('shop-01','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z')");
+  await cron(env);
+  await cron(env);
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE kind = 'stale' AND acknowledged = 0").get().n), 1);
   assert.equal(sent.length, 0);
 });
 
@@ -177,43 +170,6 @@ test("mail relay returns 503 when unconfigured, validates input, and relays via 
   assert.equal(calls[1].body.from, "SAHADO POS <pokladna@sahado.cz>");
   assert.deepEqual(calls[1].body.to, ["ucetni@example.cz"]);
   assert.equal(calls[1].body.attachments[0].filename, "report.csv");
-});
-
-test("failed webhook alert is retried until delivery succeeds (P1-11b)", async (t) => {
-  let attempts = 0;
-  let webhookUp = false;
-  const original = globalThis.fetch;
-  globalThis.fetch = async () => {
-    attempts++;
-    return new Response(webhookUp ? "ok" : "err", { status: webhookUp ? 200 : 500 });
-  };
-  t.after(() => { globalThis.fetch = original; });
-
-  const env = fakeEnv({ ALERT_WEBHOOK_URL: "https://ntfy.example/pos" });
-  env.db.prepare("INSERT INTO devices (device_id, created_at, last_seen) VALUES ('shop-01', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run();
-
-  // First cron: webhook down (500) -> notified stays 0.
-  const jobs1 = [];
-  await worker.scheduled({}, env, { waitUntil: (p) => jobs1.push(p) });
-  await Promise.all(jobs1);
-  assert.ok(attempts >= 1);
-  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE notified = 0").get().n) > 0, true);
-
-  // Second cron: webhook back up (200) -> retried and marked notified = 1.
-  webhookUp = true;
-  const beforeSecond = attempts;
-  const jobs2 = [];
-  await worker.scheduled({}, env, { waitUntil: (p) => jobs2.push(p) });
-  await Promise.all(jobs2);
-  assert.ok(attempts > beforeSecond, "failed webhook must be retried on next cron");
-  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE notified = 0").get().n), 0);
-
-  // Third cron: already notified -> no further webhook calls.
-  const afterSecond = attempts;
-  const jobs3 = [];
-  await worker.scheduled({}, env, { waitUntil: (p) => jobs3.push(p) });
-  await Promise.all(jobs3);
-  assert.equal(attempts, afterSecond, "notified alert must not spam on later runs");
 });
 
 test("mail relay enforces recipient allowlist and per-device daily cap (P1-11c)", async (t) => {

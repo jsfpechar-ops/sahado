@@ -120,19 +120,6 @@ npx wrangler secret put MAIL_FROM       # e.g. SAHADO POS <pokladna@seznam.cz>
 npx wrangler secret put BREVO_API_KEY   # or: npx wrangler secret put RESEND_API_KEY
 ```
 
-### Alerts on your phone (`ALERT_WEBHOOK_URL`)
-
-Without this, alerts are visible only on the dashboard. Set it once:
-
-```sh
-npx wrangler secret put ALERT_WEBHOOK_URL
-```
-
-Paste a private ntfy.sh topic URL (use a long random topic name), or a Slack or
-Discord webhook URL. Sent for: silent shop, old backup, expiring certificate, and
-EET receipts that were rejected or cannot be signed. Each problem is sent once.
-The message contains the device id and counts, never sales data.
-
 ### Logs, performance history & optional Grafana Cloud
 
 Every heartbeat stores a 30-day append-only warn/error log (`device_events`) and
