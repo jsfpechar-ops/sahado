@@ -250,26 +250,35 @@ test("health heartbeat appends deduplicated 30-day events, records RAM/perf metr
   // Send two heartbeats with overlapping recent_events: ev1 must be stored once, metrics twice.
   assert.equal((await post({
     version: "0.4.4", mode: "production", health: "warn",
-    ram_mb: 8192, ram_avail_mb: 3200, process_rss_mb: 42, db_size_kb: 2048, uptime_secs: 7200,
+    cpu_pct: 14.5, ram_mb: 8192, ram_avail_mb: 3200, process_rss_mb: 42, process_handles: 310,
+    disk_free_mb: 45056, disk_total_mb: 122880, db_size_kb: 2048, db_wal_kb: 128,
+    uptime_secs: 7200, os_uptime_secs: 86400, sales_today: 19,
     recent_events: [ev1],
   })).status, 200);
   assert.equal((await post({
     version: "0.4.4", mode: "production", health: "warn",
-    ram_mb: 8192, ram_avail_mb: 3000, process_rss_mb: 48, db_size_kb: 2100, uptime_secs: 7500,
+    cpu_pct: 28.0, ram_mb: 8192, ram_avail_mb: 3000, process_rss_mb: 48, process_handles: 325,
+    disk_free_mb: 45000, disk_total_mb: 122880, db_size_kb: 2100, db_wal_kb: 256,
+    uptime_secs: 7500, os_uptime_secs: 86700, sales_today: 24,
     recent_events: [ev1, ev2],
   })).status, 200);
 
   assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM device_events").get().n), 2);
   assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM device_metrics").get().n), 2);
 
-  // Dashboard renders RAM/RSS/DB/uptime + sparklines and supports level filtering.
+  // Dashboard renders CPU/RAM/RSS/handles/disk/DB+WAL/uptime/sales + sparklines and supports level filtering.
   const dashResp = await worker.fetch(new Request("https://worker.test/?device=shop-01&level=error", {
     headers: { Authorization: "Basic " + btoa("admin:dash-pass") },
   }), env);
   assert.equal(dashResp.status, 200);
   const html = await dashResp.text();
+  assert.ok(html.includes("28%"), "dashboard shows CPU %");
   assert.ok(html.includes("48 MB"), "dashboard shows pos.exe RSS");
+  assert.ok(html.includes("325 hdl"), "dashboard shows handle count");
   assert.ok(html.includes("3000 MB"), "dashboard shows available RAM");
+  assert.ok(html.includes("120 GB free"), "dashboard shows disk space");
+  assert.ok(html.includes("+256 KB WAL"), "dashboard shows SQLite WAL size");
+  assert.ok(html.includes("24 sales"), "dashboard shows today's sales count");
   assert.ok(html.includes("<svg"), "dashboard renders inline SVG sparkline");
   assert.ok(html.includes("EET_FAIL"), "error filter includes error event");
   assert.ok(!html.includes("PRINTER_OFF"), "error filter excludes warn event");
@@ -311,7 +320,9 @@ test("optional Grafana Cloud forwarding sends deduplicated logs to Loki and metr
     headers: { "X-Device-Id": "shop-01", "X-Device-Key": key, "Content-Type": "application/json" },
     body: JSON.stringify({
       version: "0.4.4", mode: "production", health: "ok",
-      ram_mb: 8192, ram_avail_mb: 4096, process_rss_mb: 35, db_size_kb: 1024, uptime_secs: 600,
+      cpu_pct: 12.3, ram_mb: 8192, ram_avail_mb: 4096, process_rss_mb: 35, process_handles: 280,
+      disk_free_mb: 51200, disk_total_mb: 102400, db_size_kb: 1024, db_wal_kb: 64,
+      uptime_secs: 600, os_uptime_secs: 43200, sales_today: 7,
       recent_events: [ev],
     }),
   }), env);
@@ -323,7 +334,10 @@ test("optional Grafana Cloud forwarding sends deduplicated logs to Loki and metr
   assert.equal(loki1.length, 1);
   assert.equal(otlp1.length, 1);
   assert.equal(loki1[0].body.streams[0].stream.device, "shop-01");
-  assert.ok(otlp1[0].body.resourceMetrics[0].scopeMetrics[0].metrics.some((m) => m.name === "pos_process_rss_mb"));
+  const names = new Set(otlp1[0].body.resourceMetrics[0].scopeMetrics[0].metrics.map((m) => m.name));
+  for (const want of ["pos_cpu_pct", "pos_ram_used_pct", "pos_process_rss_mb", "pos_process_handles", "pos_disk_free_mb", "pos_disk_used_pct", "pos_db_wal_kb", "pos_os_uptime_secs", "pos_sales_today"]) {
+    assert.ok(names.has(want), `missing OTLP metric ${want}`);
+  }
 
   // Second heartbeat with the same event forwards metrics again, but does NOT re-send the already-seen log.
   calls.length = 0;

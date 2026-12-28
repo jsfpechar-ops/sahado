@@ -136,8 +136,10 @@ The message contains the device id and counts, never sales data.
 ### Logs, performance history & optional Grafana Cloud
 
 Every heartbeat stores a 30-day append-only warn/error log (`device_events`) and
-RAM / `pos.exe` RSS / DB size / uptime time-series (`device_metrics`) in D1,
-visible on the `/` dashboard with inline 24h sparklines and log filters.
+PC/app metrics time-series (`device_metrics`: CPU %, RAM free/total, `pos.exe` RSS
+& OS handle count, disk free/total, SQLite DB + WAL size, app & OS uptime, today's
+sales, and EET outbox counts) in D1, visible on the `/` dashboard with inline 24h
+sparklines and log filters.
 
 To also stream logs and metrics to **Grafana Cloud Free Tier** (from the Worker,
 with zero extra agent on the shop PC), set these optional Worker secrets:

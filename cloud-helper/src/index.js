@@ -197,6 +197,10 @@ function numOrNull(v) {
   return typeof v === "number" && Number.isFinite(v) ? Math.round(v) : null;
 }
 
+function floatOrNull(v) {
+  return typeof v === "number" && Number.isFinite(v) ? Math.round(v * 10) / 10 : null;
+}
+
 function grafanaAuthHeader(user, apiKey) {
   return user ? `Basic ${btoa(`${user}:${apiKey}`)}` : `Bearer ${apiKey}`;
 }
@@ -259,15 +263,28 @@ async function forwardMetricsToOtlp(env, deviceId, mode, version, sample) {
     sample.ram_total_mb > 0 && sample.ram_avail_mb != null
       ? Math.round(((sample.ram_total_mb - sample.ram_avail_mb) / sample.ram_total_mb) * 1000) / 10
       : null;
+  const diskUsedPct =
+    sample.disk_total_mb > 0 && sample.disk_free_mb != null
+      ? Math.round(((sample.disk_total_mb - sample.disk_free_mb) / sample.disk_total_mb) * 1000) / 10
+      : null;
   const pairs = [
+    ["pos_cpu_pct", sample.cpu_pct],
     ["pos_ram_total_mb", sample.ram_total_mb],
     ["pos_ram_avail_mb", sample.ram_avail_mb],
     ["pos_ram_used_pct", ramUsedPct],
     ["pos_process_rss_mb", sample.process_rss_mb],
+    ["pos_process_handles", sample.process_handles],
+    ["pos_disk_free_mb", sample.disk_free_mb],
+    ["pos_disk_total_mb", sample.disk_total_mb],
+    ["pos_disk_used_pct", diskUsedPct],
     ["pos_db_size_kb", sample.db_size_kb],
+    ["pos_db_wal_kb", sample.db_wal_kb],
     ["pos_uptime_secs", sample.uptime_secs],
+    ["pos_os_uptime_secs", sample.os_uptime_secs],
+    ["pos_sales_today", sample.sales_today],
     ["pos_outbox_pending", sample.outbox_pending],
     ["pos_outbox_retry", sample.outbox_retry],
+    ["pos_outbox_failed", sample.outbox_failed],
     ["pos_cert_days_left", sample.cert_days_left],
   ];
   const metrics = pairs
@@ -438,33 +455,50 @@ async function handleHealth(request, env, deviceId, ctx) {
     } catch (_) {}
   }
 
-  // Record a time-series RAM / process / DB / uptime sample.
+  // Record a time-series PC & app metrics sample.
   const sample = {
+    cpu_pct: floatOrNull(body.cpu_pct),
     ram_total_mb: numOrNull(body.ram_mb),
     ram_avail_mb: numOrNull(body.ram_avail_mb),
     process_rss_mb: numOrNull(body.process_rss_mb),
+    process_handles: numOrNull(body.process_handles),
+    disk_free_mb: numOrNull(body.disk_free_mb),
+    disk_total_mb: numOrNull(body.disk_total_mb),
     db_size_kb: numOrNull(body.db_size_kb),
+    db_wal_kb: numOrNull(body.db_wal_kb),
     uptime_secs: numOrNull(body.uptime_secs),
+    os_uptime_secs: numOrNull(body.os_uptime_secs),
+    sales_today: numOrNull(body.sales_today),
     outbox_pending: numOrNull(body.outbox_pending) ?? 0,
     outbox_retry: numOrNull(body.outbox_retry) ?? 0,
+    outbox_failed: numOrNull(body.outbox_failed) ?? 0,
     cert_days_left: numOrNull(body.cert_days_left),
   };
   try {
     await env.DB.prepare(
       `INSERT INTO device_metrics
-         (device_id, ts, ram_total_mb, ram_avail_mb, process_rss_mb, db_size_kb,
-          uptime_secs, outbox_pending, outbox_retry, health_level)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (device_id, ts, cpu_pct, ram_total_mb, ram_avail_mb, process_rss_mb, process_handles,
+          disk_free_mb, disk_total_mb, db_size_kb, db_wal_kb, uptime_secs, os_uptime_secs,
+          sales_today, outbox_pending, outbox_retry, outbox_failed, health_level)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       deviceId,
       now,
+      sample.cpu_pct,
       sample.ram_total_mb,
       sample.ram_avail_mb,
       sample.process_rss_mb,
+      sample.process_handles,
+      sample.disk_free_mb,
+      sample.disk_total_mb,
       sample.db_size_kb,
+      sample.db_wal_kb,
       sample.uptime_secs,
+      sample.os_uptime_secs,
+      sample.sales_today,
       sample.outbox_pending,
       sample.outbox_retry,
+      sample.outbox_failed,
       healthLevel
     ).run();
   } catch (_) {}
@@ -1240,7 +1274,8 @@ async function handleDashboard(env, url) {
   let metricRows = [];
   try {
     const m = await env.DB.prepare(
-      `SELECT device_id, ts, ram_total_mb, ram_avail_mb, process_rss_mb, db_size_kb, uptime_secs
+      `SELECT device_id, ts, cpu_pct, ram_total_mb, ram_avail_mb, process_rss_mb, process_handles,
+              disk_free_mb, disk_total_mb, db_size_kb, db_wal_kb, uptime_secs, os_uptime_secs, sales_today
        FROM device_metrics WHERE ts >= ? ORDER BY ts ASC LIMIT 2000`
     ).bind(since24h).all();
     metricRows = m.results ?? [];
@@ -1318,24 +1353,41 @@ async function handleDashboard(env, url) {
   const perfRows = deviceIds.map((id) => {
     const arr = metricsByDevice.get(id) ?? [];
     if (!arr.length) {
-      return `<tr><td>${esc(id)}</td><td colspan="6" class="muted">No performance samples in last 24h</td></tr>`;
+      return `<tr><td>${esc(id)}</td><td colspan="9" class="muted">No performance samples in last 24h</td></tr>`;
     }
     const latest = arr[arr.length - 1];
+    const cpuVals = arr.map((x) => x.cpu_pct).filter((v) => typeof v === "number");
     const ramUsedPcts = arr
       .filter((x) => x.ram_total_mb > 0 && x.ram_avail_mb != null)
       .map((x) => Math.round(((x.ram_total_mb - x.ram_avail_mb) / x.ram_total_mb) * 100));
     const rssVals = arr.map((x) => x.process_rss_mb).filter((v) => typeof v === "number");
     const minAvail = arr.map((x) => x.ram_avail_mb).filter((v) => typeof v === "number");
+    const maxCpu = cpuVals.length ? Math.max(...cpuVals) : null;
     const maxRss = rssVals.length ? Math.max(...rssVals) : null;
+    const latestCpu = latest.cpu_pct != null ? `${latest.cpu_pct}% (max ${maxCpu}%)` : "—";
     const minAvailText = minAvail.length ? `${Math.min(...minAvail)} MB` : "—";
     const latestAvail = latest.ram_avail_mb != null ? `${latest.ram_avail_mb} MB` : "—";
-    const latestRss = latest.process_rss_mb != null ? `${latest.process_rss_mb} MB (max ${maxRss} MB)` : "—";
-    const dbSize = latest.db_size_kb != null ? `${(latest.db_size_kb / 1024).toFixed(1)} MB` : "—";
-    return `<tr><td>${esc(id)}</td><td>${esc(latestAvail)} (min ${esc(minAvailText)})</td>` +
+    const latestRss = latest.process_rss_mb != null
+      ? `${latest.process_rss_mb} MB (max ${maxRss} MB)${latest.process_handles != null ? ` · ${latest.process_handles} hdl` : ""}`
+      : "—";
+    const diskText = latest.disk_free_mb != null && latest.disk_total_mb > 0
+      ? `${(latest.disk_free_mb / 1024).toFixed(1)} / ${(latest.disk_total_mb / 1024).toFixed(0)} GB free`
+      : "—";
+    const dbSize = latest.db_size_kb != null
+      ? `${(latest.db_size_kb / 1024).toFixed(1)} MB${latest.db_wal_kb != null ? ` (+${latest.db_wal_kb} KB WAL)` : ""}`
+      : "—";
+    const uptimes = `${formatUptime(latest.uptime_secs)} / PC ${formatUptime(latest.os_uptime_secs)}`;
+    const salesToday = latest.sales_today != null ? String(latest.sales_today) : "—";
+    return `<tr><td>${esc(id)}</td>` +
+      `<td>${esc(latestCpu)}</td>` +
+      `<td>${renderSparkline(cpuVals, { min: 0, max: 100, color: "#f87171" })}</td>` +
+      `<td>${esc(latestAvail)} (min ${esc(minAvailText)})</td>` +
       `<td>${renderSparkline(ramUsedPcts, { min: 0, max: 100, color: "#facc15" })}</td>` +
       `<td>${esc(latestRss)}</td>` +
       `<td>${renderSparkline(rssVals, { min: 0, color: "#60a5fa" })}</td>` +
-      `<td>${esc(dbSize)}</td><td>${esc(formatUptime(latest.uptime_secs))}</td></tr>`;
+      `<td>${esc(diskText)}</td>` +
+      `<td>${esc(dbSize)}</td>` +
+      `<td>${esc(uptimes)} · ${esc(salesToday)} sales</td></tr>`;
   });
 
   const grafanaNote = env.GRAFANA_API_KEY && (env.GRAFANA_LOKI_URL || env.GRAFANA_OTLP_URL)
@@ -1384,9 +1436,9 @@ ${(devices.results ?? []).map((d) => {
 }).join("\n")}
 </table>
 
-<h2>Performance &amp; RAM history (last 24h)</h2>
-<table><tr><th>device_id</th><th>free RAM (24h min)</th><th>RAM used % trend</th><th>pos.exe RSS</th><th>RSS trend</th><th>DB size</th><th>uptime</th></tr>
-${perfRows.join("\n") || '<tr><td colspan="7" class="muted">No devices yet</td></tr>'}
+<h2>PC &amp; app performance history (last 24h)</h2>
+<table><tr><th>device_id</th><th>CPU</th><th>CPU trend</th><th>free RAM (24h min)</th><th>RAM used % trend</th><th>pos.exe RSS / handles</th><th>RSS trend</th><th>disk</th><th>DB (+WAL)</th><th>app / PC uptime · sales</th></tr>
+${perfRows.join("\n") || '<tr><td colspan="10" class="muted">No devices yet</td></tr>'}
 </table>
 
 <h2>Subsystem health (live snapshot)</h2>
@@ -1450,19 +1502,41 @@ async function ensureSchemaUpgrades(env) {
     ).run();
     await env.DB.prepare(
       `CREATE TABLE IF NOT EXISTS device_metrics (
-         id             INTEGER PRIMARY KEY AUTOINCREMENT,
-         device_id      TEXT NOT NULL,
-         ts             TEXT NOT NULL,
-         ram_total_mb   INTEGER,
-         ram_avail_mb   INTEGER,
-         process_rss_mb INTEGER,
-         db_size_kb     INTEGER,
-         uptime_secs    INTEGER,
-         outbox_pending INTEGER NOT NULL DEFAULT 0,
-         outbox_retry   INTEGER NOT NULL DEFAULT 0,
-         health_level   TEXT NOT NULL DEFAULT 'ok'
+         id              INTEGER PRIMARY KEY AUTOINCREMENT,
+         device_id       TEXT NOT NULL,
+         ts              TEXT NOT NULL,
+         cpu_pct         REAL,
+         ram_total_mb    INTEGER,
+         ram_avail_mb    INTEGER,
+         process_rss_mb  INTEGER,
+         process_handles INTEGER,
+         disk_free_mb    INTEGER,
+         disk_total_mb   INTEGER,
+         db_size_kb      INTEGER,
+         db_wal_kb       INTEGER,
+         uptime_secs     INTEGER,
+         os_uptime_secs  INTEGER,
+         sales_today     INTEGER,
+         outbox_pending  INTEGER NOT NULL DEFAULT 0,
+         outbox_retry    INTEGER NOT NULL DEFAULT 0,
+         outbox_failed   INTEGER NOT NULL DEFAULT 0,
+         health_level    TEXT NOT NULL DEFAULT 'ok'
        )`
     ).run();
+    for (const col of [
+      "cpu_pct REAL",
+      "process_handles INTEGER",
+      "disk_free_mb INTEGER",
+      "disk_total_mb INTEGER",
+      "db_wal_kb INTEGER",
+      "os_uptime_secs INTEGER",
+      "sales_today INTEGER",
+      "outbox_failed INTEGER NOT NULL DEFAULT 0",
+    ]) {
+      try {
+        await env.DB.prepare(`ALTER TABLE device_metrics ADD COLUMN ${col}`).run();
+      } catch (_) {}
+    }
     await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_events_device_ts ON device_events (device_id, ts DESC)").run();
     await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_events_received ON device_events (received_at)").run();
     await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_device_metrics_device_ts ON device_metrics (device_id, ts DESC)").run();

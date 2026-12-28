@@ -141,6 +141,142 @@ pub fn uptime_secs() -> u64 {
     BOOT_INSTANT.get_or_init(std::time::Instant::now).elapsed().as_secs()
 }
 
+/// System-wide CPU usage percentage (0.0..=100.0) since the previous call, or None on first call.
+#[cfg(windows)]
+pub fn cpu_usage_pct() -> Option<f64> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        lo: u32,
+        hi: u32,
+    }
+    impl FileTime {
+        fn as_u64(self) -> u64 {
+            ((self.hi as u64) << 32) | (self.lo as u64)
+        }
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+    }
+    let mut idle = FileTime { lo: 0, hi: 0 };
+    let mut kernel = FileTime { lo: 0, hi: 0 };
+    let mut user = FileTime { lo: 0, hi: 0 };
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let cur = (idle.as_u64(), kernel.as_u64(), user.as_u64());
+    static PREV: std::sync::Mutex<Option<(u64, u64, u64)>> = std::sync::Mutex::new(None);
+    let prev = {
+        let mut g = PREV.lock().ok()?;
+        let old = *g;
+        *g = Some(cur);
+        old?
+    };
+    let d_idle = cur.0.saturating_sub(prev.0);
+    let d_kernel = cur.1.saturating_sub(prev.1);
+    let d_user = cur.2.saturating_sub(prev.2);
+    // On Windows, kernel time includes idle time.
+    let total = d_kernel.saturating_add(d_user);
+    if total == 0 {
+        return None;
+    }
+    let busy = total.saturating_sub(d_idle);
+    Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+#[cfg(not(windows))]
+pub fn cpu_usage_pct() -> Option<f64> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().next()?.strip_prefix("cpu ")?;
+    let nums: Vec<u64> = line.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+    if nums.len() < 4 {
+        return None;
+    }
+    let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
+    let total: u64 = nums.iter().copied().sum();
+    static PREV: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
+    let prev = {
+        let mut g = PREV.lock().ok()?;
+        let old = *g;
+        *g = Some((idle, total));
+        old?
+    };
+    let d_idle = idle.saturating_sub(prev.0);
+    let d_total = total.saturating_sub(prev.1);
+    if d_total == 0 {
+        return None;
+    }
+    let busy = d_total.saturating_sub(d_idle);
+    Some(((busy as f64 / d_total as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+/// Free and total disk space `(free_bytes, total_bytes)` for the volume holding `path`.
+#[cfg(windows)]
+pub fn disk_space_bytes(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_bytes_available: *mut u64,
+            total_bytes: *mut u64,
+            total_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let target = if path.is_dir() {
+        path
+    } else {
+        path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."))
+    };
+    let wide: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    (ok != 0 && total > 0).then_some((avail, total))
+}
+
+#[cfg(not(windows))]
+pub fn disk_space_bytes(_path: &std::path::Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// Whole seconds since the host OS booted.
+#[cfg(windows)]
+pub fn os_uptime_secs() -> Option<u64> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    Some(unsafe { GetTickCount64() } / 1000)
+}
+
+#[cfg(not(windows))]
+pub fn os_uptime_secs() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/uptime").ok()?;
+    text.split_whitespace().next()?.parse::<f64>().ok().map(|s| s.max(0.0) as u64)
+}
+
+/// Number of open OS handles (Windows) or file descriptors (Linux) held by `pos.exe`.
+#[cfg(windows)]
+pub fn process_handle_count() -> Option<u32> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetProcessHandleCount(process: *mut core::ffi::c_void, count: *mut u32) -> i32;
+    }
+    let mut count = 0u32;
+    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+    (ok != 0).then_some(count)
+}
+
+#[cfg(not(windows))]
+pub fn process_handle_count() -> Option<u32> {
+    std::fs::read_dir("/proc/self/fd").ok().map(|rd| rd.count() as u32)
+}
+
 /// True when `POS_LOWSPEC` is truthy, or when `POS_LOWSPEC` is unset and the
 /// host has <= 6 GiB physical RAM (weak-hardware profile, brief 06).
 /// Read once per process.
@@ -3003,5 +3139,16 @@ mod tests {
         let rss = process_rss_bytes().expect("process_rss_bytes should succeed on Windows/Linux");
         assert!(rss > 0, "working set must be > 0 bytes");
         assert!(uptime_secs() < 3600);
+        let _ = cpu_usage_pct(); // primes baseline
+        if let Some(pct) = cpu_usage_pct() {
+            assert!((0.0..=100.0).contains(&pct));
+        }
+        assert!(os_uptime_secs().is_some());
+        assert!(process_handle_count().unwrap_or(0) > 0);
+        #[cfg(windows)]
+        {
+            let (free, total) = disk_space_bytes(std::path::Path::new(".")).expect("disk space on Windows");
+            assert!(total > 0 && free <= total);
+        }
     }
 }

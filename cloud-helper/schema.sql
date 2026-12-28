@@ -114,19 +114,27 @@ CREATE TABLE IF NOT EXISTS device_events (
   UNIQUE(device_id, ts, code, subsystem)
 );
 
--- Time-series RAM / process RSS / DB size / uptime samples (30-day retention).
+-- Time-series PC & app metrics samples (30-day retention).
 CREATE TABLE IF NOT EXISTS device_metrics (
-  id             INTEGER PRIMARY KEY AUTOINCREMENT,
-  device_id      TEXT NOT NULL,
-  ts             TEXT NOT NULL,
-  ram_total_mb   INTEGER,
-  ram_avail_mb   INTEGER,
-  process_rss_mb INTEGER,
-  db_size_kb     INTEGER,
-  uptime_secs    INTEGER,
-  outbox_pending INTEGER NOT NULL DEFAULT 0,
-  outbox_retry   INTEGER NOT NULL DEFAULT 0,
-  health_level   TEXT NOT NULL DEFAULT 'ok'
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id       TEXT NOT NULL,
+  ts              TEXT NOT NULL,
+  cpu_pct         REAL,
+  ram_total_mb    INTEGER,
+  ram_avail_mb    INTEGER,
+  process_rss_mb  INTEGER,
+  process_handles INTEGER,
+  disk_free_mb    INTEGER,
+  disk_total_mb   INTEGER,
+  db_size_kb      INTEGER,
+  db_wal_kb       INTEGER,
+  uptime_secs     INTEGER,
+  os_uptime_secs  INTEGER,
+  sales_today     INTEGER,
+  outbox_pending  INTEGER NOT NULL DEFAULT 0,
+  outbox_retry    INTEGER NOT NULL DEFAULT 0,
+  outbox_failed   INTEGER NOT NULL DEFAULT 0,
+  health_level    TEXT NOT NULL DEFAULT 'ok'
 );
 
 CREATE INDEX IF NOT EXISTS idx_sales_summary_device_date ON sales_summary (device_id, date);
