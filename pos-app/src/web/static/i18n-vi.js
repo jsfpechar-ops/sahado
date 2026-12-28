@@ -1001,5 +1001,8 @@ window.POS_VI = {
 "Kopie prodejů do cloudu": "Bản sao bán hàng lên cloud",
 "Adresa provozovny": "Địa chỉ cửa hàng",
 "Storno účtenky č. {0} — vraťte hotovost": "Hủy hóa đơn số {0} — trả lại tiền mặt",
-"Storno účtenky č. {0} — vrácení na kartu": "Hủy hóa đơn số {0} — hoàn tiền vào thẻ"
+"Storno účtenky č. {0} — vrácení na kartu": "Hủy hóa đơn số {0} — hoàn tiền vào thẻ",
+"E-mail přes cloud se neodeslal. Zkontrolujte internet a připojení záloh. (Pro technika: {0})": "Không gửi được email qua cloud. Kiểm tra internet và kết nối sao lưu. (Cho kỹ thuật: {0})",
+"E-mail přes cloud se neodeslal ({0}): {1}": "Không gửi được email qua cloud ({0}): {1}",
+"archivy se neshodují s internetem, nebyly odeslány: {0} — místní kopie zůstává na tomto PC, zkontrolujte je": "bản lưu năm không khớp với trên mạng, chưa được gửi: {0} — bản trên máy này vẫn được giữ nguyên, hãy kiểm tra"
 };
