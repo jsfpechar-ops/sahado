@@ -662,6 +662,13 @@ $("btn-qr-save").onclick = async () => {
   $("qr-result").textContent = out.message;
   if (out.ok) showQrTry(account);
 };
+const TEST_EICS = new Set(["CZ00000019", "CZ683555118", "CZ8551015704"]);
+const prefillEic = (dic) => {
+  const v = (dic || "").trim().toUpperCase();
+  if (!/^CZ\d{8,10}$/.test(v) || TEST_EICS.has(v)) return;
+  const cur = $("s-eic").value.trim().toUpperCase();
+  if (!cur || TEST_EICS.has(cur)) $("s-eic").value = v;
+};
 $("btn-shop-find").onclick = async () => {
   const say = (text, cls) => { $("shop-result").className = cls; $("shop-result").textContent = text; };
   const ico = $("sh-ico").value.replace(/\s/g, "");
@@ -676,6 +683,7 @@ $("btn-shop-find").onclick = async () => {
   $("sh-ico").value = c.ico;
   $("sh-name").value = c.name;
   $("sh-dic").value = c.dic || "";
+  prefillEic(c.dic);
   // The shop may be elsewhere than the registered seat: keep a real shop address.
   const shop = $("sh-addr").value.trim();
   if (!shop || shop.startsWith("Testovaci")) $("sh-addr").value = c.address;
@@ -699,7 +707,10 @@ $("btn-shop-save").onclick = async () => {
         provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) }, signal);
     return { ok, message: ok ? "✓ Uloženo." : `Neuloženo: ${data.error || SAVE_FAIL}` };
   });
-  if (out) setResult("shop-result", out.ok, out.message);
+  if (out) {
+    if (out.ok) prefillEic($("sh-dic").value);
+    setResult("shop-result", out.ok, out.message);
+  }
 };
 const downloadUcetni = (query) => {
   const ym = $("resend-ym").value.trim();

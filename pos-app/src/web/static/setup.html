@@ -163,6 +163,14 @@ async function loadCurrent() {
   }
 }
 
+const TEST_EICS = new Set(["CZ00000019", "CZ683555118", "CZ8551015704"]);
+const prefillEic = (dic) => {
+  const v = (dic || "").trim().toUpperCase();
+  if (!/^CZ\d{8,10}$/.test(v) || TEST_EICS.has(v)) return;
+  const cur = $("s-eic").value.trim().toUpperCase();
+  if (!cur || TEST_EICS.has(cur)) $("s-eic").value = v;
+};
+
 $("btn-shop-find").onclick = async () => {
   const ico = $("sh-ico").value.replace(/\s/g, "");
   if (!/^\d{8}$/.test(ico)) {
@@ -184,6 +192,7 @@ $("btn-shop-find").onclick = async () => {
   $("sh-ico").value = c.ico;
   $("sh-name").value = c.name;
   $("sh-dic").value = c.dic || "";
+  prefillEic(c.dic);
   const shop = $("sh-addr").value.trim();
   if (!shop || shop.startsWith("Testovaci")) $("sh-addr").value = c.address;
   $("sh-sidlo").value = $("sh-addr").value === c.address ? "" : c.address;
@@ -200,7 +209,10 @@ $("btn-shop-save").onclick = async () => {
         provozovatel: $("sh-prov").value.trim(), provozovna_cislo: $("sh-pc").value.trim() }) }, signal);
     return { ok, message: ok ? "Uloženo." : (data.error || SAVE_FAIL) };
   });
-  if (out) setResult("shop-result", out.ok, out.message);
+  if (out) {
+    if (out.ok) prefillEic($("sh-dic").value);
+    setResult("shop-result", out.ok, out.message);
+  }
   refreshStatus();
 };
 
