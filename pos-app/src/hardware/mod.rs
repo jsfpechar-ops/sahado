@@ -50,3 +50,22 @@ pub trait HardwareAdapter: Send + Sync {
         serde_json::json!({"supported": false})
     }
 }
+
+/// Stub adapter used inside the isolated `--ops-worker` child process so it can
+/// never open physical COM/USB/Winspool ports owned by Core (`pos.exe`).
+pub struct NullHardware;
+
+impl HardwareAdapter for NullHardware {
+    fn print_receipt(&self, _receipt_text: &str) -> Result<(), HardwareError> {
+        Err(HardwareError::Printer("hardware is owned by core pos.exe".into()))
+    }
+    fn print_payment_slip(&self, _text: &str, _qr_text: &str) -> Result<(), HardwareError> {
+        Err(HardwareError::Printer("hardware is owned by core pos.exe".into()))
+    }
+    fn kick_drawer(&self) -> Result<(), HardwareError> {
+        Err(HardwareError::Printer("hardware is owned by core pos.exe".into()))
+    }
+    fn pole_display(&self, _line1: &str, _line2: &str) -> Result<(), HardwareError> {
+        Err(HardwareError::Printer("hardware is owned by core pos.exe".into()))
+    }
+}

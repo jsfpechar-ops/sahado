@@ -193,6 +193,8 @@ async fn api_ready(State(s): State<Arc<AppState>>) -> Response {
             "db": "ok",
             "version": env!("CARGO_PKG_VERSION"),
             "mode": mode,
+            "ops_worker_pid": crate::supervisor::ops_worker_pid(),
+            "ops_worker_restarts": crate::supervisor::ops_worker_restarts(),
         }))
         .into_response(),
         Ok(false) => (
@@ -1922,12 +1924,13 @@ pub(crate) fn install_cert(
     }
     go_live_when_ready(s);
     // Reset queued waiting_for_cert rows so they send immediately.
-    if let Ok(db) = s.lock_db() {
-        let _ = db.execute(
-            "UPDATE eet_outbox SET status='pending', next_retry_at=?1 WHERE status='waiting_for_cert'",
-            rusqlite::params![db::now_utc_iso()],
-        );
-    }
+        if let Ok(db) = s.lock_db() {
+            let _ = db.execute(
+                "UPDATE eet_outbox SET status='pending', next_retry_at=?1 WHERE status='waiting_for_cert'",
+                rusqlite::params![db::now_utc_iso()],
+            );
+            let _ = db::set_meta(&db, "eet_cert_updated_seq", &db::now_utc_iso());
+        }
     s.wake_eet();
     crate::ops::set_status(s, "eet_signer", "ok", None, "certifikát nahrán a ověřen");
     let days_left = (info.not_after_unix - now) / 86400;
@@ -2371,7 +2374,7 @@ async fn api_cloud_status(State(s): State<Arc<AppState>>) -> Json<Value> {
         "auto_update": cfg.cloud.auto_update,
         "github_repo": crate::updater::GITHUB_REPO,
         "version": env!("CARGO_PKG_VERSION"),
-        "status": s.read_cloud_status().map(|g| g.clone()).unwrap_or_else(|_| json!({})),
+        "status": crate::cloud::read_persisted_status(&s),
     }))
 }
 

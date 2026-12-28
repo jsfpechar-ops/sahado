@@ -76,7 +76,7 @@ async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000, aresUrl, scanne
     const gone = new Promise((r) => child.once("exit", r));
     child.kill();
     await gone;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   };
   const receipts = async () => (await get("/api/receipts?limit=100")).receipts;
   const lastText = async () => (await get(`/api/receipts/${(await receipts())[0].receipt_no}`)).text;
