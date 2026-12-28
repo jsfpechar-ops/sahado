@@ -265,8 +265,9 @@ async fn read<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result
 /// Short-lived JWT signed by the certificate that is being renewed.
 fn token(signer: &Signer, now: i64) -> Result<String, RenewError> {
     let header = serde_json::json!({"alg": "RS256", "typ": "JWT", "x5t#S256": thumbprint(signer)});
-    // The CA refuses more than 300 s.
-    let payload = serde_json::json!({"iat": now, "exp": now + 240});
+    // The CA refuses more than 300 s. Starting a minute ago helps a PC whose clock is a bit
+    // fast: a token from the future could be refused.
+    let payload = serde_json::json!({"iat": now - 60, "exp": now + 180});
     let input = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(header.to_string()),
@@ -351,8 +352,8 @@ mod tests {
             json!({"alg": "RS256", "typ": "JWT", "x5t#S256": URL_SAFE_NO_PAD.encode(Sha256::digest(&ca.signer.cert_der))})
         );
         let (iat, exp) = (part(1)["iat"].as_i64().unwrap(), part(1)["exp"].as_i64().unwrap());
-        assert_eq!(iat, ca.now);
-        assert!(exp > iat && exp - iat <= 300);
+        assert!(iat <= ca.now - 60 && exp >= ca.now + 60, "a clock a minute off is still fine");
+        assert!(exp - iat <= 300);
         rsa::RsaPublicKey::from(&ca.signer.key)
             .verify(
                 Pkcs1v15Sign::new::<Sha256>(),
