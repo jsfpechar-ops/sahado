@@ -1567,10 +1567,18 @@ pub fn run_yearly_archive(state: &Arc<AppState>) {
             let db = state.lock_db()?;
             crate::archive::years_to_archive(&db, this_year).map_err(|e| e.to_string())?
         };
+        let archive_dir = backup_dir.join("archive");
         for &year in &years {
+            let resumed = {
+                let mut db = state.lock_db()?;
+                crate::archive::resume_interrupted_delete(&mut db, &archive_dir, year)?
+            };
+            if resumed {
+                continue;
+            }
             let built = with_live_snapshot(state, |src| {
                 crate::db::verified_backup_to(src, &backup_dir, &format!("pre_archive_{mode}_{year}"))?;
-                crate::archive::build_archive(src, &backup_dir.join("archive"), mode, year)
+                crate::archive::build_archive(src, &archive_dir, mode, year)
             })?;
             let mut db = state.lock_db()?;
             crate::archive::remove_archived_year(&mut db, year, &built)?;
