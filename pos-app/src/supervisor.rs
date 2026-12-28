@@ -232,16 +232,16 @@ pub async fn run_ops_supervisor(state: Arc<AppState>) {
     let mut consecutive_failures: u32 = 0;
 
     loop {
-        let (core_mode, core_mock, core_db) = match state.read_cfg() {
-            Ok(c) => (
+        let identity = state.read_cfg().ok().map(|c| {
+            (
                 c.server.mode.clone(),
                 c.server.mock_hardware,
                 c.db_path().display().to_string(),
-            ),
-            Err(_) => {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
+            )
+        });
+        let Some((core_mode, core_mock, core_db)) = identity else {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
         };
         let mut cmd = tokio::process::Command::new(&exe);
         cmd.arg(OPS_WORKER_FLAG)
