@@ -80,7 +80,7 @@ test_recipient_email = ""       # playground mode sends ONLY here
 
 [cloud]
 enabled = false                  # set true once the Cloudflare Worker is deployed
-worker_url = ""                  # https://<worker-name>.<account>.workers.dev
+worker_url = "https://pos-helper.pokladna-c800c1.workers.dev"
 device_id = "pos-01"
 device_key = ""                  # shared secret, also set as Worker secret DEVICE_KEY
 push_sales = true               # daily totals-only summary to D1
