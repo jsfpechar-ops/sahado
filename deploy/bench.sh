@@ -139,11 +139,11 @@ case "$RSS_KB" in
 esac
 RSS_MB=$(( RSS_KB / 1024 ))
 
-BODY='{"items":[{"position":1,"price_czk":"100"}],"payment_method":"cash"}'
 TIMES="$WORK/times.txt"
 : > "$TIMES"
 OK=0
-for _ in $(seq 1 "$N"); do
+for i in $(seq 1 "$N"); do
+    BODY="{\"items\":[{\"position\":1,\"price_czk\":\"100\"}],\"payment_method\":\"cash\",\"checkout_id\":\"bench-$$-$i\"}"
     LINE=$(curl -sS --max-redirs 0 -o "$WORK/sale.json" -w '%{http_code} %{time_total}' \
         -X POST -H 'Content-Type: application/json' -H 'X-Requested-With: pos-ui' \
         -d "$BODY" "http://127.0.0.1:$PORT/api/sale") \
