@@ -869,7 +869,7 @@ fn read_saved_settings(p: &std::path::Path) -> SavedSettings {
 }
 
 /// Write `<file>.tmp`, flush it to the physical disk, then rename over `path`.
-fn write_file_durably(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file_durably(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(".tmp");

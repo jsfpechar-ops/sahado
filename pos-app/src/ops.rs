@@ -422,7 +422,7 @@ pub fn boot_self_check_fast(state: &Arc<AppState>) {
     set_status(state, "db", "ok", None, "kontrola databáze probíhá…");
 
     // 2. EET cert: missing signer -> EET_CERT_MISSING; EIČ mismatch -> EET_CERT_INVALID;
-    //    expiring < 30 days -> warn.
+    //    expiring soon although it should have renewed itself -> warn.
     {
         let signer_opt = state.read_signer().ok().and_then(|g| g.clone());
         let configured_eic = state
@@ -446,7 +446,7 @@ pub fn boot_self_check_fast(state: &Arc<AppState>) {
                 if let Some(na) = cert_not_after {
                     if let Ok(d) = OffsetDateTime::parse(&na, &time::format_description::well_known::Rfc3339) {
                         let days_left = (d.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp()) / 86400;
-                        if days_left < 30 {
+                        if days_left <= crate::eet::renewal::WARN_DAYS {
                             let msg = format!("EET certifikát expiruje za {days_left} dní");
                             tracing::warn!("boot self-check: {msg}");
                             set_status(state, "eet_signer", "warn", Some(Code::EetCertExpiry.as_str()), &msg);
@@ -647,7 +647,7 @@ pub fn evaluate_traffic_light(
         return ("warn", "Zkontrolujte tiskárnu".into(), "Tiskárna nebo displej nereaguje. Zkontrolujte kabel, papír a zapnutí.".into());
     }
     if cert_level == "warn" {
-        return ("warn", "Certifikát EET brzy skončí".into(), "Prodávejte dál. Do 30 dnů je potřeba nový certifikát, zavolejte technika.".into());
+        return ("warn", "Certifikát EET brzy skončí".into(), "Prodávejte dál. Do 14 dnů je potřeba nový certifikát, zavolejte technika.".into());
     }
 
     // --- GREEN: all good ---

@@ -1129,7 +1129,8 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
 }
 
 /// Cert expiry alarm: always updates ops_status (independent of accountant mail),
-/// and e-mails the shop owner (`owner_alert_recipient`) at 30 / 14 / 3 days before notAfter.
+/// and e-mails the shop owner (`owner_alert_recipient`) at 14 / 3 days before notAfter,
+/// which only happens when the automatic renewal has not succeeded.
 pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
     let Ok(cfg) = state.read_cfg().map(|c| c.clone()) else {
         return;
@@ -1154,7 +1155,7 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
     };
     let now = OffsetDateTime::now_utc();
     let days_left = (na - now).whole_days();
-    if days_left > 30 {
+    if days_left > crate::eet::renewal::WARN_DAYS {
         crate::ops::set_status(
             state,
             "eet_cert_expiry",
@@ -1168,10 +1169,8 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
     // check at/inside each bucket, so a powered-off PC never skips a warning.
     let bucket = if days_left <= 3 {
         3
-    } else if days_left <= 14 {
-        14
     } else {
-        30
+        14
     };
     let level = if days_left <= 3 { "error" } else { "warn" };
     crate::ops::set_status(
@@ -1199,7 +1198,7 @@ pub async fn cert_expiry_check(state: &Arc<crate::AppState>) {
     }
     let subject = format!("POZOR: EET certifikát {eic} expiruje za {days_left} dní");
     let body = format!(
-        "EET certifikát pro EIČ {eic} vyprší dne {not_after} (zbývá {days_left} dní).\n\nNahrajte nový .p12 certifikát v administraci pokladny (/admin) ještě před vypršením platnosti."
+        "EET certifikát pro EIČ {eic} vyprší dne {not_after} (zbývá {days_left} dní) a pokladna ho zatím nedokázala sama obnovit.\n\nNahrajte nový .p12 certifikát v administraci pokladny (/admin) ještě před vypršením platnosti."
     );
     crate::ops::record(
         state,
