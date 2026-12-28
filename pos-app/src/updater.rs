@@ -394,6 +394,7 @@ fn read_authenticode(path: &Path) -> Result<Authenticode, String> {
     const SCRIPT: &str = "$s = Get-AuthenticodeSignature -LiteralPath $env:POS_SIGNED_FILE; $t = $null; if ($s.SignerCertificate) { $t = $s.SignerCertificate.Thumbprint }; [pscustomobject]@{ status = [string]$s.Status; thumbprint = $t } | ConvertTo-Json -Compress";
     let out = std::process::Command::new(powershell_path())
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env_remove("PSModulePath")
         .env("POS_SIGNED_FILE", path)
         .output()
         .map_err(|e| format!("Authenticode check could not start: {e}"))?;
@@ -971,6 +972,7 @@ mod tests {
         const SCRIPT: &str = r#"$c = New-SelfSignedCertificate -Subject 'CN=POS updater test (untrusted)' -Type CodeSigningCert -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256; try { $null = Set-AuthenticodeSignature -LiteralPath $env:POS_SIGNED_FILE -Certificate $c -HashAlgorithm SHA256; $c.Thumbprint } finally { Remove-Item -LiteralPath ('Cert:\CurrentUser\My\' + $c.Thumbprint) -DeleteKey -Force }"#;
         let out = std::process::Command::new(powershell_path())
             .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env_remove("PSModulePath")
             .env("POS_SIGNED_FILE", file)
             .output()
             .expect("start powershell");
