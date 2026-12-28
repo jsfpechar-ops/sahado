@@ -821,6 +821,53 @@ pub async fn apply_update(state: &Arc<AppState>) -> Result<String, String> {
     apply_staged_locked(state).await
 }
 
+/// Reconcile a stale write-ahead `swapped=true` marker at boot BEFORE HTTP
+/// binds, so an already-installed `v0.4.5` `watchdog.ps1` (which does not know
+/// about write-ahead markers) can never enter a kill loop on a healthy old
+/// binary if an OTA swap was interrupted before `cur -> old`.
+pub fn reconcile_interrupted_swap() {
+    reconcile_interrupted_swap_at(
+        &marker_path(),
+        &staged_path(),
+        &old_path(),
+        env!("CARGO_PKG_VERSION"),
+    );
+}
+
+fn reconcile_interrupted_swap_at(
+    marker_file: &Path,
+    staged: &Path,
+    old: &Path,
+    running_version: &str,
+) {
+    let Ok(text) = std::fs::read_to_string(marker_file) else {
+        return;
+    };
+    let Ok(m) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let swapped = m.get("swapped").and_then(Value::as_bool).unwrap_or(false);
+    let pending_ver = m.get("version").and_then(Value::as_str).unwrap_or("");
+    if !swapped || pending_ver == running_version || old.exists() {
+        return;
+    }
+    // swapped=true, running_version != pending_ver, and no .old binary exists:
+    // the swap was interrupted before `cur -> old` (or already rolled back by
+    // the watchdog). Clear or revert to swapped=false before /api/ready opens.
+    if staged.exists() {
+        if let Ok(rel) = marker_release_at(marker_file) {
+            let _ = write_marker_at(marker_file, &rel, staged, old, false);
+            tracing::warn!(
+                "reverted interrupted write-ahead update marker for {} back to swapped=false",
+                rel.tag
+            );
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(marker_file);
+    tracing::warn!("cleared stale write-ahead update marker (running {running_version}, no .old)");
+}
+
 /// Called once at startup (after DB + HTTP listener are healthy). If a pending
 /// update marker exists and the running binary is the new version, confirm it
 /// by clearing the marker — but ALWAYS keep `<exe>.old` on disk so 1-click
@@ -1198,6 +1245,43 @@ mod tests {
         drop(g1);
         assert!(!lock.exists(), "lock file must be removed on drop");
         let _g2 = acquire_file_lock_at(&lock).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_interrupted_swap_protects_v045_watchdog_without_touching_real_swaps() {
+        let dir = std::env::temp_dir().join(format!("pos-reconcile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("update_pending.json");
+        let staged = dir.join("pos.exe.new");
+        let old = dir.join("pos.exe.old");
+        let rel = ReleaseInfo {
+            tag: "v0.4.6".into(),
+            version: (0, 4, 6),
+            asset_name: "pos.exe".into(),
+            asset_url: String::new(),
+            sha256: None,
+        };
+
+        // Case 1: interrupted before cur->old (no .old, .new still exists) -> reverts to swapped=false.
+        std::fs::write(&staged, b"new").unwrap();
+        write_marker_at(&marker, &rel, &staged, &old, true).unwrap();
+        reconcile_interrupted_swap_at(&marker, &staged, &old, "0.4.5");
+        let m1: Value = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(m1["swapped"], json!(false), "must revert to swapped=false for v0.4.5 watchdog");
+
+        // Case 2: no .old and no .new -> removes stale marker completely.
+        std::fs::remove_file(&staged).unwrap();
+        write_marker_at(&marker, &rel, &staged, &old, true).unwrap();
+        reconcile_interrupted_swap_at(&marker, &staged, &old, "0.4.5");
+        assert!(!marker.exists(), "stale marker without .old or .new must be deleted");
+
+        // Case 3: real completed swap (.old exists) -> leave swapped=true intact for watchdog!
+        std::fs::write(&old, b"old").unwrap();
+        write_marker_at(&marker, &rel, &staged, &old, true).unwrap();
+        reconcile_interrupted_swap_at(&marker, &staged, &old, "0.4.6");
+        let m3: Value = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(m3["swapped"], json!(true), "confirmed/active swap marker must remain untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
