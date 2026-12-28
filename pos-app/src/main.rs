@@ -379,7 +379,33 @@ fn init_logging(service_mode: bool, log_dir: std::path::PathBuf) {
     }
 }
 
-async fn async_main(lowspec: bool, config: Config) {
+/// If the register is still in `playground` mode at startup but every production
+/// requirement (real company identity, real non-playground EET cert matching EIČ,
+/// valid EET unit/device, and real hardware) is already satisfied, promote to
+/// `production` before opening the database so an OTA update takes ready shops live.
+fn maybe_auto_promote_to_production(config: &mut Config) {
+    if !config.is_playground() || config.settings_lost {
+        return;
+    }
+    let cert_path = config.resolve_path(&config.eet.cert_path);
+    let signer = if !cert_path.as_os_str().is_empty() && !config.eet.cert_password.is_empty() {
+        std::fs::read(&cert_path)
+            .ok()
+            .and_then(|bytes| eet::signer::Signer::from_p12(&bytes, &config.eet.cert_password).ok())
+    } else {
+        None
+    };
+    if !web::production_blockers(config, signer.as_ref(), config.server.mock_hardware).is_empty() {
+        return;
+    }
+    tracing::info!("all production requirements met at startup; automatically switching from playground to production mode");
+    if let Err(e) = config.save_overrides(&serde_json::json!({"server": {"mode": "production"}})) {
+        tracing::warn!("automatic startup switch to production mode could not be persisted: {e}");
+    }
+    config.server.mode = "production".into();
+}
+
+async fn async_main(lowspec: bool, mut config: Config) {
     let _ = lowspec; // consumed via ops::lowspec() where needed
     // Golden VAT self-check against the CONFIGURED rates: a config edit that
     // breaks the tax math enters recovery at boot, never failing at checkout.
@@ -458,6 +484,7 @@ async fn async_main(lowspec: bool, config: Config) {
         }
     }
 
+    maybe_auto_promote_to_production(&mut config);
     let db_path = config.db_path();
     // Resume any emergency restore swap that was interrupted by a power cut.
     if let Err(e) = recovery::resume_interrupted_restore(&db_path) {

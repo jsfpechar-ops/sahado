@@ -266,7 +266,7 @@ async fn api_setup_status(State(s): State<Arc<AppState>>) -> Json<Value> {
 }
 
 /// What still has to be fixed before real selling may start (Czech, for the UI).
-fn production_blockers(
+pub(crate) fn production_blockers(
     cfg: &crate::config::Config,
     signer: Option<&crate::eet::signer::Signer>,
     mock_hardware: bool,
