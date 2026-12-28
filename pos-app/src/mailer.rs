@@ -969,6 +969,15 @@ pub fn period_has_sales(conn: &Connection, months: &[(i32, u8)]) -> DbResult<boo
     Ok(false)
 }
 
+fn parse_stored_attachments(json: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let stored: Vec<StoredAttachment> = serde_json::from_str(json)
+        .map_err(|e| format!("poškozená data příloh ve frontě e-mailů: {e}"))?;
+    Ok(stored
+        .into_iter()
+        .map(|a| (a.name, a.content_utf8.into_bytes()))
+        .collect())
+}
+
 /// Catch-up: discover all unsent past sales days and closed periods, persist
 /// them in `pending_reports`, and drain due deliveries with exponential backoff.
 pub async fn catch_up(state: &Arc<crate::AppState>) {
@@ -1035,12 +1044,28 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
     };
 
     for row in due_rows {
-        let stored: Vec<StoredAttachment> =
-            serde_json::from_str(&row.attachments_json).unwrap_or_default();
-        let attachments: Vec<(String, Vec<u8>)> = stored
-            .into_iter()
-            .map(|a| (a.name, a.content_utf8.into_bytes()))
-            .collect();
+        let attachments = match parse_stored_attachments(&row.attachments_json) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::error!("accountant report {} has corrupt attachments: {e}", row.report_key);
+                if let Ok(db) = state.lock_db() {
+                    let _ = record_pending_report_failure(
+                        &db,
+                        &row.report_key,
+                        &e,
+                        OffsetDateTime::now_utc(),
+                    );
+                }
+                crate::ops::record(
+                    state,
+                    "error",
+                    crate::ops::Code::MailSendFail.as_str(),
+                    "mail",
+                    &format!("odeslání reportu {} zablokováno ({e})", row.report_key),
+                );
+                continue;
+            }
+        };
         match send_report(&cfg, &row.subject, &row.body, attachments).await {
             Ok(()) => {
                 let sent_at = OffsetDateTime::now_utc()
@@ -1969,5 +1994,16 @@ mod tests {
         assert_eq!(csv_bytes, b"a;b\n1;2\n");
 
         srv.abort();
+    }
+
+    #[test]
+    fn corrupt_attachments_json_is_rejected_instead_of_sending_empty_mail() {
+        let err = parse_stored_attachments("{not-valid-json").unwrap_err();
+        assert!(err.contains("poškozená data příloh"), "{err}");
+
+        let ok = parse_stored_attachments(r#"[{"name":"a.csv","content_utf8":"x;y\n"}]"#).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].0, "a.csv");
+        assert_eq!(ok[0].1, b"x;y\n");
     }
 }

@@ -2031,6 +2031,9 @@ async fn api_rollback_cert(State(s): State<Arc<AppState>>) -> Response {
             "UPDATE eet_outbox SET status='pending', next_retry_at=?1 WHERE status='waiting_for_cert'",
             rusqlite::params![db::now_utc_iso()],
         );
+        // Drop any in-flight CA renewal request tied to the rolled-back cert so
+        // the renewal loop does not resume polling a stale request id.
+        let _ = db.execute("DELETE FROM app_meta WHERE key = 'eet_renewal'", []);
     }
     if let Ok(mut w) = s.write_signer() {
         *w = Some(restored_signer);
@@ -2649,12 +2652,19 @@ async fn api_mail_post(State(s): State<Arc<AppState>>, Json(req): Json<MailPost>
     let was_enabled = cfg.mail.enabled;
     match cfg.save_overrides(&patch) {
         Ok(()) => {
-            // P2-12: record activation date when accountant mail turns on so we
-            // don't backfill up to 90 days of historical sales on day one.
+            // P2-12: record activation date when accountant mail turns on for
+            // the first time so we don't backfill historical sales on day one,
+            // without losing closed periods if mail is later toggled off and on.
             if !was_enabled && cfg.mail.enabled {
                 if let Ok(db) = s.lock_db() {
-                    let today = crate::db::prague_today_ymd();
-                    let _ = crate::db::set_meta(&db, "mailer_activated_date", &today);
+                    if crate::db::get_meta(&db, "mailer_activated_date")
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        let today = crate::db::prague_today_ymd();
+                        let _ = crate::db::set_meta(&db, "mailer_activated_date", &today);
+                    }
                 }
             }
             Json(json!({"ok": true})).into_response()

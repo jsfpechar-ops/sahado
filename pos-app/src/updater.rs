@@ -561,6 +561,21 @@ fn swap_staged(release: &ReleaseInfo) -> Result<String, String> {
     )
 }
 
+static APPLY_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn clear_staged_at(staged: &Path, marker_file: &Path) {
+    let _ = std::fs::remove_file(staged);
+    // Keep a marker with swapped=true intact so the watchdog can still roll back.
+    let swapped = std::fs::read_to_string(marker_file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|m| m.get("swapped").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if !swapped {
+        let _ = std::fs::remove_file(marker_file);
+    }
+}
+
 fn swap_staged_at(
     cur: &Path,
     staged: &Path,
@@ -583,7 +598,11 @@ fn swap_staged_at(
     }
     // Mark swapped=true so the Windows watchdog knows a startup crash on the
     // next boot belongs to this OTA update and can auto-roll back to .old.
-    let _ = write_marker_at(marker_file, release, staged, old, true);
+    if let Err(e) = write_marker_at(marker_file, release, staged, old, true) {
+        let _ = std::fs::rename(cur, staged);
+        let _ = std::fs::rename(old, cur);
+        return Err(format!("write swapped marker: {e} (old binary restored)"));
+    }
     Ok(format!(
         "updated {} -> {} ({}); restart pos.exe to complete",
         running_version, release.tag, release.asset_name
@@ -619,11 +638,11 @@ pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
         .await?
         .ok_or("no release assets found")?;
     if release.version <= current_version() {
-        let _ = std::fs::remove_file(staged_path());
+        clear_staged_at(&staged_path(), &marker_path());
         return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
     }
     if is_quarantined(&release.tag) {
-        let _ = std::fs::remove_file(staged_path());
+        clear_staged_at(&staged_path(), &marker_path());
         return Err(format!(
             "verze {} je v karanténě (dříve selhala a byla vrácena rollbackem) — přeskočeno",
             release.tag
@@ -644,13 +663,20 @@ pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
 /// via explicit /admin action.
 /// Requires a verified pre-update SQLite backup before swapping binaries.
 pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
+    let _guard = APPLY_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    if !has_staged() {
+        return Err("no staged update (<exe>.new) found".into());
+    }
     let release = marker_release()?;
     if release.version <= current_version() {
-        let _ = std::fs::remove_file(staged_path());
+        clear_staged_at(&staged_path(), &marker_path());
         return Ok(format!("up-to-date ({})", env!("CARGO_PKG_VERSION")));
     }
     if is_quarantined(&release.tag) {
-        let _ = std::fs::remove_file(staged_path());
+        clear_staged_at(&staged_path(), &marker_path());
         return Err(format!(
             "verze {} je v karanténě — automatická instalace byla odmítnuta",
             release.tag
@@ -661,7 +687,7 @@ pub async fn apply_staged(state: &Arc<AppState>) -> Result<String, String> {
         // The staged file sat on disk since the download: check it again before the swap.
         let staged = staged_path();
         if let Err(e) = verify_publisher(&staged) {
-            let _ = std::fs::remove_file(&staged);
+            clear_staged_at(&staged, &marker_path());
             return Err(e);
         }
     }
@@ -1019,6 +1045,62 @@ mod tests {
             "a matching thumbprint alone is not enough: the chain must be trusted"
         );
         assert!(verify_publisher_with(&copy, "0000000000000000000000000000000000000000").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swap_staged_rolls_back_when_marker_write_fails() {
+        let dir = std::env::temp_dir().join(format!("pos-swap-rollback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cur = dir.join("pos.exe");
+        let staged = dir.join("pos.exe.new");
+        let old = dir.join("pos.exe.old");
+        let marker_dir = dir.join("update_pending.json");
+        std::fs::write(&cur, b"old-bin").unwrap();
+        std::fs::write(&staged, b"new-bin").unwrap();
+        // Make marker_file a directory so writing the swapped=true marker fails.
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        let rel = ReleaseInfo {
+            tag: "v0.9.0".into(),
+            version: (0, 9, 0),
+            asset_name: "pos.exe".into(),
+            asset_url: String::new(),
+            sha256: None,
+        };
+        let err = swap_staged_at(&cur, &staged, &old, &marker_dir, &rel, "0.4.5").unwrap_err();
+        assert!(err.contains("old binary restored"), "{err}");
+        assert_eq!(std::fs::read(&cur).unwrap(), b"old-bin");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"new-bin");
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_staged_removes_unswapped_marker_only() {
+        let dir = std::env::temp_dir().join(format!("pos-clear-staged-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("pos.exe.new");
+        let marker = dir.join("update_pending.json");
+        let old = dir.join("pos.exe.old");
+        let rel = ReleaseInfo {
+            tag: "v0.9.0".into(),
+            version: (0, 9, 0),
+            asset_name: "pos.exe".into(),
+            asset_url: String::new(),
+            sha256: None,
+        };
+
+        std::fs::write(&staged, b"new-bin").unwrap();
+        write_marker_at(&marker, &rel, &staged, &old, false).unwrap();
+        clear_staged_at(&staged, &marker);
+        assert!(!staged.exists());
+        assert!(!marker.exists(), "orphan unswapped marker must be cleaned up");
+
+        std::fs::write(&staged, b"new-bin").unwrap();
+        write_marker_at(&marker, &rel, &staged, &old, true).unwrap();
+        clear_staged_at(&staged, &marker);
+        assert!(!staged.exists());
+        assert!(marker.exists(), "swapped=true marker must remain for watchdog rollback");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

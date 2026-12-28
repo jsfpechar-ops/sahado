@@ -14,6 +14,7 @@ use axum::{
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Receipt numbers skipped after an emergency restore. The damaged database may
@@ -36,11 +37,20 @@ pub struct Recovery {
     /// Checked once per process: the watchdog polls the page every 15 s, and each
     /// check unpacks and verifies a whole database. A restart ends the process anyway.
     good_backup: OnceLock<Option<PathBuf>>,
+    /// Prevents concurrent POST /api/recovery/restore calls from racing on
+    /// pos.db.restore / pos.db.restore-journal.
+    restoring: AtomicBool,
 }
 
 impl Recovery {
     pub fn new(reason: String, port: u16, db: Option<DbPaths>) -> Self {
-        Recovery { reason, port, db, good_backup: OnceLock::new() }
+        Recovery {
+            reason,
+            port,
+            db,
+            good_backup: OnceLock::new(),
+            restoring: AtomicBool::new(false),
+        }
     }
 
     fn newest_good(&self) -> Option<PathBuf> {
@@ -50,6 +60,7 @@ impl Recovery {
     }
 }
 
+#[derive(Clone)]
 pub struct DbPaths {
     pub db_path: PathBuf,
     pub backup_dir: PathBuf,
@@ -297,11 +308,22 @@ async fn ready() -> Response {
 }
 
 async fn restore(State(r): State<Arc<Recovery>>) -> Response {
-    let Some(db) = r.db.as_ref() else {
+    let Some(db) = r.db.clone() else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "není co obnovit"}))).into_response();
     };
-    match restore_newest_backup(db) {
-        Ok(name) => {
+    if r.restoring
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "obnovení už probíhá, počkejte prosím"})),
+        )
+            .into_response();
+    }
+    let res = tokio::task::spawn_blocking(move || restore_newest_backup(&db)).await;
+    match res {
+        Ok(Ok(name)) => {
             tracing::warn!("emergency restore from {name} done; restarting");
             tokio::spawn(async {
                 tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -309,9 +331,19 @@ async fn restore(State(r): State<Arc<Recovery>>) -> Response {
             });
             Json(json!({"ok": true, "backup": name})).into_response()
         }
-        Err(e) => {
+        Ok(Err(e)) => {
+            r.restoring.store(false, Ordering::SeqCst);
             tracing::error!("emergency restore failed: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response()
+        }
+        Err(e) => {
+            r.restoring.store(false, Ordering::SeqCst);
+            tracing::error!("emergency restore task failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
         }
     }
 }
@@ -577,6 +609,27 @@ mod tests {
         assert_eq!(crate::db::get_meta(&restored, "receipt_no_floor").unwrap().as_deref(), Some("1050"));
         assert!(with_suffix(&db_path, ".damaged-1700000000").exists(), "damaged db preserved");
         drop(restored);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_restore_returns_conflict() {
+        let dir = fixture_dir("conflict");
+        let rec = Arc::new(Recovery::new(
+            "test".into(),
+            8080,
+            Some(DbPaths {
+                db_path: dir.join("pos.db"),
+                backup_dir: dir.join("backups"),
+                mode: "playground".into(),
+            }),
+        ));
+        // Simulate a restore already in flight.
+        rec.restoring.store(true, Ordering::SeqCst);
+        run(async move {
+            let resp = restore(State(rec)).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
