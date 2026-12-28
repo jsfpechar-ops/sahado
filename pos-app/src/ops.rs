@@ -77,6 +77,70 @@ pub fn available_ram_bytes() -> Option<u64> {
     memory_status_bytes().map(|(_, a)| a)
 }
 
+/// Resident working-set RAM used by this `pos.exe` process in bytes, or None if unavailable.
+#[cfg(windows)]
+pub fn process_rss_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut pmc = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    (ok != 0 && pmc.working_set_size > 0).then_some(pmc.working_set_size as u64)
+}
+
+#[cfg(not(windows))]
+pub fn process_rss_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok().map(|kb| kb * 1024);
+        }
+    }
+    None
+}
+
+static BOOT_INSTANT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Record process start time so `uptime_secs()` measures elapsed runtime from boot.
+pub fn init_boot_time() {
+    let _ = BOOT_INSTANT.get_or_init(std::time::Instant::now);
+}
+
+/// Whole seconds since `init_boot_time()` (or first call).
+pub fn uptime_secs() -> u64 {
+    BOOT_INSTANT.get_or_init(std::time::Instant::now).elapsed().as_secs()
+}
+
 /// True when `POS_LOWSPEC` is truthy, or when `POS_LOWSPEC` is unset and the
 /// host has <= 6 GiB physical RAM (weak-hardware profile, brief 06).
 /// Read once per process.
@@ -2931,5 +2995,13 @@ mod tests {
         cfg.hardware.printer_transport = "none".into();
         cfg.server.mock_hardware = true;
         assert!(has_configured_printer(&cfg));
+    }
+
+    #[test]
+    fn process_rss_and_uptime_report_valid_metrics() {
+        init_boot_time();
+        let rss = process_rss_bytes().expect("process_rss_bytes should succeed on Windows/Linux");
+        assert!(rss > 0, "working set must be > 0 bytes");
+        assert!(uptime_secs() < 3600);
     }
 }

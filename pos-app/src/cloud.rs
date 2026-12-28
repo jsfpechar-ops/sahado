@@ -1415,11 +1415,23 @@ pub fn build_health_payload(state: &AppState) -> Value {
     let health = crate::ops::overall_health(state);
     let statuses = crate::ops::status_snapshot(state);
     let ram_mb = crate::ops::total_ram_bytes().map(|b| b / (1024 * 1024));
+    let ram_avail_mb = crate::ops::available_ram_bytes().map(|b| b / (1024 * 1024));
+    let process_rss_mb = crate::ops::process_rss_bytes().map(|b| b / (1024 * 1024));
+    let db_size_kb = state
+        .read_cfg()
+        .ok()
+        .and_then(|c| std::fs::metadata(c.db_path()).ok())
+        .map(|m| m.len() / 1024);
+    let uptime_secs = crate::ops::uptime_secs();
     json!({
         "version": version, "mode": mode,
         "health": health,
         "lowspec": crate::ops::lowspec(),
         "ram_mb": ram_mb,
+        "ram_avail_mb": ram_avail_mb,
+        "process_rss_mb": process_rss_mb,
+        "db_size_kb": db_size_kb,
+        "uptime_secs": uptime_secs,
         "has_rollback": crate::updater::has_rollback(),
         "outbox_pending": pending, "outbox_retry": retry, "outbox_waiting_for_cert": waiting,
         "outbox_failed": failed,

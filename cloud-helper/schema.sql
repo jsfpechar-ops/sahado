@@ -101,10 +101,42 @@ CREATE TABLE IF NOT EXISTS device_diagnostics (
   updated_at    TEXT NOT NULL
 );
 
+-- Append-only 30-day remote log history (deduplicated per device/ts/code/subsystem).
+CREATE TABLE IF NOT EXISTS device_events (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id   TEXT NOT NULL,
+  ts          TEXT NOT NULL,
+  level       TEXT NOT NULL,
+  code        TEXT NOT NULL,
+  subsystem   TEXT NOT NULL,
+  message     TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  UNIQUE(device_id, ts, code, subsystem)
+);
+
+-- Time-series RAM / process RSS / DB size / uptime samples (30-day retention).
+CREATE TABLE IF NOT EXISTS device_metrics (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id      TEXT NOT NULL,
+  ts             TEXT NOT NULL,
+  ram_total_mb   INTEGER,
+  ram_avail_mb   INTEGER,
+  process_rss_mb INTEGER,
+  db_size_kb     INTEGER,
+  uptime_secs    INTEGER,
+  outbox_pending INTEGER NOT NULL DEFAULT 0,
+  outbox_retry   INTEGER NOT NULL DEFAULT 0,
+  health_level   TEXT NOT NULL DEFAULT 'ok'
+);
+
 CREATE INDEX IF NOT EXISTS idx_sales_summary_device_date ON sales_summary (device_id, date);
 CREATE INDEX IF NOT EXISTS idx_backups_device_uploaded ON backups (device_id, uploaded_at);
 CREATE INDEX IF NOT EXISTS idx_backup_parts_uploaded ON backup_parts (uploaded_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts (created_at);
+CREATE INDEX IF NOT EXISTS idx_device_events_device_ts ON device_events (device_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_device_events_received ON device_events (received_at);
+CREATE INDEX IF NOT EXISTS idx_device_metrics_device_ts ON device_metrics (device_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_device_metrics_ts ON device_metrics (ts);
 
 -- One row per sale, sent seconds after it is made. Only needed until the next
 -- full backup, so rows older than the backups are dropped.

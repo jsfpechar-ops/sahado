@@ -235,3 +235,103 @@ test("mail relay enforces recipient allowlist and per-device daily cap (P1-11c)"
   assert.equal((await postMail(env, "shop-01", key, msg("boss@trusted.cz"))).status, 200);
   assert.equal((await postMail(env, "shop-01", key, msg("ucetni@example.cz"))).status, 429);
 });
+
+test("health heartbeat appends deduplicated 30-day events, records RAM/perf metrics, and renders dashboard", async () => {
+  const env = fakeEnv({ DASHBOARD_KEY: "dash-pass" });
+  const key = await keyFor(env, "shop-01");
+  const ev1 = { ts: "2026-12-28T09:00:00Z", level: "error", code: "EET_FAIL", subsystem: "eet", message: "timeout" };
+  const ev2 = { ts: "2026-12-28T09:05:00Z", level: "warn", code: "PRINTER_OFF", subsystem: "hardware", message: "paper out" };
+  const post = (body) => worker.fetch(new Request("https://worker.test/api/health", {
+    method: "POST",
+    headers: { "X-Device-Id": "shop-01", "X-Device-Key": key, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }), env);
+
+  // Send two heartbeats with overlapping recent_events: ev1 must be stored once, metrics twice.
+  assert.equal((await post({
+    version: "0.4.4", mode: "production", health: "warn",
+    ram_mb: 8192, ram_avail_mb: 3200, process_rss_mb: 42, db_size_kb: 2048, uptime_secs: 7200,
+    recent_events: [ev1],
+  })).status, 200);
+  assert.equal((await post({
+    version: "0.4.4", mode: "production", health: "warn",
+    ram_mb: 8192, ram_avail_mb: 3000, process_rss_mb: 48, db_size_kb: 2100, uptime_secs: 7500,
+    recent_events: [ev1, ev2],
+  })).status, 200);
+
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM device_events").get().n), 2);
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM device_metrics").get().n), 2);
+
+  // Dashboard renders RAM/RSS/DB/uptime + sparklines and supports level filtering.
+  const dashResp = await worker.fetch(new Request("https://worker.test/?device=shop-01&level=error", {
+    headers: { Authorization: "Basic " + btoa("admin:dash-pass") },
+  }), env);
+  assert.equal(dashResp.status, 200);
+  const html = await dashResp.text();
+  assert.ok(html.includes("48 MB"), "dashboard shows pos.exe RSS");
+  assert.ok(html.includes("3000 MB"), "dashboard shows available RAM");
+  assert.ok(html.includes("<svg"), "dashboard renders inline SVG sparkline");
+  assert.ok(html.includes("EET_FAIL"), "error filter includes error event");
+  assert.ok(!html.includes("PRINTER_OFF"), "error filter excludes warn event");
+
+  // Cron prunes device_events and device_metrics older than 30 days.
+  env.db.prepare(
+    "INSERT INTO device_events (device_id, ts, level, code, subsystem, message, received_at) VALUES ('shop-01', '2020-01-01T00:00:00Z', 'warn', 'OLD', 'app', 'old', '2020-01-01T00:00:00Z')"
+  ).run();
+  env.db.prepare(
+    "INSERT INTO device_metrics (device_id, ts, ram_total_mb) VALUES ('shop-01', '2020-01-01T00:00:00Z', 4096)"
+  ).run();
+  const jobs = [];
+  await worker.scheduled({}, env, { waitUntil: (p) => jobs.push(p) });
+  await Promise.all(jobs);
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM device_events WHERE code = 'OLD'").get().n), 0);
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM device_metrics WHERE ts = '2020-01-01T00:00:00Z'").get().n), 0);
+});
+
+test("optional Grafana Cloud forwarding sends deduplicated logs to Loki and metrics to OTLP without breaking health", async (t) => {
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), auth: init.headers.Authorization, body: JSON.parse(init.body) });
+    return new Response(null, { status: 204 });
+  };
+  t.after(() => { globalThis.fetch = original; });
+
+  const env = fakeEnv({
+    GRAFANA_API_KEY: "glc_test_token",
+    GRAFANA_LOKI_URL: "https://logs-prod.grafana.net",
+    GRAFANA_LOKI_USER: "12345",
+    GRAFANA_OTLP_URL: "https://otlp-gateway.grafana.net/otlp",
+    GRAFANA_OTLP_USER: "67890",
+  });
+  const key = await keyFor(env, "shop-01");
+  const ev = { ts: "2026-12-28T10:00:00Z", level: "error", code: "DB_WARN", subsystem: "db", message: "slow query" };
+  const send = () => worker.fetch(new Request("https://worker.test/api/health", {
+    method: "POST",
+    headers: { "X-Device-Id": "shop-01", "X-Device-Key": key, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      version: "0.4.4", mode: "production", health: "ok",
+      ram_mb: 8192, ram_avail_mb: 4096, process_rss_mb: 35, db_size_kb: 1024, uptime_secs: 600,
+      recent_events: [ev],
+    }),
+  }), env);
+
+  // First heartbeat forwards both Loki log and OTLP metrics.
+  assert.equal((await send()).status, 200);
+  const loki1 = calls.filter((c) => c.url.endsWith("/loki/api/v1/push"));
+  const otlp1 = calls.filter((c) => c.url.endsWith("/v1/metrics"));
+  assert.equal(loki1.length, 1);
+  assert.equal(otlp1.length, 1);
+  assert.equal(loki1[0].body.streams[0].stream.device, "shop-01");
+  assert.ok(otlp1[0].body.resourceMetrics[0].scopeMetrics[0].metrics.some((m) => m.name === "pos_process_rss_mb"));
+
+  // Second heartbeat with the same event forwards metrics again, but does NOT re-send the already-seen log.
+  calls.length = 0;
+  assert.equal((await send()).status, 200);
+  assert.equal(calls.filter((c) => c.url.endsWith("/loki/api/v1/push")).length, 0);
+  assert.equal(calls.filter((c) => c.url.endsWith("/v1/metrics")).length, 1);
+
+  // Even if Grafana throws a network error, /api/health still returns 200.
+  globalThis.fetch = async () => { throw new Error("grafana unreachable"); };
+  assert.equal((await send()).status, 200);
+});
