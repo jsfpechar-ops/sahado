@@ -8,6 +8,17 @@ Core rule: **checkout and EET sending must remain isolated from every background
 task.** A failure in cloud backups, mail, updates, or archiving may warn on
 `/admin`, never block selling.
 
+Every PR (`.github/workflows/ci.yml`) and every release (`.github/workflows/release.yml`,
+directly against the exact `dist/pos.exe` before hashing/publishing) is gated by
+`pos-app/e2e/core-pos-eet.test.cjs`, which proves:
+1. `pos.exe` boots cleanly and serves `/api/ready` + the cashier screen.
+2. Online cash sale commits, signs a valid EET 2.0 SOAP v4 envelope (`XMLDSig`, `bkp`, `pkp`, `uuid_zpravy`), and persists `pok_code`.
+3. Offline EET never blocks checkout; the sale commits and stays queued in `eet_outbox`.
+4. Storno commits and sends its signed negative EET 2.0 SOAP v4 message with persisted `pok_code`.
+5. All receipts and `pok_code`s survive a full process restart on the same DB directory.
+
+Never weaken or bypass this release gate.
+
 ---
 
 ## 1. EET Outbox (`pos-app/src/eet/worker.rs`, `eet_outbox` table)

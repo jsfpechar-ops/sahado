@@ -60,6 +60,12 @@ jobs:
       - name: Verify release build (LTO + panic=abort + crt-static)
         run: cargo build --locked --release -p pos
 
+      - name: Run Core POS + EET release binary contract
+        shell: pwsh
+        run: |
+          $env:POS_BIN = (Resolve-Path target/release/pos.exe).Path
+          node --test pos-app/e2e/core-pos-eet.test.cjs
+
       - name: Check frontend static JS syntax
         shell: pwsh
         run: |

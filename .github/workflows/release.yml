@@ -58,13 +58,31 @@ jobs:
       - name: Run Rust tests
         run: cargo test --locked -p pos
 
-      - name: Run clippy
+      - name: Run clippy (deny correctness, suspicious, unwrap_used, indexing_slicing)
+        run: cargo clippy --locked -p pos -- -D clippy::correctness -D clippy::suspicious
+
+      - name: Run clippy (all targets)
         run: cargo clippy --locked --all-targets -p pos
+
+      - name: Check frontend static JS & deploy PowerShell syntax
+        shell: pwsh
+        run: |
+          foreach ($f in (Get-ChildItem -Path pos-app/src/web/static -Filter *.js)) {
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          foreach ($f in (Get-ChildItem -Path deploy -Filter *.ps1)) {
+            $t = $null; $e = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$t, [ref]$e) | Out-Null
+            if ($e.Count -gt 0) { Write-Error "Syntax error in $($f.Name): $($e[0].Message)"; exit 1 }
+          }
 
       - name: Run cloud-helper tests
         shell: pwsh
         run: |
           Set-Location cloud-helper
+          npm run check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test
 
   release:
@@ -161,6 +179,12 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/pos.exe dist/pos.exe
+
+      - name: Gate release on Core POS + EET contract (exact dist/pos.exe)
+        shell: pwsh
+        run: |
+          $env:POS_BIN = (Resolve-Path dist/pos.exe).Path
+          node --test pos-app/e2e/core-pos-eet.test.cjs
 
       - name: Assemble the replacement-PC bundle
         shell: pwsh
