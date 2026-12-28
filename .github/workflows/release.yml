@@ -54,10 +54,12 @@ jobs:
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Rust tests and clippy
-        run: |
-          cargo test --locked -p pos
-          cargo clippy --locked --all-targets -p pos
+      # One command per step: PowerShell only fails a step on its last command's exit code.
+      - name: Run Rust tests
+        run: cargo test --locked -p pos
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -p pos
 
       - name: Run cloud-helper tests
         shell: pwsh
