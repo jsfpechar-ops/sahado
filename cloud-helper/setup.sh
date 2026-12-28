@@ -137,16 +137,15 @@ echo ""
 echo "========================================================================"
 echo "  pos-helper deployed!"
 echo "========================================================================"
-echo "  Paste ONE pairing line into /admin -> Zálohy (or /setup) on each shop PC:"
+echo "  Paste these into /admin -> Cloud (or /setup) on each shop PC:"
 echo ""
-RESOLVED_URL="${WORKER_URL:-https://pos-helper.<your-subdomain>.workers.dev}"
-echo "    Worker URL        : $RESOLVED_URL"
+echo "    Worker URL        : ${WORKER_URL:-https://pos-helper.<your-subdomain>.workers.dev}"
+echo "    One row per shop PC (ID zařízení  /  Device key):"
 for N in 01 02 03 04 05; do
   if [[ -n "$DEVICE_KEY" ]]; then
-    SHOP_KEY="$(MASTER_KEY="$DEVICE_KEY" node device-key.mjs "shop-$N")"
-    echo "      shop-$N  :  ${RESOLVED_URL}|shop-$N|${SHOP_KEY}"
+    echo "      shop-$N  /  $(MASTER_KEY="$DEVICE_KEY" node device-key.mjs "shop-$N")"
   else
-    echo "      shop-$N  :  (unchanged)"
+    echo "      shop-$N  /  (unchanged)"
   fi
 done
 echo ""
