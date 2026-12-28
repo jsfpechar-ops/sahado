@@ -465,26 +465,9 @@ pub fn boot_self_check_fast(state: &Arc<AppState>) {
         }
     }
 
-    // 3. Free disk space on the data_dir volume: warn below 500 MB.
-    if let Ok(data_dir) = state.read_cfg().map(|cfg| cfg.resolve_path(&cfg.paths.data_dir)) {
-        match free_space_bytes(&data_dir) {
-            Some(free) if free < 500 * 1024 * 1024 => {
-                let mb = free / (1024 * 1024);
-                let msg = format!("málo místa na disku: {mb} MB volných (< 500 MB)");
-                tracing::warn!("boot self-check: {msg}");
-                set_status(state, "disk", "warn", Some(Code::OpsBootCheckFail.as_str()), &msg);
-                record(state, "warn", Code::OpsBootCheckFail.as_str(), "disk", &format!("boot self-check: {msg}"));
-            }
-            Some(free) => {
-                let mb = free / (1024 * 1024);
-                tracing::info!("boot self-check: free disk space {mb} MB");
-                set_status(state, "disk", "ok", None, &format!("{mb} MB volno"));
-            }
-            None => {
-                tracing::info!("boot self-check: free disk space unknown — skipped");
-                set_status(state, "disk", "ok", None, "volné místo nezjištěno (přeskočeno)");
-            }
-        }
+    // 3. Free disk space on the data_dir volume.
+    if let Some((level, msg)) = check_disk_space(state) {
+        record(state, level, Code::OpsBootCheckFail.as_str(), "disk", &format!("boot self-check: {msg}"));
     }
 
     // 4. Available RAM check: warn < 350 MB, error < 150 MB (critical on 4 GB shop PCs).
@@ -498,6 +481,91 @@ pub fn boot_self_check(state: &Arc<AppState>) {
     // 5. Configured POS hardware presence (warns if a USB/TCP printer
     //    or COM pole display is unplugged so /admin spots loose cables).
     check_hardware_health(state);
+}
+
+fn disk_space_problem(free_bytes: u64) -> Option<(&'static str, String)> {
+    let mb = free_bytes / (1024 * 1024);
+    match mb {
+        0..=99 => Some(("error", format!("na disku došlo místo: {mb} MB volných (< 100 MB)"))),
+        100..=499 => Some(("warn", format!("málo místa na disku: {mb} MB volných (< 500 MB)"))),
+        _ => None,
+    }
+}
+
+/// Refreshes the `disk` status and returns the problem, if there is one.
+pub fn check_disk_space(state: &AppState) -> Option<(&'static str, String)> {
+    let data_dir = state.read_cfg().map(|cfg| cfg.resolve_path(&cfg.paths.data_dir)).ok()?;
+    let Some(free) = free_space_bytes(&data_dir) else {
+        set_status(state, "disk", "ok", None, "volné místo nezjištěno (přeskočeno)");
+        return None;
+    };
+    let problem = disk_space_problem(free);
+    match &problem {
+        Some((level, msg)) => set_status(state, "disk", level, Some(Code::OpsBootCheckFail.as_str()), msg),
+        None => set_status(state, "disk", "ok", None, &format!("{} MB volno", free / (1024 * 1024))),
+    }
+    problem
+}
+
+/// Windows reports 0 = healthy, 1 = the drive predicts a failure, 2 = failing.
+/// Other numbers mean it does not know.
+fn worst_disk_health(output: &str) -> Option<u8> {
+    output.split_whitespace().filter_map(|v| v.parse().ok()).filter(|v| *v <= 2).max()
+}
+
+/// The drives' own verdict (SMART) as Windows sees it. USB sticks (bus type 7) are left out.
+#[cfg(windows)]
+async fn read_disk_health() -> Option<u8> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SCRIPT: &str = "Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk | Where-Object BusType -ne 7 | ForEach-Object { [int]$_.HealthStatus }";
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let exe = std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let run = tokio::process::Command::new(exe)
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), run).await.ok()?.ok()?;
+    worst_disk_health(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(windows))]
+async fn read_disk_health() -> Option<u8> {
+    None
+}
+
+async fn check_disk_health(state: &AppState) {
+    let (level, msg) = match read_disk_health().await {
+        Some(0) => ("ok", "disk je v pořádku"),
+        Some(1) => ("warn", "disk hlásí, že brzy selže"),
+        Some(_) => ("error", "disk selhává"),
+        None => ("ok", "stav disku se nepodařilo zjistit"),
+    };
+    set_status(state, "disk_health", level, None, msg);
+}
+
+/// Quiet notes for the light. None of them stops selling, so none may hide a red one.
+fn background_warning(
+    level: &str,
+    clock_wrong: bool,
+    disk_failing: bool,
+    backup_broken: bool,
+) -> Option<(&'static str, &'static str)> {
+    // A wrong clock also breaks the connection to the tax office, so it goes before
+    // the other amber messages: it is their cause.
+    if clock_wrong && level != "error" {
+        return Some((
+            "Zkontrolujte čas v počítači",
+            "Prodávejte dál, ale na účtenkách je špatné datum nebo čas. Opravte ho v nastavení Windows, nebo zavolejte technika.",
+        ));
+    }
+    if level != "ok" {
+        return None;
+    }
+    if disk_failing {
+        return Some(("Disk v počítači odchází", "Prodávejte dál a zavolejte technika. Disk je potřeba brzy vyměnit."));
+    }
+    backup_broken.then_some(("Zálohu nejde obnovit", "Prodávejte dál a zavolejte technika."))
 }
 
 pub fn check_memory_health(state: &Arc<AppState>) {
@@ -743,6 +811,28 @@ pub fn traffic_light_signal(state: &Arc<AppState>) -> Value {
                 );
             }
         }
+    }
+    let (clock_wrong, disk_failing, backup_broken) = state
+        .lock_db()
+        .map(|db| {
+            let level_of = |key: &str| -> String {
+                db.query_row("SELECT level FROM ops_status WHERE key=?1", params![key], |r| r.get(0))
+                    .unwrap_or_else(|_| "ok".into())
+            };
+            let last_sale: Option<String> =
+                db.query_row("SELECT ts FROM sales ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).ok();
+            (
+                level_of("clock") != "ok"
+                    || crate::clock::looks_behind(last_sale.as_deref(), OffsetDateTime::now_utc().unix_timestamp()),
+                level_of("disk_health") != "ok",
+                level_of("backup_test") == "error",
+            )
+        })
+        .unwrap_or_default();
+    if let Some((l, d)) = background_warning(level, clock_wrong, disk_failing, backup_broken) {
+        level = "warn";
+        label = l.into();
+        detail = d.into();
     }
     let ram_avail_mb = available_ram_bytes().map(|b| b / (1024 * 1024));
     // Shown on the selling screen even when a more urgent message holds the light.
@@ -1776,21 +1866,48 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
     let mut last_auto_email_attempt = 0i64;
     let mut last_auto_monthly_attempt = 0i64;
     let mut last_archive_day = String::new();
+    let mut last_disk_health_day = String::new();
+    let mut last_tick = 0i64;
+    let mut clock_checked: Option<std::time::Instant> = None;
     // Initial EET reachability probe shortly after boot so the cashier pill is live right away.
     probe_eet_connectivity(&state).await;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
 
+        if clock_checked.is_none_or(|t| t.elapsed().as_secs() >= 3600) {
+            if let Some(check) = crate::clock::check_and_fix().await {
+                clock_checked = Some(std::time::Instant::now());
+                crate::clock::report(&state, &check);
+            }
+        }
+        if let Ok(db) = state.lock_db() {
+            let _ = crate::clock::release_far_waits(&db, OffsetDateTime::now_utc());
+        }
+
         // 1. refresh eet outbox counts, available RAM, and live EET internet reachability
         crate::eet::worker::refresh_outbox_ops_status(&state);
         check_memory_health(&state);
+        check_disk_space(&state);
         probe_eet_connectivity(&state).await;
 
         // 1b. Routine verified local backup during uptime (daily, then hourly
         //     while new sales arrive; never blocks startup or checkout).
         let now_utc = OffsetDateTime::now_utc();
         let now = now_utc.unix_timestamp();
+        if now < last_tick {
+            // The clock was moved back: what was tried "later" must not hold anything up.
+            last_update_check = 0;
+            last_local_backup_attempt = 0;
+            last_auto_z_attempt = 0;
+            last_auto_email_attempt = 0;
+            last_auto_monthly_attempt = 0;
+        }
+        last_tick = now;
         let today = crate::db::prague_today_ymd();
+        if last_disk_health_day != today {
+            last_disk_health_day = today.clone();
+            check_disk_health(&state).await;
+        }
         let (last_local_ts, latest_sale_ts) = state
             .lock_db()
             .ok()
@@ -2905,6 +3022,68 @@ mod tests {
         // Critical RAM -> RED; low RAM -> AMBER
         assert_eq!(evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "error", "ok", "ok", "ok").0, "error");
         assert_eq!(evaluate_traffic_light(true, 0, 0, None, Some(true), "ok", "warn", "ok", "ok", "ok").0, "warn");
+    }
+
+    #[test]
+    fn disk_space_is_fine_then_low_then_critical() {
+        const MB: u64 = 1024 * 1024;
+        assert!(disk_space_problem(500 * MB).is_none());
+        assert_eq!(disk_space_problem(499 * MB).unwrap().0, "warn");
+        assert_eq!(disk_space_problem(100 * MB).unwrap().0, "warn");
+        assert_eq!(disk_space_problem(99 * MB).unwrap().0, "error");
+    }
+
+    #[test]
+    fn the_worst_drive_decides_and_unknown_values_are_ignored() {
+        assert_eq!(worst_disk_health("0\r\n"), Some(0));
+        assert_eq!(worst_disk_health("0\r\n2\r\n1\r\n"), Some(2));
+        assert_eq!(worst_disk_health("5\r\n"), None);
+        assert_eq!(worst_disk_health("Access denied"), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_answers_the_disk_health_question() {
+        assert!(read_disk_health().await.is_some());
+    }
+
+    #[test]
+    fn a_wrong_clock_shows_a_note_and_clears_once_it_is_right() {
+        let state = test_state();
+        let label = || traffic_light_signal(&state)["label"].as_str().unwrap().to_string();
+        const NOTE: &str = "Zkontrolujte čas v počítači";
+        *state.signer.write().unwrap() = Some(
+            crate::eet::signer::Signer::from_p12(&std::fs::read("testdata/legacy.p12").unwrap(), "aaaa1111").unwrap(),
+        );
+        let check = |off_secs, fixed| crate::clock::report(&state, &crate::clock::Check::new(off_secs, fixed));
+        check(30, false);
+        assert_ne!(label(), NOTE);
+        for wrong in [120, -86_400] {
+            check(wrong, false);
+            assert_eq!(label(), NOTE, "the clock could not be set");
+            check(wrong, true);
+            assert_ne!(label(), NOTE, "it corrected itself");
+        }
+        // Without internet: earlier than the last receipt.
+        state
+            .lock_db()
+            .unwrap()
+            .execute(
+                "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) VALUES (1,1,'2099-01-01T12:00:00+01:00','cash',1000)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(label(), NOTE);
+    }
+
+    #[test]
+    fn background_notes_never_hide_something_more_urgent() {
+        assert_eq!(background_warning("error", true, true, true), None);
+        assert!(background_warning("warn", true, true, true).unwrap().0.contains("čas"));
+        assert_eq!(background_warning("warn", false, true, true), None);
+        assert!(background_warning("ok", false, true, true).unwrap().0.contains("Disk"));
+        assert!(background_warning("ok", false, false, true).unwrap().0.contains("Zálohu"));
+        assert_eq!(background_warning("ok", false, false, false), None);
     }
 
     #[test]
