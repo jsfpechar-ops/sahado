@@ -36,9 +36,9 @@ test("scanning after a finished sale starts the next customer", async () => {
   await c.page.click("#btn-pay");
   await c.shown("pay-modal");
   await c.page.click("#pay-confirm");
-  await c.shown("done-modal");
+  await c.shown("sale-done");
   await c.scan("8590000000028");
-  assert.equal(await c.visible("done-modal"), false);
+  assert.equal(await c.visible("sale-done"), false);
   assert.deepEqual(await c.cart(), ["Kava"]);
 });
 
@@ -232,16 +232,70 @@ test("a QR refund goes by bank transfer and says where", async () => {
   assert.match(await app.lastText(), /Způsob úhrady:\s+Převodem na účet[\s\S]*Účet: 19-2000145399\/0800/);
 });
 
-test("the change is shown after the payment", async () => {
+test("after the payment the same screen shows the change until Hotovo, and a double tap does not close it", async () => {
+  const { page } = c;
   await c.add("350");
-  await c.page.click("#btn-pay");
-  await c.page.click(".note-500");
-  await c.page.click("#pay-confirm");
-  await c.shown("done-change");
-  assert.match(await c.page.textContent("#done-change"), /150,00 Kč/);
-  await c.page.click("#done-ok");
+  await page.click("#btn-pay");
+  await page.click(".note-500");
+  // Try both the moment the finished screen appears, so that a slow machine cannot miss the pause.
+  await page.evaluate(() => {
+    new MutationObserver((_, watch) => {
+      watch.disconnect();
+      const ok = document.getElementById("done-ok");
+      const box = ok.getBoundingClientRect();
+      window.tapHitsDone = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === ok;
+      ok.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    }).observe(document.getElementById("sale-done"), { attributes: true });
+  });
+  await page.click("#pay-confirm");
+  await page.waitForFunction(() => window.tapHitsDone !== undefined);
+  assert.equal(await page.evaluate(() => window.tapHitsDone), false, "a second tap is too early to be meant");
+  assert.equal(await c.visible("sale-done"), true, "and so is a second Enter");
+  assert.equal(await page.textContent("#done-total"), "350,00 Kč");
+  assert.match(await page.textContent("#done-change"), /150,00 Kč/);
+  assert.equal(await c.visible("pay-form"), false, "nothing left to confirm");
+  const no = (await app.receipts())[0].receipt_no;
+  assert.match(await page.textContent("#pay-title"), new RegExp(`č\\. ${no} `));
+  assert.match(await page.textContent("#pay-receipt-footer"), /Přijato:500,00 Kč[\s\S]*Vrátit:150,00 Kč/, "the preview stays");
+  assert.equal((await page.$$("#pay-receipt-items .pr-item")).length, 1);
+
+  // F9 prints, and the Enter after it finishes instead of printing again.
+  const prints = [];
+  page.on("request", (r) => { if (/\/api\/print\//.test(r.url())) prints.push(r.url()); });
+  await page.waitForFunction(() => !document.getElementById("pay-modal").classList.contains("no-tap"));
+  await page.keyboard.press("F9");
+  await page.waitForFunction(() => !printInFlight);
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#pay-modal", { state: "hidden" });
+  assert.equal(prints.length, 1);
+  assert.match(prints[0], new RegExp(`/${no}$`));
+
+  // The next customer starts with a clean payment screen.
+  await c.add("20");
+  await page.click("#btn-pay");
+  assert.equal(await page.textContent("#pay-title"), "Platba");
+  assert.equal(await c.visible("sale-done"), false);
+  assert.equal(await page.textContent("#pay-total"), "20,00 Kč");
+  await page.click("#pay-cancel");
+  await page.click(".row-del");
 });
 
+test("a payment cannot be changed or closed while it is being saved", async () => {
+  const { page } = c;
+  await c.add("40");
+  let release;
+  const held = new Promise((r) => (release = r));
+  await page.route("**/api/sale", async (r) => { await held; await r.continue(); });
+  await page.click("#btn-pay");
+  await page.click("#pay-confirm");
+  await page.waitForFunction(() => saleInFlight);
+  for (const key of ["k", "Escape", "Enter"]) await page.keyboard.press(key);
+  assert.equal(await c.visible("pay-modal"), true);
+  assert.equal(await page.evaluate(() => state.pendingPay.method), "cash");
+  release();
+  assert.match(await c.finish(), /Hotově/);
+  await page.unroute("**/api/sale");
+});
 test("an unknown barcode needs a category, because of VAT", async () => {
   await c.scan("8594001234567");
   await c.shown("barcode-modal");
@@ -299,27 +353,30 @@ test("v0.4.2: Card + Enter, Space through checkout, per-item RP, and monthly sum
   await c.page.reload();
   await c.page.waitForSelector("#grid .sku-tile");
 
-  // 1) Add item -> Space opens Pay -> click Card -> Enter confirms -> Space closes Done
+  // 1) Add item -> Space opens Pay -> click Card -> Enter confirms -> Space finishes
   await c.add("17", 1);
   await c.page.keyboard.press(" ");
   await c.shown("pay-modal");
   await c.page.click("#pm-card");
   await c.page.keyboard.press("Enter");
-  await c.shown("done-modal");
-  const cardReceipt = await c.page.textContent("#done-receipt");
+  await c.shown("sale-done");
+  assert.equal(await c.visible("done-change"), false, "a card sale has no change");
+  const cardReceipt = await app.lastText();
   assert.match(cardReceipt, /Cena včetně recykl\. příspěvku\s+2,00 Kč s DPH/);
   assert.match(cardReceipt, /Kartou/);
+  await c.page.waitForFunction(() => !document.getElementById("pay-modal").classList.contains("no-tap"));
   await c.page.keyboard.press(" ");
-  await c.page.waitForSelector("#done-modal", { state: "hidden" });
+  await c.page.waitForSelector("#pay-modal", { state: "hidden" });
 
-  // 2) Add item -> Space opens Pay -> Space confirms Cash -> Enter closes Done
+  // 2) Add item -> Space opens Pay -> Space confirms Cash -> Enter finishes
   await c.add("20", 1);
   await c.page.keyboard.press(" ");
   await c.shown("pay-modal");
   await c.page.keyboard.press(" ");
-  await c.shown("done-modal");
+  await c.shown("sale-done");
+  await c.page.waitForFunction(() => !document.getElementById("pay-modal").classList.contains("no-tap"));
   await c.page.keyboard.press("Enter");
-  await c.page.waitForSelector("#done-modal", { state: "hidden" });
+  await c.page.waitForSelector("#pay-modal", { state: "hidden" });
 
   // 3) Monthly summary endpoint returns MĚSÍČNÍ UZÁVĚRKA for this month
   const ym = (await app.receipts())[0].ts.slice(0, 7);
@@ -636,8 +693,7 @@ test("default scanner_mode=none hides scanner prompts/controls while manual keyp
     await nc.page.keyboard.press("k");
     assert.equal(await nc.page.evaluate(() => state.pendingPay.method), "card");
     await nc.page.keyboard.press("Enter");
-    await nc.shown("done-modal");
-    await nc.page.keyboard.press("Enter");
+    await nc.finish();
     assert.equal((await noScanApp.receipts()).length, 1);
     assert.deepEqual(nc.errors, [], "JavaScript errors");
   } finally {
@@ -683,8 +739,7 @@ test("switching payment method after a lost checkout answer never books a double
     await c.page.keyboard.press("k");
     assert.equal(await c.page.evaluate(() => state.pendingPay.method), "card");
     await c.page.click("#pay-confirm");
-    await c.shown("done-modal");
-    await c.page.keyboard.press("Enter");
+    await c.finish();
   } finally {
     await c.page.unroute("**/api/sale");
   }

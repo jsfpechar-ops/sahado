@@ -92,6 +92,7 @@ async function fakeEet(mode = "ok") {
   const start = () =>
     new Promise((resolve) => {
       server = http.createServer((req, res) => {
+        if (req.method !== "POST") return res.end(); // a port probe of the machine, not a receipt
         let body = "";
         req.on("data", (d) => (body += d));
         req.on("end", () => {
@@ -165,9 +166,10 @@ async function openCashier(app, { ares = true, lang = "cs", viewport = { width: 
       return this.finish();
     },
     async finish() {
-      await shown("done-modal");
-      const text = await page.textContent("#done-receipt");
+      await shown("sale-done");
+      const text = await app.lastText();
       await page.click("#done-ok");
+      await page.waitForSelector("#pay-modal", { state: "hidden" });
       return text;
     },
     async pickStorno(receiptNo) {

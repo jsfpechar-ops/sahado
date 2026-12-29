@@ -321,6 +321,7 @@
     </div>
 
     <div class="checkout-right">
+      <div id="pay-form" class="checkout-step">
       <div class="checkout-total-row">
         <span class="checkout-total-lbl">CELKEM</span>
         <span class="checkout-total-val" id="pay-total">0,00 Kč</span>
@@ -360,20 +361,21 @@
       </div>
 
       <button id="pay-confirm" class="checkout-confirm" disabled>POTVRDIT PLATBU</button>
-    </div>
-  </div>
-</div>
+      </div>
 
-<!-- Done modal after committed sale -->
-<div id="done-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="done-title" data-initial="done-ok">
-  <div class="modal-box done-box">
-    <h2 id="done-title">Prodej dokončen</h2>
-    <p id="done-print-warn" class="hidden" style="background:#fff3cd;color:#664d03;border:1px solid #ffecb5;border-radius:6px;padding:8px 10px;margin:8px 0;font-weight:600">Prodej uložen. Vytisknout účtenku</p>
-    <div id="done-change" class="change-strip hidden"><span class="change-lbl">VRÁTIT ZÁKAZNÍKOVI</span><span class="change-val"></span></div>
-    <pre id="done-receipt" class="receipt-preview"></pre>
-    <div class="modal-actions">
-      <button id="done-print" class="ghost">🖨 Vytisknout účtenku [F9]</button>
-      <button id="done-ok" class="primary">HOTOVO [Enter]</button>
+      <!-- The same screen after the payment is confirmed -->
+      <div id="sale-done" class="checkout-step hidden">
+        <button type="button" id="done-print" class="ghost">🖨 Vytisknout účtenku [F9]</button>
+        <div class="checkout-total-row">
+          <span class="checkout-total-lbl">CELKEM</span>
+          <span class="checkout-total-val" id="done-total"></span>
+        </div>
+        <div id="done-change" class="change-strip">
+          <span class="change-lbl">VRÁTIT</span>
+          <span class="change-val" id="done-change-val"></span>
+        </div>
+        <button type="button" id="done-ok" class="checkout-confirm">HOTOVO</button>
+      </div>
     </div>
   </div>
 </div>
