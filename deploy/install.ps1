@@ -10,7 +10,8 @@
 #   5. vytvoří jednoho zástupce na ploše: "Pokladna" s ikonou v Program Files
 #      (Edge/Chrome v režimu --app = čisté okno bez adresního řádku; starého
 #      zástupce "Pokladna – Admin" odstraní, nastavení je dostupné přímo z pokladny)
-#   6. po přihlášení do Windows se okno pokladny otevře samo na celou obrazovku (F11 ji ukončí)
+#   6. po přihlášení do Windows se okno pokladny otevře samo maximalizované
+#      (celou obrazovku lze kdykoli zapnout i vypnout tlačítkem v rohu nebo Esc)
 $ErrorActionPreference = "Stop"
 
 $exe      = "C:\POS\pos.exe"
@@ -158,7 +159,7 @@ function New-AppShortcut([string]$Name, [string]$Link, [string]$Browser) {
     $ws = New-Object -ComObject WScript.Shell
     $sc = $ws.CreateShortcut($path)
     $sc.TargetPath = $Browser
-    $sc.Arguments = "--app=$Link --start-fullscreen"
+    $sc.Arguments = "--app=$Link --start-maximized"
     $sc.IconLocation = if (Test-Path $publicIcon) { "$publicIcon,0" } else { "$Browser,0" }
     $sc.Description = "POS — místní pokladna"
     $sc.Save()
@@ -201,7 +202,7 @@ while ((Get-Date) -lt $end) {
     Start-Sleep -Seconds 1
 }
 if ($Browser) {
-    Start-Process -FilePath $Browser -ArgumentList "--app=$Url/", "--start-fullscreen"
+    Start-Process -FilePath $Browser -ArgumentList "--app=$Url/", "--start-maximized"
 } else {
     Start-Process "$Url/"
 }
