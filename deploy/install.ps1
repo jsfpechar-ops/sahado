@@ -159,7 +159,7 @@ function New-AppShortcut([string]$Name, [string]$Link, [string]$Browser) {
     $ws = New-Object -ComObject WScript.Shell
     $sc = $ws.CreateShortcut($path)
     $sc.TargetPath = $Browser
-    $sc.Arguments = "--app=$Link --start-maximized"
+    $sc.Arguments = "--app=$Link --start-maximized --user-data-dir=`"%LOCALAPPDATA%\PokladnaEdge`""
     $sc.IconLocation = if (Test-Path $publicIcon) { "$publicIcon,0" } else { "$Browser,0" }
     $sc.Description = "POS — místní pokladna"
     $sc.Save()
@@ -202,7 +202,8 @@ while ((Get-Date) -lt $end) {
     Start-Sleep -Seconds 1
 }
 if ($Browser) {
-    Start-Process -FilePath $Browser -ArgumentList "--app=$Url/", "--start-maximized"
+    $edgeProfile = Join-Path $env:LOCALAPPDATA "PokladnaEdge"
+    Start-Process -FilePath $Browser -ArgumentList "--app=$Url/", "--start-maximized", "--user-data-dir=$edgeProfile"
 } else {
     Start-Process "$Url/"
 }

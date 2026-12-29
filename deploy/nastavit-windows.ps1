@@ -194,23 +194,41 @@ Invoke-Step "Aktualizace Windows nerestartují při prodeji" {
 # --- account ----------------------------------------------------------------
 
 $script:autoLogin = $false
+$script:autoLoginPw = $null
 if ($Rezim -eq "Novy") {
-    Invoke-Step "Účet $account bez hesla" {
+    Invoke-Step "Účet $account s automatickým přihlášením" {
         $existing = $null
         if (-not $Zkouska) { $existing = Get-LocalUser -Name $account -ErrorAction SilentlyContinue }
         if ($existing -and $existing.Description -ne $accountMark) {
-            throw "účet $account už existuje a může mít heslo; nechávám ho být"
+            throw "účet $account už existuje a nebyl vytvořen tímto skriptem; nechávám ho být"
         }
+        # Windows 11 22H2+ ignores AutoAdminLogon with a blank password and
+        # prompts to set up a password/PIN. Use a dedicated local password that
+        # never expires and store it in Winlogon for unattended boot.
+        $chars = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        $bytes = New-Object byte[] 16
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        $rng.GetBytes($bytes)
+        $pw = -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
+        $sec = ConvertTo-SecureString $pw -AsPlainText -Force
         if (-not $existing) {
             Invoke-Change "vytvořit účet $account" {
-                New-LocalUser -Name $account -NoPassword -AccountNeverExpires -Description $accountMark
+                New-LocalUser -Name $account -Password $sec -PasswordNeverExpires -AccountNeverExpires -Description $accountMark | Out-Null
             }
+        } else {
+            Invoke-Change "nastavit trvalé heslo pro automatické přihlášení účtu $account" {
+                Set-LocalUser -Name $account -Password $sec -PasswordNeverExpires $true
+            }
+        }
+        Invoke-Change "zakázat vynucenou změnu hesla u účtu $account" {
+            & net.exe user $account /logonpasswordchg:no | Out-Null
         }
         # Group by SID: it is called "Users" only on English Windows.
         Invoke-Change "účet $account patří mezi běžné uživatele" {
             try { Add-LocalGroupMember -SID "S-1-5-32-545" -Member $account }
             catch { if ($_.FullyQualifiedErrorId -notlike "MemberExists*") { throw } }
         }
+        $script:autoLoginPw = $pw
         $script:autoLogin = $true
     }
     if ($script:autoLogin) {
@@ -218,10 +236,14 @@ if ($Rezim -eq "Novy") {
             $logon = "$HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
             Set-Reg $logon "DefaultUserName" $account "String"
             Set-Reg $logon "DefaultDomainName" ([Environment]::MachineName) "String"
-            # The account has no password, so no secret is stored here.
-            Set-Reg $logon "DefaultPassword" "" "String"
+            Invoke-Change "uložit heslo pro automatické přihlášení (neukládá se do výpisu na USB)" {
+                New-ItemProperty -LiteralPath $logon -Name "DefaultPassword" -Value $script:autoLoginPw -PropertyType "String" -Force | Out-Null
+            }
             Set-Reg $logon "AutoAdminLogon" "1" "String"
+            Set-Reg $logon "ForceAutoLogon" "1" "String"
             Set-Reg "$HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device" "DevicePasswordLessBuildVersion" 0
+            # Disable Windows Hello / "Set up a PIN" prompt on sign-in.
+            Set-Reg "$HKLM\SOFTWARE\Policies\Microsoft\PassportForWork" "Enabled" 0
             Invoke-Change "zrušit počítadlo automatických přihlášení" {
                 Remove-ItemProperty -LiteralPath $logon -Name "AutoLogonCount" -ErrorAction SilentlyContinue
             }
@@ -339,7 +361,11 @@ if ($remote) {
     }
     if ($script:remoteReady) {
         Invoke-Step "RustDesk: stejná obrazovka na dálku" {
-            Install-Tool "RustDesk.RustDesk" $rustdesk
+            try {
+                Install-Tool "RustDesk.RustDesk" $rustdesk
+            } catch {
+                throw "$($_.Exception.Message) — stáhněte rustdesk-*-x86_64.exe z https://github.com/rustdesk/rustdesk/releases/latest, otevřete ho, klikněte na Instalovat a spusťte NASTAVIT-WINDOWS znovu (volba 2)"
+            }
             Invoke-Change "RustDesk: přístup jen z Tailscale ($tailnet), stálé heslo" {
                 # The RustDesk service needs a moment after the installation. The limit
                 # comes first and is read back: no password without it.
