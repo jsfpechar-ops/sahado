@@ -410,6 +410,8 @@ function renderCart() {
         const tag = document.createElement("span");
         tag.className = "row-disc-tag";
         tag.textContent = it.discount.cartTag;
+        tag.title = "Sleva na položku";
+        tag.onclick = () => openDiscountModal(i);
         left.appendChild(tag);
       }
       row.appendChild(left);

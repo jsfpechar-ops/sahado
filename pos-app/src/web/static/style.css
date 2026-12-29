@@ -166,7 +166,7 @@ a.topbar-icon-btn { text-decoration: none; }
   white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
 }
 .row-vat { font-size: .76rem; font-weight: 700; color: #1e293b; background: #e2e8f0; border: 1px solid #cbd5e1; padding: 1px 6px; border-radius: 4px; flex: none; }
-.row-disc-tag { font-size: .76rem; font-weight: 800; color: #b91c1c; background: #fee2e2; border: 1px solid #fca5a5; padding: 1px 6px; border-radius: 4px; flex: none; white-space: nowrap; }
+.row-disc-tag { font-size: .76rem; font-weight: 800; color: #b91c1c; background: #fee2e2; border: 1px solid #fca5a5; padding: 1px 6px; border-radius: 4px; flex: none; white-space: nowrap; cursor: pointer; }
 .row-right { display: flex; align-items: center; gap: 4px; flex: none; }
 .row-price { font-weight: 800; color: #0f172a; font-variant-numeric: tabular-nums; cursor: pointer; text-align: right; line-height: 1.15; }
 .row-price.discounted { display: flex; flex-direction: column; align-items: flex-end; }
@@ -186,11 +186,11 @@ a.topbar-icon-btn { text-decoration: none; }
 .disc-item { font-weight: 700; color: #475569; font-size: .98rem; }
 .disc-input-row { display: flex; gap: 8px; align-items: stretch; }
 .disc-input-row input {
-  flex: 1; min-width: 0; font-size: 1.45rem; font-weight: 800;
-  font-variant-numeric: tabular-nums; text-align: right; padding: 8px 12px;
+  flex: 1; min-width: 0; font-size: 1.65rem; font-weight: 800;
+  font-variant-numeric: tabular-nums; text-align: center; padding: 8px 10px;
 }
-.disc-mode { display: flex; gap: 4px; flex: none; }
-.disc-mode .pm-pill { min-width: 64px; min-height: 48px; padding: 8px 12px; font-size: 1rem; }
+.disc-mode { display: flex; gap: 6px; flex: none; }
+.disc-mode .pm-pill { min-width: 84px; min-height: 48px; padding: 8px 14px; font-size: 1.05rem; }
 .disc-presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
 .disc-presets .disc-preset { min-height: 44px; padding: 6px 4px; font-size: .95rem; text-align: center; }
 .disc-preview { min-height: 1.35em; font-weight: 700; font-size: .98rem; color: #1e3a8a; }
