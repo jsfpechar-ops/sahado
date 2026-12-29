@@ -529,7 +529,7 @@ impl Drop for SettingsLockGuard {
 
 /// Cross-process lock file (`settings_overrides.json.lock`) serializing
 /// read-modify-write saves between Core and `--ops-worker`.
-fn acquire_settings_lock(overrides_path: &Path) -> Result<SettingsLockGuard, ConfigError> {
+fn acquire_settings_lock(overrides_path: &std::path::Path) -> Result<SettingsLockGuard, ConfigError> {
     use std::io::Write;
     const STALE_SECS: u64 = 60;
     let lock_path = overrides_path.with_extension("json.lock");
