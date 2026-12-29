@@ -347,6 +347,7 @@ window.POS_VI = {
 "QR kód se nevytiskl. Ukažte zákazníkovi obrazovku.": "Không in được mã QR. Cho khách xem màn hình.",
 "Prodej uložen (účtenka č. {0}). Vytisknout účtenku": "Đã lưu đơn (hóa đơn số {0}). In hóa đơn",
 "V bance bude variabilní symbol {0}, účtenka má číslo {1}. Poznamenejte si to.": "Trong ngân hàng mã biến là {0}, hóa đơn là số {1}. Hãy ghi lại.",
+"hotovo": "xong",
 "hotovo, na úřad se odešle později": "xong, sẽ gửi sở thuế sau",
 "Prodej již byl uložen —": "Đơn đã được lưu rồi —",
 "{0}Účtenka č. {1} — {2}": "{0}Hóa đơn số {1} — {2}",
