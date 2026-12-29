@@ -503,6 +503,7 @@ test("U05: setup and admin form fields have accessible names, and ARES fills the
   const setup = await openPlain("/setup", { ares: true });
   try {
     await setup.page.waitForSelector("#sh-ico");
+    await setup.page.waitForLoadState("networkidle");
     assert.deepEqual(await unlabelled(setup.page), [], "every setup field has a label");
     await setup.page.fill("#sh-ico", "27 082 440");
     await setup.page.click("#btn-shop-find");
