@@ -77,6 +77,8 @@ a.topbar-icon-btn { text-decoration: none; }
   .fs-enter { display: none; }
   .fs-exit { display: inline; }
 }
+#btn-fullscreen.is-fullscreen .fs-enter { display: none; }
+#btn-fullscreen.is-fullscreen .fs-exit { display: inline; }
 
 .pos-layout {
   flex: 1; min-height: 0; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr) 430px;

@@ -65,11 +65,39 @@ $("btn-sound").onclick = () => {
 };
 renderSoundButton();
 
+function isWebFullscreen() {
+  return !!(document.fullscreenElement || document.webkitFullscreenElement);
+}
+function exitWebFullscreen() {
+  const fn = document.exitFullscreen || document.webkitExitFullscreen;
+  return fn ? Promise.resolve(fn.call(document)).catch(() => {}) : Promise.resolve();
+}
+function syncFullscreenButton() {
+  const btn = $("btn-fullscreen");
+  if (!btn) return;
+  const active = isWebFullscreen() || matchMedia("(display-mode: fullscreen)").matches;
+  btn.classList.toggle("is-fullscreen", active);
+}
+document.addEventListener("fullscreenchange", syncFullscreenButton);
+document.addEventListener("webkitfullscreenchange", syncFullscreenButton);
+syncFullscreenButton();
+
 $("btn-fullscreen").onclick = () => {
-  if (document.fullscreenElement) { document.exitFullscreen(); return; }
-  // Opened full screen by Windows or with F11: a page is not allowed to end that.
-  if (matchMedia("(display-mode: fullscreen)").matches) { toast("Celou obrazovku ukončíte klávesou F11."); return; }
-  document.documentElement.requestFullscreen().catch(() => toast("Celou obrazovku zapnete klávesou F11.", true));
+  if (isWebFullscreen()) {
+    exitWebFullscreen();
+    return;
+  }
+  // Opened in browser F11/--start-fullscreen mode: web pages are blocked by
+  // Edge/Chrome from exiting browser-level fullscreen (re-run install.ps1 to
+  // switch the shortcut to --start-maximized so the button and Esc always work).
+  if (matchMedia("(display-mode: fullscreen)").matches) {
+    toast("Prohlížeč byl spuštěn přes F11 — ukončete klávesou F11 (nebo aktualizujte zástupce přes install.ps1).");
+    return;
+  }
+  const req = document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen;
+  if (req) {
+    Promise.resolve(req.call(document.documentElement)).catch(() => toast("Celou obrazovku zapnete klávesou F11.", true));
+  }
 };
 
 let toastTimer = null;
@@ -2179,6 +2207,9 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape") {
     scanBuf = "";
     appendKeypadChar("clear");
+    if (isWebFullscreen()) {
+      exitWebFullscreen();
+    }
     e.preventDefault();
   } else if (isContinue) {
     if (state.selected && state.price) {
