@@ -405,7 +405,10 @@ const ARCHIVE_DELETE_BATCH: i64 = 200;
 fn delete_year_in_batches(live: &mut Connection, year: i32) -> Result<(), String> {
     let err = |e: rusqlite::Error| e.to_string();
     let y = year.to_string();
-    let batch_ids_sql = format!("SELECT id FROM sales WHERE {IN_YEAR} ORDER BY id LIMIT ?2");
+    // Delete newest IDs first so any same-year storno is removed before the
+    // receipt it references; Step 2 also clears same-year `storno_of` before
+    // batch deletion starts so out-of-order replays never hit FK errors either.
+    let batch_ids_sql = format!("SELECT id FROM sales WHERE {IN_YEAR} ORDER BY id DESC LIMIT ?2");
     loop {
         let tx = live
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -506,6 +509,14 @@ pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchi
                   WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR}) \
                     AND NOT ({IN_YEAR})"
             ),
+            [&y],
+        )
+        .map_err(err)?;
+        // Also detach same-year storno_of pointers (the verified archive zip
+        // already holds the full unmodified year) so deleting across batches
+        // can never trip FOREIGN KEY (storno_of) REFERENCES sales(receipt_no).
+        tx.execute(
+            &format!("UPDATE sales SET storno_of = NULL WHERE ({IN_YEAR}) AND storno_of IS NOT NULL"),
             [&y],
         )
         .map_err(err)?;
@@ -1216,6 +1227,40 @@ mod tests {
         })
         .unwrap();
         assert_eq!(count_after, 5);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn batched_archive_delete_handles_same_year_storno_spanning_batches() {
+        let d = dir("same_year_storno_batches");
+        let db_path = d.join("pos.db");
+        let mut live = db::open(&db_path).unwrap();
+        db::migrate(&live).unwrap();
+        live.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        // Insert 260 sales in 2027 (> ARCHIVE_DELETE_BATCH = 200), then a
+        // same-year storno #261 refunding receipt #1 (different batches!).
+        for i in 1..=260_i64 {
+            live.execute(
+                "INSERT INTO sales(receipt_no,ts,payment_method,total_hale) VALUES (?1,'2027-06-01T10:00:00+02:00','cash',1000)",
+                [i],
+            )
+            .unwrap();
+        }
+        live.execute(
+            "INSERT INTO sales(receipt_no,ts,payment_method,total_hale,is_storno,storno_of) VALUES (261,'2027-06-02T10:00:00+02:00','cash',-1000,1,1)",
+            [],
+        )
+        .unwrap();
+
+        let built = build_archive(&live, &d, "production", 2027).unwrap();
+        remove_archived_year(&mut live, 2027, &built).unwrap();
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
+        // Archive zip must still hold the unmodified storno_of=1 reference.
+        let archived_storno_of: Option<i64> = with_archive(&built.path, |c| {
+            Ok(c.query_row("SELECT storno_of FROM sales WHERE receipt_no = 261", [], |r| r.get(0))?)
+        })
+        .unwrap();
+        assert_eq!(archived_storno_of, Some(1));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

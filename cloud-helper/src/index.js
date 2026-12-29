@@ -740,6 +740,32 @@ async function sweepStaging(env, bucket, deviceId) {
 }
 
 // Publishes a staged upload as the newest restore point of its mode.
+function isOlderThanExisting(incoming, existingRow) {
+  if (!existingRow?.manifest_json) return false;
+  let existing;
+  try {
+    existing = JSON.parse(existingRow.manifest_json);
+  } catch {
+    return false;
+  }
+  if (!existing || typeof existing !== "object") return false;
+  const sameInstall =
+    (!existing.install_id && !incoming.install_id) ||
+    (existing.install_id && incoming.install_id && existing.install_id === incoming.install_id);
+  if (!sameInstall) return false;
+  const exCap = typeof existing.captured_at === "string" ? Date.parse(existing.captured_at) : NaN;
+  const inCap = typeof incoming.captured_at === "string" ? Date.parse(incoming.captured_at) : NaN;
+  if (!Number.isNaN(exCap) && !Number.isNaN(inCap) && exCap > inCap) return true;
+  if (
+    Number.isInteger(existing.last_receipt_no) &&
+    Number.isInteger(incoming.last_receipt_no) &&
+    existing.last_receipt_no > incoming.last_receipt_no
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function commitBackup(env, bucket, deviceId, uploadId, manifest) {
   const { name, mode, sha256, total_size: size, parts } = manifest;
   const committed = await env.DB.prepare(
@@ -766,8 +792,14 @@ async function commitBackup(env, bucket, deviceId, uploadId, manifest) {
     }
   }
   const { results: replaced } = await env.DB.prepare(
-    "SELECT id, name, format, upload_id FROM backups WHERE device_id = ? AND name = ?"
+    "SELECT id, name, format, upload_id, manifest_json FROM backups WHERE device_id = ? AND name = ?"
   ).bind(deviceId, name).all();
+  for (const row of replaced ?? []) {
+    if (row.upload_id !== uploadId && isOlderThanExisting(manifest, row)) {
+      await removeBackup(env, bucket, deviceId, { format: "chunked", upload_id: uploadId });
+      return err(409, "a newer backup for this name is already stored");
+    }
+  }
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at, mode, format, upload_id, manifest_json)
