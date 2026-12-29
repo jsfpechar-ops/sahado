@@ -92,6 +92,7 @@ async function fakeEet(mode = "ok") {
   const start = () =>
     new Promise((resolve) => {
       server = http.createServer((req, res) => {
+        if (req.method !== "POST") return res.end(); // a port probe of the machine, not a receipt
         let body = "";
         req.on("data", (d) => (body += d));
         req.on("end", () => {
