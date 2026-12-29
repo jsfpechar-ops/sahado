@@ -640,7 +640,12 @@ pub async fn probe_eet_connectivity(state: &Arc<AppState>) -> bool {
     let Some(host_port) = parse_endpoint_host_port(&endpoint) else {
         return false;
     };
-    let link = eet_link(&host_port, crate::eet::worker::server_trouble(), crate::clock::TIME_SOURCES).await;
+    let link = eet_link(
+        &host_port,
+        crate::eet::worker::server_trouble_db(state),
+        crate::clock::TIME_SOURCES,
+    )
+    .await;
     let (level, code, msg) = match link {
         EetLink::Ok => ("ok", None, format!("připojení k EET OK ({host_port})")),
         EetLink::ServerDown => (
@@ -650,7 +655,7 @@ pub async fn probe_eet_connectivity(state: &Arc<AppState>) -> bool {
         ),
         EetLink::NoInternet => {
             // What failed without internet says nothing about the server.
-            crate::eet::worker::note_server_trouble(false);
+            crate::eet::worker::note_server_trouble_db(state, false);
             ("warn", Some(Code::EetSendFail.as_str()), format!("internet nefunguje ({host_port})"))
         }
     };
@@ -1562,10 +1567,18 @@ pub fn run_yearly_archive(state: &Arc<AppState>) {
             let db = state.lock_db()?;
             crate::archive::years_to_archive(&db, this_year).map_err(|e| e.to_string())?
         };
+        let archive_dir = backup_dir.join("archive");
         for &year in &years {
+            let resumed = {
+                let mut db = state.lock_db()?;
+                crate::archive::resume_interrupted_delete(&mut db, &archive_dir, year)?
+            };
+            if resumed {
+                continue;
+            }
             let built = with_live_snapshot(state, |src| {
                 crate::db::verified_backup_to(src, &backup_dir, &format!("pre_archive_{mode}_{year}"))?;
-                crate::archive::build_archive(src, &backup_dir.join("archive"), mode, year)
+                crate::archive::build_archive(src, &archive_dir, mode, year)
             })?;
             let mut db = state.lock_db()?;
             crate::archive::remove_archived_year(&mut db, year, &built)?;
@@ -1841,7 +1854,7 @@ pub async fn update_before_opening(state: &Arc<AppState>) {
     if !std::env::args().any(|a| a == "--service") || !may_run {
         return;
     }
-    if state.lock_pending_restore().is_ok_and(|g| g.is_some()) {
+    if crate::cloud::is_restore_preview_active(state) {
         return;
     }
     let Some(tag) = crate::updater::staged_tag() else { return };
@@ -1907,22 +1920,51 @@ pub async fn watch_for_morning_wake(state: Arc<AppState>) {
     }
 }
 
-/// Consolidated ops loop (brief 03): periodic health refresh + local daily
-/// backup + the maintenance-window update logic. Downloads and sha256-verifies
-/// updates in the background, but swaps the binary ONLY inside the maintenance
-/// window when the register is idle and a verified pre-update backup succeeds.
+/// Core-only lightweight maintenance loop (runs inside Core `pos.exe`).
+/// Monitors Core's own RSS, EET outbox counts, and prints scheduled auto
+/// Z-reports (only Core owns physical printer/COM hardware). Zero cloud,
+/// mail, archive, or OTA network I/O runs here.
+pub async fn run_core_maintenance_loop(state: Arc<AppState>) {
+    let interval_secs = if lowspec() {
+        300
+    } else {
+        state.read_cfg().map(|cfg| cfg.ops.check_interval_secs.max(1)).unwrap_or(60)
+    };
+    let mut last_auto_z_attempt = 0i64;
+    let mut last_auto_monthly_attempt = 0i64;
+    let mut last_tick = 0i64;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+        crate::eet::worker::refresh_outbox_ops_status(&state);
+        check_memory_health(&state);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        if now < last_tick {
+            last_auto_z_attempt = 0;
+            last_auto_monthly_attempt = 0;
+        }
+        last_tick = now;
+        maybe_print_auto_z_report(&state, now, &mut last_auto_z_attempt).await;
+        maybe_print_auto_monthly_z_report(&state, now, &mut last_auto_monthly_attempt).await;
+    }
+}
+
+/// Consolidated ops loop (brief 03, runs inside isolated `--ops-worker` OS
+/// process): periodic disk/EET-reachability checks, local daily backup,
+/// yearly archive, daily owner summary emails, and maintenance-window OTA
+/// updates. Downloads and sha256-verifies updates in the background, and swaps
+/// the binary ONLY inside the maintenance window when the register is idle and
+/// a verified pre-update backup succeeds, exiting with code 42 so Core
+/// checkpoints the WAL and restarts cleanly.
 pub async fn run_ops_loop(state: Arc<AppState>) {
     let interval_secs = if lowspec() {
         300
     } else {
         state.read_cfg().map(|cfg| cfg.ops.check_interval_secs.max(1)).unwrap_or(60)
     };
-    tracing::info!("ops loop started (check interval {interval_secs}s)");
+    tracing::info!("isolated ops loop started (check interval {interval_secs}s)");
     let mut last_update_check = 0i64;
     let mut last_local_backup_attempt = 0i64;
-    let mut last_auto_z_attempt = 0i64;
     let mut last_auto_email_attempt = 0i64;
-    let mut last_auto_monthly_attempt = 0i64;
     let mut last_archive_day = String::new();
     let mut last_disk_health_day = String::new();
     let mut last_tick = 0i64;
@@ -1942,9 +1984,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             let _ = crate::clock::release_far_waits(&db, OffsetDateTime::now_utc());
         }
 
-        // 1. refresh eet outbox counts, available RAM, and live EET internet reachability
-        crate::eet::worker::refresh_outbox_ops_status(&state);
-        check_memory_health(&state);
+        // 1. refresh disk space and live EET internet reachability
         check_disk_space(&state);
         probe_eet_connectivity(&state).await;
 
@@ -1956,9 +1996,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             // The clock was moved back: what was tried "later" must not hold anything up.
             last_update_check = 0;
             last_local_backup_attempt = 0;
-            last_auto_z_attempt = 0;
             last_auto_email_attempt = 0;
-            last_auto_monthly_attempt = 0;
         }
         last_tick = now;
         let today = crate::db::prague_today_ymd();
@@ -2004,9 +2042,7 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
             let _ = tokio::task::spawn_blocking(move || run_yearly_archive(&s2)).await;
         }
         check_backup_freshness(&state).await;
-        maybe_print_auto_z_report(&state, now, &mut last_auto_z_attempt).await;
         maybe_send_auto_daily_summary_email(&state, now, &mut last_auto_email_attempt).await;
-        maybe_print_auto_monthly_z_report(&state, now, &mut last_auto_monthly_attempt).await;
         let auto_update = state.read_cfg().is_ok_and(|c| c.cloud.auto_update);
 
         // 2. update check every 30 min: download + sha256-verify into <exe>.new
@@ -2088,10 +2124,9 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                 })
                 .map(|dt| (OffsetDateTime::now_utc() - dt).whole_seconds().max(0))
             });
-            let restore_active = state.lock_pending_restore().is_ok_and(|g| g.is_some());
+            let restore_active = crate::cloud::is_restore_preview_active(&state);
             if should_apply_auto_update(now_local, &start, &end, last_sale_age_secs, restore_active) {
                 tracing::info!("ops loop: applying staged update");
-                let exe_before = std::env::current_exe().ok();
                 match crate::updater::apply_staged(&state).await {
                     Ok(msg) if msg.starts_with("up-to-date") => {
                         tracing::info!("ops loop: staged update skipped ({msg})");
@@ -2099,17 +2134,8 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                     Ok(msg) => {
                         record(&state, "info", "UPDATE_APPLIED", "update", &msg);
                         set_status(&state, "update_staged", "ok", None, &format!("{msg} — restartuji proces"));
-                        if let Ok(db) = state.lock_db() {
-                            let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                        }
-                        let under_watchdog = std::env::args().any(|a| a == "--service");
-                        if !under_watchdog {
-                            if let Some(exe) = exe_before.or_else(|| std::env::current_exe().ok()) {
-                                spawn_standalone_restart(&exe);
-                            }
-                        }
-                        tracing::info!("staged update applied ({msg}); exiting (code 42) so watchdog restarts the new binary");
-                        std::process::exit(42);
+                        tracing::info!("staged update applied ({msg}); exiting ops worker with code 42 so core checkpoints WAL and restarts");
+                        std::process::exit(crate::supervisor::RESTART_EXIT_CODE);
                     }
                     Err(e) => {
                         tracing::error!("ops loop: apply staged update failed: {e}");

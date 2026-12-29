@@ -281,8 +281,13 @@ fn with_archive<T>(path: &Path, f: impl FnOnce(&Connection) -> DbResult<T>) -> R
     result
 }
 
+fn deleting_meta_key(year: i32) -> String {
+    format!("archive_deleting_year_{year}")
+}
+
 /// Run an accountant export for a month, from the archive when the month has
-/// already left the live database.
+/// already left the live database OR while a batched delete of that year is in
+/// progress / was interrupted (so exports never omit already-deleted rows).
 pub fn with_month<T>(
     live: &Connection,
     dir: &Path,
@@ -291,6 +296,14 @@ pub fn with_month<T>(
     month: u8,
     f: impl Fn(&Connection) -> DbResult<T>,
 ) -> Result<T, String> {
+    if let Ok(Some(in_progress)) = db::get_meta(live, &deleting_meta_key(year)) {
+        if !in_progress.is_empty() {
+            let p = dir.join(&in_progress);
+            if p.is_file() {
+                return with_archive(&p, f);
+            }
+        }
+    }
     let in_live: i64 = live
         .query_row(
             "SELECT COUNT(*) FROM sales WHERE substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31'",
@@ -384,52 +397,135 @@ pub fn build_archive(source: &Connection, dir: &Path, mode: &str, year: i32) -> 
     Ok(BuiltArchive { path: target, expected })
 }
 
+/// Maximum sales deleted per short SQLite `IMMEDIATE` transaction so archiving
+/// an old year never holds the shared SQLite write lock long enough to stall
+/// Core's checkout.
+const ARCHIVE_DELETE_BATCH: i64 = 200;
+
+fn delete_year_in_batches(live: &mut Connection, year: i32) -> Result<(), String> {
+    let err = |e: rusqlite::Error| e.to_string();
+    let y = year.to_string();
+    // Delete newest IDs first so any same-year storno is removed before the
+    // receipt it references; Step 2 also clears same-year `storno_of` before
+    // batch deletion starts so out-of-order replays never hit FK errors either.
+    let batch_ids_sql = format!("SELECT id FROM sales WHERE {IN_YEAR} ORDER BY id DESC LIMIT ?2");
+    loop {
+        let tx = live
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        let ids: Vec<i64> = {
+            let mut stmt = tx.prepare(&batch_ids_sql).map_err(err)?;
+            let mapped = stmt
+                .query_map(rusqlite::params![&y, ARCHIVE_DELETE_BATCH], |r| r.get(0))
+                .map_err(err)?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
+        };
+        if ids.is_empty() {
+            tx.execute("DELETE FROM app_meta WHERE key = ?1", [deleting_meta_key(year)])
+                .map_err(err)?;
+            tx.commit().map_err(err)?;
+            break;
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let params: Vec<&dyn rusqlite::ToSql> =
+            ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        for table_col in [
+            ("print_jobs", "sale_id"),
+            ("eet_outbox", "sale_id"),
+            ("sale_items", "sale_id"),
+            ("sales", "id"),
+        ] {
+            let sql = format!(
+                "DELETE FROM {} WHERE {} IN ({placeholders})",
+                table_col.0, table_col.1
+            );
+            tx.execute(&sql, params.as_slice()).map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+    }
+    Ok(())
+}
+
+/// If a previous batched delete of `year` was interrupted mid-way, finish
+/// deleting the remaining live rows without creating a second partial archive.
+pub fn resume_interrupted_delete(
+    live: &mut Connection,
+    archive_dir: &Path,
+    year: i32,
+) -> Result<bool, String> {
+    let key = deleting_meta_key(year);
+    let Some(name) = db::get_meta(live, &key).map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    if name.is_empty() || !archive_dir.join(&name).is_file() {
+        return Ok(false);
+    }
+    delete_year_in_batches(live, year)?;
+    Ok(true)
+}
+
 /// Second half. Removes `year` from `live`, but only while it still holds exactly
-/// what `built` was taken from. The recheck, the deletes and the receipt-number floor
-/// are one transaction, and a difference removes nothing. This is the only part that
-/// needs the live database lock, and it is short.
+/// what `built` was taken from. Uses bounded short write transactions so a large
+/// archived year never holds SQLite's shared write lock long enough to block
+/// concurrent POS checkouts.
 pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchive) -> Result<(), String> {
     let err = |e: rusqlite::Error| e.to_string();
     if !built.path.is_file() {
         return Err(format!("archiv roku {year} chybí — nic se nesmazalo"));
     }
+    let archive_name = built
+        .path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
     let expected = &built.expected;
+    // 1. Read-only verification before taking any write lock.
+    if fingerprint(live, year).map_err(|e| e.to_string())? != *expected {
+        return Err(format!("rok {year} se během archivace změnil — nic se nesmazalo"));
+    }
     let floor = db::get_meta(live, "receipt_no_floor")
         .map_err(|e| e.to_string())?
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0)
         .max(expected.last_no);
-    let tx = live.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
-    if fingerprint(&tx, year).map_err(|e| e.to_string())? != *expected {
-        return Err(format!("rok {year} se během archivace změnil — nic se nesmazalo"));
-    }
-    let ids = format!("SELECT id FROM sales WHERE {IN_YEAR}");
     let y = year.to_string();
-    // Detach any newer-year storno pointing to a receipt in `year` while preserving
-    // the original receipt number in `storno_of_archived` so the FK stays valid.
-    tx.execute(
-        &format!(
-            "UPDATE sales \
-                SET storno_of_archived = storno_of, \
-                    storno_of = NULL \
-              WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR}) \
-                AND NOT ({IN_YEAR})"
-        ),
-        [&y],
-    )
-    .map_err(err)?;
-    for sql in [
-        format!("DELETE FROM print_jobs WHERE sale_id IN ({ids})"),
-        format!("DELETE FROM eet_outbox WHERE sale_id IN ({ids})"),
-        format!("DELETE FROM sale_items WHERE sale_id IN ({ids})"),
-        format!("DELETE FROM sales WHERE {IN_YEAR}"),
-    ] {
-        tx.execute(&sql, [&y]).map_err(err)?;
+
+    // 2. Persist receipt_no_floor, mark the verified archive as authoritative
+    //    for exports during deletion, and detach cross-year storno pointers in
+    //    one short write transaction BEFORE deleting any rows.
+    {
+        let tx = live
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err)?;
+        db::set_meta(&tx, "receipt_no_floor", &floor.to_string())
+            .map_err(|e| e.to_string())?;
+        db::set_meta(&tx, &deleting_meta_key(year), &archive_name)
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            &format!(
+                "UPDATE sales \
+                    SET storno_of_archived = storno_of, \
+                        storno_of = NULL \
+                  WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR}) \
+                    AND NOT ({IN_YEAR})"
+            ),
+            [&y],
+        )
+        .map_err(err)?;
+        // Also detach same-year storno_of pointers (the verified archive zip
+        // already holds the full unmodified year) so deleting across batches
+        // can never trip FOREIGN KEY (storno_of) REFERENCES sales(receipt_no).
+        tx.execute(
+            &format!("UPDATE sales SET storno_of = NULL WHERE ({IN_YEAR}) AND storno_of IS NOT NULL"),
+            [&y],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
     }
-    // Numbering must never start again, even if the live database gets empty.
-    db::set_meta(&tx, "receipt_no_floor", &floor.to_string()).map_err(|e| e.to_string())?;
-    tx.commit().map_err(err)?;
-    Ok(())
+
+    // 3. Delete archived rows in bounded batches (<= ARCHIVE_DELETE_BATCH sales
+    //    per IMMEDIATE transaction) and clear the in-progress marker when done.
+    delete_year_in_batches(live, year)
 }
 
 /// Both halves on one connection, for tests and for callers that already hold the lock.
@@ -1040,6 +1136,131 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk_errors, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn batched_archive_delete_spans_multiple_batches_and_allows_interleaved_writes() {
+        let d = dir("batched_archive");
+        let db_path = d.join("pos.db");
+        let mut live = db::open(&db_path).unwrap();
+        db::migrate(&live).unwrap();
+        // Insert 260 sales in 2027 (> ARCHIVE_DELETE_BATCH = 200) and 1 in 2030.
+        for i in 1..=260_i64 {
+            live.execute(
+                "INSERT INTO sales(receipt_no,ts,payment_method,total_hale) VALUES (?1,'2027-06-01T10:00:00+02:00','cash',1000)",
+                [i],
+            )
+            .unwrap();
+        }
+        live.execute(
+            "INSERT INTO sales(receipt_no,ts,payment_method,total_hale) VALUES (300,'2030-01-15T10:00:00+01:00','cash',2000)",
+            [],
+        )
+        .unwrap();
+
+        let built = build_archive(&live, &d, "production", 2027).unwrap();
+
+        // Simulate a brief write-lock stall from a second connection (Ops),
+        // then verify a concurrent writer (Core checkout) succeeds once released
+        // and batched remove_archived_year completes cleanly.
+        let mut staller = db::open(&db_path).unwrap();
+        let stalled_tx = staller.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        let db_path_writer = db_path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut c = db::open(&db_path_writer).unwrap();
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            tx.execute(
+                "INSERT INTO sales(receipt_no,ts,payment_method,total_hale) VALUES (301,'2030-01-16T10:00:00+01:00','cash',3000)",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        stalled_tx.commit().unwrap();
+        writer.join().unwrap();
+
+        remove_archived_year(&mut live, 2027, &built).unwrap();
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
+        assert_eq!(fingerprint(&live, 2030).unwrap().sales, 2);
+        assert_eq!(
+            db::get_meta(&live, "receipt_no_floor").unwrap().as_deref(),
+            Some("260")
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn interrupted_batched_archive_keeps_exports_complete_and_resumes_cleanly() {
+        let d = dir("interrupted_archive_export");
+        let db_path = d.join("pos.db");
+        let mut live = db::open(&db_path).unwrap();
+        db::migrate(&live).unwrap();
+        for i in 1..=5_i64 {
+            live.execute(
+                "INSERT INTO sales(receipt_no,ts,payment_method,total_hale) VALUES (?1,'2027-06-10T10:00:00+02:00','cash',1000)",
+                [i],
+            )
+            .unwrap();
+        }
+        let built = build_archive(&live, &d, "production", 2027).unwrap();
+        let archive_name = built.path.file_name().unwrap().to_string_lossy().to_string();
+
+        // Simulate Ops being killed mid-batch: marker is set and 2 of 5 rows are deleted.
+        db::set_meta(&live, &deleting_meta_key(2027), &archive_name).unwrap();
+        live.execute("DELETE FROM sales WHERE receipt_no IN (1, 2)", []).unwrap();
+
+        // Accountant export for 2027-06 MUST read from the complete archive zip (5 rows, not 3!).
+        let count = with_month(&live, &d, "production", 2027, 6, |c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0))?)
+        })
+        .unwrap();
+        assert_eq!(count, 5, "export during interrupted batched archive must not omit receipts");
+
+        // Resuming finishes removing the remaining 3 rows and clears the marker.
+        assert!(resume_interrupted_delete(&mut live, &d, 2027).unwrap());
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
+        assert_eq!(db::get_meta(&live, &deleting_meta_key(2027)).unwrap(), None);
+        let count_after = with_month(&live, &d, "production", 2027, 6, |c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0))?)
+        })
+        .unwrap();
+        assert_eq!(count_after, 5);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn batched_archive_delete_handles_same_year_storno_spanning_batches() {
+        let d = dir("same_year_storno_batches");
+        let db_path = d.join("pos.db");
+        let mut live = db::open(&db_path).unwrap();
+        db::migrate(&live).unwrap();
+        live.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        // Insert 260 sales in 2027 (> ARCHIVE_DELETE_BATCH = 200), then a
+        // same-year storno #261 refunding receipt #1 (different batches!).
+        for i in 1..=260_i64 {
+            live.execute(
+                "INSERT INTO sales(receipt_no,ts,payment_method,total_hale) VALUES (?1,'2027-06-01T10:00:00+02:00','cash',1000)",
+                [i],
+            )
+            .unwrap();
+        }
+        live.execute(
+            "INSERT INTO sales(receipt_no,ts,payment_method,total_hale,is_storno,storno_of) VALUES (261,'2027-06-02T10:00:00+02:00','cash',-1000,1,1)",
+            [],
+        )
+        .unwrap();
+
+        let built = build_archive(&live, &d, "production", 2027).unwrap();
+        remove_archived_year(&mut live, 2027, &built).unwrap();
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
+        // Archive zip must still hold the unmodified storno_of=1 reference.
+        let archived_storno_of: Option<i64> = with_archive(&built.path, |c| {
+            Ok(c.query_row("SELECT storno_of FROM sales WHERE receipt_no = 261", [], |r| r.get(0))?)
+        })
+        .unwrap();
+        assert_eq!(archived_storno_of, Some(1));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

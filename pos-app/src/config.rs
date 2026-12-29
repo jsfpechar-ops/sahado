@@ -517,6 +517,58 @@ impl MailCfg {
     }
 }
 
+struct SettingsLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for SettingsLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Cross-process lock file (`settings_overrides.json.lock`) serializing
+/// read-modify-write saves between Core and `--ops-worker`.
+fn acquire_settings_lock(overrides_path: &std::path::Path) -> Result<SettingsLockGuard, ConfigError> {
+    use std::io::Write;
+    const STALE_SECS: u64 = 60;
+    let lock_path = overrides_path.with_extension("json.lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(SettingsLockGuard { path: lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let is_stale = std::fs::metadata(&lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+                    .is_some_and(|age| age.as_secs() >= STALE_SECS);
+                if is_stale {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(ConfigError::Validate(
+                        "Nastavení právě ukládá jiný proces — zkuste to znovu za okamžik.".into(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(ConfigError::Io(e)),
+        }
+    }
+}
+
 impl Config {
     /// Load config.toml from the binary's directory (fallback: CWD),
     /// then apply environment-variable overrides (secrets never need to
@@ -781,6 +833,7 @@ impl Config {
     /// old mode until restart, so live state can never split-brain (C-2).
     pub fn save_overrides(&mut self, patch: &serde_json::Value) -> Result<(), ConfigError> {
         let p = self.overrides_path();
+        let _lock = acquire_settings_lock(&p)?;
         let mut cur: serde_json::Value = match read_saved_settings(&p) {
             SavedSettings::Good(v) | SavedSettings::FromBackup(v) => v,
             SavedSettings::Missing => serde_json::json!({}),
@@ -1611,5 +1664,30 @@ mod tests {
         assert!(cfg.has_test_identity(), "test EET EIC still blocks production");
         cfg.eet.eic = "CZ05819644".into();
         assert!(!cfg.has_test_identity());
+    }
+
+    #[test]
+    fn concurrent_save_overrides_serializes_and_preserves_both_patches() {
+        let dir = std::env::temp_dir().join(format!("pos-cfg-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut base = dev_cfg();
+        base.paths.data_dir = dir.display().to_string();
+
+        let mut c1 = base.clone();
+        let mut c2 = base.clone();
+        let t1 = std::thread::spawn(move || {
+            c1.save_overrides(&serde_json::json!({"shop": {"name": "Obchod A"}})).unwrap();
+        });
+        let t2 = std::thread::spawn(move || {
+            c2.save_overrides(&serde_json::json!({"mail": {"owner_email": "owner@example.cz"}})).unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let mut loaded = base.clone();
+        loaded.apply_overrides_file();
+        assert_eq!(loaded.shop.name, "Obchod A", "first writer's patch must not be clobbered");
+        assert_eq!(loaded.mail.owner_email, "owner@example.cz", "second writer's patch must not be clobbered");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

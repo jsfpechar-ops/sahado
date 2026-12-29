@@ -126,7 +126,7 @@ async function spawnPos(dir, port) {
     child.kill();
     await gone;
   };
-  return { url, get, post, stop };
+  return { pid: child.pid, url, get, post, stop };
 }
 
 test("core POS + EET contract holds end-to-end on the compiled binary", async () => {
@@ -230,18 +230,77 @@ test("core POS + EET contract holds end-to-end on the compiled binary", async ()
     }
     assert.ok(r3 && r3.pok_code && r3.pok_code.startsWith("POK-3-"), `POK not persisted on storno #3: ${JSON.stringify(r3)}`);
 
-    // 5. Full restart durability on the same DB directory
+    // 5. Hard OS-level process isolation proof:
+    //    Kill the isolated --ops-worker child OS process and verify Core POS + EET
+    //    keeps selling and sending EET immediately without downtime, then respawns ops.
+    let opsPid = 0;
+    for (let i = 0; i < 40; i++) {
+      const st = await app.get("/api/ready");
+      if (st.ops_worker_pid && st.ops_worker_pid > 0) {
+        opsPid = st.ops_worker_pid;
+        break;
+      }
+      await sleep(100);
+    }
+    assert.ok(opsPid > 0, "Core must spawn an isolated --ops-worker child OS process");
+    assert.notEqual(opsPid, app.pid, "--ops-worker must run in a separate OS PID from Core");
+
+    process.kill(opsPid, "SIGKILL");
+
+    const sale4 = await app.post("/api/sale", {
+      checkout_id: "core-sale-after-ops-crash",
+      items: [{ position: 1, price_czk: "200", vat_rate: 21 }],
+      payment_method: "cash",
+    });
+    assert.equal(sale4.status, 200, `Core checkout must survive ops crash: ${JSON.stringify(sale4)}`);
+    assert.equal(sale4.receipt_no, 4);
+
+    let msg4;
+    for (let i = 0; i < 40; i++) {
+      msg4 = eet.messages.find((m) => m.no === "4");
+      if (msg4) break;
+      await sleep(100);
+    }
+    assert.ok(msg4, "Core EET outbox must keep sending after ops crash");
+    assert.equal(msg4.amount, "200.00");
+    assert.equal(msg4.hasSignature, true);
+
+    let r4;
+    for (let i = 0; i < 40; i++) {
+      const list = (await app.get("/api/receipts?limit=10")).receipts;
+      r4 = list.find((x) => x.receipt_no === 4);
+      if (r4 && r4.pok_code) break;
+      await sleep(100);
+    }
+    assert.ok(r4 && r4.pok_code && r4.pok_code.startsWith("POK-4-"), `POK not persisted on #4 after ops crash: ${JSON.stringify(r4)}`);
+
+    let respawnedPid = 0;
+    let restarts = 0;
+    for (let i = 0; i < 100; i++) {
+      const st = await app.get("/api/ready");
+      if (st.ops_worker_restarts >= 1 && st.ops_worker_pid > 0 && st.ops_worker_pid !== opsPid) {
+        respawnedPid = st.ops_worker_pid;
+        restarts = st.ops_worker_restarts;
+        break;
+      }
+      await sleep(100);
+    }
+    assert.ok(restarts >= 1 && respawnedPid > 0 && respawnedPid !== opsPid, `Core supervisor must respawn --ops-worker after crash (restarts=${restarts}, newPid=${respawnedPid}, oldPid=${opsPid})`);
+
+    // 6. Full restart durability on the same DB directory
     await app.stop();
     app = await spawnPos(dir, port);
     const afterRestart = (await app.get("/api/receipts?limit=10")).receipts;
-    assert.equal(afterRestart.length, 3, "all 3 receipts must survive restart");
+    assert.equal(afterRestart.length, 4, "all 4 receipts must survive restart");
     const persisted1 = afterRestart.find((x) => x.receipt_no === 1);
     const persisted3 = afterRestart.find((x) => x.receipt_no === 3);
+    const persisted4 = afterRestart.find((x) => x.receipt_no === 4);
     assert.ok(persisted1 && persisted1.pok_code.startsWith("POK-1-"));
     assert.ok(persisted3 && persisted3.pok_code.startsWith("POK-3-"));
+    assert.ok(persisted4 && persisted4.pok_code.startsWith("POK-4-"));
   } finally {
     await app?.stop();
     await eet.stop();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

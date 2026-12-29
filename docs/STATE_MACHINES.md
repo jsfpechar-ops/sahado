@@ -8,6 +8,65 @@ Core rule: **checkout and EET sending must remain isolated from every background
 task.** A failure in cloud backups, mail, updates, or archiving may warn on
 `/admin`, never block selling.
 
+## 0. Hard OS-Level Process Isolation (`pos.exe` Core vs `pos.exe --ops-worker`)
+
+Because release builds use `panic = "abort"`, background automations do **not**
+share an OS process with POS checkout or EET sending (`pos-app/src/supervisor.rs`):
+
+- **Core process (`pos.exe`):** Owns HTTP (`web::router`), POS checkout, VAT §37,
+  SQLite boot migrations, physical shop hardware (`hardware::worker`,
+  `watch_hardware`, auto-Z printing), the EET 2.0 outbox (`eet::worker`),
+  Core RSS monitoring, and the ops supervisor (`supervisor::run_ops_supervisor`).
+  Logs to `pos.log`.
+- **Isolated Ops process (`pos.exe --ops-worker`):** Spawned and supervised by
+  Core as a separate OS process (separate PID, heap, Tokio runtime, SQLite WAL
+  connection with `busy_timeout = 10000`, `NullHardware` stub that never opens
+  COM/USB/Winspool ports, logs to `pos-ops.log`). Owns NTP clock checks, local &
+  cloud backups, per-sale cloud replay (`salelog`), accountant mail scheduler,
+  yearly zip archiving, OTA download/apply, overnight wake detection, and
+  automatic EET certificate renewal.
+- **Zero-orphan lifecycle:** On Windows, Core attaches `--ops-worker` to a
+  Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), and on all OSes
+  `--ops-worker` exits immediately on stdin pipe EOF when Core closes or dies.
+- **Crash isolation & planned restarts:**
+  - Any unexpected exit/panic/OOM in `--ops-worker` is absorbed by Core's
+    supervisor: Core keeps selling and sending EET uninterrupted, logs
+    `OPS_WORKER_EXITED`, and respawns `--ops-worker` with backoff
+    (`5s → 15s → 60s → 300s`, reset after 60 s healthy runtime).
+  - Exit code `42` from `--ops-worker` signals a completed OTA binary swap:
+    Core checkpoints SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and exits
+    `42` so `watchdog.ps1` starts the new `pos.exe`.
+- **Cross-process state (SQLite WAL + atomic files, zero extra sockets):**
+  - Core passes `--core-mode`, `--core-mock-hardware`, and `--core-db` on every
+    `--ops-worker` spawn; the worker applies and verifies them before opening
+    SQLite so a respawned worker can never switch DBs while Core stays on its
+    boot mode.
+  - `settings_overrides.json` mtime watcher in `--ops-worker` reloads live
+    `/admin` changes while preserving **all** restart-only fields (`server.mode`,
+    `server.mock_hardware`, `server.bind`, `server.port`, `vat`).
+  - `app_meta.eet_cert_updated_seq` tells Core's supervisor to hot-reload
+    **only** certificate fields (`reload_cert_only`) + EET signer — never
+    activating pending VAT rates or mode changes mid-shift.
+  - Certificate writes (`install_cert`, `install_renewed_cert`, `api_rollback_cert`)
+    share a cross-process `<cert_dir>/.cert.lock`; automatic renewal re-verifies
+    both the on-disk active certificate DER and `app_meta.eet_renewal` under the
+    lock so an in-flight renewal can never overwrite a manual rollback.
+  - OTA operations (`download_staged`, `apply_staged`, `apply_update`, `rollback`)
+    share a cross-process `update.lock`, and `swap_staged_at` uses an atomic
+    write-ahead `swapped=true` marker before renaming binaries so every crash
+    point is recoverable by `watchdog.ps1`.
+  - `archive::remove_archived_year` deletes archived rows in bounded batches of
+    200 sales per short `IMMEDIATE` transaction so Ops never holds SQLite's
+    write lock long enough to stall Core checkout.
+  - `app_meta.cloud_status_json` shares cloud loop status with Core's `/admin`.
+  - `app_meta.restore_preview_until` pauses `--ops-worker` OTA swaps and cloud
+    backups while an operator holds a restore preview in Core.
+  - `app_meta.eet_server_trouble` shares EET server-outage state from Core's
+    outbox worker to `--ops-worker`'s connectivity probe.
+  - `cloud::JobDir` uses PID-scoped temp folders (`<pid>_<token>`) and only
+    prunes stale directories (>2 h old) so Core and Ops never delete each
+    other's active working directory.
+
 Every PR (`.github/workflows/ci.yml`) and every release (`.github/workflows/release.yml`,
 directly against the exact `dist/pos.exe` before hashing/publishing) is gated by
 `pos-app/e2e/core-pos-eet.test.cjs`, which proves:
@@ -15,7 +74,8 @@ directly against the exact `dist/pos.exe` before hashing/publishing) is gated by
 2. Online cash sale commits, signs a valid EET 2.0 SOAP v4 envelope (`ds:Signature`, `BinarySecurityToken`, `eic_popl`, `uuid_zpravy`), and persists `pok_code`.
 3. Offline EET never blocks checkout; the sale commits and stays queued in `eet_outbox`.
 4. Storno commits and sends its signed negative EET 2.0 SOAP v4 message with persisted `pok_code`.
-5. All receipts and `pok_code`s survive a full process restart on the same DB directory.
+5. Forcefully killing (`SIGKILL`) the isolated `--ops-worker` OS process does **not** interrupt Core POS checkout or EET sending, and Core's supervisor automatically respawns a fresh `--ops-worker`.
+6. All receipts and `pok_code`s survive a full process restart on the same DB directory.
 
 Never weaken or bypass this release gate.
 

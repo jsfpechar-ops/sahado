@@ -740,6 +740,32 @@ async function sweepStaging(env, bucket, deviceId) {
 }
 
 // Publishes a staged upload as the newest restore point of its mode.
+function isOlderThanExisting(incoming, existingRow) {
+  if (!existingRow?.manifest_json) return false;
+  let existing;
+  try {
+    existing = JSON.parse(existingRow.manifest_json);
+  } catch {
+    return false;
+  }
+  if (!existing || typeof existing !== "object") return false;
+  const sameInstall =
+    (!existing.install_id && !incoming.install_id) ||
+    (existing.install_id && incoming.install_id && existing.install_id === incoming.install_id);
+  if (!sameInstall) return false;
+  const exCap = typeof existing.captured_at === "string" ? Date.parse(existing.captured_at) : NaN;
+  const inCap = typeof incoming.captured_at === "string" ? Date.parse(incoming.captured_at) : NaN;
+  if (!Number.isNaN(exCap) && !Number.isNaN(inCap) && exCap > inCap) return true;
+  if (
+    Number.isInteger(existing.last_receipt_no) &&
+    Number.isInteger(incoming.last_receipt_no) &&
+    existing.last_receipt_no > incoming.last_receipt_no
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function commitBackup(env, bucket, deviceId, uploadId, manifest) {
   const { name, mode, sha256, total_size: size, parts } = manifest;
   const committed = await env.DB.prepare(
@@ -766,16 +792,51 @@ async function commitBackup(env, bucket, deviceId, uploadId, manifest) {
     }
   }
   const { results: replaced } = await env.DB.prepare(
-    "SELECT id, name, format, upload_id FROM backups WHERE device_id = ? AND name = ?"
+    "SELECT id, name, format, upload_id, manifest_json FROM backups WHERE device_id = ? AND name = ?"
   ).bind(deviceId, name).all();
-  await env.DB.batch([
+  for (const row of replaced ?? []) {
+    if (row.upload_id !== uploadId && isOlderThanExisting(manifest, row)) {
+      await removeBackup(env, bucket, deviceId, { format: "chunked", upload_id: uploadId });
+      return err(409, "a newer backup for this name is already stored");
+    }
+  }
+  const installId = typeof manifest.install_id === "string" ? manifest.install_id : "";
+  const capturedAt = typeof manifest.captured_at === "string" ? manifest.captured_at : null;
+  const lastReceiptNo = Number.isInteger(manifest.last_receipt_no) ? manifest.last_receipt_no : null;
+  // Atomic conditional publish inside a single D1 batch (no TOCTOU window
+  // between the freshness check and INSERT/DELETE when two uploads overlap).
+  const [insertRes] = await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at, mode, format, upload_id, manifest_json)
-       VALUES (?, ?, ?, ?, ?, ?, 'chunked', ?, ?)`
-    ).bind(deviceId, name, size, sha256, nowIso(), mode, uploadId, JSON.stringify(manifest)),
-    env.DB.prepare("DELETE FROM backups WHERE device_id = ? AND name = ? AND upload_id IS NOT ?")
-      .bind(deviceId, name, uploadId),
+       SELECT ?, ?, ?, ?, ?, ?, 'chunked', ?, ?
+       WHERE NOT EXISTS (
+         SELECT 1 FROM backups existing
+         WHERE existing.device_id = ? AND existing.name = ? AND existing.upload_id IS NOT ?
+           AND COALESCE(json_extract(existing.manifest_json, '$.install_id'), '') = ?
+           AND (
+             (json_extract(existing.manifest_json, '$.captured_at') IS NOT NULL AND ? IS NOT NULL
+              AND json_extract(existing.manifest_json, '$.captured_at') > ?)
+             OR
+             (json_extract(existing.manifest_json, '$.last_receipt_no') IS NOT NULL AND ? IS NOT NULL
+              AND CAST(json_extract(existing.manifest_json, '$.last_receipt_no') AS INTEGER) > ?)
+           )
+       )`
+    ).bind(
+      deviceId, name, size, sha256, nowIso(), mode, uploadId, JSON.stringify(manifest),
+      deviceId, name, uploadId, installId,
+      capturedAt, capturedAt,
+      lastReceiptNo, lastReceiptNo
+    ),
+    env.DB.prepare(
+      `DELETE FROM backups
+       WHERE device_id = ? AND name = ? AND upload_id IS NOT ?
+         AND EXISTS (SELECT 1 FROM backups WHERE device_id = ? AND name = ? AND upload_id = ?)`
+    ).bind(deviceId, name, uploadId, deviceId, name, uploadId),
   ]);
+  if ((insertRes?.meta?.changes ?? 0) === 0) {
+    await removeBackup(env, bucket, deviceId, { format: "chunked", upload_id: uploadId });
+    return err(409, "a newer backup for this name is already stored");
+  }
   // The new restore point is published. Cleanup failures only leave garbage that the next
   // commit or the 24 h sweep removes; they must not turn a published backup into an error.
   try {

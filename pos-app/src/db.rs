@@ -33,7 +33,7 @@ pub fn open(path: &Path) -> DbResult<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     // Crash safety wins: synchronous NEVER goes below NORMAL (hard rule).
     conn.pragma_update(None, "synchronous", "FULL")?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "busy_timeout", 10000)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     // Brief 06 (POS_LOWSPEC=1, weak-hardware profile): bound the page cache
     // (~8 MB) and checkpoint the WAL more often to smooth I/O spikes.
@@ -51,7 +51,7 @@ pub fn open_read_only(path: &Path) -> DbResult<Connection> {
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.busy_timeout(std::time::Duration::from_millis(10000))?;
     Ok(conn)
 }
 

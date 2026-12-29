@@ -46,7 +46,7 @@ async function withRegister(body) {
       child.kill();
       await new Promise((r) => child.once("exit", r).once("error", r));
     }
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 

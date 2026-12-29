@@ -444,8 +444,24 @@ pub(crate) struct JobDir(PathBuf);
 impl JobDir {
     pub(crate) fn create(backup_dir: &Path) -> Result<Self, String> {
         let root = backup_dir.join("cloud_jobs");
-        let _ = std::fs::remove_dir_all(&root);
-        let dir = root.join(random_token_hex());
+        // Clean up only stale directories (>2 h old) so Core and --ops-worker
+        // never delete each other's active backup/restore temp directory.
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            let cutoff = std::time::SystemTime::now()
+                .checked_sub(std::time::Duration::from_secs(2 * 3600));
+            for entry in entries.flatten() {
+                let is_stale = cutoff.is_some_and(|c| {
+                    entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t < c)
+                });
+                if is_stale {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let dir = root.join(format!("{}_{}", std::process::id(), random_token_hex()));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         Ok(Self(dir))
     }
@@ -1191,6 +1207,7 @@ fn stage_restore(
     let lose_sales = would_lose_sales(&live, &snapshot);
 
     // Replace any previous staged restore session and clean up its temp file.
+    let now_utc = OffsetDateTime::now_utc();
     {
         let mut slot = state.lock_pending_restore()?;
         if let Some(prev) = slot.take() {
@@ -1203,9 +1220,10 @@ fn stage_restore(
             sha256: final_sha,
             staging_path: staging,
             snapshot: snapshot.clone(),
-            created_at: OffsetDateTime::now_utc(),
+            created_at: now_utc,
         });
     }
+    set_restore_preview_marker(state, Some(now_utc.unix_timestamp() + RESTORE_SESSION_TTL_SECS));
 
     Ok(json!({
         "ok": true,
@@ -1419,6 +1437,7 @@ pub async fn commit_staged_restore(
             slot.take();
         }
     }
+    set_restore_preview_marker(state, None);
     cleanup_staging_files(&pending.staging_path);
 
     let mut config_restored = false;
@@ -1632,10 +1651,56 @@ pub async fn push_health(state: &Arc<AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// True when a two-phase restore preview is currently active (checked across
+/// Core and the isolated `--ops-worker` via `app_meta.restore_preview_until`).
+pub fn is_restore_preview_active(state: &AppState) -> bool {
+    if state.lock_pending_restore().is_ok_and(|g| g.is_some()) {
+        return true;
+    }
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    state
+        .lock_db()
+        .ok()
+        .and_then(|db| db::get_meta(&db, "restore_preview_until").ok().flatten())
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|until| until > now)
+}
+
+fn set_restore_preview_marker(state: &AppState, until_unix: Option<i64>) {
+    if let Ok(db) = state.lock_db() {
+        let val = until_unix.map(|u| u.to_string()).unwrap_or_default();
+        let _ = db::set_meta(&db, "restore_preview_until", &val);
+    }
+}
+
+/// Read the latest cloud status written by either Core or `--ops-worker`.
+pub fn read_persisted_status(state: &AppState) -> Value {
+    let from_db = state
+        .lock_db()
+        .ok()
+        .and_then(|db| db::get_meta(&db, "cloud_status_json").ok().flatten())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    if let Some(v) = from_db {
+        return v;
+    }
+    state
+        .read_cloud_status()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| json!({}))
+}
+
 fn record_status(state: &AppState, key: &str, value: Value) {
-    if let Ok(mut st) = state.write_cloud_status() {
+    let snapshot = if let Ok(mut st) = state.write_cloud_status() {
         if let Some(obj) = st.as_object_mut() {
             obj.insert(key.to_string(), value);
+        }
+        Some(st.clone())
+    } else {
+        None
+    };
+    if let Some(v) = snapshot {
+        if let (Ok(text), Ok(db)) = (serde_json::to_string(&v), state.lock_db()) {
+            let _ = db::set_meta(&db, "cloud_status_json", &text);
         }
     }
 }
@@ -1767,13 +1832,15 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
                 (None, None)
             }
         };
-        if should_upload_cloud_backup(
-            OffsetDateTime::now_utc(),
-            &today,
-            last_cloud_ts.as_deref(),
-            latest_sale_ts.as_deref(),
-            last_backup_attempt,
-        ) {
+        if !is_restore_preview_active(&state)
+            && should_upload_cloud_backup(
+                OffsetDateTime::now_utc(),
+                &today,
+                last_cloud_ts.as_deref(),
+                latest_sale_ts.as_deref(),
+                last_backup_attempt,
+            )
+        {
             last_backup_attempt = now;
             match upload_backup(&state).await {
                 Ok(v) => {

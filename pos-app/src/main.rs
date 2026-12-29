@@ -19,6 +19,7 @@ mod qrpay;
 mod receipt;
 mod recovery;
 mod salelog;
+mod supervisor;
 mod updater;
 #[cfg(test)]
 mod upgrade_tests;
@@ -289,18 +290,24 @@ fn main() {
     // Brief 05: `--service` parsed before anything else — in service mode
     // tracing goes to a rotating file instead of stdout.
     let service_mode = std::env::args().any(|a| a == "--service");
+    let ops_worker = std::env::args().any(|a| a == supervisor::OPS_WORKER_FLAG);
+    let log_file_name = if ops_worker { "pos-ops.log" } else { "pos.log" };
     let lowspec = ops::lowspec();
     // Config loads first: service-mode file logging needs cfg log_dir. If it
-    // fails, log to the default folder and show the emergency page.
+    // fails, log to the default folder and show the emergency page (Core only).
     let config = match Config::load_with_overrides() {
         Ok(c) => c,
         Err(e) => {
-            init_logging(service_mode, exe_dir().join("logs"));
+            init_logging(service_mode, exe_dir().join("logs"), log_file_name);
             // Never print the parser's full error: it echoes config.toml content.
             let reason = match &e {
                 config::ConfigError::Parse(p) => format!("config.toml: {}", p.message()),
                 other => other.to_string(),
             };
+            if ops_worker {
+                tracing::error!("ops worker failed to load config: {reason}");
+                std::process::exit(1);
+            }
             exit_if_update_pending(&reason);
             match tokio::runtime::Runtime::new() {
                 Ok(rt) => rt.block_on(recovery::serve(recovery::Recovery::new(
@@ -313,10 +320,11 @@ fn main() {
             std::process::exit(1);
         }
     };
-    init_logging(service_mode, config.log_dir());
+    init_logging(service_mode, config.log_dir(), log_file_name);
 
-    // Brief 06: manual runtime so POS_LOWSPEC=1 can cap worker threads at 2.
-    let workers = if lowspec {
+    // Brief 06: manual runtime so POS_LOWSPEC=1 (and the isolated ops worker)
+    // cap worker threads at 2.
+    let workers = if lowspec || ops_worker {
         2
     } else {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
@@ -332,7 +340,11 @@ fn main() {
             std::process::exit(1);
         }
     };
-    rt.block_on(async_main(lowspec, config));
+    if ops_worker {
+        rt.block_on(async_ops_worker(config));
+    } else {
+        rt.block_on(async_main(lowspec, config));
+    }
 }
 
 /// A freshly installed update that cannot start must EXIT, so watchdog.ps1 rolls
@@ -350,7 +362,7 @@ fn exit_if_update_pending(reason: &str) {
     }
 }
 
-fn init_logging(service_mode: bool, log_dir: std::path::PathBuf) {
+fn init_logging(service_mode: bool, log_dir: std::path::PathBuf, file_name: &str) {
     let env_filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
     };
@@ -358,7 +370,7 @@ fn init_logging(service_mode: bool, log_dir: std::path::PathBuf) {
         if let Err(e) = std::fs::create_dir_all(&log_dir) {
             eprintln!("cannot create log dir {}: {e}", log_dir.display());
         }
-        let log_path = log_dir.join("pos.log");
+        let log_path = log_dir.join(file_name);
         match logfile::RotatingWriter::new(
             log_path.clone(),
             logfile::default_max_bytes(),
@@ -382,6 +394,69 @@ fn init_logging(service_mode: bool, log_dir: std::path::PathBuf) {
     }
 }
 
+/// Entry point of the isolated OS child process (`pos.exe --ops-worker`).
+/// Owns all non-core background automation (cloud backups, salelog, mail,
+/// yearly archive, OTA updater, clock check, automatic EET cert renewal).
+/// Never binds HTTP and never touches physical shop hardware.
+async fn async_ops_worker(mut config: Config) {
+    supervisor::spawn_parent_exit_guard();
+    let args: Vec<String> = std::env::args().collect();
+    if let Err(e) = supervisor::apply_and_verify_core_identity(&mut config, &args) {
+        tracing::error!("ops worker refused to start: {e}");
+        std::process::exit(1);
+    }
+    let db_path = config.db_path();
+    let conn = match db::open(&db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("ops worker cannot open database {}: {e}", db_path.display());
+            std::process::exit(1);
+        }
+    };
+    let http = match build_http_client(&config) {
+        Ok(c) => c,
+        Err(reason) => {
+            tracing::error!("ops worker HTTP client init failed: {reason}");
+            std::process::exit(1);
+        }
+    };
+    let state = Arc::new(AppState {
+        http,
+        config: RwLock::new(config),
+        db: Mutex::new(conn),
+        hardware: Arc::new(hardware::NullHardware),
+        scanner: hardware::scanner::ScannerHub::new(),
+        signer: RwLock::new(None),
+        cloud_status: RwLock::new(serde_json::json!({})),
+        pending_restore: Mutex::new(None),
+        cloud_jobs: Arc::new(tokio::sync::Mutex::new(())),
+        eet_notify: Arc::new(tokio::sync::Notify::new()),
+        print_notify: Arc::new(tokio::sync::Notify::new()),
+        pole_slot: Mutex::new(None),
+        pole_notify: Arc::new(tokio::sync::Notify::new()),
+    });
+    reload_signer(&state);
+    tracing::info!("isolated ops worker started (PID {}, db: {})", std::process::id(), db_path.display());
+
+    // Initial clock check inside the isolated ops process.
+    let clock_state = state.clone();
+    tokio::spawn(async move {
+        if let Some(check) = clock::check_and_fix().await {
+            clock::report(&clock_state, &check);
+        }
+    });
+
+    tokio::spawn(supervisor::run_ops_config_watcher(state.clone()));
+    tokio::spawn(ops::watch_for_morning_wake(state.clone()));
+    tokio::spawn(eet::renewal::run_renewal_loop(state.clone()));
+    tokio::spawn(mailer::run_mail_scheduler(state.clone()));
+    tokio::spawn(cloud::run_cloud_loop(state.clone()));
+    tokio::spawn(salelog::run_sale_copy_loop(state.clone()));
+    tokio::spawn(ops::run_ops_loop(state.clone()));
+
+    std::future::pending::<()>().await;
+}
+
 async fn async_main(lowspec: bool, config: Config) {
     let _ = lowspec; // consumed via ops::lowspec() where needed
     // Must run BEFORE binding HTTP so an already-installed v0.4.5 watchdog.ps1
@@ -402,10 +477,7 @@ async fn async_main(lowspec: bool, config: Config) {
     };
     tracing::info!("VAT self-check OK (basic={}%, reduced={}%, exempt=0%)", rates.basic, rates.reduced);
     let mode = if config.is_playground() { "PLAYGROUND" } else { "PRODUCTION" };
-    tracing::info!("starting POS in {mode} mode, mock_hardware={}", config.server.mock_hardware);
-
-    // Runs while the database opens, so that dates are right before the first sale.
-    let clock_check = tokio::spawn(clock::check_and_fix());
+    tracing::info!("starting POS Core in {mode} mode, mock_hardware={}", config.server.mock_hardware);
 
     // --- storage ---
     // Bind HTTP early with a "starting" state so the watchdog and cashier see a
@@ -580,9 +652,6 @@ async fn async_main(lowspec: bool, config: Config) {
         pole_slot: Mutex::new(None),
         pole_notify: Arc::new(tokio::sync::Notify::new()),
     });
-    if let Ok(Some(check)) = clock_check.await {
-        clock::report(&state, &check);
-    }
     reload_signer(&state);
     // Boot timestamp in ops_status: /admin derives "uptime" from this row's
     // updated_at, so /api/admin/ops response shape stays unchanged (brief 02).
@@ -644,19 +713,19 @@ async fn async_main(lowspec: bool, config: Config) {
 
     // Before anything listens: the shopkeeper only sees a few seconds longer start.
     ops::update_before_opening(&state).await;
-    tokio::spawn(ops::watch_for_morning_wake(state.clone()));
 
-    // --- background workers ---
+    // --- core background workers (POS + EET + local hardware only) ---
     tokio::spawn(eet::worker::run_outbox_worker(state.clone()));
-    tokio::spawn(eet::renewal::run_renewal_loop(state.clone()));
     tokio::spawn(hardware::worker::run_device_worker(state.clone()));
     tokio::spawn(hardware::worker::run_pole_worker(state.clone()));
-    tokio::spawn(mailer::run_mail_scheduler(state.clone()));
-    tokio::spawn(cloud::run_cloud_loop(state.clone()));
-    tokio::spawn(salelog::run_sale_copy_loop(state.clone()));
-    // Brief 03: consolidated ops loop (health refresh + maintenance-window updates).
-    tokio::spawn(ops::run_ops_loop(state.clone()));
     tokio::spawn(ops::watch_hardware(state.clone()));
+    tokio::spawn(ops::run_core_maintenance_loop(state.clone()));
+
+    // --- isolated OS child process for all non-core background automation ---
+    // Cloud backups, salelog, mail, yearly archive, OTA updater, NTP clock, and
+    // EET cert renewal run in `pos.exe --ops-worker` so a panic/OOM/hang there
+    // can NEVER take down POS selling or EET sending.
+    tokio::spawn(supervisor::run_ops_supervisor(state.clone()));
 
     // --- web server ---
     // Hand over the port from the temporary "starting" server to the full app.

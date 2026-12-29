@@ -326,3 +326,110 @@ test("replacement PC uploads never prune an older installation's backups (P1-10)
   const total = Number(ctx.env.db.prepare("SELECT COUNT(*) AS n FROM backups WHERE mode = 'production'").get().n);
   assert.equal(total, 31, "30 for newpc02 + 1 kept for oldpc01");
 });
+
+test("an older backup finishing last cannot replace a newer backup of the same name", async () => {
+  const ctx = setup();
+  const name = `${DEVICE}_production_2026-12-29_pc01.zip`;
+  const olderBytes = Buffer.from("older-snapshot-bytes-10:00");
+  const newerBytes = Buffer.from("newer-snapshot-bytes-10:05");
+
+  // Stage older upload first (simulating slow upload started at 10:00).
+  const oldUpload = "up_older_1000";
+  const putOld = await stagePart(ctx, { upload: oldUpload, mode: "production", index: 0, bytes: olderBytes });
+  assert.equal(putOld.status, 200);
+
+  // Newer upload starts at 10:05 and commits first.
+  const newUpload = "up_newer_1005";
+  const putNew = await stagePart(ctx, { upload: newUpload, mode: "production", index: 0, bytes: newerBytes });
+  assert.equal(putNew.status, 200);
+  const newManifest = {
+    format_version: 1,
+    mode: "production",
+    name,
+    total_size: newerBytes.byteLength,
+    sha256: sha(newerBytes),
+    install_id: "pc01",
+    captured_at: "2026-12-29T10:05:00Z",
+    last_receipt_no: 42,
+    parts: [{ index: 0, size: newerBytes.byteLength, sha256: sha(newerBytes) }],
+  };
+  const commitNew = await call(ctx, "POST", `/api/backup/commit?upload=${newUpload}&mode=production`, JSON.stringify(newManifest));
+  assert.equal(commitNew.status, 200);
+
+  // Older upload now finishes and tries to commit -> MUST be refused with 409.
+  const oldManifest = {
+    format_version: 1,
+    mode: "production",
+    name,
+    total_size: olderBytes.byteLength,
+    sha256: sha(olderBytes),
+    install_id: "pc01",
+    captured_at: "2026-12-29T10:00:00Z",
+    last_receipt_no: 39,
+    parts: [{ index: 0, size: olderBytes.byteLength, sha256: sha(olderBytes) }],
+  };
+  const commitOld = await call(ctx, "POST", `/api/backup/commit?upload=${oldUpload}&mode=production`, JSON.stringify(oldManifest));
+  assert.equal(commitOld.status, 409, "older backup must not overwrite newer backup");
+
+  // Newer backup remains intact and older upload's staged parts were cleaned up.
+  const latest = await (await call(ctx, "GET", "/api/backup/manifest?mode=production")).json();
+  assert.equal(latest.upload_id, newUpload);
+  assert.equal(latest.last_receipt_no, 42);
+  const staleParts = Number(
+    ctx.env.db.prepare("SELECT COUNT(*) AS n FROM backup_parts WHERE upload_id = ?").get(oldUpload).n
+  );
+  assert.equal(staleParts, 0, "rejected older upload parts must be cleaned up");
+});
+
+test("overlapping concurrent commits cannot regress the latest restore point (no TOCTOU)", async () => {
+  const ctx = setup();
+  const name = `${DEVICE}_production_2026-12-29_pc01.zip`;
+  const olderBytes = Buffer.from("older-overlap-39");
+  const newerBytes = Buffer.from("newer-overlap-42");
+
+  const oldUpload = "up_overlap_39";
+  const newUpload = "up_overlap_42";
+  assert.equal((await stagePart(ctx, { upload: oldUpload, mode: "production", index: 0, bytes: olderBytes })).status, 200);
+  assert.equal((await stagePart(ctx, { upload: newUpload, mode: "production", index: 0, bytes: newerBytes })).status, 200);
+
+  const oldManifest = {
+    format_version: 1, mode: "production", name,
+    total_size: olderBytes.byteLength, sha256: sha(olderBytes),
+    install_id: "pc01", captured_at: "2026-12-29T10:00:00Z", last_receipt_no: 39,
+    parts: [{ index: 0, size: olderBytes.byteLength, sha256: sha(olderBytes) }],
+  };
+  const newManifest = {
+    format_version: 1, mode: "production", name,
+    total_size: newerBytes.byteLength, sha256: sha(newerBytes),
+    install_id: "pc01", captured_at: "2026-12-29T10:05:00Z", last_receipt_no: 42,
+    parts: [{ index: 0, size: newerBytes.byteLength, sha256: sha(newerBytes) }],
+  };
+
+  // Pause the first batch() call (oldUpload) right after its pre-check SELECT,
+  // let newUpload commit first, then resume oldUpload's batch().
+  const origBatch = ctx.env.DB.batch.bind(ctx.env.DB);
+  let releaseOld;
+  let paused = false;
+  ctx.env.DB.batch = async (stmts) => {
+    if (!paused) {
+      paused = true;
+      await new Promise((r) => { releaseOld = r; });
+    }
+    return origBatch(stmts);
+  };
+
+  const oldPromise = call(ctx, "POST", `/api/backup/commit?upload=${oldUpload}&mode=production`, JSON.stringify(oldManifest));
+  // Let oldPromise reach the paused batch() after completing its SELECT pre-check.
+  while (!releaseOld) await new Promise((r) => setTimeout(r, 1));
+
+  const newRes = await call(ctx, "POST", `/api/backup/commit?upload=${newUpload}&mode=production`, JSON.stringify(newManifest));
+  assert.equal(newRes.status, 200, "newer commit must succeed");
+
+  releaseOld();
+  const oldRes = await oldPromise;
+  assert.equal(oldRes.status, 409, "overlapping older commit must be rejected with 409, not overwrite 42 with 39");
+
+  const latest = await (await call(ctx, "GET", "/api/backup/manifest?mode=production")).json();
+  assert.equal(latest.upload_id, newUpload);
+  assert.equal(latest.last_receipt_no, 42);
+});
