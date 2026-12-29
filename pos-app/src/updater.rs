@@ -505,6 +505,9 @@ pub fn staged_waiting_days() -> Option<u64> {
 /// `<exe>.new` and write the pending-update marker — WITHOUT swapping.
 /// Returns the release tag.
 async fn stage_release(state: &AppState, release: &ReleaseInfo) -> Result<String, String> {
+    if is_marker_swapped(&marker_path()) {
+        return Err("aktualizace je již připravená po přepnutí — nejprve restartujte pokladnu".into());
+    }
     let sha = release.sha256.clone().ok_or(
         "release asset has no sha256 digest (add `digest` or a SHA256SUMS asset) — refusing to update",
     )?;
@@ -636,29 +639,32 @@ async fn acquire_update_lock() -> Result<(tokio::sync::MutexGuard<'static, ()>, 
     Ok((mem, file))
 }
 
-fn clear_staged_at(staged: &Path, marker_file: &Path) {
-    let _ = std::fs::remove_file(staged);
-    // Keep a marker with swapped=true intact so the watchdog can still roll back.
-    let swapped = std::fs::read_to_string(marker_file)
+fn is_marker_swapped(marker_file: &Path) -> bool {
+    std::fs::read_to_string(marker_file)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|m| m.get("swapped").and_then(Value::as_bool))
-        .unwrap_or(false);
-    if !swapped {
+        .unwrap_or(false)
+}
+
+fn clear_staged_at(staged: &Path, marker_file: &Path) {
+    let _ = std::fs::remove_file(staged);
+    // Keep a marker with swapped=true intact so the watchdog can still roll back.
+    if !is_marker_swapped(marker_file) {
         let _ = std::fs::remove_file(marker_file);
     }
 }
 
-/// Crash-safe write-ahead swap:
-/// 1. Remove any stale `.old` first.
-/// 2. Atomically persist `update_pending.json` with `swapped=true` BEFORE any rename.
+/// Crash-safe write-ahead swap that never deletes the previous `.old` rollback
+/// binary until the new swap has succeeded:
+/// 1. If a previous `.old` exists, move it aside to `.old.prev` (preserving it
+///    while ensuring `.old` is absent before the write-ahead marker is written).
+/// 2. Atomically persist `update_pending.json` with `swapped=true`.
 /// 3. Rename `cur -> old`.
-/// 4. Rename `staged -> cur`.
+/// 4. Rename `staged -> cur`, then remove `.old.prev`.
 ///
-/// A power cut or kill at any point is recoverable by `watchdog.ps1`:
-/// - Before step 3: `pos.exe` is still old and `.old` is absent -> watchdog clears stale marker.
-/// - Between step 3 and 4: `pos.exe` is absent and `.old` exists -> watchdog restores `.old -> pos.exe`.
-/// - After step 4: `pos.exe` is new, `.old` exists, `swapped=true` -> watchdog rolls back if boot fails.
+/// On any failure before step 4 completes, `.old.prev` is restored back to `.old`
+/// so one-click rollback is never lost.
 fn swap_staged_at(
     cur: &Path,
     staged: &Path,
@@ -670,14 +676,26 @@ fn swap_staged_at(
     if !staged.exists() {
         return Err("no staged update (<exe>.new) found".into());
     }
+    let old_prev = old.with_extension("old.prev");
+    let mut moved_old = false;
     if old.exists() {
-        std::fs::remove_file(old).map_err(|e| format!("remove previous .old exe: {e}"))?;
+        let _ = std::fs::remove_file(&old_prev);
+        std::fs::rename(old, &old_prev)
+            .map_err(|e| format!("preserve previous .old exe: {e}"))?;
+        moved_old = true;
     }
     // Step 2: write-ahead swapped=true marker atomically before touching binaries.
-    write_marker_at(marker_file, release, staged, old, true)
-        .map_err(|e| format!("write swapped marker: {e}"))?;
+    if let Err(e) = write_marker_at(marker_file, release, staged, old, true) {
+        if moved_old {
+            let _ = std::fs::rename(&old_prev, old);
+        }
+        return Err(format!("write swapped marker: {e}"));
+    }
     // Step 3: move current exe aside to .old.
     if let Err(e) = std::fs::rename(cur, old) {
+        if moved_old {
+            let _ = std::fs::rename(&old_prev, old);
+        }
         let _ = write_marker_at(marker_file, release, staged, old, false);
         return Err(format!("rename current exe: {e}"));
     }
@@ -685,6 +703,9 @@ fn swap_staged_at(
     if let Err(e) = std::fs::rename(staged, cur) {
         match std::fs::rename(old, cur) {
             Ok(()) => {
+                if moved_old {
+                    let _ = std::fs::rename(&old_prev, old);
+                }
                 let _ = write_marker_at(marker_file, release, staged, old, false);
                 return Err(format!("rename staged exe: {e} (old binary restored)"));
             }
@@ -695,6 +716,9 @@ fn swap_staged_at(
                 ));
             }
         }
+    }
+    if moved_old {
+        let _ = std::fs::remove_file(&old_prev);
     }
     Ok(format!(
         "updated {} -> {} ({}); restart pos.exe to complete",
@@ -728,6 +752,10 @@ fn marker_release_at(marker_file: &Path) -> Result<ReleaseInfo, String> {
 /// the running binary is already the latest. Refuses any quarantined version.
 pub async fn download_staged(state: &Arc<AppState>) -> Result<String, String> {
     let _lock = acquire_update_lock().await?;
+    // Never overwrite an active swapped=true rollback marker before restart.
+    if is_marker_swapped(&marker_path()) {
+        return Ok("update already swapped — awaiting restart".into());
+    }
     let release = check_latest(state)
         .await?
         .ok_or("no release assets found")?;
@@ -1206,30 +1234,38 @@ mod tests {
             sha256: None,
         };
 
-        // 1. Write-ahead marker failure leaves cur and staged completely untouched.
+        // 1. Write-ahead marker failure leaves cur, staged, AND pre-existing .old untouched.
         std::fs::write(&cur, b"old-bin").unwrap();
         std::fs::write(&staged, b"new-bin").unwrap();
+        std::fs::write(&old, b"prev-rollback-bin").unwrap();
         std::fs::create_dir_all(&marker_dir).unwrap();
         let err = swap_staged_at(&cur, &staged, &old, &marker_dir, &rel, "0.4.5").unwrap_err();
         assert!(err.contains("write swapped marker"), "{err}");
         assert_eq!(std::fs::read(&cur).unwrap(), b"old-bin");
         assert_eq!(std::fs::read(&staged).unwrap(), b"new-bin");
-        assert!(!old.exists());
+        assert_eq!(
+            std::fs::read(&old).unwrap(),
+            b"prev-rollback-bin",
+            "existing rollback binary must be preserved when marker write fails"
+        );
 
-        // 2. Failure at cur -> old reverts write-ahead marker back to swapped=false.
+        // 2. Failure at cur -> old reverts write-ahead marker back to swapped=false and preserves .old.
         let marker = dir.join("update_pending.json");
         let missing_cur = dir.join("missing.exe");
         let err2 = swap_staged_at(&missing_cur, &staged, &old, &marker, &rel, "0.4.5").unwrap_err();
         assert!(err2.contains("rename current exe"), "{err2}");
+        assert_eq!(std::fs::read(&old).unwrap(), b"prev-rollback-bin");
         let m2: Value = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
         assert_eq!(m2["swapped"], json!(false));
 
-        // 3. Normal swap atomically persists swapped=true and moves binaries cleanly.
+        // 3. Normal swap atomically persists swapped=true, moves binaries cleanly, and removes .old.prev.
         let ok = swap_staged_at(&cur, &staged, &old, &marker, &rel, "0.4.5").unwrap();
         assert!(ok.contains("v0.9.0"));
         assert_eq!(std::fs::read(&cur).unwrap(), b"new-bin");
         assert_eq!(std::fs::read(&old).unwrap(), b"old-bin");
         assert!(!staged.exists());
+        assert!(!old.with_extension("old.prev").exists());
+        assert!(is_marker_swapped(&marker));
         let m3: Value = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
         assert_eq!(m3["swapped"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
