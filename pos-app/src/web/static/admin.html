@@ -1468,6 +1468,8 @@ $("g-image-pick").onclick = () => $("g-image").click();
 $("g-image-remove").onclick = () => { $("g-image").value = ""; showPicture(""); };
 $("g-cancel").onclick = () => $("goods-modal").classList.add("hidden");
 addEventListener("keydown", (e) => {
+  // Links that look like buttons: the browser opens them with Enter only.
+  if (e.key === " " && !e.repeat && e.target.tagName === "A") { e.preventDefault(); e.target.click(); }
   if (e.key === "Escape") {
     $("goods-modal").classList.add("hidden");
     $("adm-receipt-modal").classList.add("hidden");

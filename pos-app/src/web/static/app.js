@@ -312,7 +312,7 @@ function priceIsWaiting() {
   return true;
 }
 
-// Small question with two buttons. Enter never answers it: scanners send Enter.
+// Small question with two buttons. A scanner's Enter never answers it.
 function ask(text, yes, no, onYes) {
   if (document.activeElement) document.activeElement.blur();
   $("modal-text").textContent = text;
@@ -1548,6 +1548,8 @@ function closePay() {
   state.pendingPay = null;
   if (!paidSale) return;
   paidSale = null;
+  // The next Enter belongs to the next customer, not to the button used before the payment.
+  dialogReturn.delete($("pay-modal"));
   $("sale-done").classList.add("hidden");
   $("pay-form").classList.remove("hidden");
   document.querySelector(".checkout-left").style.visibility = "";
@@ -2120,7 +2122,16 @@ function syncDialogs() {
   }
 }
 
+// Enter and Space press a button reached with Tab. After a tap or a mouse click they
+// continue the sale instead: a banknote just tapped must not be counted twice.
+let tabDown = false;
+let keyboardFocus = false;
+document.addEventListener("keydown", (e) => { tabDown = e.key === "Tab"; }, true);
+document.addEventListener("keyup", () => { tabDown = false; }, true);
+document.addEventListener("pointerdown", () => { keyboardFocus = false; }, true);
+
 document.addEventListener("focusin", (e) => {
+  if (tabDown) keyboardFocus = true;
   if (e.target instanceof Element && !e.target.closest(DIALOG_SEL)) lastPageFocus = e.target;
 }, true);
 
@@ -2161,10 +2172,12 @@ document.addEventListener("keydown", (e) => {
   const isContinue = (e.key === "Enter" || e.key === " ") && !e.ctrlKey && !e.altKey && !e.metaKey;
   // A held-down Enter/Space must never walk through cart -> payment -> confirmed sale.
   if (isContinue && !inField && e.repeat) { e.preventDefault(); return; }
+  // Links that look like buttons: the browser opens them with Enter only.
+  if (isContinue && e.key === " " && ae?.tagName === "A") { e.preventDefault(); ae.click(); return; }
 
   const printable = e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey;
   const msSincePrintable = performance.now() - lastPrintableTs;
-  if (printable) lastPrintableTs = performance.now();
+  if (printable && e.key !== " ") lastPrintableTs = performance.now();
 
   const topDialog = openDialogs().at(-1) || null;
   if (e.key === "F8") {
@@ -2186,8 +2199,8 @@ document.addEventListener("keydown", (e) => {
       const back = [...document.querySelectorAll("[data-back]")].find((b) => b.offsetParent);
       if (back) { back.click(); e.preventDefault(); }
     }
-    // A scanner's Enter, or Enter on the question window, must not press a focused button.
-    if (e.key === "Enter" && (topDialog?.id === "modal" || (isScannerEnabled() && !inField && msSincePrintable < 150))) {
+    // A scanner's Enter must not press a focused button.
+    if (e.key === "Enter" && !inField && msSincePrintable < 150) {
       e.preventDefault();
     }
     scanBuf = "";
@@ -2243,11 +2256,8 @@ document.addEventListener("keydown", (e) => {
     const isOwnActionBtn = ae && (
       ae.id === "pay-cancel" ||
       ae.id === "qr-print" ||
-      ae.id === "btn-rcv-clear" ||
-      ae.id === "btn-exact" ||
-      ae.classList.contains("czk-coin") ||
-      ae.classList.contains("czk-note") ||
-      isUnselectedPayMethod
+      isUnselectedPayMethod ||
+      (keyboardFocus && ae.closest("#cash-pad"))
     );
     if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
     else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); $("pm-cash").focus(); e.preventDefault(); }
@@ -2284,6 +2294,8 @@ document.addEventListener("keydown", (e) => {
       exitWebFullscreen();
     }
     e.preventDefault();
+  } else if (isContinue && keyboardFocus && ae?.closest("button, a")) {
+    // The button reached with Tab does its own action.
   } else if (isContinue) {
     if (state.selected && state.price) {
       addItemForButton(state.selected);
@@ -2291,8 +2303,8 @@ document.addEventListener("keydown", (e) => {
     } else if (state.cart.length > 0) {
       openPayModal("cash");
       e.preventDefault();
-    } else if (e.key === " " && ae && ae.tagName === "BUTTON") {
-      e.preventDefault();
+    } else if (priceIsWaiting()) {
+      e.preventDefault(); // a keypad key just tapped must not type its digit again
     }
   }
 });
@@ -2531,6 +2543,7 @@ async function showStornoPreview(no) {
 }
 $("storno-part").ontoggle = () => { if (!stornoSubmittedPayload) updateStornoButton(); };
 $("storno-input").oninput = () => { if (!stornoSubmittedPayload) resetStornoPreview(); };
+$("storno-input").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("storno-show").click(); } };
 $("storno-show").onclick = () => { if (!stornoSubmittedPayload) showStornoPreview(parseInt($("storno-input").value, 10)); };
 
 $("btn-storno").onclick = async () => {
