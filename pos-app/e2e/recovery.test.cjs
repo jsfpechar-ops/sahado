@@ -81,8 +81,8 @@ test("failed, delayed and retried restores keep Restore usable; the newest good 
   fs.writeFileSync(path.join(backups, "pos_playground_2999-01-01.db.zip"), "PK damaged copy");
   const db = path.join(f.dir, "pos_playground.db");
   fs.writeFileSync(db, "garbage garbage garbage");
-  fs.rmSync(`${db}-wal`, { force: true });
-  fs.rmSync(`${db}-shm`, { force: true });
+  // Windows may hold the files for a moment after the register stops; retries need `recursive`.
+  for (const ext of ["-wal", "-shm"]) fs.rmSync(db + ext, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 
   const run = start(f);
   t.after(() => run.stop());
