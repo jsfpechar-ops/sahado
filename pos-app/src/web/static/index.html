@@ -264,24 +264,39 @@
 
 <!-- Per-item discount modal -->
 <div id="discount-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="discount-title" data-initial="disc-value">
-  <div class="modal-box">
-    <h2 id="discount-title">Sleva na položku</h2>
-    <div id="disc-item" class="disc-item"></div>
+  <div class="modal-box disc-modal-box">
+    <div class="disc-head">
+      <h2 id="discount-title">Sleva na položku</h2>
+      <div id="disc-item" class="disc-item"></div>
+    </div>
+    <div class="disc-input-row">
+      <input id="disc-value" inputmode="decimal" placeholder="0" aria-label="Výše slevy">
+      <div class="disc-mode" role="group" aria-label="Jednotka slevy">
+        <button type="button" id="disc-mode-czk" class="pm-pill selected" aria-pressed="true">Kč</button>
+        <button type="button" id="disc-mode-pct" class="pm-pill" aria-pressed="false">%</button>
+      </div>
+    </div>
+    <div id="disc-preview" class="disc-preview"></div>
     <div class="disc-presets" id="disc-presets">
       <button type="button" class="ghost disc-preset" data-pct="10">-10 %</button>
       <button type="button" class="ghost disc-preset" data-pct="20">-20 %</button>
       <button type="button" class="ghost disc-preset" data-pct="30">-30 %</button>
       <button type="button" class="ghost disc-preset" data-pct="50">-50 %</button>
     </div>
-    <div class="disc-mode">
-      <button type="button" id="disc-mode-pct" class="pm-pill selected" aria-pressed="true">Sleva v %</button>
-      <button type="button" id="disc-mode-czk" class="pm-pill" aria-pressed="false">Sleva v Kč</button>
+    <div class="disc-keypad" id="disc-keypad">
+      <button type="button" data-dk="7">7</button>
+      <button type="button" data-dk="8">8</button>
+      <button type="button" data-dk="9">9</button>
+      <button type="button" data-dk="4">4</button>
+      <button type="button" data-dk="5">5</button>
+      <button type="button" data-dk="6">6</button>
+      <button type="button" data-dk="1">1</button>
+      <button type="button" data-dk="2">2</button>
+      <button type="button" data-dk="3">3</button>
+      <button type="button" data-dk="," class="disc-key-op">,</button>
+      <button type="button" data-dk="0">0</button>
+      <button type="button" data-dk="back" class="disc-key-op" aria-label="Smazat znak">⌫</button>
     </div>
-    <div class="field-row">
-      <input id="disc-value" inputmode="decimal" placeholder="např. 15" aria-label="Výše slevy">
-      <span id="disc-unit" class="disc-unit">%</span>
-    </div>
-    <div id="disc-preview" class="disc-preview"></div>
     <div class="modal-actions">
       <button type="button" id="disc-clear" class="ghost hidden">Zrušit slevu</button>
       <button type="button" id="disc-cancel" class="ghost" data-back>Zpět</button>

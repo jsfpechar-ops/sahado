@@ -972,6 +972,8 @@ window.POS_VI = {
 "Hledat kód nebo název": "Tìm mã hoặc tên",
 "Zkontrolujte údaje výše a potvrďte obnovení (platnost náhledu 5 min).": "Kiểm tra thông tin ở trên và xác nhận khôi phục (bản xem trước có hiệu lực 5 phút).",
 "Sleva na položku": "Giảm giá món hàng",
+"Jednotka slevy": "Đơn vị giảm giá",
+"Smazat znak": "Xóa một ký tự",
 "Sleva v %": "Giảm theo %",
 "Sleva v Kč": "Giảm theo Kč",
 "Výše slevy": "Mức giảm giá",

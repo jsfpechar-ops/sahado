@@ -411,8 +411,19 @@ function renderCart() {
       const right = document.createElement("div");
       right.className = "row-right";
       const price = document.createElement("span");
-      price.className = "row-price";
-      price.textContent = `${it.price_czk} Kč`;
+      price.className = "row-price" + (it.discount ? " discounted" : "");
+      if (it.discount && it.orig_price_czk) {
+        const orig = document.createElement("span");
+        orig.className = "row-price-orig";
+        orig.textContent = `${it.orig_price_czk} Kč`;
+        const cur = document.createElement("span");
+        cur.className = "row-price-new";
+        cur.textContent = `${it.price_czk} Kč`;
+        price.appendChild(orig);
+        price.appendChild(cur);
+      } else {
+        price.textContent = `${it.price_czk} Kč`;
+      }
       price.title = "Sleva na položku";
       price.onclick = () => openDiscountModal(i);
       const disc = document.createElement("button");
@@ -483,7 +494,8 @@ $("undo-btn").onclick = () => {
 
 /* --- Per-item discount modal (damaged goods / ad-hoc price reduction) --- */
 let discIndex = -1;
-let discMode = "pct";
+let discMode = "czk";
+let discReplaceOnDigit = false;
 
 function fmtShortCzk(hale) {
   const a = Math.abs(hale);
@@ -517,14 +529,12 @@ function computeItemDiscount(origHale, mode, raw) {
 }
 
 function setDiscountMode(mode) {
-  discMode = mode === "czk" ? "czk" : "pct";
+  discMode = mode === "pct" ? "pct" : "czk";
   const isPct = discMode === "pct";
   $("disc-mode-pct").classList.toggle("selected", isPct);
   $("disc-mode-pct").setAttribute("aria-pressed", String(isPct));
   $("disc-mode-czk").classList.toggle("selected", !isPct);
   $("disc-mode-czk").setAttribute("aria-pressed", String(!isPct));
-  $("disc-unit").textContent = isPct ? "%" : "Kč";
-  $("disc-value").placeholder = isPct ? "např. 15" : "např. 50";
   updateDiscountPreview();
 }
 
@@ -550,12 +560,13 @@ function openDiscountModal(index) {
   const it = state.cart[index];
   if (!it) return;
   discIndex = index;
+  discReplaceOnDigit = Boolean(it.discount);
   const origPrice = it.orig_price_czk || it.price_czk;
   const origLabel = it.orig_label ?? it.label;
   $("disc-item").textContent = `${origLabel} — ${origPrice} Kč`;
   $("disc-clear").classList.toggle("hidden", !it.discount);
   $("disc-value").value = it.discount ? it.discount.raw : "";
-  setDiscountMode(it.discount ? it.discount.mode : "pct");
+  setDiscountMode(it.discount ? it.discount.mode : "czk");
   $("discount-modal").classList.remove("hidden");
   $("disc-value").focus();
   $("disc-value").select();
@@ -563,21 +574,48 @@ function openDiscountModal(index) {
 
 function closeDiscountModal() {
   discIndex = -1;
+  discReplaceOnDigit = false;
   $("discount-modal").classList.add("hidden");
+}
+
+function appendDiscountKey(k) {
+  const input = $("disc-value");
+  let val = input.value;
+  if (k === "back") {
+    val = discReplaceOnDigit ? "" : val.slice(0, -1);
+    discReplaceOnDigit = false;
+  } else if (k === ",") {
+    if (discReplaceOnDigit) { val = ""; discReplaceOnDigit = false; }
+    if (!val.includes(",") && !val.includes(".")) val += val ? "," : "0,";
+  } else {
+    if (discReplaceOnDigit) { val = ""; discReplaceOnDigit = false; }
+    val += k;
+  }
+  input.value = val;
+  updateDiscountPreview();
 }
 
 $("disc-mode-pct").onclick = () => { setDiscountMode("pct"); $("disc-value").focus(); };
 $("disc-mode-czk").onclick = () => { setDiscountMode("czk"); $("disc-value").focus(); };
-$("disc-value").addEventListener("input", updateDiscountPreview);
+$("disc-value").addEventListener("input", () => { discReplaceOnDigit = false; updateDiscountPreview(); });
 $("disc-value").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !$("disc-apply").disabled) {
     e.preventDefault();
     $("disc-apply").click();
   }
 });
+$("disc-keypad").addEventListener("mousedown", (e) => {
+  if (e.target.closest("button[data-dk]")) e.preventDefault();
+});
+$("disc-keypad").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-dk]");
+  if (!btn) return;
+  appendDiscountKey(btn.dataset.dk);
+});
 $("disc-presets").addEventListener("click", (e) => {
   const btn = e.target.closest(".disc-preset");
   if (!btn) return;
+  discReplaceOnDigit = false;
   $("disc-value").value = btn.dataset.pct;
   setDiscountMode("pct");
   $("disc-apply").focus();
