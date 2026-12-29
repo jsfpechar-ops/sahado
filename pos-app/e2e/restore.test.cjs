@@ -9,7 +9,7 @@ async function sell(c) {
   await c.page.click("#btn-pay");
   await c.page.click("#btn-exact");
   await c.page.click("#pay-confirm");
-  await c.shown("sale-done");
+  await c.finish();
 }
 
 test("restore a local backup, then undo it", async (t) => {

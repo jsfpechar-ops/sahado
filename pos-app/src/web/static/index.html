@@ -136,12 +136,6 @@
     </div>
 
     <div id="cart" class="cart"></div>
-    <!-- Shown in place of the empty cart after a sale, until the next item -->
-    <div id="sale-done" class="sale-done hidden" role="status">
-      <div id="done-change" class="change-strip hidden"><span class="change-lbl">VRÁTIT ZÁKAZNÍKOVI</span><span class="change-val"></span></div>
-      <div id="done-title" class="sale-done-title"></div>
-      <button type="button" id="done-print" class="ghost">🖨 Vytisknout účtenku [F9]</button>
-    </div>
     <div id="undo-row" class="undo-row hidden" role="status">
       <span id="undo-text"></span>
       <button type="button" id="undo-btn" class="ghost">Vrátit zpět</button>
@@ -327,6 +321,7 @@
     </div>
 
     <div class="checkout-right">
+      <div id="pay-form" class="checkout-step">
       <div class="checkout-total-row">
         <span class="checkout-total-lbl">CELKEM</span>
         <span class="checkout-total-val" id="pay-total">0,00 Kč</span>
@@ -366,6 +361,21 @@
       </div>
 
       <button id="pay-confirm" class="checkout-confirm" disabled>POTVRDIT PLATBU</button>
+      </div>
+
+      <!-- The same screen after the payment is confirmed -->
+      <div id="sale-done" class="checkout-step hidden">
+        <button type="button" id="done-print" class="ghost">🖨 Vytisknout účtenku [F9]</button>
+        <div class="checkout-total-row">
+          <span class="checkout-total-lbl">CELKEM</span>
+          <span class="checkout-total-val" id="done-total"></span>
+        </div>
+        <div id="done-change" class="change-strip">
+          <span class="change-lbl">VRÁTIT</span>
+          <span class="change-val" id="done-change-val"></span>
+        </div>
+        <button type="button" id="done-ok" class="checkout-confirm">HOTOVO</button>
+      </div>
     </div>
   </div>
 </div>

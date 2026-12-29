@@ -166,7 +166,10 @@ async function openCashier(app, { ares = true, lang = "cs", viewport = { width: 
     },
     async finish() {
       await shown("sale-done");
-      return app.lastText();
+      const text = await app.lastText();
+      await page.click("#done-ok");
+      await page.waitForSelector("#pay-modal", { state: "hidden" });
+      return text;
     },
     async pickStorno(receiptNo) {
       await page.click("#btn-storno");

@@ -85,7 +85,7 @@ window.POS_VI = {
 "3. Teprve potom potvrďte platbu.": "3. Sau đó mới xác nhận thanh toán.",
 "Vytisknout QR kód": "In mã QR",
 "POTVRDIT PLATBU": "XÁC NHẬN THANH TOÁN",
-"VRÁTIT ZÁKAZNÍKOVI": "TRẢ LẠI KHÁCH",
+"HOTOVO": "XONG",
 "🖨 Vytisknout účtenku [F9]": "🖨 In hóa đơn [F9]",
 "Neznámý čárový kód": "Mã vạch lạ",
 "Kód:": "Mã:",

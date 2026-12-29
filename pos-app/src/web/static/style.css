@@ -155,16 +155,6 @@ a.topbar-icon-btn { text-decoration: none; }
   display: flex; justify-content: space-between; align-items: center; gap: 8px;
   padding: 4px 0; border-bottom: 1.5px solid #cbd5e1; font-size: 1.02rem;
 }
-.sale-done {
-  flex: 1; min-height: 44px; overflow-y: auto; padding: 14px;
-  display: flex; flex-direction: column; gap: 12px;
-}
-.sale-done .change-strip { scroll-margin-bottom: 70px; flex-wrap: wrap; gap: 0 10px; padding: 10px 12px; background: #dcfce7; border: 2px solid #15803d; border-radius: 8px; }
-.sale-done .change-lbl { font-size: 1rem; }
-.sale-done .change-val { font-size: 2.1rem; color: #14532d; margin-left: auto; white-space: nowrap; }
-.sale-done-title { font-weight: 700; color: #0f172a; }
-.sale-done button { min-height: 44px; }
-.just-paid { pointer-events: none; }
 .undo-row {
   flex: none; display: flex; justify-content: space-between; align-items: center; gap: 8px;
   padding: 6px 12px; background: #fef3c7; border-top: 2px solid #d97706; font-size: .92rem; font-weight: 600; color: #0f172a;
@@ -255,6 +245,7 @@ a.topbar-icon-btn { text-decoration: none; }
   display: flex; justify-content: center; align-items: center; position: relative;
   padding: 12px 20px; border-bottom: 2px solid #cbd5e1; font-size: 1.2rem; font-weight: 700; color: #0f172a;
 }
+#pay-title { padding: 0 50px; text-align: center; }
 .checkout-close {
   position: absolute; right: 16px; top: 50%; transform: translateY(-50%);
   background: #f1f5f9; border: 2px solid #94a3b8; border-radius: 8px; font-size: 1.4rem; font-weight: 700; color: #0f172a; cursor: pointer; padding: 4px 10px;
@@ -287,6 +278,12 @@ a.topbar-icon-btn { text-decoration: none; }
 .pr-vat-tbl th:first-child, .pr-vat-tbl td:first-child { text-align: left; }
 
 .checkout-right { display: flex; flex-direction: column; max-width: 540px; width: 100%; margin: 0 auto; gap: 18px; }
+.checkout-step { display: flex; flex-direction: column; gap: inherit; }
+#sale-done { margin: auto 0; }
+#done-print { min-height: 56px; font-size: 1.1rem; font-weight: 700; }
+#sale-done .change-lbl { font-size: 1.5rem; }
+#sale-done .change-val { font-size: 2.4rem; }
+.no-tap { pointer-events: none; }
 .checkout-total-row {
   display: flex; justify-content: space-between; align-items: baseline;
   border-bottom: 2px solid #b91c1c; padding-bottom: 8px; color: #b91c1c;
@@ -569,9 +566,6 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 @media (max-height: 560px) {
   .gk-keypad button { min-height: 44px; padding: 5px 6px; font-size: 1.2rem; }
   .cart-empty { padding: 8px; }
-  .sale-done { padding: 4px 8px; gap: 6px; }
-  .sale-done .change-strip { padding: 0 8px; }
-  .sale-done .change-val { font-size: 1.5rem; }
   /* Test-mode or stop-selling text and the print-retry bar share the header; keep it slim. */
   .banner { padding: 3px 8px; }
   #print-fail-bar { padding: 3px 8px; gap: 8px; flex-wrap: nowrap; }

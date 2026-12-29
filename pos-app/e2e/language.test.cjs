@@ -27,6 +27,6 @@ test("Vietnamese by default, Czech by flag, receipts stay Czech", async (t) => {
   await page.click("#pay-confirm");
   await c.shown("sale-done");
   assert.match(await app.lastText(), /Celkem/i);
-  assert.match(await page.textContent("#done-title"), /^Hóa đơn số 1/);
+  assert.match(await page.textContent("#pay-title"), /^Hóa đơn số 1/);
   assert.deepStrictEqual(c.errors, []);
 });

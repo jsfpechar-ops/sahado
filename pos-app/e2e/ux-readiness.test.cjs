@@ -604,8 +604,8 @@ test("U06: a failed print keeps a warning until the receipt is printed, and the 
     await c.shown("print-fail-bar");
     assert.equal(await page.evaluate(() => document.getElementById("done-print").disabled), false);
     assert.equal(await page.evaluate(() => document.getElementById("print-fail-retry").disabled), false);
-    await c.add("10");
-    assert.equal(await c.visible("print-fail-bar"), true, "warning stays when the next sale starts");
+    await page.click("#done-ok");
+    assert.equal(await c.visible("print-fail-bar"), true, "warning stays after the payment screen closes");
 
     await page.unroute("**/api/print/*");
     await page.route("**/api/print/*", (r) => r.fulfill({ json: { ok: true } }));
