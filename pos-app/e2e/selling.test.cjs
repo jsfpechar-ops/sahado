@@ -398,6 +398,7 @@ test("automatic daily Z-report toggle, inline owner email, and hour picker persi
   try {
     await a.goto(`${app.url}/admin#dnes`);
     await a.waitForSelector("#z-auto-card #z-auto-enabled");
+    await a.waitForFunction(() => document.getElementById("z-auto-hour")?.disabled === true);
     assert.equal(await a.isChecked("#z-auto-enabled"), false);
     assert.equal(await a.isDisabled("#z-auto-hour"), true);
     assert.equal(await a.isVisible("#z-auto-owner-wrap"), false);

@@ -702,8 +702,18 @@ fn completed_periods_back(today: Date, quarterly: bool, count: usize) -> Vec<(St
     out
 }
 
+fn report_key_exists(conn: &Connection, key: &str) -> DbResult<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM sent_reports WHERE report_key=?1) + (SELECT COUNT(*) FROM pending_reports WHERE report_key=?1)",
+        params![key],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
+}
+
 /// Closed reporting periods (up to 12 months / 4 quarters back) that have sales
-/// and are neither in `sent_reports` nor in `pending_reports`.
+/// and are neither in `sent_reports` nor in `pending_reports` (including under
+/// the other cadence after a monthly <-> quarterly switch).
 pub fn missing_closed_periods(
     conn: &Connection,
     today: Date,
@@ -713,16 +723,31 @@ pub fn missing_closed_periods(
     let candidates = completed_periods_back(today, quarterly, count);
     let mut missing = Vec::new();
     for (key, months, label) in candidates {
-        let already: i64 = conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM sent_reports WHERE report_key=?1) + (SELECT COUNT(*) FROM pending_reports WHERE report_key=?1)",
-            params![key],
-            |r| r.get(0),
-        )?;
-        if already > 0 {
+        if report_key_exists(conn, &key)? {
             continue;
         }
-        if period_has_sales(conn, &months)? {
-            missing.push((key, months, label));
+        let uncovered_months: Vec<(i32, u8)> = if quarterly {
+            // Skip any month already sent/queued under the monthly cadence.
+            let mut rest = Vec::new();
+            for &(y, m) in &months {
+                if !report_key_exists(conn, &format!("monthly_{y:04}-{m:02}"))? {
+                    rest.push((y, m));
+                }
+            }
+            rest
+        } else {
+            // Skip a month if its containing quarter was already sent/queued.
+            let mut rest = Vec::new();
+            for &(y, m) in &months {
+                let q = (m.saturating_sub(1)) / 3 + 1;
+                if !report_key_exists(conn, &format!("quarterly_{y:04}-Q{q}"))? {
+                    rest.push((y, m));
+                }
+            }
+            rest
+        };
+        if !uncovered_months.is_empty() && period_has_sales(conn, &uncovered_months)? {
+            missing.push((key, uncovered_months, label));
         }
     }
     Ok(missing)
@@ -969,6 +994,15 @@ pub fn period_has_sales(conn: &Connection, months: &[(i32, u8)]) -> DbResult<boo
     Ok(false)
 }
 
+fn parse_stored_attachments(json: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let stored: Vec<StoredAttachment> = serde_json::from_str(json)
+        .map_err(|e| format!("poškozená data příloh ve frontě e-mailů: {e}"))?;
+    Ok(stored
+        .into_iter()
+        .map(|a| (a.name, a.content_utf8.into_bytes()))
+        .collect())
+}
+
 /// Catch-up: discover all unsent past sales days and closed periods, persist
 /// them in `pending_reports`, and drain due deliveries with exponential backoff.
 pub async fn catch_up(state: &Arc<crate::AppState>) {
@@ -1035,12 +1069,28 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
     };
 
     for row in due_rows {
-        let stored: Vec<StoredAttachment> =
-            serde_json::from_str(&row.attachments_json).unwrap_or_default();
-        let attachments: Vec<(String, Vec<u8>)> = stored
-            .into_iter()
-            .map(|a| (a.name, a.content_utf8.into_bytes()))
-            .collect();
+        let attachments = match parse_stored_attachments(&row.attachments_json) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::error!("accountant report {} has corrupt attachments: {e}", row.report_key);
+                if let Ok(db) = state.lock_db() {
+                    let _ = record_pending_report_failure(
+                        &db,
+                        &row.report_key,
+                        &e,
+                        OffsetDateTime::now_utc(),
+                    );
+                }
+                crate::ops::record(
+                    state,
+                    "error",
+                    crate::ops::Code::MailSendFail.as_str(),
+                    "mail",
+                    &format!("odeslání reportu {} zablokováno ({e})", row.report_key),
+                );
+                continue;
+            }
+        };
         match send_report(&cfg, &row.subject, &row.body, attachments).await {
             Ok(()) => {
                 let sent_at = OffsetDateTime::now_utc()
@@ -1969,5 +2019,51 @@ mod tests {
         assert_eq!(csv_bytes, b"a;b\n1;2\n");
 
         srv.abort();
+    }
+
+    #[test]
+    fn corrupt_attachments_json_is_rejected_instead_of_sending_empty_mail() {
+        let err = parse_stored_attachments("{not-valid-json").unwrap_err();
+        assert!(err.contains("poškozená data příloh"), "{err}");
+
+        let ok = parse_stored_attachments(r#"[{"name":"a.csv","content_utf8":"x;y\n"}]"#).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].0, "a.csv");
+        assert_eq!(ok[0].1, b"x;y\n");
+    }
+
+    #[test]
+    fn cadence_switch_does_not_duplicate_already_sent_months_or_quarters() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        // Insert sales in April and May 2026 (Q2).
+        for (no, ts) in [(1, "2026-04-15T10:00:00+02:00"), (2, "2026-05-10T10:00:00+02:00")] {
+            conn.execute(
+                "INSERT INTO sales (receipt_no, ts, payment_method, total_hale) VALUES (?1, ?2, 'cash', 10000)",
+                params![no, ts],
+            )
+            .unwrap();
+        }
+        // April was already sent under monthly cadence.
+        conn.execute(
+            "INSERT INTO sent_reports (report_key, sent_at, recipient) VALUES ('monthly_2026-04', '2026-05-01T00:00:00Z', 'a@b.cz')",
+            [],
+        )
+        .unwrap();
+
+        let today = Date::from_calendar_date(2026, time::Month::July, 5).unwrap();
+        let q_missing = missing_closed_periods(&conn, today, true).unwrap();
+        assert_eq!(q_missing.len(), 1);
+        assert_eq!(q_missing[0].0, "quarterly_2026-Q2");
+        assert_eq!(q_missing[0].1, vec![(2026, 5), (2026, 6)], "April already sent monthly must not be re-included");
+
+        // Now mark Q2 sent and switch back to monthly: neither April nor May should re-queue.
+        conn.execute(
+            "INSERT INTO sent_reports (report_key, sent_at, recipient) VALUES ('quarterly_2026-Q2', '2026-07-05T00:00:00Z', 'a@b.cz')",
+            [],
+        )
+        .unwrap();
+        let m_missing = missing_closed_periods(&conn, today, false).unwrap();
+        assert!(m_missing.is_empty(), "months covered by quarterly_2026-Q2 must not re-queue: {m_missing:?}");
     }
 }

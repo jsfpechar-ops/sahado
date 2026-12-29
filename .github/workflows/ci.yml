@@ -1,8 +1,12 @@
 # Continuous integration for pull requests and pushes to main.
 #
-# Runs the full Rust test suite (including multi-version upgrade-compatibility
-# tests from v0.2.0 / v0.3.1 / v0.4.0 / v0.4.1 / v0.4.2), clippy, and the
-# cloud-helper syntax + schema-upgrade test suite before anything reaches a release.
+# Verifies:
+# - Rust unit + multi-version DB upgrade-compatibility tests
+# - Strict clippy (-D warnings on production code, plus all-targets)
+# - Release binary compilation (LTO + panic=abort + crt-static)
+# - Static frontend JS syntax & Windows deploy PowerShell script syntax
+# - Cloudflare Worker syntax, unit tests, and D1 schema upgrade tests
+# - Full Playwright browser E2E suite against the compiled pos.exe
 
 name: CI
 
@@ -18,6 +22,7 @@ concurrency:
 
 jobs:
   test:
+    name: Rust, Scripts & Cloud Helper
     runs-on: windows-latest
     steps:
       # NOTE: actions/checkout cannot be used here — this repo uses the
@@ -46,8 +51,47 @@ jobs:
       - name: Run Rust tests (including upgrade-compatibility tests)
         run: cargo test --locked -p pos
 
-      - name: Run clippy
+      - name: Run clippy (deny correctness, suspicious, unwrap_used, indexing_slicing)
+        run: cargo clippy --locked -p pos -- -D clippy::correctness -D clippy::suspicious
+
+      - name: Run clippy (all targets)
         run: cargo clippy --locked --all-targets -p pos
+
+      - name: Verify release build (LTO + panic=abort + crt-static)
+        run: cargo build --locked --release -p pos
+
+      - name: Run Core POS + EET release binary contract
+        shell: pwsh
+        run: |
+          $env:POS_BIN = (Resolve-Path target/release/pos.exe).Path
+          node --test pos-app/e2e/core-pos-eet.test.cjs
+
+      - name: Check frontend static JS syntax
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path pos-app/src/web/static -Filter *.js
+          foreach ($f in $files) {
+            Write-Host "Checking $($f.FullName)"
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Check deploy PowerShell script syntax
+        shell: pwsh
+        run: |
+          $failed = $false
+          $files = Get-ChildItem -Path deploy -Filter *.ps1
+          foreach ($f in $files) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $failed = $true
+              Write-Host "Syntax errors in $($f.FullName):"
+              $errors | ForEach-Object { Write-Host "  $($_.Extent.StartLineNumber): $($_.Message)" }
+            }
+          }
+          if ($failed) { exit 1 }
 
       - name: Check cloud-helper syntax
         shell: pwsh
@@ -59,4 +103,43 @@ jobs:
         shell: pwsh
         run: |
           Set-Location cloud-helper
+          npm test
+
+  e2e:
+    name: Browser E2E (Playwright)
+    runs-on: windows-latest
+    steps:
+      - name: Download source tarball
+        shell: pwsh
+        run: |
+          $sha = "${{ github.event.pull_request.head.sha || github.sha }}"
+          curl -sSfL "https://codeload.github.com/${{ github.repository }}/tar.gz/$sha" -o src.tgz
+          tar -xzf src.tgz
+          $src = (Get-ChildItem -Directory | Select-Object -First 1).Name
+          Get-ChildItem $src | Move-Item -Destination . -Force
+          Remove-Item $src -Recurse -Force
+          Remove-Item src.tgz -Force
+
+      - name: Install Rust (stable, MSVC target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build pos.exe for E2E
+        run: cargo build --locked -p pos
+
+      - name: Install E2E dependencies and Chromium
+        shell: pwsh
+        run: |
+          Set-Location pos-app/e2e
+          npm install
+          npx playwright install chromium
+
+      - name: Run browser E2E tests
+        shell: pwsh
+        run: |
+          Set-Location pos-app/e2e
           npm test

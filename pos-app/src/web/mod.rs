@@ -297,21 +297,38 @@ fn production_blockers(
 
 /// Real selling starts by itself at the next start once company, certificate
 /// and hardware are all real. A mode somebody chose in /admin is never changed.
-fn go_live_when_ready(s: &AppState) {
+/// Returns `true` when `server.mode = "production"` was just persisted.
+fn go_live_when_ready(s: &AppState) -> bool {
     let signer = s.read_signer().ok().and_then(|g| g.clone());
-    let Ok(mut cfg) = s.write_cfg() else {
-        return;
-    };
-    if !cfg.is_playground() || cfg.settings_lost || cfg.saved_mode().is_some() {
-        return;
-    }
-    let mock = cfg.saved_server_flag("mock_hardware").unwrap_or(cfg.server.mock_hardware);
-    let ready = production_blockers(&cfg, signer.as_ref(), mock).is_empty();
-    if ready {
-        if let Err(e) = cfg.save_overrides(&json!({"server": {"mode": "production"}})) {
-            tracing::warn!("automatic switch to real mode not saved: {e}");
+    let switched = {
+        let Ok(mut cfg) = s.write_cfg() else {
+            return false;
+        };
+        if !cfg.is_playground() || cfg.settings_lost || cfg.saved_mode().is_some() {
+            return false;
         }
+        let mock = cfg.saved_server_flag("mock_hardware").unwrap_or(cfg.server.mock_hardware);
+        if !production_blockers(&cfg, signer.as_ref(), mock).is_empty() {
+            return false;
+        }
+        match cfg.save_overrides(&json!({"server": {"mode": "production"}})) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("automatic switch to real mode not saved: {e}");
+                false
+            }
+        }
+    };
+    if switched {
+        crate::ops::record(
+            s,
+            "info",
+            "MODE_PENDING_RESTART",
+            "mode",
+            "připraven ostrý provoz — aktivuje se po restartu pokladny",
+        );
     }
+    switched
 }
 
 #[derive(Deserialize)]
@@ -2031,6 +2048,9 @@ async fn api_rollback_cert(State(s): State<Arc<AppState>>) -> Response {
             "UPDATE eet_outbox SET status='pending', next_retry_at=?1 WHERE status='waiting_for_cert'",
             rusqlite::params![db::now_utc_iso()],
         );
+        // Drop any in-flight CA renewal request tied to the rolled-back cert so
+        // the renewal loop does not resume polling a stale request id.
+        let _ = db.execute("DELETE FROM app_meta WHERE key = 'eet_renewal'", []);
     }
     if let Ok(mut w) = s.write_signer() {
         *w = Some(restored_signer);
@@ -2649,12 +2669,19 @@ async fn api_mail_post(State(s): State<Arc<AppState>>, Json(req): Json<MailPost>
     let was_enabled = cfg.mail.enabled;
     match cfg.save_overrides(&patch) {
         Ok(()) => {
-            // P2-12: record activation date when accountant mail turns on so we
-            // don't backfill up to 90 days of historical sales on day one.
+            // P2-12: record activation date when accountant mail turns on for
+            // the first time so we don't backfill historical sales on day one,
+            // without losing closed periods if mail is later toggled off and on.
             if !was_enabled && cfg.mail.enabled {
                 if let Ok(db) = s.lock_db() {
-                    let today = crate::db::prague_today_ymd();
-                    let _ = crate::db::set_meta(&db, "mailer_activated_date", &today);
+                    if crate::db::get_meta(&db, "mailer_activated_date")
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        let today = crate::db::prague_today_ymd();
+                        let _ = crate::db::set_meta(&db, "mailer_activated_date", &today);
+                    }
                 }
             }
             Json(json!({"ok": true})).into_response()
@@ -2868,8 +2895,8 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
     };
     match saved {
         Ok(()) => {
-            go_live_when_ready(&s);
-            Json(json!({"ok": true})).into_response()
+            let switched = go_live_when_ready(&s);
+            Json(json!({"ok": true, "restart_required": switched})).into_response()
         }
         Err(e) => save_err_response(e),
     }
@@ -3786,7 +3813,7 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
             return save_err_response(e);
         }
     }
-    go_live_when_ready(&s);
+    let switched = go_live_when_ready(&s);
     let mock = s.read_cfg().map(|c| c.server.mock_hardware).unwrap_or(false);
     s.hardware.reload_config(&candidate);
     s.scanner.reconfigure(&candidate, !mock);
@@ -3794,8 +3821,9 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
         "ok": true,
         "hardware": candidate,
         "mock_hardware": mock,
-        "note": if mock {
-            "Uloženo. Skutečná tiskárna a zásuvka se začnou používat po restartu pokladny."
+        "restart_required": mock || switched,
+        "note": if mock || switched {
+            "Uloženo. Změny se začnou používat po restartu pokladny."
         } else {
             "Uloženo. Můžete hned zkusit tisk."
         }

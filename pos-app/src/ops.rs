@@ -1880,21 +1880,30 @@ pub async fn update_before_opening(state: &Arc<AppState>) {
     }
 }
 
+/// True only when the PC slept across a Prague calendar day boundary for more
+/// than 30 minutes (Windows fast-startup overnight wake), not on a same-day
+/// sleep or NTP clock step during opening hours.
+fn is_morning_wake(elapsed_secs: i64, last_day: &str, today: &str) -> bool {
+    elapsed_secs > 30 * 60 && today != last_day
+}
+
 /// With Windows "fast startup" a shutdown only puts background programs to
 /// sleep, so in the morning this process wakes up instead of starting. A jump of
-/// the clock gives it away.
+/// the clock across a Prague calendar day gives it away.
 pub async fn watch_for_morning_wake(state: Arc<AppState>) {
     const TICK_SECS: u64 = 5;
-    const SLEPT_SECS: i64 = 30 * 60;
     let mut last = OffsetDateTime::now_utc().unix_timestamp();
+    let mut last_day = crate::db::prague_today_ymd();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(TICK_SECS)).await;
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        if now - last > SLEPT_SECS {
-            tracing::info!("the PC slept for {} min", (now - last) / 60);
+        let today = crate::db::prague_today_ymd();
+        if is_morning_wake(now - last, &last_day, &today) {
+            tracing::info!("the PC slept overnight for {} min", (now - last) / 60);
             update_before_opening(&state).await;
         }
         last = OffsetDateTime::now_utc().unix_timestamp();
+        last_day = today;
     }
 }
 
@@ -3439,5 +3448,12 @@ mod tests {
             let (free, total) = disk_space_bytes(std::path::Path::new(".")).expect("disk space on Windows");
             assert!(total > 0 && free <= total);
         }
+    }
+
+    #[test]
+    fn morning_wake_requires_overnight_prague_day_change() {
+        assert!(!is_morning_wake(35 * 60, "2026-12-28", "2026-12-28"), "same-day sleep or NTP step is not morning wake");
+        assert!(!is_morning_wake(10 * 60, "2026-12-28", "2026-12-29"), "short tick across midnight is not sleep");
+        assert!(is_morning_wake(35 * 60, "2026-12-28", "2026-12-29"), "overnight sleep across Prague day is morning wake");
     }
 }

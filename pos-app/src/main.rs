@@ -384,6 +384,9 @@ fn init_logging(service_mode: bool, log_dir: std::path::PathBuf) {
 
 async fn async_main(lowspec: bool, config: Config) {
     let _ = lowspec; // consumed via ops::lowspec() where needed
+    // Must run BEFORE binding HTTP so an already-installed v0.4.5 watchdog.ps1
+    // never observes a stale write-ahead swapped=true marker on /api/ready.
+    updater::reconcile_interrupted_swap();
     // Golden VAT self-check against the CONFIGURED rates: a config edit that
     // breaks the tax math enters recovery at boot, never failing at checkout.
     let rates = match config::VatRates::from_cfg(&config.vat)
