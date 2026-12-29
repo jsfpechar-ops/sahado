@@ -406,6 +406,12 @@ function renderCart() {
       vat.textContent = `${it.vat_rate}%`;
       left.appendChild(label);
       left.appendChild(vat);
+      if (it.discount && it.discount.cartTag) {
+        const tag = document.createElement("span");
+        tag.className = "row-disc-tag";
+        tag.textContent = it.discount.cartTag;
+        left.appendChild(tag);
+      }
       row.appendChild(left);
 
       const right = document.createElement("div");
@@ -518,14 +524,14 @@ function computeItemDiscount(origHale, mode, raw) {
       return { ok: false, msg: "Sleva musí být menší než cena položky." };
     }
     const pctDisp = s.replace(".", ",");
-    return { ok: true, discHale, newHale, label: `${pctDisp} %`, cartTag: `sleva ${pctDisp} %` };
+    return { ok: true, discHale, newHale, label: `${pctDisp} %`, cartTag: `-${pctDisp} %` };
   }
   const discHale = czkToHale(s);
   if (discHale === null || discHale <= 0 || discHale >= origHale) {
     return { ok: false, msg: "Sleva musí být menší než cena položky." };
   }
   const newHale = origHale - discHale;
-  return { ok: true, discHale, newHale, label: "", cartTag: `sleva -${fmtShortCzk(discHale)} Kč` };
+  return { ok: true, discHale, newHale, label: "", cartTag: `-${fmtShortCzk(discHale)} Kč` };
 }
 
 function setDiscountMode(mode) {
@@ -649,7 +655,7 @@ $("disc-apply").onclick = () => {
   const origLabel = it.orig_label ?? it.label;
   it.price_czk = fmtPriceInput(res.newHale);
   it.label_suffix = it.orig_suffix || null;
-  it.label = `${origLabel} (${res.cartTag})`;
+  it.label = origLabel;
   it.discount = { mode: discMode, raw, discHale: res.discHale, label: res.label, cartTag: res.cartTag };
   forgetPendingCart();
   closeDiscountModal();

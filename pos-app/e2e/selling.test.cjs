@@ -350,7 +350,8 @@ test("v0.4.4: per-item discount presets, clear, and custom Kč off on a scanned 
   assert.match(await c.page.textContent("#disc-preview"), /160,00 Kč/);
   await c.page.click("#disc-apply");
   await c.page.waitForSelector("#discount-modal", { state: "hidden" });
-  assert.deepEqual(await c.cart(), ["Hrnek (sleva 20 %)"]);
+  assert.deepEqual(await c.cart(), ["Hrnek"]);
+  assert.equal(await c.page.textContent(".row-disc-tag"), "-20 %");
   assert.equal(await c.page.textContent(".row-price-orig"), "200,00 Kč");
   assert.equal(await c.page.textContent(".row-price-new"), "160,00 Kč");
   assert.equal(await c.page.textContent("#display-line2"), "160,00 Kč");
@@ -362,6 +363,7 @@ test("v0.4.4: per-item discount presets, clear, and custom Kč off on a scanned 
   assert.match(await c.page.textContent("#disc-preview"), /100,00 Kč/);
   await c.page.click("#disc-apply");
   await c.page.waitForSelector("#discount-modal", { state: "hidden" });
+  assert.equal(await c.page.textContent(".row-disc-tag"), "-50 %");
   assert.equal(await c.page.textContent(".row-price-orig"), "200,00 Kč");
   assert.equal(await c.page.textContent(".row-price-new"), "100,00 Kč");
   assert.equal(await c.page.textContent("#display-line2"), "100,00 Kč");
@@ -372,6 +374,7 @@ test("v0.4.4: per-item discount presets, clear, and custom Kč off on a scanned 
   await c.page.click("#disc-clear");
   await c.page.waitForSelector("#discount-modal", { state: "hidden" });
   assert.deepEqual(await c.cart(), ["Hrnek"]);
+  assert.equal(await c.page.locator(".row-disc-tag").count(), 0);
   assert.equal(await c.page.locator(".row-price-orig").count(), 0);
   assert.equal(await c.page.textContent("#display-line2"), "200,00 Kč");
 
@@ -391,7 +394,8 @@ test("v0.4.4: per-item discount presets, clear, and custom Kč off on a scanned 
   assert.match(await c.page.textContent("#disc-preview"), /150,00 Kč/);
   await c.page.click("#disc-apply");
   await c.page.waitForSelector("#discount-modal", { state: "hidden" });
-  assert.deepEqual(await c.cart(), ["Hrnek (sleva -50 Kč)"]);
+  assert.deepEqual(await c.cart(), ["Hrnek"]);
+  assert.equal(await c.page.textContent(".row-disc-tag"), "-50 Kč");
   assert.equal(await c.page.textContent(".row-price-orig"), "200,00 Kč");
   assert.equal(await c.page.textContent(".row-price-new"), "150,00 Kč");
 
