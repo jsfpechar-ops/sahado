@@ -9,7 +9,7 @@ async function sell(c) {
   await c.page.click("#btn-pay");
   await c.page.click("#btn-exact");
   await c.page.click("#pay-confirm");
-  await c.shown("done-modal");
+  await c.shown("sale-done");
 }
 
 test("restore a local backup, then undo it", async (t) => {
@@ -21,7 +21,6 @@ test("restore a local backup, then undo it", async (t) => {
   page.on("dialog", (d) => d.accept());
 
   await sell(c);
-  await page.click("#done-modal button >> nth=-1");
   assert.strictEqual((await app.post("/api/admin/backup-now")).status, 200);
   await sell(c);
   assert.strictEqual((await app.receipts()).length, 2);

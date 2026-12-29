@@ -136,6 +136,12 @@
     </div>
 
     <div id="cart" class="cart"></div>
+    <!-- Shown in place of the empty cart after a sale, until the next item -->
+    <div id="sale-done" class="sale-done hidden" role="status">
+      <div id="done-change" class="change-strip hidden"><span class="change-lbl">VRÁTIT ZÁKAZNÍKOVI</span><span class="change-val"></span></div>
+      <div id="done-title" class="sale-done-title"></div>
+      <button type="button" id="done-print" class="ghost">🖨 Vytisknout účtenku [F9]</button>
+    </div>
     <div id="undo-row" class="undo-row hidden" role="status">
       <span id="undo-text"></span>
       <button type="button" id="undo-btn" class="ghost">Vrátit zpět</button>
@@ -360,20 +366,6 @@
       </div>
 
       <button id="pay-confirm" class="checkout-confirm" disabled>POTVRDIT PLATBU</button>
-    </div>
-  </div>
-</div>
-
-<!-- Done modal after committed sale -->
-<div id="done-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="done-title" data-initial="done-ok">
-  <div class="modal-box done-box">
-    <h2 id="done-title">Prodej dokončen</h2>
-    <p id="done-print-warn" class="hidden" style="background:#fff3cd;color:#664d03;border:1px solid #ffecb5;border-radius:6px;padding:8px 10px;margin:8px 0;font-weight:600">Prodej uložen. Vytisknout účtenku</p>
-    <div id="done-change" class="change-strip hidden"><span class="change-lbl">VRÁTIT ZÁKAZNÍKOVI</span><span class="change-val"></span></div>
-    <pre id="done-receipt" class="receipt-preview"></pre>
-    <div class="modal-actions">
-      <button id="done-print" class="ghost">🖨 Vytisknout účtenku [F9]</button>
-      <button id="done-ok" class="primary">HOTOVO [Enter]</button>
     </div>
   </div>
 </div>

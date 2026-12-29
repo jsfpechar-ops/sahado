@@ -245,7 +245,7 @@ test("U01 damaged settings: the red NEPRODÁVEJTE warning stays visible beside t
           page.click("#pay-confirm"),
         ]);
         assert.equal(sale.status(), 503, `${s.name}: the server refuses checkout while settings are damaged`);
-        assert.equal(await c.visible("done-modal"), false, `${s.name}: no sale is completed`);
+        assert.equal(await c.visible("sale-done"), false, `${s.name}: no sale is completed`);
         assert.equal((await broken.receipts()).length, receiptsBefore, `${s.name}: zero receipts are created`);
 
         report.damagedSettings[s.name] = { warning: warning.text, warningHit: hit.ok, retry, checkoutStatus: sale.status() };
@@ -359,7 +359,7 @@ test("U02: F8 and F9 do nothing while Pay is open, and a held Enter cannot confi
     await page.keyboard.down("Enter");
     await page.keyboard.up("Enter");
     await page.waitForTimeout(500);
-    assert.equal(await c.visible("done-modal"), false, "held Enter does not finish the sale");
+    assert.equal(await c.visible("sale-done"), false, "held Enter does not finish the sale");
     assert.equal((await app.receipts()).length, before, "no receipt was created");
     await page.keyboard.press("Escape");
   } finally {
@@ -597,15 +597,15 @@ test("U06: a failed print keeps a warning until the receipt is printed, and the 
     await c.shown("pay-modal");
     await page.click("#pm-cash");
     await page.click("#pay-confirm");
-    await c.shown("done-modal");
+    await c.shown("sale-done");
 
     await page.route("**/api/print/*", (r) => r.fulfill({ status: 502, contentType: "application/json", body: JSON.stringify({ error: "Účtenku se nepodařilo vytisknout. Zkontrolujte tiskárnu a zkuste to znovu." }) }));
     await page.click("#done-print");
     await c.shown("print-fail-bar");
     assert.equal(await page.evaluate(() => document.getElementById("done-print").disabled), false);
     assert.equal(await page.evaluate(() => document.getElementById("print-fail-retry").disabled), false);
-    await page.click("#done-ok");
-    assert.equal(await c.visible("print-fail-bar"), true, "warning stays after the receipt window closes");
+    await c.add("10");
+    assert.equal(await c.visible("print-fail-bar"), true, "warning stays when the next sale starts");
 
     await page.unroute("**/api/print/*");
     await page.route("**/api/print/*", (r) => r.fulfill({ json: { ok: true } }));
@@ -712,9 +712,7 @@ test("audit guards: update bar blocks mid-sale restart, banner close buttons >=4
     assert.equal(await page.getAttribute("#pm-card", "aria-pressed"), "true");
     // Now pressing Enter on the ALREADY-selected Card pill confirms the Card sale
     await page.keyboard.press("Enter");
-    await c.shown("done-modal");
-    assert.match(await page.textContent("#done-receipt"), /Kartou/);
-    await page.click("#done-ok");
+    assert.match(await c.finish(), /Kartou/);
     const after = (await app.get("/api/receipts?limit=5")).receipts.length;
     assert.ok(after >= before);
     assert.deepEqual(c.errors, []);

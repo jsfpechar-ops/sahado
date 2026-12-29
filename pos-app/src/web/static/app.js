@@ -468,7 +468,14 @@ function renderCart() {
   $("item-count").textContent = fmtItemCount(state.cart.length);
   $("item-count").classList.toggle("hidden", total >= 1000000); // keep a long total on one line
   $("btn-pay").disabled = state.cart.length === 0;
+  if (state.cart.length) setSaleDone(false); // the next customer has started
   if (total <= FULL_DOCUMENT_LIMIT_HALE) setBuyer(null);
+}
+
+// The change to give back and the receipt number take the place of the empty cart.
+function setSaleDone(on) {
+  $("sale-done").classList.toggle("hidden", !on);
+  $("cart").classList.toggle("hidden", on);
 }
 
 // One accidental ✕ can be taken back for a few seconds.
@@ -1067,8 +1074,6 @@ function routeScan(code) {
     toast("Zboží NEBYLO přidáno. Zavřete platbu křížkem a naskenujte ho znovu.", true);
     return;
   }
-  // The previous sale is finished: close its window and start the next customer.
-  if (!$("done-modal").classList.contains("hidden")) $("done-ok").click();
   if (isAnyOverlayOpen()) {
     toast("Zboží NEBYLO přidáno. Nejdřív zavřete otevřené okno.", true);
     return;
@@ -1736,17 +1741,12 @@ function watchCheckoutStatus(checkoutId, receiptNo) {
       const d = await r.json();
       if (!d.found) return;
       if ($("done-print").dataset.receiptNo === String(receiptNo)) {
-        if (d.receipt) $("done-receipt").textContent = d.receipt;
         if (d.pok) {
           $("done-title").textContent = `Účtenka č. ${d.receipt_no} — hotovo`;
         }
       }
       if (d.print_failed || d.print_status === "failed" || d.print_status === "unknown") {
         setFailedPrintBanner(d.receipt_no, d.print_status === "unknown");
-        if ($("done-print").dataset.receiptNo === String(receiptNo)) {
-          $("done-print-warn").textContent = "Prodej uložen. Vytisknout účtenku";
-          $("done-print-warn").classList.remove("hidden");
-        }
       }
       if ((d.drawer_status === "failed" || d.drawer_status === "unknown") && !shownDrawerAlerts.has(d.receipt_no)) {
         shownDrawerAlerts.add(d.receipt_no);
@@ -1778,18 +1778,14 @@ function showCompletedSale(data, recovered, checkoutId, pendingEntry) {
   state.cart = [];
   setBuyer(null);
   renderCart();
+  syncPriceInput();
 
   const suffix = data.pok ? "hotovo" : "hotovo, na úřad se odešle později";
   const prefix = recovered ? "Prodej již byl uložen — " : "";
   $("done-title").textContent = `${prefix}Účtenka č. ${data.receipt_no} — ${suffix}`;
-  $("done-receipt").textContent = data.receipt || "";
-  const warn = $("done-print-warn");
   if (data.print_failed || data.print_status === "failed" || data.print_status === "unknown") {
-    warn.textContent = "Prodej uložen. Vytisknout účtenku";
-    warn.classList.remove("hidden");
     setFailedPrintBanner(data.receipt_no, data.print_status === "unknown");
   } else {
-    warn.classList.add("hidden");
     // Do NOT clear an unrelated earlier failed-print banner just because this sale succeeded.
     if (failedPrintReceiptNo === data.receipt_no) {
       setFailedPrintBanner(null);
@@ -1797,7 +1793,13 @@ function showCompletedSale(data, recovered, checkoutId, pendingEntry) {
   }
   $("done-print").dataset.receiptNo = String(data.receipt_no);
   playSound("sold");
-  $("done-modal").classList.remove("hidden");
+  // The payment may be open again for goods that turned out to be sold already.
+  $("pay-modal").classList.add("hidden");
+  state.pendingPay = null;
+  // A second Enter out of habit must not press the last used key or goods button.
+  if (document.activeElement?.closest("main")) document.activeElement.blur();
+  setSaleDone(true);
+  $("done-change").scrollIntoView({ block: "nearest" }); // on a phone-sized screen the cart is below the goods
   if (checkoutId && (data.print_status === "pending" || data.print_status === "submitted" || data.drawer_status === "pending" || !data.pok)) {
     watchCheckoutStatus(checkoutId, data.receipt_no);
   }
@@ -1855,6 +1857,15 @@ async function reconcilePendingCheckout(restoreCart = false) {
 }
 window.reconcilePendingCheckout = reconcilePendingCheckout;
 
+// A double tap on the confirm button must not type a digit on the keypad under it.
+let secondTapTimer = 0;
+function ignoreSecondTap() {
+  const main = document.querySelector("main");
+  main.classList.add("just-paid");
+  clearTimeout(secondTapTimer);
+  secondTapTimer = setTimeout(() => main.classList.remove("just-paid"), 500);
+}
+
 async function commitSale() {
   const p = state.pendingPay;
   if (!p || !state.cart.length) return;
@@ -1864,6 +1875,7 @@ async function commitSale() {
   $("pay-confirm").disabled = true;
   $("btn-pay").disabled = true;
   $("pay-modal").classList.add("hidden");
+  ignoreSecondTap();
 
   const buyer = getBuyer();
   const qrVs = p.method === "qr" ? p.qrNo : null;
@@ -1999,7 +2011,6 @@ async function printReceipt(receiptNo) {
       toast(`Účtenka ${target} odeslána na tiskárnu`);
       if (failedPrintReceiptNo === target) {
         setFailedPrintBanner(null);
-        $("done-print-warn").classList.add("hidden");
         checkAttentionPrintJobs();
       }
       return true;
@@ -2024,7 +2035,6 @@ async function printReceipt(receiptNo) {
 async function printLast() {
   return printReceipt(lastReceiptNo);
 }
-$("done-ok").onclick = () => $("done-modal").classList.add("hidden");
 $("done-print").onclick = () => {
   const n = parseInt($("done-print").dataset.receiptNo || "", 10);
   printReceipt(Number.isFinite(n) ? n : lastReceiptNo);
@@ -2151,13 +2161,11 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "F9") {
     e.preventDefault();
     if (!topDialog) printLast();
-    else if (topDialog.id === "done-modal") $("done-print").click();
     return;
   }
 
   const payOpen = !$("pay-modal").classList.contains("hidden");
-  const doneOpen = !$("done-modal").classList.contains("hidden");
-  if (!payOpen && !doneOpen && (isAnyOverlayOpen() || inField)) {
+  if (!payOpen && (isAnyOverlayOpen() || inField)) {
     // Esc = the safe answer of the open window (back, change nothing).
     if (e.key === "Escape") {
       const back = [...document.querySelectorAll("[data-back]")].find((b) => b.offsetParent);
@@ -2171,7 +2179,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
-  // Scanner detection runs FIRST, also while the payment / done windows are open.
+  // Scanner detection runs FIRST, also while the payment is open.
   const now = performance.now();
   const scannerEnabled = isScannerEnabled();
 
@@ -2227,10 +2235,6 @@ document.addEventListener("keydown", (e) => {
       if (!$("pay-confirm").disabled) $("pay-confirm").click();
       e.preventDefault();
     }
-    return;
-  }
-  if (doneOpen) {
-    if (isContinue || e.key === "Escape") { $("done-ok").click(); e.preventDefault(); }
     return;
   }
 
@@ -2436,6 +2440,7 @@ function applyCompletedStorno(data, fallbackAccount, checkoutId) {
     toast(`Hotovo, účtenka č. ${data.storno_of} je stornovaná. ${formatPayoutSentence(data)}`);
   }
   $("refund-modal").classList.remove("hidden");
+  setSaleDone(false); // the change of an earlier sale must not be mistaken for this refund
   playSound("sold");
   setLastReceiptNo(data.receipt_no);
   if (data.print_failed || data.print_status === "failed" || data.print_status === "unknown") {
