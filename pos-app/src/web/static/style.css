@@ -167,8 +167,8 @@ a.topbar-icon-btn { text-decoration: none; }
 }
 .row-vat { font-size: .76rem; font-weight: 700; color: #1e293b; background: #e2e8f0; border: 1px solid #cbd5e1; padding: 1px 6px; border-radius: 4px; flex: none; }
 .row-disc-tag { font-size: .76rem; font-weight: 800; color: #b91c1c; background: #fee2e2; border: 1px solid #fca5a5; padding: 1px 6px; border-radius: 4px; flex: none; white-space: nowrap; cursor: pointer; }
-.row-right { display: flex; align-items: center; gap: 4px; flex: none; }
-.row-price { font-weight: 800; color: #0f172a; font-variant-numeric: tabular-nums; cursor: pointer; text-align: right; line-height: 1.15; }
+.row-right { display: flex; align-items: center; gap: 2px; flex: none; }
+.row-price { font-weight: 800; color: #0f172a; font-variant-numeric: tabular-nums; cursor: pointer; text-align: right; line-height: 1.15; margin-right: 10px; }
 .row-price.discounted { display: flex; flex-direction: column; align-items: flex-end; }
 .row-price-orig { font-size: .78rem; font-weight: 600; color: #475569; text-decoration: line-through; }
 .row-price-new { font-weight: 800; color: #b91c1c; }
@@ -179,7 +179,7 @@ a.topbar-icon-btn { text-decoration: none; }
 }
 .row-disc:hover { background: #e2e8f0; }
 .row-disc.discounted { background: #dbeafe; border-color: #1d4ed8; color: #1e3a8a; }
-.row-del { border: none; background: none; color: #b91c1c; font-size: 1.2rem; font-weight: 800; cursor: pointer; padding: 2px 4px; min-width: 44px; min-height: 44px; }
+.row-del { border: none; background: none; color: #b91c1c; font-size: 1.2rem; font-weight: 800; cursor: pointer; padding: 2px 4px; min-width: 44px; min-height: 44px; margin-right: -8px; }
 .disc-modal-box { width: min(430px, 94vw); gap: 10px; }
 .disc-modal-box .modal-actions button { padding: 10px 12px; font-size: .95rem; white-space: nowrap; }
 .disc-head { display: flex; flex-direction: column; gap: 2px; }
