@@ -166,8 +166,12 @@ a.topbar-icon-btn { text-decoration: none; }
   white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
 }
 .row-vat { font-size: .76rem; font-weight: 700; color: #1e293b; background: #e2e8f0; border: 1px solid #cbd5e1; padding: 1px 6px; border-radius: 4px; flex: none; }
-.row-right { display: flex; align-items: center; gap: 4px; flex: none; }
-.row-price { font-weight: 800; color: #0f172a; font-variant-numeric: tabular-nums; cursor: pointer; }
+.row-disc-tag { font-size: .76rem; font-weight: 800; color: #b91c1c; background: #fee2e2; border: 1px solid #fca5a5; padding: 1px 6px; border-radius: 4px; flex: none; white-space: nowrap; cursor: pointer; }
+.row-right { display: flex; align-items: center; gap: 2px; flex: none; }
+.row-price { font-weight: 800; color: #0f172a; font-variant-numeric: tabular-nums; cursor: pointer; text-align: right; line-height: 1.15; margin-right: 10px; }
+.row-price.discounted { display: flex; flex-direction: column; align-items: flex-end; }
+.row-price-orig { font-size: .78rem; font-weight: 600; color: #475569; text-decoration: line-through; }
+.row-price-new { font-weight: 800; color: #b91c1c; }
 .row-disc {
   border: 1.5px solid #94a3b8; background: #f8fafc; color: #1e293b;
   font-size: .92rem; font-weight: 800; cursor: pointer; border-radius: 6px;
@@ -175,15 +179,32 @@ a.topbar-icon-btn { text-decoration: none; }
 }
 .row-disc:hover { background: #e2e8f0; }
 .row-disc.discounted { background: #dbeafe; border-color: #1d4ed8; color: #1e3a8a; }
-.row-del { border: none; background: none; color: #b91c1c; font-size: 1.2rem; font-weight: 800; cursor: pointer; padding: 2px 4px; min-width: 44px; min-height: 44px; }
-.disc-item { font-weight: 700; color: #0f172a; font-size: 1.05rem; }
-.disc-presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-.disc-presets .disc-preset { min-height: 48px; padding: 8px 4px; font-size: 1rem; text-align: center; }
-.disc-mode { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.disc-mode .pm-pill { min-height: 44px; font-size: .95rem; }
-.disc-unit { display: inline-flex; align-items: center; padding: 0 10px; font-weight: 800; font-size: 1.05rem; color: #0f172a; }
-.disc-preview { min-height: 1.4em; font-weight: 700; font-size: 1rem; color: #1e3a8a; }
+.row-del { border: none; background: none; color: #b91c1c; font-size: 1.2rem; font-weight: 800; cursor: pointer; padding: 2px 4px; min-width: 44px; min-height: 44px; margin-right: -8px; }
+.disc-modal-box { width: min(430px, 94vw); gap: 10px; }
+.disc-modal-box .modal-actions button { padding: 10px 12px; font-size: .95rem; white-space: nowrap; }
+.disc-head { display: flex; flex-direction: column; gap: 2px; }
+.disc-item { font-weight: 700; color: #475569; font-size: .98rem; }
+.disc-input-row { display: flex; gap: 8px; align-items: stretch; }
+.disc-input-row input {
+  flex: 1; min-width: 0; font-size: 1.65rem; font-weight: 800;
+  font-variant-numeric: tabular-nums; text-align: center; padding: 8px 10px;
+}
+.disc-mode { display: flex; gap: 6px; flex: none; }
+.disc-mode .pm-pill { min-width: 84px; min-height: 48px; padding: 8px 14px; font-size: 1.05rem; }
+.disc-presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.disc-presets .disc-preset { min-height: 44px; padding: 6px 4px; font-size: .95rem; text-align: center; }
+.disc-preview { min-height: 1.35em; font-weight: 700; font-size: .98rem; color: #1e3a8a; }
 .disc-preview.err { color: #b91c1c; }
+.disc-keypad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.disc-keypad button {
+  background: #f8fafc; border: 2px solid #94a3b8; border-radius: 8px;
+  min-height: 52px; font-size: 1.4rem; font-weight: 700; color: #0f172a;
+  cursor: pointer; touch-action: manipulation;
+}
+.disc-keypad button:hover { background: #e2e8f0; }
+.disc-keypad button:active { background: #cbd5e1; }
+.disc-keypad button.disc-key-op { background: #e2e8f0; }
+.disc-keypad button.disc-key-op:hover { background: #cbd5e1; }
 
 #b2b-fields { display: flex; flex-wrap: wrap; gap: 6px; }
 #b2b-fields .ghost { flex: none; }
