@@ -160,13 +160,14 @@
         </div>
         <div id="hw-po-idle1-wrap">
           <label for="hw-po-idle1">Text na displeji v klidu — 1. řádek</label>
-          <input id="hw-po-idle1" maxlength="20" placeholder="Prázdné = název obchodu">
+          <input id="hw-po-idle1" maxlength="20" placeholder="nechat prázdné = výchozí">
         </div>
         <div id="hw-po-idle2-wrap">
           <label for="hw-po-idle2">Text na displeji v klidu — 2. řádek</label>
-          <input id="hw-po-idle2" maxlength="20" placeholder="Prázdné = Vítejte!">
+          <input id="hw-po-idle2" maxlength="20" placeholder="nechat prázdné = výchozí">
         </div>
       </div>
+      <div id="hw-po-idle-hint" class="muted" style="margin-top:6px"></div>
       <div class="hw-actions" id="hw-po-actions">
         <button type="button" id="hw-btn-test-pole" class="ghost">Zkusit displej</button>
         <button type="button" id="hw-btn-probe-pole" class="ghost">Nevím, najít ho</button>
@@ -217,6 +218,7 @@
   el("hw-btn-tech").onclick = () => root.classList.toggle("show-tech");
   let scanData = { windows_printers: [], serial_ports: [], presets: { printers: [], poles: [] } };
   let savedHw = {};
+  let shopName = "";
   let serialPollActive = false;
   let serialPollSeq = 0;
 
@@ -257,7 +259,23 @@
     el("hw-po-pick-wrap").classList.toggle("hidden", poOff);
     el("hw-po-idle1-wrap").classList.toggle("hidden", poOff);
     el("hw-po-idle2-wrap").classList.toggle("hidden", poOff);
+    el("hw-po-idle-hint").classList.toggle("hidden", poOff);
     el("hw-po-actions").classList.toggle("hidden", poOff);
+    updatePoleIdleHint();
+  }
+
+  function updatePoleIdleHint() {
+    const l1 = el("hw-po-idle1").value.trim().slice(0, 20);
+    const l2 = el("hw-po-idle2").value.trim().slice(0, 20);
+    const sn = shopName.trim().slice(0, 20);
+    const fmt = (s) => (s ? `„${s}“` : "(prázdný řádek)");
+    if (!l1 && !l2) {
+      const d1 = sn || "Vítejte!";
+      const d2 = sn ? "Vítejte!" : "";
+      el("hw-po-idle-hint").textContent = `Prázdné = výchozí text: ${fmt(d1)} / ${fmt(d2)}`;
+    } else {
+      el("hw-po-idle-hint").textContent = `Na displeji v klidu bude: ${fmt(l1)} / ${fmt(l2)}`;
+    }
   }
 
   function populatePresets(presets) {
@@ -462,6 +480,8 @@
   el("hw-pr-transport").onchange = updateVisibility;
   el("hw-dr-mode").onchange = updateVisibility;
   el("hw-po-transport").onchange = updateVisibility;
+  el("hw-po-idle1").oninput = updatePoleIdleHint;
+  el("hw-po-idle2").oninput = updatePoleIdleHint;
   el("hw-sc-mode").onchange = updateVisibility;
 
   el("hw-pr-pick").onchange = () => { if (el("hw-pr-pick").value) el("hw-pr-port").value = el("hw-pr-pick").value; };
@@ -657,6 +677,7 @@
   (async function init() {
     try {
       const d = await (await fetch("/api/admin/hardware")).json();
+      shopName = d.shop_name || "";
       populatePresets(d.presets);
       applyHardwareToForm(d.hardware || {});
       el("hw-mock-note").classList.toggle("hidden", !d.mock_hardware);

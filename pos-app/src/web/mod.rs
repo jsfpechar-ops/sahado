@@ -3807,6 +3807,7 @@ async fn api_hw_get(State(s): State<Arc<AppState>>) -> Json<Value> {
     };
     Json(json!({
         "hardware": c.hardware,
+        "shop_name": c.shop.name,
         "mock_hardware": c.server.mock_hardware,
         "printer_enabled": c.server.printer_enabled,
         "presets": crate::hardware::discovery::presets(),
