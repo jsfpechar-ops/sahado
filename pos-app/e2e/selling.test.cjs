@@ -776,3 +776,66 @@ test("double-tapping save on an unknown barcode adds the item only once (P1-2)",
   assert.equal(await c.page.evaluate(() => cartTotalHale()), 3500);
   await c.page.click(".row-del");
 });
+
+test("an enabled customer display needs a port before it is saved or tested", async () => {
+  const saved = (await app.get("/api/admin/hardware")).hardware;
+  const sent = [];
+  const a = await c.context.newPage();
+  a.on("request", (r) => {
+    if (r.method() === "POST") sent.push(new URL(r.url()).pathname);
+  });
+  try {
+    await a.goto(`${app.url}/admin#tiskarna`);
+    await a.waitForSelector("#hw-po-port", { state: "attached" });
+    await a.waitForFunction((v) => document.getElementById("hw-po-port").value === v, saved.pole_port);
+    await a.evaluate(() => { document.getElementById("hw-po-port").value = ""; });
+
+    await a.click("#hw-btn-test-pole");
+    await a.waitForFunction(() => !document.getElementById("hw-po-pick-err").classList.contains("hidden"));
+    assert.equal(await a.textContent("#hw-po-pick-err"), "Vyberte, kam je displej připojený.");
+    assert.equal(await a.getAttribute("#hw-po-pick", "aria-invalid"), "true");
+    assert.equal(await a.getAttribute("#hw-po-pick", "aria-describedby"), "hw-po-pick-err");
+    assert.equal(await a.evaluate(() => document.activeElement.id), "hw-po-pick");
+
+    await a.click("#hw-btn-cycle-pole");
+    await a.click("#hw-btn-save");
+    await a.waitForFunction(() => document.getElementById("hw-save-res").textContent === "Vyberte, kam je displej připojený.");
+    assert.deepEqual(sent.filter((p) => p.startsWith("/api/admin/hardware") && !p.endsWith("/scan")), [], "no request reaches the server");
+    assert.deepEqual((await app.get("/api/admin/hardware")).hardware, saved, "nothing saved");
+
+    const save = await app.post("/api/admin/hardware", { pole_transport: "serial", pole_port: "" });
+    assert.equal(save.status, 400);
+    assert.equal(save.error, "Vyberte, kam je displej připojený.");
+    const probe = await app.post("/api/admin/hardware/test-pole", { pole_transport: "serial", pole_port: "  " });
+    assert.equal(probe.status, 400);
+    assert.equal(probe.error, "Vyberte, kam je displej připojený.");
+
+    await a.click("#hw-btn-tech");
+    await a.fill("#hw-po-port", "COM5");
+    await a.waitForFunction(() => document.getElementById("hw-po-pick-err").classList.contains("hidden"));
+    assert.equal(await a.getAttribute("#hw-po-pick", "aria-invalid"), null);
+    assert.equal(await a.getAttribute("#hw-po-pick", "aria-describedby"), null);
+  } finally {
+    await a.close();
+  }
+});
+
+test("choosing Ne, nemáme saves with an empty display port", async () => {
+  const other = await startApp({ eetUrl: eet.url });
+  const oc = await openCashier(other);
+  try {
+    const a = await oc.context.newPage();
+    await a.goto(`${other.url}/admin#tiskarna`);
+    await a.waitForSelector("#hw-po-transport");
+    await a.waitForFunction(() => document.getElementById("hw-po-port").value === "COM4");
+    await a.evaluate(() => { document.getElementById("hw-po-port").value = ""; });
+    await a.selectOption("#hw-po-transport", "none");
+    await a.click("#hw-btn-save");
+    await a.waitForFunction(() => document.getElementById("hw-save-res").textContent.startsWith("✓"));
+    assert.equal((await other.get("/api/admin/hardware")).hardware.pole_transport, "none");
+    assert.deepEqual(oc.errors, [], "JavaScript errors");
+  } finally {
+    await oc.browser.close();
+    await other.stop();
+  }
+});

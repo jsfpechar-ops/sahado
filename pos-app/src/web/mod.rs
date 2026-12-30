@@ -3921,7 +3921,7 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
         };
         merge_hw_candidate(&base, &req)
     };
-    if let Err(e) = candidate.validate() {
+    if let Err(e) = candidate.validate().and_then(|()| candidate.validate_pole_port_for_save()) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
     let hw_json = serde_json::to_value(&candidate).unwrap_or_else(|_| json!({}));
@@ -4041,7 +4041,7 @@ async fn api_hw_test_pole(
         };
         merge_hw_candidate(&cfg.hardware, &req.hw)
     };
-    if let Err(e) = candidate.validate() {
+    if let Err(e) = candidate.validate().and_then(|()| candidate.validate_pole_port_for_save()) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
     let l1 = req.line1.unwrap_or_else(|| "POS TEST — ČŘŠŽ".into());
@@ -4059,7 +4059,7 @@ async fn api_hw_test_pole(
             "port": port,
             "protocol": proto,
             "codepage": cp,
-            "msg": format!("Test odeslán na displej ({port}, protokol {proto}, kódování {cp})."),
+            "msg": "Odesláno. Vidíte na displeji 123,45 Kč? Pokud ne, zkontrolujte kabel, nebo klikněte na „Nevím, najít ho“.",
         }))
         .into_response(),
         Err(e) => {

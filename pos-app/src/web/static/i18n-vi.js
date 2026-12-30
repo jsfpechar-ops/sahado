@@ -961,6 +961,8 @@ window.POS_VI = {
 "Zkušební účtenka odeslána.": "Hóa đơn thử đã gửi.",
 "Zásuvka se otevřela.": "Ngăn kéo đã mở.",
 "Text je na displeji.": "Chữ đã hiện trên màn hình.",
+"✓ Odesláno. Vidíte na displeji 123,45 Kč? Pokud ne, zkontrolujte kabel, nebo klikněte na „Nevím, najít ho“.": "✓ Đã gửi. Bạn có thấy 123,45 Kč trên màn hình không? Nếu không, kiểm tra cáp, hoặc bấm „Không biết, tìm giúp“.",
+"Vyberte, kam je displej připojený.": "Chọn cổng mà màn hình khách được cắm vào.",
 "Zásuvku se nepodařilo otevřít. Zkuste jiný pin nebo zkontrolujte kabel.": "Không mở được ngăn kéo. Thử chân khác hoặc kiểm tra cáp.",
 "Displej neodpověděl. Zkontrolujte kabel, port a zapnutí.": "Màn hình không phản hồi. Kiểm tra cáp, cổng và nguồn.",
 "Žádný dostupný COM port k otestování nebyl nalezen.": "Không tìm thấy cổng COM nào để thử.",
