@@ -15,6 +15,7 @@
 
   <div class="card">
     <h2>Stav nastavení</h2>
+    <p id="setup-mode" class="muted"></p>
     <div id="checklist">načítám…</div>
   </div>
 
@@ -109,20 +110,28 @@ const setResult = (id, ok, text) => {
 const CHECK_ITEMS = [
   ["shop_identity_ok", "Provozovatel (IČO/DIČ platné)"],
   ["eet_cert_ok", "EET certifikát + heslo"],
-  ["production_ok", "V ostrém provozu: skutečné údaje a připojená tiskárna"],
+  ["production_ready", "Připravenost pro ostrý prodej"],
   ["mail_ok", "E-mail účetní (volitelné — lze nastavit kdykoliv později)"],
   ["cloud_ok", "Cloud zálohy (volitelné — lze nastavit kdykoliv později)"],
 ];
 
+const productionReady = (st) => Array.isArray(st.production_blockers) && st.production_blockers.length === 0;
+
 async function refreshStatus() {
   try {
     const st = await (await fetch("/api/setup/status")).json();
+    const practice = st.mode === "playground";
+    const ready = productionReady(st);
+    $("setup-mode").textContent = practice ? "Cvičný režim" : st.mode === "production" ? "Ostrý provoz" : "";
+    $("btn-finish").textContent = practice
+      ? ready ? "Zapnout ostrý provoz" : "Otevřít cvičnou pokladnu"
+      : "Dokončit nastavení";
     $("checklist").innerHTML = CHECK_ITEMS.map(([k, label]) => {
-      const ok = !!st[k];
+      const ok = k === "production_ready" ? ready : !!st[k];
       return `<div class="ops-row"><span class="ops-key">${ok ? "✓" : "✗"} ${label}</span>` +
         `<b class="${ok ? "ok" : "err"}">${ok ? "nastaveno" : "chybí"}</b></div>`;
     }).join("") + `<div class="ops-row"><span class="ops-key">${st.complete ? "✓" : "✗"} Celkově</span>` +
-      `<b class="${st.complete ? "ok" : "err"}">${st.complete ? "nastavení dokončeno" : "nastavení není dokončeno"}</b></div>`;
+      `<b class="${st.complete ? "ok" : "err"}">${st.complete ? (practice ? "cvičný režim připraven" : "nastavení dokončeno") : "nastavení není dokončeno"}</b></div>`;
     return st;
   } catch (e) {
     $("checklist").textContent = LOAD_FAIL;
@@ -280,8 +289,11 @@ $("btn-cloud-save").onclick = async () => {
 
 $("btn-finish").onclick = async () => {
   const st = await refreshStatus();
-  // Everything real: finishing setup means real selling, no mode to pick.
-  if (st.mode !== "production" && (st.production_blockers || []).length === 0) {
+  if (st.mode !== "playground" && st.mode !== "production") {
+    setResult("finish-result", false, LOAD_FAIL);
+    return;
+  }
+  if (st.mode === "playground" && productionReady(st)) {
     if (!confirm("Začít doopravdy prodávat? Od teď budou účtenky platné a budou se posílat na finanční úřad.")) return;
     const headers = { "Content-Type": "application/json", "X-Requested-With": "pos-ui" };
     const out = await posAction($("btn-finish"), { busy: "Přepínám…", timeoutMs: 30000, fallback: "Nepodařilo se přepnout do ostrého provozu. Zkuste to znovu." }, async (signal) => {
@@ -305,7 +317,10 @@ $("btn-finish").onclick = async () => {
     location.href = "/";
   } else {
     // M-11: mail and cloud are OPTIONAL — they never block finishing setup.
-    const missing = CHECK_ITEMS.filter(([k]) => k !== "cloud_ok" && k !== "mail_ok" && !st[k]).map(([, l]) => l);
+    const missing = CHECK_ITEMS.filter(([k]) => {
+      if (k === "production_ready") return st.mode === "production" && !productionReady(st);
+      return k !== "cloud_ok" && k !== "mail_ok" && !st[k];
+    }).map(([, l]) => l);
     setResult("finish-result", false, "Ještě chybí: " + (missing.join(", ") || "—"));
   }
 };

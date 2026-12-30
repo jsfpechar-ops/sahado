@@ -1601,6 +1601,7 @@ pub fn run_yearly_archive(state: &Arc<AppState>) {
                 continue;
             }
             let built = with_live_snapshot(state, |src| {
+                crate::archive::require_unarchived_year(src, year)?;
                 crate::db::verified_backup_to(src, &backup_dir, &format!("pre_archive_{mode}_{year}"))?;
                 crate::archive::build_archive(src, &archive_dir, mode, year)
             })?;
