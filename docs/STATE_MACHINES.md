@@ -159,12 +159,14 @@ Never weaken or bypass this release gate.
 
 ---
 
-## 7. EET Certificate Swap, Renewal & Rollback (`pos-app/src/eet/renewal.rs`, `pos-app/src/web/mod.rs`)
+## 7. EET Certificate Swap, Renewal & Rollback (`pos-app/src/eet/p12val.rs`, `pos-app/src/eet/renewal.rs`, `pos-app/src/web/mod.rs`)
 
 - **Persisted state:** `eet.cert_path` / `prev_cert_path` in `settings_overrides.json`, `eet_config` table, and `app_meta.eet_renewal` (JSON keyed by active cert thumbprint).
 - **Invariants:**
-  - New `.p12` is written and verified before `save_overrides`; if `save_overrides` fails, the new file is removed.
-  - Rolling back to the previous cert (`api_rollback_cert`) clears `app_meta.eet_renewal` so the renewal loop never resumes polling a stale CA `req_id`, and re-queues `waiting_for_cert` outbox rows as `pending`.
+  - Every upload, renewal, boot reload, and rollback verifies the RSA private key matches a non-CA leaf certificate, KeyUsage allows digital signatures, validity window `[notBefore, notAfter)` covers now, CN matches EIČ, and the certificate cryptographically chains to the embedded official EET 2.0 CA (`docs/eet2/ca_eet-root_prod.pem` / `ca_eet-sub_prod.pem` for production; Playground CA permitted only in playground mode; self-signed and foreign CAs always rejected).
+  - Local CA EET certificate verification (`real_cert`, `cert_trust`, `local_check_ok`) is surfaced separately from Finanční správa submission acknowledgement (`eet_gfr_acknowledged`, `last_pok`).
+  - New `.p12` is written and verified before `save_overrides`; if validation or `save_overrides` fails, the working certificate and config remain untouched.
+  - Rolling back to the previous cert (`api_rollback_cert`) re-validates the previous cert, clears `app_meta.eet_renewal` so the renewal loop never resumes polling a stale CA `req_id`, and re-queues `waiting_for_cert` outbox rows as `pending`.
 
 ---
 
@@ -173,8 +175,9 @@ Never weaken or bypass this release gate.
 - **Persisted state:** Live DB holds `this_year` and the 2 prior years; older years move into `backups/archive/archive_<mode>_<year>.db.zip`. `cloud_queue` holds pending per-sale copies for D1.
 - **Invariants:**
   - A year with any `eet_outbox` row in `('pending', 'retry', 'waiting_for_cert', 'failed')` is blocked from archiving until `sent` or `resolved`.
-  - Archive deletion only runs after reopening the written zip and verifying exact `Fingerprint` equality (sale count, total haléře, item count/sum, EET count, min/max `receipt_no`).
-  - Resuming an interrupted removal re-verifies the marked zip before any delete (file name for this year and mode, recorded SHA-256 when present, `quick_check`, and every remaining sale present with identical fields); a failed check is an error with no row deleted, and `with_month` errors rather than exporting a partial year.
+  - Archive deletion and existing-archive reuse only proceed after verifying exact `Fingerprint` equality, including a canonical SHA-256 (`content_sha256`) over every persisted accounting and fiscal column of `sales`, `sale_items`, and `eet_outbox`.
+  - Resuming an interrupted removal or exporting a marked year (`with_month`) requires a recorded `archive_deleting_sha256_<year>`, matching ZIP SHA-256, `PRAGMA quick_check == "ok"`, and exact full-field parity for every surviving live sale, its items, and its EET outbox rows.
+  - Legacy markers without `archive_deleting_sha256_<year>` are never auto-deleted or exported: live rows and markers are preserved and recovery runs explicitly via `/api/admin/archive/recover` using the verified `pos_pre_archive_<mode>_<year>.db.zip` backup.
   - Sales already moved to a yearly archive are skipped by `salelog::waiting` and covered by the yearly `cloud_archive` zip upload.
 
 ---

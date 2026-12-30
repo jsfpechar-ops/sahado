@@ -17,6 +17,9 @@ const NS_WSSE: &str = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-w
 pub struct Signer {
     pub key: RsaPrivateKey,
     pub cert_der: Vec<u8>,
+    /// Additional CA certificates carried inside the .p12 (e.g. a future SubCA
+    /// issued by the published EET Root CA).
+    pub extra_certs_der: Vec<Vec<u8>>,
 }
 
 impl Signer {
@@ -24,18 +27,64 @@ impl Signer {
     /// matched to the private key (M-6) and failures carry a Czech message
     /// (H-1) — both via the shared p12val helper.
     pub fn from_p12(p12_bytes: &[u8], password: &str) -> Result<Signer, EetError> {
-        let (cert_der, key_der) = super::p12val::extract_leaf_and_key(p12_bytes, password)?;
+        let (cert_der, extra_certs_der, key_der) =
+            super::p12val::extract_leaf_chain_and_key(p12_bytes, password)?;
         let key = RsaPrivateKey::from_pkcs8_der(&key_der)
             .map_err(|e| EetError::Sign(e.to_string()))?;
-        Ok(Signer { key, cert_der })
+        Ok(Signer {
+            key,
+            cert_der,
+            extra_certs_der,
+        })
     }
 
-    /// True for certificates issued by the EET *playground* CA.
-    pub fn is_playground_cert(&self) -> bool {
+    /// True when the leaf certificate is within `[notBefore, notAfter)` at `now_unix`.
+    pub fn is_valid_at(&self, now_unix: i64) -> bool {
         use x509_parser::prelude::{FromDer, X509Certificate};
         X509Certificate::from_der(&self.cert_der)
-            .map(|(_, c)| c.issuer().to_string().to_ascii_lowercase().contains("playground"))
+            .map(|(_, c)| {
+                c.validity().not_before.timestamp() <= now_unix
+                    && now_unix < c.validity().not_after.timestamp()
+            })
             .unwrap_or(false)
+    }
+
+    /// Cryptographic CA trust classification against the given anchors.
+    pub fn cert_trust_with_anchors(
+        &self,
+        now_unix: i64,
+        anchors: &super::p12val::TrustAnchors,
+    ) -> super::p12val::CertTrust {
+        super::p12val::classify_chain(&self.cert_der, &self.extra_certs_der, now_unix, anchors)
+    }
+
+    /// Cryptographic CA trust classification for this register's configuration.
+    pub fn cert_trust(
+        &self,
+        cfg: &crate::config::Config,
+        now_unix: i64,
+    ) -> super::p12val::CertTrust {
+        let anchors = super::p12val::TrustAnchors::for_config(cfg);
+        self.cert_trust_with_anchors(now_unix, &anchors)
+    }
+
+    /// True when the certificate cryptographically chains to the published
+    /// Production EET 2.0 Root CA and is valid at `now_unix`.
+    pub fn is_production_eet_cert(
+        &self,
+        cfg: &crate::config::Config,
+        now_unix: i64,
+    ) -> bool {
+        self.cert_trust(cfg, now_unix) == super::p12val::CertTrust::Production
+    }
+
+    /// True for certificates issued by the official EET *playground* CA.
+    pub fn is_playground_cert(&self) -> bool {
+        super::p12val::is_playground_chain_ignoring_time(
+            &self.cert_der,
+            &self.extra_certs_der,
+            &super::p12val::TrustAnchors::official(),
+        )
     }
 
     /// Subject Common Name (CN) of the leaf certificate — for EET certs this is the EIČ.

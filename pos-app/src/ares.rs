@@ -59,7 +59,7 @@ fn ares_base() -> String {
     }
 }
 
-fn is_loopback_url(raw: &str) -> bool {
+pub(crate) fn is_loopback_url(raw: &str) -> bool {
     reqwest::Url::parse(raw).is_ok_and(|u| {
         matches!(u.scheme(), "http" | "https")
             && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))

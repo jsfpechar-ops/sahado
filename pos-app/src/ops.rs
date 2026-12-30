@@ -421,16 +421,33 @@ pub fn boot_self_check_fast(state: &Arc<AppState>) {
     // 1. DB integrity: mark pending here; `spawn_boot_db_check` updates it.
     set_status(state, "db", "ok", None, "kontrola databáze probíhá…");
 
-    // 2. EET cert: missing signer -> EET_CERT_MISSING; EIČ mismatch -> EET_CERT_INVALID;
+    // 2. EET cert: missing signer -> EET_CERT_MISSING; EIČ/CA/validity mismatch -> EET_CERT_INVALID;
     //    expiring soon although it should have renewed itself -> warn.
     {
         let signer_opt = state.read_signer().ok().and_then(|g| g.clone());
-        let configured_eic = state
-            .read_cfg()
-            .map(|c| c.eet.eic.clone())
-            .unwrap_or_default();
+        let cfg_snap = state.read_cfg().ok().map(|c| c.clone());
+        let configured_eic = cfg_snap.as_ref().map(|c| c.eet.eic.clone()).unwrap_or_default();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         if let Some(signer) = signer_opt {
-            if !signer.matches_eic(&configured_eic) {
+            let trust_ok = cfg_snap.as_ref().is_some_and(|cfg| {
+                let trust = signer.cert_trust(cfg, now);
+                if cfg.is_playground() {
+                    matches!(trust, crate::eet::p12val::CertTrust::Production | crate::eet::p12val::CertTrust::Playground)
+                } else {
+                    trust == crate::eet::p12val::CertTrust::Production
+                }
+            });
+            if !signer.is_valid_at(now) {
+                let msg = "nahraný EET certifikát není v době platnosti";
+                tracing::error!("boot self-check: {msg}");
+                set_status(state, "eet_signer", "error", Some(Code::EetCertInvalid.as_str()), msg);
+                record(state, "error", Code::EetCertInvalid.as_str(), "eet", &format!("boot self-check: {msg}"));
+            } else if !trust_ok {
+                let msg = "nahraný EET certifikát není vydán důvěryhodnou autoritou CA EET pro tento režim";
+                tracing::error!("boot self-check: {msg}");
+                set_status(state, "eet_signer", "error", Some(Code::EetCertInvalid.as_str()), msg);
+                record(state, "error", Code::EetCertInvalid.as_str(), "eet", &format!("boot self-check: {msg}"));
+            } else if !signer.matches_eic(&configured_eic) {
                 let cn_desc = signer.subject_cn().unwrap_or_else(|| "neznámé".into());
                 let msg = format!(
                     "EIČ v nastavení ({configured_eic}) neodpovídá certifikátu ({cn_desc})"
@@ -445,15 +462,15 @@ pub fn boot_self_check_fast(state: &Arc<AppState>) {
                 });
                 if let Some(na) = cert_not_after {
                     if let Ok(d) = OffsetDateTime::parse(&na, &time::format_description::well_known::Rfc3339) {
-                        let days_left = (d.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp()) / 86400;
+                        let days_left = (d.unix_timestamp() - now) / 86400;
                         if days_left <= crate::eet::renewal::WARN_DAYS {
                             let msg = format!("EET certifikát expiruje za {days_left} dní");
                             tracing::warn!("boot self-check: {msg}");
                             set_status(state, "eet_signer", "warn", Some(Code::EetCertExpiry.as_str()), &msg);
                             record(state, "warn", Code::EetCertExpiry.as_str(), "eet", &format!("boot self-check: {msg}"));
                         } else {
-                            tracing::info!("boot self-check: EET cert valid ({days_left} days left)");
-                            set_status(state, "eet_signer", "ok", None, &format!("certifikát platný ({days_left} dní do expirace)"));
+                            tracing::info!("boot self-check: EET cert locally verified ({days_left} days left)");
+                            set_status(state, "eet_signer", "ok", None, &format!("certifikát místně ověřen (CA EET, {days_left} dní do expirace)"));
                         }
                     }
                 }
@@ -1565,7 +1582,14 @@ pub fn run_yearly_archive(state: &Arc<AppState>) {
     let result: Result<Vec<i32>, String> = (|| {
         let years = {
             let db = state.lock_db()?;
-            crate::archive::years_to_archive(&db, this_year).map_err(|e| e.to_string())?
+            let mut years = crate::archive::interrupted_archive_years(&db).map_err(|e| e.to_string())?;
+            for y in crate::archive::years_to_archive(&db, this_year).map_err(|e| e.to_string())? {
+                if !years.contains(&y) {
+                    years.push(y);
+                }
+            }
+            years.sort_unstable();
+            years
         };
         let archive_dir = backup_dir.join("archive");
         for &year in &years {

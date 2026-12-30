@@ -238,7 +238,10 @@ $("btn-upload-cert").onclick = async () => {
     if (eic) fd.append("eic", eic);
     // FormData: browser sets the multipart Content-Type itself — only the CSRF header here!
     const { ok, data } = await posJson("/api/admin/cert", { method: "POST", headers: {"X-Requested-With":"pos-ui"}, body: fd }, signal);
-    return { ok, message: ok ? `Certifikát je v pořádku, platí do ${data.not_after}.` : `Certifikát nejde použít: ${data.error || "zkontrolujte soubor a heslo."}` };
+    const okMsg = data.trust === "production"
+      ? `Certifikát je místně ověřený (CA EET, platí do ${data.not_after}). Přijetí úřadem se ověří při odeslání účtenky.`
+      : `Certifikát je místně ověřený (zkušební Playground CA EET, platí do ${data.not_after}). Pro ostrý provoz nahrajte ostrý certifikát.`;
+    return { ok, message: ok ? okMsg : `Certifikát nejde použít: ${data.error || "zkontrolujte soubor a heslo."}` };
   });
   if (out) setResult("cert-result", out.ok, out.message);
   refreshStatus();

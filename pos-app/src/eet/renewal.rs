@@ -108,6 +108,19 @@ pub async fn run_renewal_loop(state: Arc<AppState>) {
 
 /// Moves the renewal one step forward and returns when to come back.
 async fn step(state: &AppState, base: &str, now: i64) -> Result<Duration, RenewError> {
+    let anchors = {
+        let cfg = state.read_cfg().map_err(other)?;
+        super::p12val::TrustAnchors::for_config(&cfg)
+    };
+    step_with_anchors(state, base, now, &anchors).await
+}
+
+async fn step_with_anchors(
+    state: &AppState,
+    base: &str,
+    now: i64,
+    anchors: &super::p12val::TrustAnchors,
+) -> Result<Duration, RenewError> {
     let eic = {
         let cfg = state.read_cfg().map_err(other)?;
         if cfg.is_playground() || cfg.settings_lost {
@@ -121,8 +134,11 @@ async fn step(state: &AppState, base: &str, now: i64) -> Result<Duration, RenewE
     let Some((_, not_after)) = validity(&signer) else {
         return Ok(RETRY);
     };
-    // An expired certificate can no longer sign the request: only a manual upload helps.
-    if signer.is_playground_cert() || !signer.matches_eic(&eic) || not_after <= now {
+    // An expired or untrusted certificate cannot renew through production CA EET.
+    if signer.cert_trust_with_anchors(now, anchors) != super::p12val::CertTrust::Production
+        || !signer.matches_eic(&eic)
+        || not_after <= now
+    {
         return Ok(RETRY);
     }
 
@@ -182,7 +198,7 @@ async fn step(state: &AppState, base: &str, now: i64) -> Result<Duration, RenewE
         "ISSUED" | "DELIVERING" => {
             let resp = call(state, &signer, Method::POST, &format!("{base}/request/{req_id}/claim-download"), now).await?;
             let download = read::<Download>(resp).await?;
-            install(state, &signer, &download, &eic, not_after, now)?;
+            install(state, &signer, &download, &eic, not_after, now, anchors)?;
             // Only after everything is on disk: the CA deletes its copy on confirmation.
             confirm(state, &signer, &format!("{base}/request/{req_id}/ack-download"), now).await;
             Ok(RETRY)
@@ -205,20 +221,25 @@ fn install(
     eic: &str,
     current_not_after: i64,
     now: i64,
+    anchors: &super::p12val::TrustAnchors,
 ) -> Result<(), RenewError> {
     let p12 = STANDARD.decode(download.pkcs12.trim()).map_err(|_| other("stažený certifikát je poškozený"))?;
     let new = Signer::from_p12(&p12, &download.password).map_err(|e| other(e.to_string()))?;
     let (not_before, not_after) = validity(&new).ok_or_else(|| other("stažený certifikát je poškozený"))?;
-    if new.is_playground_cert() || not_after <= current_not_after || not_before > now {
-        return Err(other("stažený certifikát nemá očekávanou platnost"));
+    if new.cert_trust_with_anchors(now, anchors) != super::p12val::CertTrust::Production
+        || not_after <= current_not_after
+        || not_before > now
+    {
+        return Err(other("stažený certifikát nemá očekávanou platnost nebo důvěryhodnou autoritu CA EET"));
     }
-    let (expires, _) = crate::web::install_renewed_cert(
+    let (expires, _) = crate::web::install_renewed_cert_with_anchors(
         state,
         &p12,
         &download.password,
         eic,
         now,
         &current.cert_der,
+        anchors,
     )
     .map_err(|e| other(e.to_string()))?;
     let until = expires.get(..10).unwrap_or_default();
@@ -320,16 +341,28 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, RwLock};
 
-    /// testdata/renewal-*.p12: throwaway self-signed certificates in the CA's legacy
-    /// 3DES format, all valid from 2026-01-01.
+    /// testdata/renewal-*.p12: throwaway CA-chained certificates (Root CA in
+    /// `testdata/renewal-ca.pem` -> SubCA -> Leaf) in the CA's legacy 3DES format,
+    /// all valid from 2026-01-01.
     ///   old: CN=CZ12345678, until 2040-01-01, password oldPass1
     ///   new: CN=CZ12345678, until 2041-01-01, password newPass1
     ///   other: CN=CZ87654321, until 2041-01-01, password newPass1
+    const CA_PEM: &[u8] = include_bytes!("../../testdata/renewal-ca.pem");
     const OLD: &[u8] = include_bytes!("../../testdata/renewal-old.p12");
     const NEW: &[u8] = include_bytes!("../../testdata/renewal-new.p12");
     const OTHER: &[u8] = include_bytes!("../../testdata/renewal-other.p12");
+    const UNTRUSTED: &[u8] = include_bytes!("../../testdata/legacy.p12");
     const OLD_END: i64 = 2_208_988_800;
     const REQ_ID: &str = "3f0c8f0e-9b7a-4c55-8a39-0d5f3d1f7a11";
+
+    fn test_anchors() -> crate::eet::p12val::TrustAnchors {
+        crate::eet::p12val::TrustAnchors {
+            prod_roots: crate::eet::p12val::parse_pem_certs(CA_PEM),
+            prod_intermediates: vec![],
+            playground_roots: vec![],
+            playground_intermediates: vec![],
+        }
+    }
 
     struct Ca {
         calls: Vec<String>,
@@ -459,7 +492,9 @@ mod tests {
         async fn step(&self, days_left: i64) -> Result<Duration, String> {
             let now = OLD_END - days_left * DAY;
             self.ca.lock().unwrap().now = now;
-            step(&self.state, &self.base, now).await.map_err(|e| e.to_string())
+            step_with_anchors(&self.state, &self.base, now, &test_anchors())
+                .await
+                .map_err(|e| e.to_string())
         }
 
         fn calls(&self) -> Vec<String> {
@@ -558,6 +593,16 @@ mod tests {
         shop.ca.lock().unwrap().p12 = OLD.to_vec();
         assert!(shop.step(20).await.is_err());
         assert_eq!(shop.calls(), ["renew", "status", "claim"]);
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_certificate_from_renewal_is_neither_installed_nor_confirmed() {
+        let shop = Shop::open("untrusted", vec![json!({"state": "ISSUED"})]).await;
+        shop.ca.lock().unwrap().p12 = UNTRUSTED.to_vec();
+        let before = shop.active();
+        assert!(shop.step(20).await.is_err());
+        assert_eq!(shop.calls(), ["renew", "status", "claim"]);
+        assert_eq!(shop.active(), before);
     }
 
     #[tokio::test]

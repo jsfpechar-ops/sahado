@@ -146,16 +146,13 @@ impl AppState {
 /// register stays reachable in a clearly marked degraded state (`eet_signer` =
 /// error) and the outbox queues receipts as `waiting_for_cert`.
 pub fn reload_signer(state: &AppState) {
-    let (path, password, configured_eic) = {
-        let Ok(cfg) = state.read_cfg() else {
-            return;
-        };
-        (
-            cfg.resolve_path(&cfg.eet.cert_path),
-            cfg.eet.cert_password.clone(),
-            cfg.eet.eic.clone(),
-        )
+    let cfg_snap = match state.read_cfg() {
+        Ok(c) => c.clone(),
+        Err(_) => return,
     };
+    let path = cfg_snap.resolve_path(&cfg_snap.eet.cert_path);
+    let password = cfg_snap.eet.cert_password.clone();
+    let configured_eic = cfg_snap.eet.eic.clone();
     let result = if path.as_os_str().is_empty() || password.is_empty() {
         Err(eet::EetError::Cert(
             "chybí cesta k certifikátu nebo heslo (.p12)".into(),
@@ -165,9 +162,40 @@ pub fn reload_signer(state: &AppState) {
             .map_err(|e| eet::EetError::Cert(e.to_string()))
             .and_then(|bytes| eet::signer::Signer::from_p12(&bytes, &password))
     };
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     match result {
         Ok(signer) => {
-            tracing::info!("EET signer loaded from {}", path.display());
+            let trust = signer.cert_trust(&cfg_snap, now);
+            let trust_ok = if cfg_snap.is_playground() {
+                matches!(trust, eet::p12val::CertTrust::Production | eet::p12val::CertTrust::Playground)
+            } else {
+                trust == eet::p12val::CertTrust::Production
+            };
+            if !signer.is_valid_at(now) {
+                let msg = "nahraný EET certifikát není v době platnosti — nahrajte platný certifikát v /admin";
+                tracing::error!("EET signer rejected: {msg}");
+                if let Ok(mut w) = state.write_signer() {
+                    *w = None;
+                }
+                ops::set_status(state, "eet_signer", "error", Some(ops::Code::EetCertInvalid.as_str()), msg);
+                ops::record(state, "error", ops::Code::EetCertInvalid.as_str(), "eet", msg);
+                return;
+            }
+            if !trust_ok {
+                let msg = if signer.is_playground_cert() {
+                    "v ostrém provozu nelze použít zkušební (Playground) certifikát — nahrajte ostrý certifikát CA EET"
+                } else {
+                    "EET certifikát není vydán důvěryhodnou certifikační autoritou CA EET — nahrajte originální certifikát v /admin"
+                };
+                tracing::error!("EET signer rejected: {msg}");
+                if let Ok(mut w) = state.write_signer() {
+                    *w = None;
+                }
+                ops::set_status(state, "eet_signer", "error", Some(ops::Code::EetCertInvalid.as_str()), msg);
+                ops::record(state, "error", ops::Code::EetCertInvalid.as_str(), "eet", msg);
+                return;
+            }
+            tracing::info!("EET signer loaded from {} (trust={})", path.display(), trust.as_str());
             let eic_ok = signer.matches_eic(&configured_eic);
             let cn_desc = signer.subject_cn().unwrap_or_else(|| "neznámé".into());
             if let Ok(mut w) = state.write_signer() {
@@ -193,7 +221,12 @@ pub fn reload_signer(state: &AppState) {
                     &msg,
                 );
             } else {
-                ops::set_status(state, "eet_signer", "ok", None, "EET certifikát načten");
+                let label = match trust {
+                    eet::p12val::CertTrust::Production => "ostrý certifikát CA EET místně ověřen a načten",
+                    eet::p12val::CertTrust::Playground => "zkušební certifikát (Playground) místně ověřen a načten",
+                    eet::p12val::CertTrust::Untrusted => "EET certifikát načten",
+                };
+                ops::set_status(state, "eet_signer", "ok", None, label);
             }
         }
         Err(e) => {
