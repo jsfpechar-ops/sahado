@@ -1563,7 +1563,11 @@ $("btn-rcv-clear").onclick = () => {
 function closePay() {
   $("pay-modal").classList.add("hidden");
   state.pendingPay = null;
-  if (!paidSale) return;
+  if (!paidSale) {
+    if (state.cart.length) updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
+    else showPoleIdle();
+    return;
+  }
   paidSale = null;
   // The next Enter belongs to the next customer, not to the button used before the payment.
   dialogReturn.delete($("pay-modal"));

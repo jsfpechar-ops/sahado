@@ -1,7 +1,7 @@
 // Everyday selling: scanner, payment, rounding, storno, lost connection.
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
-const { startApp, fakeEet, openCashier } = require("./helpers.cjs");
+const { startApp, fakeEet, openCashier, sleep } = require("./helpers.cjs");
 
 let app, eet, c;
 before(async () => {
@@ -838,4 +838,65 @@ test("choosing Ne, nemáme saves with an empty display port", async () => {
     await oc.browser.close();
     await other.stop();
   }
+});
+
+const poleLines = async () => (await app.get("/api/dev/hardware-preview")).pole_display;
+async function waitPoleLines(lines) {
+  let now = null;
+  for (let i = 0; i < 60; i++) {
+    now = await poleLines();
+    if (JSON.stringify(now) === JSON.stringify(lines)) return;
+    await sleep(50);
+  }
+  assert.deepEqual(now, lines);
+}
+
+for (const [price, rounded, cancel, method, charged] of [
+  ["100,49", "100,00", "button", "card", "100,49"],
+  ["100,49", "100,00", "escape", "cash", "100,00"],
+  ["100,50", "101,00", "button", "cash", "101,00"],
+  ["100,50", "101,00", "escape", "card", "100,50"],
+]) {
+  test(`cancelled cash payment of ${price} puts the cart total back on the display (${cancel}, then ${method})`, async () => {
+    await c.add(price);
+    await c.page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await waitPoleLines(["Celkem:", `${rounded} Kč`]);
+    if (cancel === "button") await c.page.click("#pay-cancel");
+    else await c.page.keyboard.press("Escape");
+    await c.page.waitForSelector("#pay-modal", { state: "hidden" });
+    await waitPoleLines(["Celkem", `${price} Kč`]);
+
+    await c.page.click("#btn-pay");
+    await c.shown("pay-modal");
+    const text = await c.pay(method);
+    assert.match(text, new RegExp(`K ÚHRADĚ:\\s+${charged}`));
+    assert.deepEqual(c.errors, [], "JavaScript errors");
+  });
+}
+
+test("a finished sale keeps its paid total on the display while the receipt is open", async () => {
+  await c.add("100,49");
+  await c.page.click("#btn-pay");
+  await c.shown("pay-modal");
+  await c.page.click("#pay-confirm");
+  await c.shown("sale-done");
+  await sleep(500);
+  const [receipt, paid] = await poleLines();
+  assert.match(receipt, /^Účtenka \d+$/);
+  assert.equal(paid, "100,00 Kč");
+  await c.page.click("#done-ok");
+  await c.page.waitForSelector("#pay-modal", { state: "hidden" });
+});
+
+test("a sale that fails leaves the cart total on the display", async () => {
+  await c.add("100,49");
+  await c.page.route("**/api/sale", (r) => r.abort());
+  await c.page.click("#btn-pay");
+  await c.page.click("#pay-confirm");
+  await c.page.waitForFunction(() => !saleInFlight);
+  await c.page.waitForSelector("#pay-modal", { state: "hidden" });
+  await waitPoleLines(["Celkem", "100,49 Kč"]);
+  await c.page.unroute("**/api/sale");
+  await c.page.click(".row-del");
 });
