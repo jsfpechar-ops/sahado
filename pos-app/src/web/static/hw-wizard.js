@@ -125,7 +125,7 @@
             <option value="none">Ne, nemáme</option>
           </select>
         </div>
-        <div>
+        <div id="hw-po-pick-wrap">
           <label for="hw-po-pick">Kam je připojený</label>
           <select id="hw-po-pick"><option value="">— vyberte nebo zadejte níže —</option></select>
         </div>
@@ -159,15 +159,15 @@
           </select>
         </div>
         <div id="hw-po-idle1-wrap">
-          <label for="hw-po-idle1">Uvítací text — 1. řádek</label>
-          <input id="hw-po-idle1" maxlength="20" placeholder="název obchodu">
+          <label for="hw-po-idle1">Text na displeji v klidu — 1. řádek</label>
+          <input id="hw-po-idle1" maxlength="20" placeholder="Prázdné = název obchodu">
         </div>
         <div id="hw-po-idle2-wrap">
-          <label for="hw-po-idle2">Uvítací text — 2. řádek</label>
-          <input id="hw-po-idle2" maxlength="20" placeholder="Vítejte!">
+          <label for="hw-po-idle2">Text na displeji v klidu — 2. řádek</label>
+          <input id="hw-po-idle2" maxlength="20" placeholder="Prázdné = Vítejte!">
         </div>
       </div>
-      <div class="hw-actions">
+      <div class="hw-actions" id="hw-po-actions">
         <button type="button" id="hw-btn-test-pole" class="ghost">Zkusit displej</button>
         <button type="button" id="hw-btn-probe-pole" class="ghost">Nevím, najít ho</button>
         <button type="button" id="hw-btn-cycle-pole" class="ghost">Divné znaky? Zkusit jinak</button>
@@ -254,8 +254,10 @@
     el("hw-sc-test-wrap").classList.toggle("hidden", sm === "none");
 
     const poOff = el("hw-po-transport").value === "none";
+    el("hw-po-pick-wrap").classList.toggle("hidden", poOff);
     el("hw-po-idle1-wrap").classList.toggle("hidden", poOff);
     el("hw-po-idle2-wrap").classList.toggle("hidden", poOff);
+    el("hw-po-actions").classList.toggle("hidden", poOff);
   }
 
   function populatePresets(presets) {
@@ -515,6 +517,7 @@
           el("hw-po-transport").value = "serial";
           el("hw-po-port").value = polePort.port_name;
           populateSerialPickers();
+          updateVisibility();
         }
         const scanPort = (scanData.serial_ports || []).find((p) => p.suggested_role === "scanner");
         if (scanPort && !el("hw-sc-port").value) {
