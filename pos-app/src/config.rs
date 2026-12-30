@@ -610,17 +610,26 @@ impl Config {
     /// Two 20-char lines shown on the customer pole display when idle.
     /// When both configured lines are blank, defaults to the shop name + "Vítejte!".
     pub fn pole_idle_lines(&self) -> (String, String) {
-        let l1 = self.hardware.pole_idle_line1.trim();
-        let l2 = self.hardware.pole_idle_line2.trim();
+        let clean = |s: &str| -> String {
+            s.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(20)
+                .collect()
+        };
+        let l1 = clean(&self.hardware.pole_idle_line1);
+        let l2 = clean(&self.hardware.pole_idle_line2);
         if l1.is_empty() && l2.is_empty() {
-            let shop = self.shop.name.trim();
+            let shop = clean(&self.shop.name);
             if shop.is_empty() {
                 ("Vítejte!".into(), String::new())
             } else {
-                (shop.into(), "Vítejte!".into())
+                (shop, "Vítejte!".into())
             }
         } else {
-            (l1.into(), l2.into())
+            (l1, l2)
         }
     }
 
@@ -1761,6 +1770,14 @@ mod tests {
         assert_eq!(
             loaded2.pole_idle_lines(),
             ("Potraviny Novák".into(), "Hezký den!".into())
+        );
+
+        // Control chars are replaced and Czech text is truncated by char count (never mid-UTF-8).
+        loaded2.hardware.pole_idle_line1 = "Příliš\nžluťoučký kůň úpěl".into();
+        loaded2.hardware.pole_idle_line2 = "Ďábelské\tódy".into();
+        assert_eq!(
+            loaded2.pole_idle_lines(),
+            ("Příliš žluťoučký kůň".into(), "Ďábelské ódy".into())
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

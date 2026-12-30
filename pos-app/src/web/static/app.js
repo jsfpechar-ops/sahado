@@ -2489,6 +2489,7 @@ function applyCompletedStorno(data, fallbackAccount, checkoutId) {
   }
   $("refund-modal").classList.remove("hidden");
   playSound("sold");
+  schedulePoleIdle(20000);
   setLastReceiptNo(data.receipt_no);
   if (data.print_failed || data.print_status === "failed" || data.print_status === "unknown") {
     setFailedPrintBanner(data.receipt_no, data.print_status === "unknown");
