@@ -931,3 +931,29 @@ test("the display API takes a line pair or an idle request and refuses an empty 
     await app.post("/api/admin/hardware", { pole_idle_line1: "", pole_idle_line2: "" });
   }
 });
+
+test("self-signed matching-CN certificate is rejected in setup and preserves the active signer", async () => {
+  const path = require("node:path");
+  const selfSignedP12 = path.resolve(__dirname, "..", "testdata", "modern-pbes2.p12");
+  const setup = await c.context.newPage();
+  await setup.goto(app.url + "/setup");
+  await setup.locator("#cert-file").setInputFiles(selfSignedP12);
+  await setup.locator("#s-eic").fill("CZ00000019");
+  await setup.locator("#cert-pw").fill("aaaa1111");
+  const respPromise = setup.waitForResponse(
+    (r) => r.url().endsWith("/api/admin/cert") && r.request().method() === "POST"
+  );
+  await setup.locator("#btn-upload-cert").click();
+  const resp = await respPromise;
+  assert.equal(resp.status(), 400, "self-signed certificate must be rejected with HTTP 400");
+  await setup.waitForFunction(() =>
+    document.getElementById("cert-result").textContent.includes("Certifikát nejde použít")
+  );
+  const st = await app.get("/api/setup/status");
+  assert.equal(st.real_cert, false, "self-signed cert must never be reported as real_cert=true");
+  assert.equal(st.signer_loaded, true, "previous working Playground signer must be preserved");
+  assert.equal(st.cert_trust, "playground");
+  assert.equal((await app.post("/api/admin/modeset", { mode: "production", mock_hardware: false })).status, 400);
+  await setup.close();
+  assert.deepEqual(c.errors, [], "JavaScript errors");
+});

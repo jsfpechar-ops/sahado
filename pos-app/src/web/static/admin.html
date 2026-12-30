@@ -42,6 +42,11 @@
     </div>
     <h3>Jednotlivé části</h3>
     <div id="ops-statuses">načítám…</div>
+    <div id="archive-recovery-wrap" class="hidden" style="margin-top:10px;padding:10px;border:1px solid #fecaca;border-radius:8px;background:#fef2f2">
+      <h3 style="margin-top:0;color:#b91c1c">Přerušená archivace</h3>
+      <div id="archive-recovery-list"></div>
+      <div id="archive-recovery-res" role="status" style="margin-top:6px"></div>
+    </div>
     <h3>Chyby za posledních 24 hodin</h3>
     <div id="ops-counts">načítám…</div>
     <h3>Události (posledních 200)</h3>
@@ -507,6 +512,37 @@ async function refreshOps() {
   sel.innerHTML = `<option value="">vše</option>` + codes.map((c) => `<option value="${c}">${c}</option>`).join("");
   sel.value = codes.includes(cur) ? cur : "";
   renderOpsLog();
+  try {
+    const ar = await (await fetch("/api/admin/archive/recovery")).json();
+    const list = ar.interrupted || [];
+    $("archive-recovery-wrap").classList.toggle("hidden", list.length === 0);
+    if (list.length) {
+      $("archive-recovery-list").innerHTML = list.map((it) =>
+        `<div style="margin:6px 0;padding:8px;background:#fff;border:1px solid #fecaca;border-radius:6px">` +
+          `<b>Rok ${escHtml(it.year)}</b> (${escHtml(it.archive_name)}) — zbývá živých účtenek: ${escHtml(it.live_sales_remaining)}<br>` +
+          (it.error ? `<span class="err">${escHtml(it.error)}</span><br>` : "") +
+          `<span class="muted">${escHtml(it.instruction)}</span>` +
+          (it.can_recover_from_pre_archive
+            ? `<div style="margin-top:6px"><button type="button" class="primary" onclick="recoverArchiveYear(${Number(it.year)})">Obnovit archiv ze zálohy (${escHtml(it.pre_archive_backup)})</button></div>`
+            : "") +
+        `</div>`
+      ).join("");
+    }
+  } catch (_) {}
+}
+async function recoverArchiveYear(year) {
+  if (!confirm(`Obnovit archiv roku ${year} z ověřené předarchivační zálohy a dokončit přerušenou archivaci?`)) return;
+  $("archive-recovery-res").className = "muted";
+  $("archive-recovery-res").textContent = "Ověřuji zálohu a obnovuji archiv…";
+  const r = await fetch("/api/admin/archive/recover", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+    body: JSON.stringify({ year }),
+  });
+  const d = await r.json().catch(() => ({}));
+  $("archive-recovery-res").className = r.ok ? "ok" : "err";
+  $("archive-recovery-res").textContent = r.ok ? (d.message || "Archiv byl obnoven.") : `Chyba: ${d.error || "obnovení se nepodařilo"}`;
+  await refreshOps();
 }
 $("ops-filter").onchange = () => renderOpsLog();
 
@@ -601,9 +637,16 @@ async function refreshLive() {
     `poslední potvrzení od úřadu: ${escHtml(o.last_pok || "—")}<br>` +
     `EIČ: ${escHtml(o.cert?.eic ?? "?")} · jednotka: ${escHtml(o.cert?.evidencni_jednotka ?? "?")} · zařízení: ${escHtml(o.cert?.pokladni_zarizeni ?? "?")}<br>` +
     `certifikát do: ${escHtml(o.cert?.cert_not_after ?? "?")} (zbývá ${escHtml(o.cert_days_left ?? "?")} dní)`;
-  const { real_cert } = await (await fetch("/api/setup/status")).json();
-  $("cert-state").textContent = o.signer_loaded
-    ? real_cert ? `V pokladně je certifikát, platí ještě ${o.cert_days_left ?? "?"} dní.` : "V pokladně je teď jen zkušební certifikát. Nahrajte ten svůj." : "V pokladně zatím žádný platný certifikát není.";
+  const { real_cert, cert_trust, eet_gfr_acknowledged } = await (await fetch("/api/setup/status")).json();
+  $("cert-state").textContent = !o.signer_loaded
+    ? "V pokladně zatím žádný platný certifikát není."
+    : real_cert
+      ? (o.mode === "production" && eet_gfr_acknowledged
+          ? `Ostrý certifikát CA EET platí ještě ${o.cert_days_left ?? "?"} dní (úřad už potvrdil účtenku).`
+          : `Ostrý certifikát CA EET je místně ověřený, platí ještě ${o.cert_days_left ?? "?"} dní (zatím bez potvrzení od úřadu).`)
+      : cert_trust === "playground"
+        ? "V pokladně je teď jen zkušební certifikát (Playground). Pro ostrý provoz nahrajte ostrý certifikát."
+        : "Certifikát v pokladně neprošel místní kontrolou pro ostrý provoz. Nahrajte platný ostrý certifikát CA EET.";
   $("btn-rollback-cert").classList.toggle("hidden", !o.has_prev_cert);
   if ((o.failed ?? 0) > 0) {
     try {
@@ -1094,7 +1137,10 @@ $("btn-upload-cert").onclick = async () => {
     if (eic) fd.append("eic", eic);
     // FormData: browser sets the multipart Content-Type itself — only the CSRF header here!
     const { ok, data } = await posJson("/api/admin/cert", { method: "POST", headers: {"X-Requested-With":"pos-ui"}, body: fd }, signal);
-    return { ok, message: ok ? `Certifikát je v pořádku, platí do ${data.not_after}.` : `Certifikát nejde použít: ${data.error || "zkontrolujte soubor a heslo."}` };
+    const okMsg = data.trust === "production"
+      ? `Certifikát je místně ověřený (CA EET, platí do ${data.not_after}). Přijetí úřadem se ověří při odeslání účtenky.`
+      : `Certifikát je místně ověřený (zkušební Playground CA EET, platí do ${data.not_after}). Pro ostrý provoz nahrajte ostrý certifikát.`;
+    return { ok, message: ok ? okMsg : `Certifikát nejde použít: ${data.error || "zkontrolujte soubor a heslo."}` };
   });
   if (!out) return;
   setResult("cert-result", out.ok, out.message);

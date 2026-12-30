@@ -72,6 +72,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/resend-month/{ym}", post(api_resend_month))
         .route("/api/admin/ucetni-export/{ym}", get(api_ucetni_export))
         .route("/api/admin/ucetni-periods", get(api_ucetni_periods))
+        .route("/api/admin/archive/recovery", get(api_archive_recovery_get))
+        .route("/api/admin/archive/recover", post(api_archive_recover_post))
         .route("/api/admin/cloud", get(api_cloud_status))
         .route("/api/admin/ops", get(api_ops))
         .route("/api/admin/ops/events", get(api_ops_events))
@@ -255,12 +257,35 @@ async fn api_setup_status(State(s): State<Arc<AppState>>) -> Json<Value> {
         return Json(json!({"complete": false, "error": "interní chyba konfigurace"}));
     };
     let signer = s.read_signer().ok().and_then(|g| g.clone());
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let mut status = setup_completeness(&cfg, signer.is_some());
     // For the settings start page: what is really done and what is still missing.
     let mock = cfg.saved_server_flag("mock_hardware").unwrap_or(cfg.server.mock_hardware);
     let shop_ok = status.get("shop_identity_ok").and_then(Value::as_bool).unwrap_or(false);
+    let cert_trust = match signer.as_ref() {
+        None => "none",
+        Some(c) => c.cert_trust(&cfg, now).as_str(),
+    };
+    let real_cert = signer
+        .as_ref()
+        .is_some_and(|c| c.is_production_eet_cert(&cfg, now) && c.matches_eic(&cfg.eet.eic));
+    // Distinguish local CA EET certificate verification from actual Finanční správa acceptance.
+    let eet_gfr_acknowledged = s
+        .lock_db()
+        .ok()
+        .and_then(|db| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sales WHERE pok_code IS NOT NULL AND TRIM(pok_code) != '')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .is_some_and(|v| v != 0);
     set_json_key(&mut status, "real_company", json!(shop_ok && !cfg.has_test_shop_identity()));
-    set_json_key(&mut status, "real_cert", json!(signer.as_ref().is_some_and(|c| !c.is_playground_cert())));
+    set_json_key(&mut status, "real_cert", json!(real_cert));
+    set_json_key(&mut status, "cert_trust", json!(cert_trust));
+    set_json_key(&mut status, "eet_gfr_acknowledged", json!(eet_gfr_acknowledged));
     set_json_key(&mut status, "real_printer", json!(!mock));
     set_json_key(&mut status, "qr_ok", json!(crate::qrpay::czech_iban(&cfg.shop.bank_account).is_ok()));
     set_json_key(&mut status, "production_blockers", json!(production_blockers(&cfg, signer.as_ref(), mock)));
@@ -272,6 +297,18 @@ fn production_blockers(
     cfg: &crate::config::Config,
     signer: Option<&crate::eet::signer::Signer>,
     mock_hardware: bool,
+) -> Vec<&'static str> {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let anchors = crate::eet::p12val::TrustAnchors::for_config(cfg);
+    production_blockers_with_anchors(cfg, signer, mock_hardware, now, &anchors)
+}
+
+fn production_blockers_with_anchors(
+    cfg: &crate::config::Config,
+    signer: Option<&crate::eet::signer::Signer>,
+    mock_hardware: bool,
+    now_unix: i64,
+    anchors: &crate::eet::p12val::TrustAnchors,
 ) -> Vec<&'static str> {
     let mut missing = Vec::new();
     if crate::config::validate_shop_identity(&cfg.shop.ico, &cfg.shop.dic).is_err() || cfg.has_test_identity() {
@@ -288,6 +325,10 @@ fn production_blockers(
     match signer {
         None => missing.push("nahrajte EET certifikát"),
         Some(s) if s.is_playground_cert() => missing.push("nahrajte ostrý EET certifikát (teď je tam testovací)"),
+        Some(s) if !s.is_valid_at(now_unix) => missing.push("nahraný EET certifikát není v době platnosti"),
+        Some(s) if s.cert_trust_with_anchors(now_unix, anchors) != crate::eet::p12val::CertTrust::Production => {
+            missing.push("nahraný certifikát není vydán ostrou certifikační autoritou CA EET");
+        }
         Some(s) if !s.matches_eic(&cfg.eet.eic) => missing.push("EIČ v nastavení neodpovídá nahranému EET certifikátu"),
         Some(_) => {}
     }
@@ -1805,13 +1846,22 @@ async fn api_upload_cert(State(s): State<Arc<AppState>>, mut mp: Multipart) -> R
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
     match install_cert(&s, &bytes, &pw, &eic, time::OffsetDateTime::now_utc().unix_timestamp()) {
-        Ok((na, info)) => Json(json!({"ok": true, "not_after": na, "cn": info.subject_cn})).into_response(),
+        Ok((na, info)) => Json(json!({
+            "ok": true,
+            "not_after": na,
+            "cn": info.subject_cn,
+            "trust": info.trust.as_str(),
+            "local_check_ok": true,
+            "gfr_verified": false,
+        }))
+        .into_response(),
         Err(InstallError::Rejected(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
         Err(InstallError::Save(e)) => save_err_response(e),
         Err(InstallError::Internal(e)) => lock_err_response(e),
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum InstallError {
     /// The certificate itself is unusable.
     Rejected(String),
@@ -1883,22 +1933,27 @@ pub(crate) fn install_cert(
     eic: &str,
     now: i64,
 ) -> Result<(String, crate::eet::p12val::CertInfo), InstallError> {
-    install_cert_inner(s, bytes, pw, eic, now, None)
+    let anchors = s
+        .read_cfg()
+        .map(|c| crate::eet::p12val::TrustAnchors::for_config(&c))
+        .map_err(InstallError::Internal)?;
+    install_cert_inner(s, bytes, pw, eic, now, None, &anchors)
 }
 
 /// Validates, writes and activates an automatically renewed certificate under
 /// the cross-process cert lock, re-checking at commit time that the on-disk
 /// active certificate still matches `expected_active_cert_der` and that
 /// `eet_renewal` was not cleared by a manual rollback.
-pub(crate) fn install_renewed_cert(
+pub(crate) fn install_renewed_cert_with_anchors(
     s: &AppState,
     bytes: &[u8],
     pw: &str,
     eic: &str,
     now: i64,
     expected_active_cert_der: &[u8],
+    anchors: &crate::eet::p12val::TrustAnchors,
 ) -> Result<(String, crate::eet::p12val::CertInfo), InstallError> {
-    install_cert_inner(s, bytes, pw, eic, now, Some(expected_active_cert_der))
+    install_cert_inner(s, bytes, pw, eic, now, Some(expected_active_cert_der), anchors)
 }
 
 fn install_cert_inner(
@@ -1908,10 +1963,14 @@ fn install_cert_inner(
     eic: &str,
     now: i64,
     expected_active_cert_der: Option<&[u8]>,
+    anchors: &crate::eet::p12val::TrustAnchors,
 ) -> Result<(String, crate::eet::p12val::CertInfo), InstallError> {
-    let cert_dir = {
+    let (cert_dir, require_production_ca) = {
         let cfg = s.read_cfg().map_err(InstallError::Internal)?;
-        cfg.resolve_path(&cfg.paths.cert_dir)
+        (
+            cfg.resolve_path(&cfg.paths.cert_dir),
+            !cfg.is_playground() || expected_active_cert_der.is_some(),
+        )
     };
     let _cert_lock = acquire_cert_lock(&cert_dir).map_err(InstallError::Internal)?;
 
@@ -1943,8 +2002,15 @@ fn install_cert_inner(
         }
     }
 
-    let info = crate::eet::p12val::validate_for_swap(bytes, pw, eic, now)
-        .map_err(|e| InstallError::Rejected(e.to_string()))?;
+    let info = crate::eet::p12val::validate_for_swap_with_anchors(
+        bytes,
+        pw,
+        eic,
+        now,
+        require_production_ca,
+        anchors,
+    )
+    .map_err(|e| InstallError::Rejected(e.to_string()))?;
     // Stage & verify the actual EET Signer BEFORE writing to disk or touching
     // the active certificate and password.
     let verified_signer = crate::eet::signer::Signer::from_p12(bytes, pw)
@@ -2037,7 +2103,12 @@ fn install_cert_inner(
             let _ = db::set_meta(&db, "eet_cert_updated_seq", &db::now_utc_iso());
         }
     s.wake_eet();
-    crate::ops::set_status(s, "eet_signer", "ok", None, "certifikát nahrán a ověřen");
+    let local_status = match info.trust {
+        crate::eet::p12val::CertTrust::Production => "ostrý certifikát CA EET nahrán a místně ověřen (přijetí úřadem se ověří při odeslání účtenky)",
+        crate::eet::p12val::CertTrust::Playground => "zkušební certifikát (Playground) nahrán a místně ověřen",
+        crate::eet::p12val::CertTrust::Untrusted => "certifikát nahrán",
+    };
+    crate::ops::set_status(s, "eet_signer", "ok", None, local_status);
     let days_left = (info.not_after_unix - now) / 86400;
     if days_left > crate::eet::renewal::WARN_DAYS {
         crate::ops::set_status(
@@ -2113,6 +2184,28 @@ async fn api_rollback_cert(State(s): State<Arc<AppState>>) -> Response {
                 .into_response()
         }
     };
+    let (require_prod, anchors) = match s.read_cfg() {
+        Ok(c) => (!c.is_playground(), crate::eet::p12val::TrustAnchors::for_config(&c)),
+        Err(e) => return lock_err_response(e),
+    };
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let info = match crate::eet::p12val::validate_for_swap_with_anchors(
+        &bytes,
+        &prev_pw,
+        &prev_eic,
+        now,
+        require_prod,
+        &anchors,
+    ) {
+        Ok(info) => Some(info),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("Předchozí certifikát nelze vrátit: {e}")})),
+            )
+                .into_response()
+        }
+    };
     let restored_signer = match crate::eet::signer::Signer::from_p12(&bytes, &prev_pw) {
         Ok(signer) => signer,
         Err(e) => {
@@ -2123,7 +2216,6 @@ async fn api_rollback_cert(State(s): State<Arc<AppState>>) -> Response {
                 .into_response()
         }
     };
-    let info = crate::eet::p12val::inspect(&bytes, &prev_pw).ok();
     let patch = json!({
         "eet": {
             "eic": prev_eic,
@@ -2355,6 +2447,76 @@ fn archive_place(s: &AppState) -> (std::path::PathBuf, &'static str) {
     match s.read_cfg() {
         Ok(cfg) => (cfg.backup_dir().join("archive"), crate::cloud::backup_mode_tag(&cfg)),
         Err(_) => (std::path::PathBuf::from("backups/archive"), "playground"),
+    }
+}
+
+fn backup_place(s: &AppState) -> (std::path::PathBuf, &'static str) {
+    match s.read_cfg() {
+        Ok(cfg) => (cfg.backup_dir(), crate::cloud::backup_mode_tag(&cfg)),
+        Err(_) => (std::path::PathBuf::from("backups"), "playground"),
+    }
+}
+
+/// GET /api/admin/archive/recovery — inspect any interrupted yearly archive markers
+/// (including unverifiable legacy markers without SHA-256) and check whether a
+/// verified pre-archive backup is available for explicit recovery.
+async fn api_archive_recovery_get(State(s): State<Arc<AppState>>) -> Response {
+    let (backup_dir, mode) = backup_place(&s);
+    let st = s.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::ops::with_live_snapshot(&st, |db| {
+            crate::archive::inspect_interrupted_archives(db, &backup_dir, mode)
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(interrupted) => Json(json!({"interrupted": interrupted})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ArchiveRecoverReq {
+    year: i32,
+}
+
+/// POST /api/admin/archive/recover — explicit recovery of an interrupted or legacy
+/// yearly archive using its verified `pos_pre_archive_{mode}_{year}` backup.
+async fn api_archive_recover_post(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<ArchiveRecoverReq>,
+) -> Response {
+    if !(2000..=9999).contains(&req.year) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "Neplatný rok archivu."}))).into_response();
+    }
+    let (backup_dir, mode) = backup_place(&s);
+    let year = req.year;
+    let st = s.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let built = crate::ops::with_live_snapshot(&st, |src| {
+            crate::archive::stage_interrupted_archive_recovery(src, &backup_dir, mode, year)
+        })?;
+        let mut db = st.lock_db()?;
+        crate::archive::commit_interrupted_archive_recovery(
+            &mut db,
+            &backup_dir.join("archive"),
+            mode,
+            year,
+            &built,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(archive_name) => {
+            let msg = format!("roční archiv roku {year} obnoven ze zálohy ({archive_name})");
+            crate::ops::set_status(&s, "archive", "ok", None, &msg);
+            crate::ops::record(&s, "info", "ARCHIVE_RECOVERED", "archive", &msg);
+            crate::ops::refresh_archive_blocker(&s);
+            Json(json!({"ok": true, "year": year, "archive_name": archive_name, "message": msg})).into_response()
+        }
+        Err(e) => (StatusCode::CONFLICT, Json(json!({"error": e}))).into_response(),
     }
 }
 
@@ -4189,18 +4351,130 @@ mod tests {
         cfg.eet.pokladni_zarizeni = "<script>".into();
         assert_eq!(super::production_blockers(&cfg, None, false).len(), 2);
 
-        // Non-playground cert whose CN mismatches configured EIČ must block go-live (P0-1).
-        let non_pg_p12 = std::fs::read("testdata/modern-pbes2.p12").unwrap();
-        let non_pg_signer = crate::eet::signer::Signer::from_p12(&non_pg_p12, "aaaa1111").unwrap();
+        // A self-signed cert (even with matching EIČ!) MUST be blocked as untrusted CA (P2).
         cfg.eet.pokladni_zarizeni = "POS-01".into();
-        let mismatch_blockers = super::production_blockers(&cfg, Some(&non_pg_signer), false);
+        let self_signed_p12 = std::fs::read("testdata/modern-pbes2.p12").unwrap();
+        let self_signed_signer = crate::eet::signer::Signer::from_p12(&self_signed_p12, "aaaa1111").unwrap();
+        let self_signed_blockers = super::production_blockers(&cfg, Some(&self_signed_signer), false);
+        assert_eq!(self_signed_blockers.len(), 1);
+        assert!(self_signed_blockers[0].contains("CA EET"), "{self_signed_blockers:?}");
+
+        // A CA-chained cert whose CN mismatches configured EIČ must block go-live (P0-1).
+        let ca_pem = std::fs::read("testdata/renewal-ca.pem").unwrap();
+        let test_anchors = crate::eet::p12val::TrustAnchors {
+            prod_roots: crate::eet::p12val::parse_pem_certs(&ca_pem),
+            prod_intermediates: vec![],
+            playground_roots: vec![],
+            playground_intermediates: vec![],
+        };
+        let ca_p12 = std::fs::read("testdata/renewal-old.p12").unwrap();
+        let ca_signer = crate::eet::signer::Signer::from_p12(&ca_p12, "oldPass1").unwrap();
+        let now_2027 = 1_800_000_000i64;
+        let mismatch_blockers = super::production_blockers_with_anchors(
+            &cfg,
+            Some(&ca_signer),
+            false,
+            now_2027,
+            &test_anchors,
+        );
         assert_eq!(mismatch_blockers.len(), 1);
-        assert!(mismatch_blockers[0].contains("EIČ"));
+        assert!(mismatch_blockers[0].contains("EIČ"), "{mismatch_blockers:?}");
+
+        // When EIČ matches and cert chains to the production CA and is in validity window -> 0 blockers.
+        cfg.eet.eic = "CZ12345678".into();
+        assert!(super::production_blockers_with_anchors(
+            &cfg,
+            Some(&ca_signer),
+            false,
+            now_2027,
+            &test_anchors,
+        )
+        .is_empty());
+
+        // Expired CA-chained cert (in year 2042) must block go-live.
+        let expired_blockers = super::production_blockers_with_anchors(
+            &cfg,
+            Some(&ca_signer),
+            false,
+            2_300_000_000,
+            &test_anchors,
+        );
+        assert_eq!(expired_blockers.len(), 1);
+        assert!(expired_blockers[0].contains("platnosti"), "{expired_blockers:?}");
 
         // Already in production with test values -> never reported as complete.
         let mut prod = dev_cfg();
         prod.server.mode = "production".into();
         assert_eq!(setup_completeness(&prod, true)["complete"], false);
+    }
+
+    #[test]
+    fn cert_replacement_preserves_working_cert_on_every_validation_failure() {
+        let dir = std::env::temp_dir().join(format!("pos_cert_preserve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("certs")).unwrap();
+        let state = test_state();
+        {
+            let mut cfg = state.write_cfg().unwrap();
+            cfg.server.mode = "production".into();
+            cfg.paths.data_dir = dir.to_string_lossy().into_owned();
+            cfg.paths.cert_dir = dir.join("certs").to_string_lossy().into_owned();
+            cfg.eet.eic = "CZ12345678".into();
+        }
+        let ca_pem = std::fs::read("testdata/renewal-ca.pem").unwrap();
+        let anchors = crate::eet::p12val::TrustAnchors {
+            prod_roots: crate::eet::p12val::parse_pem_certs(&ca_pem),
+            prod_intermediates: vec![],
+            playground_roots: crate::eet::p12val::TrustAnchors::official().playground_roots,
+            playground_intermediates: crate::eet::p12val::TrustAnchors::official().playground_intermediates,
+        };
+        let old_p12 = std::fs::read("testdata/renewal-old.p12").unwrap();
+        let new_p12 = std::fs::read("testdata/renewal-new.p12").unwrap();
+        let other_p12 = std::fs::read("testdata/renewal-other.p12").unwrap();
+        let self_signed = std::fs::read("testdata/modern-pbes2.p12").unwrap();
+        let pg_p12 = std::fs::read("docs/eet2/CA_EET-Playground-CZ00000019.p12").unwrap();
+        let now_2027 = 1_800_000_000i64;
+
+        // 1. Install a valid production-CA-anchored cert.
+        super::install_cert_inner(&state, &old_p12, "oldPass1", "CZ12345678", now_2027, None, &anchors)
+            .expect("valid production cert installs");
+        let original_der = state.read_signer().unwrap().as_ref().unwrap().cert_der.clone();
+        let original_path = state.read_cfg().unwrap().eet.cert_path.clone();
+
+        // 2. Every invalid replacement MUST fail and preserve the working cert & config.
+        let bad_cases: Vec<(&str, &[u8], &str, &str, i64)> = vec![
+            ("wrong_password", &new_p12, "wrong", "CZ12345678", now_2027),
+            ("eic_mismatch", &other_p12, "newPass1", "CZ12345678", now_2027),
+            ("self_signed_untrusted", &self_signed, "aaaa1111", "CZ00000019", now_2027),
+            ("playground_in_prod", &pg_p12, "aaaa1111", "CZ00000019", 1_798_588_800),
+            ("not_yet_valid", &new_p12, "newPass1", "CZ12345678", 1_700_000_000),
+            ("expired", &new_p12, "newPass1", "CZ12345678", 2_300_000_000),
+            ("corrupt_bytes", b"not-a-p12", "x", "CZ12345678", now_2027),
+        ];
+        for (label, bytes, pw, eic, ts) in bad_cases {
+            assert!(
+                super::install_cert_inner(&state, bytes, pw, eic, ts, None, &anchors).is_err(),
+                "{label} must be rejected"
+            );
+            assert_eq!(
+                state.read_signer().unwrap().as_ref().unwrap().cert_der,
+                original_der,
+                "{label}: active signer must be preserved"
+            );
+            assert_eq!(
+                state.read_cfg().unwrap().eet.cert_path,
+                original_path,
+                "{label}: active cert_path must be preserved"
+            );
+        }
+
+        // 3. Valid replacement succeeds and retains previous cert for rollback.
+        super::install_cert_inner(&state, &new_p12, "newPass1", "CZ12345678", now_2027, None, &anchors)
+            .expect("valid replacement installs");
+        let new_der = state.read_signer().unwrap().as_ref().unwrap().cert_der.clone();
+        assert_ne!(new_der, original_der);
+        assert_eq!(state.read_cfg().unwrap().eet.prev_cert_path, original_path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn test_state() -> std::sync::Arc<crate::AppState> {
