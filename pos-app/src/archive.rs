@@ -5,6 +5,7 @@
 
 use crate::db::{self, DbResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -378,28 +379,33 @@ pub fn build_archive(source: &Connection, dir: &Path, mode: &str, year: i32) -> 
     // An existing archive is never overwritten.
     let mut target = dir.join(format!("archive_{mode}_{year}.db.zip"));
     let mut n = 1;
-    let already_there = loop {
+    let existing_sha = loop {
         if !target.exists() {
-            break false;
+            break None;
         }
+        // Hashed before the check: a file that changes afterwards no longer matches.
+        let sha = crate::cloud::sha256_file(&target)?;
         if with_archive(&target, |c| fingerprint(c, year)).is_ok_and(|f| f == expected) {
-            break true;
+            break Some(sha);
         }
         n += 1;
         target = dir.join(format!("archive_{mode}_{year}_{n}.db.zip"));
     };
-    if !already_there {
+    let sha256 = if let Some(sha) = existing_sha {
+        sha
+    } else {
         let part = target.with_extension("part");
         let zipped = zip_bytes(&format!("pos_{year}.db"), &plain)?;
         let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
         file.write_all(&zipped).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
         drop(file);
-        if unzip_bytes(&std::fs::read(&part).map_err(|e| e.to_string())?)? != plain {
+        let written = std::fs::read(&part).map_err(|e| e.to_string())?;
+        if unzip_bytes(&written)? != plain {
             return Err(format!("zip roku {year} se nepodařilo ověřit — nic se nesmazalo"));
         }
         std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
-    }
-    let sha256 = crate::cloud::sha256_file(&target)?;
+        hex::encode(Sha256::digest(&written))
+    };
     Ok(BuiltArchive { path: target, expected, sha256 })
 }
 
@@ -493,7 +499,7 @@ fn verify_deleting_archive(live: &Connection, archive_dir: &Path, year: i32, mod
     if let Some(recorded) = db::get_meta(live, &deleting_sha_key(year)).map_err(|e| e.to_string())? {
         let actual = crate::cloud::sha256_file(&path).map_err(|e| refuse(format!("nejde přečíst: {e}")))?;
         if actual != recorded {
-            return Err(refuse("neodpovídá otisku uloženému při smazání".into()));
+            return Err(refuse("se od začátku mazání změnil".into()));
         }
     }
     let remaining = sales_of_year(live, year).map_err(|e| e.to_string())?;
@@ -535,6 +541,9 @@ pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchi
     let err = |e: rusqlite::Error| e.to_string();
     if !built.path.is_file() {
         return Err(format!("archiv roku {year} chybí — nic se nesmazalo"));
+    }
+    if crate::cloud::sha256_file(&built.path)? != built.sha256 {
+        return Err(format!("archiv roku {year} se od ověření změnil — nic se nesmazalo"));
     }
     let archive_name = built
         .path
@@ -1411,6 +1420,20 @@ mod tests {
         let count = |c: &Connection| Ok(c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0))?);
         let err = with_month(&live, &d, "production", 2027, 6, count).unwrap_err();
         assert!(err.contains(&name), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_zip_damaged_after_its_check_removes_nothing() {
+        let d = dir("damaged_before_removal");
+        let mut live = shop(&[2027, 2030]);
+        let built = build_archive(&live, &d, "production", 2027).unwrap();
+        let bytes = std::fs::read(&built.path).unwrap();
+        std::fs::write(&built.path, &bytes[..bytes.len() / 2]).unwrap();
+        let err = remove_archived_year(&mut live, 2027, &built).unwrap_err();
+        assert!(err.contains("nic se nesmazalo"), "{err}");
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 1);
+        assert_eq!(db::get_meta(&live, &deleting_meta_key(2027)).unwrap(), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 
