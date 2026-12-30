@@ -900,3 +900,34 @@ test("a sale that fails leaves the cart total on the display", async () => {
   await c.page.unroute("**/api/sale");
   await c.page.click(".row-del");
 });
+
+test("a cashier tab opened before a change shows the newly saved idle text", async () => {
+  try {
+    await app.post("/api/admin/hardware", { pole_idle_line1: "Dobrý den", pole_idle_line2: "Děkujeme" });
+    await waitPoleLines(["Dobrý den", "Děkujeme"]);
+    await c.add("10");
+    await c.page.click(".row-del");
+    await waitPoleLines(["Dobrý den", "Děkujeme"]);
+  } finally {
+    await app.post("/api/admin/hardware", { pole_idle_line1: "", pole_idle_line2: "" });
+  }
+});
+
+test("the display API takes a line pair or an idle request and refuses an empty body", async () => {
+  const post = (body) => fetch(`${app.url}/api/display`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+    body: JSON.stringify(body),
+  });
+  try {
+    await app.post("/api/admin/hardware", { pole_idle_line1: "Klid", pole_idle_line2: "Hotovo" });
+    assert.equal((await post({ line1: "Test A", line2: "Test B" })).status, 200);
+    await waitPoleLines(["Test A", "Test B"]);
+    const empty = (await post({})).status;
+    assert.ok(empty >= 400 && empty < 500, `empty body answered ${empty}`);
+    assert.equal((await post({ idle: true })).status, 200);
+    await waitPoleLines(["Klid", "Hotovo"]);
+  } finally {
+    await app.post("/api/admin/hardware", { pole_idle_line1: "", pole_idle_line2: "" });
+  }
+});
