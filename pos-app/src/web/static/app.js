@@ -123,19 +123,20 @@ setInterval(updateClock, 15000);
 
 /* Fire-and-forget live update to the customer pole display (never blocks checkout). */
 let poleIdleTimer = null;
-function updatePoleDisplay(line1, line2) {
+function sendPoleDisplay(body) {
   if (poleIdleTimer) { clearTimeout(poleIdleTimer); poleIdleTimer = null; }
   fetch("/api/display", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-    body: JSON.stringify({ line1, line2 }),
+    body: JSON.stringify(body),
   }).catch(() => {});
 }
+function updatePoleDisplay(line1, line2) {
+  sendPoleDisplay({ line1, line2 });
+}
+// The server knows the saved idle text; a tab opened before a change must not send its old copy.
 function showPoleIdle() {
-  const idle = state.config && Array.isArray(state.config.pole_idle)
-    ? state.config.pole_idle
-    : [(state.config?.shop?.name || "").trim() || "Vítejte!", (state.config?.shop?.name || "").trim() ? "Vítejte!" : ""];
-  updatePoleDisplay(idle[0] || "", idle[1] || "");
+  sendPoleDisplay({ idle: true });
 }
 function schedulePoleIdle(delayMs) {
   if (poleIdleTimer) clearTimeout(poleIdleTimer);
@@ -1563,7 +1564,11 @@ $("btn-rcv-clear").onclick = () => {
 function closePay() {
   $("pay-modal").classList.add("hidden");
   state.pendingPay = null;
-  if (!paidSale) return;
+  if (!paidSale) {
+    if (state.cart.length) updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
+    else showPoleIdle();
+    return;
+  }
   paidSale = null;
   // The next Enter belongs to the next customer, not to the button used before the payment.
   dialogReturn.delete($("pay-modal"));

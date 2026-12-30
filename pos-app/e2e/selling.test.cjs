@@ -1,7 +1,7 @@
 // Everyday selling: scanner, payment, rounding, storno, lost connection.
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
-const { startApp, fakeEet, openCashier } = require("./helpers.cjs");
+const { startApp, fakeEet, openCashier, sleep } = require("./helpers.cjs");
 
 let app, eet, c;
 before(async () => {
@@ -775,4 +775,159 @@ test("double-tapping save on an unknown barcode adds the item only once (P1-2)",
   assert.deepEqual(await c.cart(), ["Rohlík"], "cart must contain only one row, not two");
   assert.equal(await c.page.evaluate(() => cartTotalHale()), 3500);
   await c.page.click(".row-del");
+});
+
+test("an enabled customer display needs a port before it is saved or tested", async () => {
+  const saved = (await app.get("/api/admin/hardware")).hardware;
+  const sent = [];
+  const a = await c.context.newPage();
+  a.on("request", (r) => {
+    if (r.method() === "POST") sent.push(new URL(r.url()).pathname);
+  });
+  try {
+    await a.goto(`${app.url}/admin#tiskarna`);
+    await a.waitForSelector("#hw-po-port", { state: "attached" });
+    await a.waitForFunction((v) => document.getElementById("hw-po-port").value === v, saved.pole_port);
+    await a.evaluate(() => { document.getElementById("hw-po-port").value = ""; });
+
+    await a.click("#hw-btn-test-pole");
+    await a.waitForFunction(() => !document.getElementById("hw-po-pick-err").classList.contains("hidden"));
+    assert.equal(await a.textContent("#hw-po-pick-err"), "Vyberte, kam je displej připojený.");
+    assert.equal(await a.getAttribute("#hw-po-pick", "aria-invalid"), "true");
+    assert.equal(await a.getAttribute("#hw-po-pick", "aria-describedby"), "hw-po-pick-err");
+    assert.equal(await a.evaluate(() => document.activeElement.id), "hw-po-pick");
+
+    await a.click("#hw-btn-cycle-pole");
+    await a.click("#hw-btn-save");
+    await a.waitForFunction(() => document.getElementById("hw-save-res").textContent === "Vyberte, kam je displej připojený.");
+    assert.deepEqual(sent.filter((p) => p.startsWith("/api/admin/hardware") && !p.endsWith("/scan")), [], "no request reaches the server");
+    assert.deepEqual((await app.get("/api/admin/hardware")).hardware, saved, "nothing saved");
+
+    const save = await app.post("/api/admin/hardware", { pole_transport: "serial", pole_port: "" });
+    assert.equal(save.status, 400);
+    assert.equal(save.error, "Vyberte, kam je displej připojený.");
+    const probe = await app.post("/api/admin/hardware/test-pole", { pole_transport: "serial", pole_port: "  " });
+    assert.equal(probe.status, 400);
+    assert.equal(probe.error, "Vyberte, kam je displej připojený.");
+
+    await a.click("#hw-btn-tech");
+    await a.fill("#hw-po-port", "COM5");
+    await a.waitForFunction(() => document.getElementById("hw-po-pick-err").classList.contains("hidden"));
+    assert.equal(await a.getAttribute("#hw-po-pick", "aria-invalid"), null);
+    assert.equal(await a.getAttribute("#hw-po-pick", "aria-describedby"), null);
+  } finally {
+    await a.close();
+  }
+});
+
+test("choosing Ne, nemáme saves with an empty display port", async () => {
+  const other = await startApp({ eetUrl: eet.url });
+  const oc = await openCashier(other);
+  try {
+    const a = await oc.context.newPage();
+    await a.goto(`${other.url}/admin#tiskarna`);
+    await a.waitForSelector("#hw-po-transport");
+    await a.waitForFunction(() => document.getElementById("hw-po-port").value === "COM4");
+    await a.evaluate(() => { document.getElementById("hw-po-port").value = ""; });
+    await a.selectOption("#hw-po-transport", "none");
+    await a.click("#hw-btn-save");
+    await a.waitForFunction(() => document.getElementById("hw-save-res").textContent.startsWith("✓"));
+    assert.equal((await other.get("/api/admin/hardware")).hardware.pole_transport, "none");
+    assert.deepEqual(oc.errors, [], "JavaScript errors");
+  } finally {
+    await oc.browser.close();
+    await other.stop();
+  }
+});
+
+const poleLines = async () => (await app.get("/api/dev/hardware-preview")).pole_display;
+async function waitPoleLines(lines) {
+  let now = null;
+  for (let i = 0; i < 60; i++) {
+    now = await poleLines();
+    if (JSON.stringify(now) === JSON.stringify(lines)) return;
+    await sleep(50);
+  }
+  assert.deepEqual(now, lines);
+}
+
+for (const [price, rounded, cancel, method, charged] of [
+  ["100,49", "100,00", "button", "card", "100,49"],
+  ["100,49", "100,00", "escape", "cash", "100,00"],
+  ["100,50", "101,00", "button", "cash", "101,00"],
+  ["100,50", "101,00", "escape", "card", "100,50"],
+]) {
+  test(`cancelled cash payment of ${price} puts the cart total back on the display (${cancel}, then ${method})`, async () => {
+    await c.add(price);
+    await c.page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await waitPoleLines(["Celkem:", `${rounded} Kč`]);
+    if (cancel === "button") await c.page.click("#pay-cancel");
+    else await c.page.keyboard.press("Escape");
+    await c.page.waitForSelector("#pay-modal", { state: "hidden" });
+    await waitPoleLines(["Celkem", `${price} Kč`]);
+
+    await c.page.click("#btn-pay");
+    await c.shown("pay-modal");
+    const text = await c.pay(method);
+    assert.match(text, new RegExp(`K ÚHRADĚ:\\s+${charged}`));
+    assert.deepEqual(c.errors, [], "JavaScript errors");
+  });
+}
+
+test("a finished sale keeps its paid total on the display while the receipt is open", async () => {
+  await c.add("100,49");
+  await c.page.click("#btn-pay");
+  await c.shown("pay-modal");
+  await c.page.click("#pay-confirm");
+  await c.shown("sale-done");
+  await sleep(500);
+  const [receipt, paid] = await poleLines();
+  assert.match(receipt, /^Účtenka \d+$/);
+  assert.equal(paid, "100,00 Kč");
+  await c.page.click("#done-ok");
+  await c.page.waitForSelector("#pay-modal", { state: "hidden" });
+});
+
+test("a sale that fails leaves the cart total on the display", async () => {
+  await c.add("100,49");
+  await c.page.route("**/api/sale", (r) => r.abort());
+  await c.page.click("#btn-pay");
+  await c.page.click("#pay-confirm");
+  await c.page.waitForFunction(() => !saleInFlight);
+  await c.page.waitForSelector("#pay-modal", { state: "hidden" });
+  await waitPoleLines(["Celkem", "100,49 Kč"]);
+  await c.page.unroute("**/api/sale");
+  await c.page.click(".row-del");
+});
+
+test("a cashier tab opened before a change shows the newly saved idle text", async () => {
+  try {
+    await app.post("/api/admin/hardware", { pole_idle_line1: "Dobrý den", pole_idle_line2: "Děkujeme" });
+    await waitPoleLines(["Dobrý den", "Děkujeme"]);
+    await c.add("10");
+    await c.page.click(".row-del");
+    await waitPoleLines(["Dobrý den", "Děkujeme"]);
+  } finally {
+    await app.post("/api/admin/hardware", { pole_idle_line1: "", pole_idle_line2: "" });
+  }
+});
+
+test("the display API takes a line pair or an idle request and refuses an empty body", async () => {
+  const post = (body) => fetch(`${app.url}/api/display`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+    body: JSON.stringify(body),
+  });
+  try {
+    await app.post("/api/admin/hardware", { pole_idle_line1: "Klid", pole_idle_line2: "Hotovo" });
+    assert.equal((await post({ line1: "Test A", line2: "Test B" })).status, 200);
+    await waitPoleLines(["Test A", "Test B"]);
+    const empty = (await post({})).status;
+    assert.ok(empty >= 400 && empty < 500, `empty body answered ${empty}`);
+    assert.equal((await post({ idle: true })).status, 200);
+    await waitPoleLines(["Klid", "Hotovo"]);
+  } finally {
+    await app.post("/api/admin/hardware", { pole_idle_line1: "", pole_idle_line2: "" });
+  }
 });

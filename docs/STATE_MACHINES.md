@@ -174,6 +174,7 @@ Never weaken or bypass this release gate.
 - **Invariants:**
   - A year with any `eet_outbox` row in `('pending', 'retry', 'waiting_for_cert', 'failed')` is blocked from archiving until `sent` or `resolved`.
   - Archive deletion only runs after reopening the written zip and verifying exact `Fingerprint` equality (sale count, total haléře, item count/sum, EET count, min/max `receipt_no`).
+  - Resuming an interrupted removal re-verifies the marked zip before any delete (file name for this year and mode, recorded SHA-256 when present, `quick_check`, and every remaining sale present with identical fields); a failed check is an error with no row deleted, and `with_month` errors rather than exporting a partial year.
   - Sales already moved to a yearly archive are skipped by `salelog::waiting` and covered by the yearly `cloud_archive` zip upload.
 
 ---

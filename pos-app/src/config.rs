@@ -207,6 +207,15 @@ impl HardwareCfg {
         }
         Ok(())
     }
+
+    /// Checked only when an admin saves or tests the display. Kept out of `validate()`
+    /// because that also runs at boot, and a shop with an empty saved port must still start.
+    pub fn validate_pole_port_for_save(&self) -> Result<(), String> {
+        if self.pole_transport == "serial" && self.pole_port.trim().is_empty() {
+            return Err("Vyberte, kam je displej připojený.".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for HardwareCfg {
@@ -1722,6 +1731,19 @@ mod tests {
         assert_eq!(loaded.shop.name, "Obchod A", "first writer's patch must not be clobbered");
         assert_eq!(loaded.mail.owner_email, "owner@example.cz", "second writer's patch must not be clobbered");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enabled_pole_display_needs_a_port_only_when_saving() {
+        let mut hw = super::HardwareCfg::default();
+        hw.pole_transport = "serial".into();
+        hw.pole_port = "  ".into();
+        assert!(hw.validate().is_ok(), "boot must still accept a saved empty port");
+        assert!(hw.validate_pole_port_for_save().is_err());
+
+        hw.pole_transport = "none".into();
+        assert!(hw.validate().is_ok());
+        assert!(hw.validate_pole_port_for_save().is_ok());
     }
 
     #[test]

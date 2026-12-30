@@ -10,6 +10,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { chromium } = require("playwright");
 const { startApp, fakeEet, openCashier, configFor, freePort, binary, sleep, APP } = require("./helpers.cjs");
+const { stopProcessTree, removeTree } = require("./teardown.cjs");
 
 const OUT = path.join(process.env.TEMP || os.tmpdir(), "sahado-handoff", "screenshots-b06");
 fs.mkdirSync(OUT, { recursive: true });
@@ -194,14 +195,15 @@ async function startDamagedSettingsApp() {
   const url = `http://127.0.0.1:${port}`;
   for (let i = 0; ; i++) {
     if (await fetch(url + "/api/ready").then((r) => r.ok, () => false)) break;
-    if (i > 100) throw new Error("the damaged-settings register did not start");
+    if (i > 100) {
+      await stopProcessTree(child);
+      throw new Error("the damaged-settings register did not start");
+    }
     await sleep(100);
   }
   const stop = async () => {
-    const gone = new Promise((r) => child.once("exit", r));
-    child.kill();
-    await gone;
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await stopProcessTree(child);
+    await removeTree(dir);
   };
   const receipts = async () => (await (await fetch(url + "/api/receipts?limit=100")).json()).receipts;
   return { url, stop, receipts };
@@ -210,6 +212,7 @@ async function startDamagedSettingsApp() {
 test("U01 damaged settings: the red NEPRODÁVEJTE warning stays visible beside the print warning, and checkout is refused", { timeout: 180000 }, async () => {
   const broken = await startDamagedSettingsApp();
   report.damagedSettings = {};
+  let failure = null;
   try {
     for (const s of SIZES.filter((x) => ["1280x800", "853x533@150pct"].includes(x.name))) {
       const c = await openCashier(broken, { viewport: { width: s.width, height: s.height }, deviceScaleFactor: s.dsf });
@@ -254,8 +257,16 @@ test("U01 damaged settings: the red NEPRODÁVEJTE warning stays visible beside t
         await c.browser.close();
       }
     }
+  } catch (e) {
+    failure = e;
+    throw e;
   } finally {
-    await broken.stop();
+    try {
+      await broken.stop();
+    } catch (cleanupError) {
+      if (!failure) throw cleanupError;
+      console.error(`cleanup of the damaged-settings register failed: ${cleanupError.message}`);
+    }
   }
 });
 

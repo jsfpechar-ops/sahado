@@ -9,6 +9,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { chromium } = require("playwright");
 const { APP, binary, configFor, freePort, sleep } = require("./helpers.cjs");
+const { stopProcessTree, removeTree } = require("./teardown.cjs");
 
 function folder() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pos-recovery-"));
@@ -23,7 +24,7 @@ function start(f) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("POS_")));
   const child = spawn(f.exe, [], { cwd: f.dir, stdio: "ignore", env });
   const exited = new Promise((resolve) => child.once("exit", (code) => resolve(code)));
-  return { exited, stop: () => { child.kill(); return exited; } };
+  return { exited, stop: () => stopProcessTree(child).then(() => exited) };
 }
 
 async function waitForJson(url, predicate) {
@@ -66,7 +67,7 @@ test("damaged config.toml without a port line still opens the emergency page on 
   assert.equal(page.status, 200);
   assert.match(await page.text(), /Pokladnu se nepodařilo spustit/);
   await run.stop();
-  fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await removeTree(f.dir);
 });
 
 test("failed, delayed and retried restores keep Restore usable; the newest good backup is restored", async (t) => {
@@ -81,8 +82,8 @@ test("failed, delayed and retried restores keep Restore usable; the newest good 
   fs.writeFileSync(path.join(backups, "pos_playground_2999-01-01.db.zip"), "PK damaged copy");
   const db = path.join(f.dir, "pos_playground.db");
   fs.writeFileSync(db, "garbage garbage garbage");
-  // Windows may hold the files for a moment after the register stops; retries need `recursive`.
-  for (const ext of ["-wal", "-shm"]) fs.rmSync(db + ext, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  // Windows may hold these files for a moment after the register stops; removeTree waits.
+  for (const ext of ["-wal", "-shm"]) await removeTree(db + ext);
 
   const run = start(f);
   t.after(() => run.stop());
@@ -136,5 +137,5 @@ test("failed, delayed and retried restores keep Restore usable; the newest good 
   assert.ok(fs.readdirSync(f.dir).some((n) => n.startsWith("pos_playground.db.damaged-")), "damaged DB is kept");
   assert.equal(fs.existsSync(path.join(backups, "pos_recovery_check.tmp")), false, "no scratch file is left");
   assert.deepEqual(errors, []);
-  fs.rmSync(f.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await removeTree(f.dir);
 });

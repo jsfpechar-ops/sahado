@@ -5,6 +5,7 @@
 
 use crate::db::{self, DbResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -285,6 +286,11 @@ fn deleting_meta_key(year: i32) -> String {
     format!("archive_deleting_year_{year}")
 }
 
+/// SHA-256 of the zip named by `deleting_meta_key`. Markers written before it existed have none.
+fn deleting_sha_key(year: i32) -> String {
+    format!("archive_deleting_sha256_{year}")
+}
+
 /// Run an accountant export for a month, from the archive when the month has
 /// already left the live database OR while a batched delete of that year is in
 /// progress / was interrupted (so exports never omit already-deleted rows).
@@ -296,13 +302,12 @@ pub fn with_month<T>(
     month: u8,
     f: impl Fn(&Connection) -> DbResult<T>,
 ) -> Result<T, String> {
-    if let Ok(Some(in_progress)) = db::get_meta(live, &deleting_meta_key(year)) {
-        if !in_progress.is_empty() {
-            let p = dir.join(&in_progress);
-            if p.is_file() {
-                return with_archive(&p, f);
-            }
+    if let Some(in_progress) = db::get_meta(live, &deleting_meta_key(year)).map_err(|e| e.to_string())? {
+        let p = dir.join(&in_progress);
+        if !p.is_file() {
+            return Err(format!("archiv roku {year} ({in_progress}) chybí — export by byl neúplný"));
         }
+        return with_archive(&p, f);
     }
     let in_live: i64 = live
         .query_row(
@@ -322,6 +327,7 @@ pub fn with_month<T>(
 pub struct BuiltArchive {
     pub path: PathBuf,
     expected: Fingerprint,
+    sha256: String,
 }
 
 /// First half of moving a year out. Copies `source` and keeps only `year` in the
@@ -373,28 +379,34 @@ pub fn build_archive(source: &Connection, dir: &Path, mode: &str, year: i32) -> 
     // An existing archive is never overwritten.
     let mut target = dir.join(format!("archive_{mode}_{year}.db.zip"));
     let mut n = 1;
-    let already_there = loop {
+    let existing_sha = loop {
         if !target.exists() {
-            break false;
+            break None;
         }
+        // Hashed before the check: a file that changes afterwards no longer matches.
+        let sha = crate::cloud::sha256_file(&target)?;
         if with_archive(&target, |c| fingerprint(c, year)).is_ok_and(|f| f == expected) {
-            break true;
+            break Some(sha);
         }
         n += 1;
         target = dir.join(format!("archive_{mode}_{year}_{n}.db.zip"));
     };
-    if !already_there {
+    let sha256 = if let Some(sha) = existing_sha {
+        sha
+    } else {
         let part = target.with_extension("part");
         let zipped = zip_bytes(&format!("pos_{year}.db"), &plain)?;
         let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
         file.write_all(&zipped).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
         drop(file);
-        if unzip_bytes(&std::fs::read(&part).map_err(|e| e.to_string())?)? != plain {
+        let written = std::fs::read(&part).map_err(|e| e.to_string())?;
+        if unzip_bytes(&written)? != plain {
             return Err(format!("zip roku {year} se nepodařilo ověřit — nic se nesmazalo"));
         }
         std::fs::rename(&part, &target).map_err(|e| e.to_string())?;
-    }
-    Ok(BuiltArchive { path: target, expected })
+        hex::encode(Sha256::digest(&written))
+    };
+    Ok(BuiltArchive { path: target, expected, sha256 })
 }
 
 /// Maximum sales deleted per short SQLite `IMMEDIATE` transaction so archiving
@@ -421,8 +433,11 @@ fn delete_year_in_batches(live: &mut Connection, year: i32) -> Result<(), String
             mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
         };
         if ids.is_empty() {
-            tx.execute("DELETE FROM app_meta WHERE key = ?1", [deleting_meta_key(year)])
-                .map_err(err)?;
+            tx.execute(
+                "DELETE FROM app_meta WHERE key IN (?1, ?2)",
+                rusqlite::params![deleting_meta_key(year), deleting_sha_key(year)],
+            )
+            .map_err(err)?;
             tx.commit().map_err(err)?;
             break;
         }
@@ -446,20 +461,74 @@ fn delete_year_in_batches(live: &mut Connection, year: i32) -> Result<(), String
     Ok(())
 }
 
-/// If a previous batched delete of `year` was interrupted mid-way, finish
-/// deleting the remaining live rows without creating a second partial archive.
+type SaleRow = (i64, String, String, i64, i64, i64);
+
+/// The sales of `year` as they must appear in an archive: receipt, time, payment, total,
+/// item count and item sum. `storno_of` is left out because `remove_archived_year`
+/// clears it in the live rows on purpose.
+fn sales_of_year(conn: &Connection, year: i32) -> DbResult<std::collections::HashSet<SaleRow>> {
+    let y = year.to_string();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT receipt_no, ts, payment_method, total_hale, \
+                (SELECT COUNT(*) FROM sale_items WHERE sale_id = sales.id), \
+                (SELECT COALESCE(SUM(line_hale),0) FROM sale_items WHERE sale_id = sales.id) \
+         FROM sales WHERE {IN_YEAR}"
+    ))?;
+    let rows = stmt.query_map([&y], |r| -> rusqlite::Result<SaleRow> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+    })?;
+    let mut out = std::collections::HashSet::new();
+    for row in rows {
+        out.insert(row?);
+    }
+    Ok(out)
+}
+
+/// Checks the zip named in the marker of `year` before anything is deleted. Every
+/// failure is an error, because a zip that is missing or does not hold the remaining
+/// rows must never be replaced by a new partial archive.
+fn verify_deleting_archive(live: &Connection, archive_dir: &Path, year: i32, mode: &str, name: &str) -> Result<(), String> {
+    let refuse = |why: String| format!("archiv roku {year} ({name}) {why} — nic se nesmazalo");
+    if parse_archive_name(name, mode).map(|(y, _)| y) != Some(year) {
+        return Err(refuse("nepatří k tomuto roku a režimu".into()));
+    }
+    let path = archive_dir.join(name);
+    if !path.is_file() {
+        return Err(refuse("chybí".into()));
+    }
+    if let Some(recorded) = db::get_meta(live, &deleting_sha_key(year)).map_err(|e| e.to_string())? {
+        let actual = crate::cloud::sha256_file(&path).map_err(|e| refuse(format!("nejde přečíst: {e}")))?;
+        if actual != recorded {
+            return Err(refuse("se od začátku mazání změnil".into()));
+        }
+    }
+    let remaining = sales_of_year(live, year).map_err(|e| e.to_string())?;
+    let (check, archived) = with_archive(&path, |c| {
+        Ok((c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))?, sales_of_year(c, year)?))
+    })
+    .map_err(|e| refuse(format!("nejde přečíst: {e}")))?;
+    if check != "ok" {
+        return Err(refuse("je poškozený".into()));
+    }
+    if !remaining.is_subset(&archived) {
+        return Err(refuse("neobsahuje všechny zbylé účtenky roku".into()));
+    }
+    Ok(())
+}
+
+/// If a previous batched delete of `year` was interrupted mid-way, finish deleting the
+/// remaining live rows. The marked zip is verified first; a failed check returns an
+/// error with no row deleted, so the next run retries once the right file is back.
 pub fn resume_interrupted_delete(
     live: &mut Connection,
     archive_dir: &Path,
     year: i32,
+    mode: &str,
 ) -> Result<bool, String> {
-    let key = deleting_meta_key(year);
-    let Some(name) = db::get_meta(live, &key).map_err(|e| e.to_string())? else {
+    let Some(name) = db::get_meta(live, &deleting_meta_key(year)).map_err(|e| e.to_string())? else {
         return Ok(false);
     };
-    if name.is_empty() || !archive_dir.join(&name).is_file() {
-        return Ok(false);
-    }
+    verify_deleting_archive(live, archive_dir, year, mode, &name)?;
     delete_year_in_batches(live, year)?;
     Ok(true)
 }
@@ -472,6 +541,9 @@ pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchi
     let err = |e: rusqlite::Error| e.to_string();
     if !built.path.is_file() {
         return Err(format!("archiv roku {year} chybí — nic se nesmazalo"));
+    }
+    if crate::cloud::sha256_file(&built.path)? != built.sha256 {
+        return Err(format!("archiv roku {year} se od ověření změnil — nic se nesmazalo"));
     }
     let archive_name = built
         .path
@@ -501,6 +573,7 @@ pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchi
             .map_err(|e| e.to_string())?;
         db::set_meta(&tx, &deleting_meta_key(year), &archive_name)
             .map_err(|e| e.to_string())?;
+        db::set_meta(&tx, &deleting_sha_key(year), &built.sha256).map_err(|e| e.to_string())?;
         tx.execute(
             &format!(
                 "UPDATE sales \
@@ -1219,7 +1292,7 @@ mod tests {
         assert_eq!(count, 5, "export during interrupted batched archive must not omit receipts");
 
         // Resuming finishes removing the remaining 3 rows and clears the marker.
-        assert!(resume_interrupted_delete(&mut live, &d, 2027).unwrap());
+        assert!(resume_interrupted_delete(&mut live, &d, 2027, "production").unwrap());
         assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
         assert_eq!(db::get_meta(&live, &deleting_meta_key(2027)).unwrap(), None);
         let count_after = with_month(&live, &d, "production", 2027, 6, |c| {
@@ -1227,6 +1300,174 @@ mod tests {
         })
         .unwrap();
         assert_eq!(count_after, 5);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A 2027 year of three receipts, archived, with the marker set and receipt 1 already
+    /// deleted: the state an interrupted batched delete leaves behind.
+    fn interrupted_2027(d: &Path, with_sha: bool) -> (Connection, String) {
+        let live = shop(&[2027, 2027, 2027, 2030]);
+        let built = build_archive(&live, d, "production", 2027).unwrap();
+        let name = built.path.file_name().unwrap().to_string_lossy().to_string();
+        db::set_meta(&live, &deleting_meta_key(2027), &name).unwrap();
+        if with_sha {
+            db::set_meta(&live, &deleting_sha_key(2027), &built.sha256).unwrap();
+        }
+        live.execute_batch(
+            "DELETE FROM eet_outbox WHERE sale_id = 1; DELETE FROM sale_items WHERE sale_id = 1; DELETE FROM sales WHERE receipt_no = 1;",
+        )
+        .unwrap();
+        (live, name)
+    }
+
+    fn assert_resume_refused(live: &mut Connection, d: &Path, mode: &str, name: &str, with_sha: bool) {
+        let err = resume_interrupted_delete(live, d, 2027, mode).unwrap_err();
+        assert!(err.contains("nic se nesmazalo"), "{err}");
+        assert_eq!(fingerprint(live, 2027).unwrap().sales, 2, "no row was deleted");
+        assert_eq!(db::get_meta(live, &deleting_meta_key(2027)).unwrap().as_deref(), Some(name));
+        assert_eq!(db::get_meta(live, &deleting_sha_key(2027)).unwrap().is_some(), with_sha);
+    }
+
+    #[test]
+    fn resume_refuses_a_truncated_zip_and_keeps_every_row() {
+        for with_sha in [true, false] {
+            let d = dir(&format!("resume_truncated_{with_sha}"));
+            let (mut live, name) = interrupted_2027(&d, with_sha);
+            let path = d.join(&name);
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+            assert_resume_refused(&mut live, &d, "production", &name, with_sha);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn resume_refuses_a_different_zip_under_the_same_name() {
+        for with_sha in [true, false] {
+            let d = dir(&format!("resume_replaced_{with_sha}"));
+            let (mut live, name) = interrupted_2027(&d, with_sha);
+            write_archive(&d, &name, &june_2027(1), false);
+            assert_resume_refused(&mut live, &d, "production", &name, with_sha);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn resume_refuses_a_missing_zip_or_an_empty_marker() {
+        for with_sha in [true, false] {
+            let d = dir(&format!("resume_missing_{with_sha}"));
+            let (mut live, name) = interrupted_2027(&d, with_sha);
+            std::fs::remove_file(d.join(&name)).unwrap();
+            assert_resume_refused(&mut live, &d, "production", &name, with_sha);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        let d = dir("resume_empty_marker");
+        let (mut live, _) = interrupted_2027(&d, false);
+        db::set_meta(&live, &deleting_meta_key(2027), "").unwrap();
+        assert_resume_refused(&mut live, &d, "production", "", false);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resume_refuses_a_marker_naming_another_year_or_mode() {
+        let d = dir("resume_other_name");
+        let (mut live, name) = interrupted_2027(&d, true);
+        let other_year = "archive_production_2028.db.zip";
+        std::fs::copy(d.join(&name), d.join(other_year)).unwrap();
+        db::set_meta(&live, &deleting_meta_key(2027), other_year).unwrap();
+        assert_resume_refused(&mut live, &d, "production", other_year, true);
+        db::set_meta(&live, &deleting_meta_key(2027), &name).unwrap();
+        assert_resume_refused(&mut live, &d, "playground", &name, true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_valid_archive_finishes_the_delete_and_clears_both_keys() {
+        for with_sha in [true, false] {
+            let d = dir(&format!("resume_valid_{with_sha}"));
+            let (mut live, _) = interrupted_2027(&d, with_sha);
+            assert!(resume_interrupted_delete(&mut live, &d, 2027, "production").unwrap());
+            assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
+            assert_eq!(db::get_meta(&live, &deleting_meta_key(2027)).unwrap(), None);
+            assert_eq!(db::get_meta(&live, &deleting_sha_key(2027)).unwrap(), None);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        let d = dir("resume_no_marker");
+        let mut live = shop(&[2027, 2030]);
+        assert!(!resume_interrupted_delete(&mut live, &d, 2027, "production").unwrap());
+    }
+
+    #[test]
+    fn a_refused_resume_succeeds_once_the_right_zip_is_back() {
+        let d = dir("resume_restored");
+        let (mut live, name) = interrupted_2027(&d, true);
+        let path = d.join(&name);
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &good[..good.len() / 2]).unwrap();
+        assert!(resume_interrupted_delete(&mut live, &d, 2027, "production").is_err());
+        std::fs::write(&path, &good).unwrap();
+        assert!(resume_interrupted_delete(&mut live, &d, 2027, "production").unwrap());
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
+        assert_eq!(db::get_meta(&live, &deleting_meta_key(2027)).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn with_month_refuses_a_marked_year_whose_zip_is_missing() {
+        let d = dir("with_month_missing");
+        let (live, name) = interrupted_2027(&d, false);
+        std::fs::remove_file(d.join(&name)).unwrap();
+        let count = |c: &Connection| Ok(c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0))?);
+        let err = with_month(&live, &d, "production", 2027, 6, count).unwrap_err();
+        assert!(err.contains(&name), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_zip_damaged_after_its_check_removes_nothing() {
+        let d = dir("damaged_before_removal");
+        let mut live = shop(&[2027, 2030]);
+        let built = build_archive(&live, &d, "production", 2027).unwrap();
+        let bytes = std::fs::read(&built.path).unwrap();
+        std::fs::write(&built.path, &bytes[..bytes.len() / 2]).unwrap();
+        let err = remove_archived_year(&mut live, 2027, &built).unwrap_err();
+        assert!(err.contains("nic se nesmazalo"), "{err}");
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 1);
+        assert_eq!(db::get_meta(&live, &deleting_meta_key(2027)).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_interrupted_removal_leaves_keys_that_a_resume_finishes() {
+        let d = dir("interrupted_removal_keys");
+        let db_path = d.join("pos.db");
+        let mut live = db::open(&db_path).unwrap();
+        db::migrate(&live).unwrap();
+        for i in 1..=260_i64 {
+            live.execute(
+                "INSERT INTO sales(receipt_no,ts,payment_method,total_hale) VALUES (?1,'2027-06-01T10:00:00+02:00','cash',1000)",
+                [i],
+            )
+            .unwrap();
+        }
+        let built = build_archive(&live, &d, "production", 2027).unwrap();
+        let name = built.path.file_name().unwrap().to_string_lossy().to_string();
+        // The second batch (receipts 60..1) fails on receipt 1, after the first batch is committed.
+        live.execute_batch(
+            "CREATE TRIGGER stop_delete BEFORE DELETE ON sales WHEN old.receipt_no = 1 \
+             BEGIN SELECT RAISE(ABORT, 'simulated crash'); END;",
+        )
+        .unwrap();
+        assert!(remove_archived_year(&mut live, 2027, &built).is_err());
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 60);
+        assert_eq!(db::get_meta(&live, &deleting_meta_key(2027)).unwrap(), Some(name.clone()));
+        assert_eq!(db::get_meta(&live, &deleting_sha_key(2027)).unwrap(), Some(built.sha256.clone()));
+
+        live.execute_batch("DROP TRIGGER stop_delete").unwrap();
+        assert!(resume_interrupted_delete(&mut live, &d, 2027, "production").unwrap());
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
+        assert_eq!(db::get_meta(&live, &deleting_meta_key(2027)).unwrap(), None);
+        assert_eq!(db::get_meta(&live, &deleting_sha_key(2027)).unwrap(), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

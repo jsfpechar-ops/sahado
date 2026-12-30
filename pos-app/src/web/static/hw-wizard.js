@@ -128,6 +128,7 @@
         <div id="hw-po-pick-wrap">
           <label for="hw-po-pick">Kam je připojený</label>
           <select id="hw-po-pick"><option value="">— vyberte nebo zadejte níže —</option></select>
+          <div id="hw-po-pick-err" class="err hidden"></div>
         </div>
         <div>
           <label for="hw-po-port">COM port displeje</label>
@@ -239,6 +240,28 @@
     ) || null;
   }
 
+  const POLE_PORT_MISSING = "Vyberte, kam je displej připojený.";
+
+  function polePortMissing() {
+    return el("hw-po-transport").value === "serial" && !el("hw-po-port").value.trim();
+  }
+
+  function showPolePortMissing() {
+    const pick = el("hw-po-pick");
+    el("hw-po-pick-err").textContent = POLE_PORT_MISSING;
+    el("hw-po-pick-err").classList.remove("hidden");
+    pick.setAttribute("aria-invalid", "true");
+    pick.setAttribute("aria-describedby", "hw-po-pick-err");
+    pick.focus();
+  }
+
+  function clearPolePortMissing() {
+    const pick = el("hw-po-pick");
+    el("hw-po-pick-err").classList.add("hidden");
+    pick.removeAttribute("aria-invalid");
+    pick.removeAttribute("aria-describedby");
+  }
+
   function updateVisibility() {
     const pt = el("hw-pr-transport").value;
     el("hw-pr-baud-wrap").classList.toggle("hidden", pt !== "serial");
@@ -261,6 +284,7 @@
     el("hw-po-idle2-wrap").classList.toggle("hidden", poOff);
     el("hw-po-idle-hint").classList.toggle("hidden", poOff);
     el("hw-po-actions").classList.toggle("hidden", poOff);
+    if (poOff) clearPolePortMissing();
     updatePoleIdleHint();
   }
 
@@ -490,12 +514,14 @@
     const port = el("hw-po-pick").value;
     if (!port) return;
     el("hw-po-port").value = port;
+    clearPolePortMissing();
     const meta = findSerialMeta(port);
     if (meta?.suggested_preset_id) {
       el("hw-po-preset").value = meta.suggested_preset_id;
       el("hw-po-preset").onchange();
     }
   };
+  el("hw-po-port").oninput = clearPolePortMissing;
   el("hw-sc-pick").onchange = () => { if (el("hw-sc-pick").value) el("hw-sc-port").value = el("hw-sc-pick").value; };
 
   // --- Scan button ---
@@ -536,6 +562,7 @@
         if (polePort && (!el("hw-po-port").value || el("hw-po-port").value === "COM4")) {
           el("hw-po-transport").value = "serial";
           el("hw-po-port").value = polePort.port_name;
+          clearPolePortMissing();
           populateSerialPickers();
           updateVisibility();
         }
@@ -565,6 +592,10 @@
   };
 
   function runPoleTest() {
+    if (polePortMissing()) {
+      showPolePortMissing();
+      return Promise.resolve();
+    }
     return runHwTest("hw-btn-test-pole", "hw-po-res", "/api/admin/hardware/test-pole", "odesílám text na displej…", "Text je na displeji.");
   }
   el("hw-btn-test-pole").onclick = runPoleTest;
@@ -663,6 +694,11 @@
 
   // --- Save hardware ---
   el("hw-btn-save").onclick = async () => {
+    if (polePortMissing()) {
+      showPolePortMissing();
+      setStatus("hw-save-res", false, POLE_PORT_MISSING);
+      return;
+    }
     el("hw-save-res").className = "muted";
     el("hw-save-res").textContent = "ukládám…";
     const out = await window.posAction(el("hw-btn-save"), { fallback: "Uložení se nepovedlo. Zkuste to znovu." }, async (signal) => {

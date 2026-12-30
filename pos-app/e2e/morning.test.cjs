@@ -7,6 +7,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { APP, binary, configFor, freePort, sleep } = require("./helpers.cjs");
+const { stopProcessTree, removeTree } = require("./teardown.cjs");
 
 // Runs `body` in a private copy of the register and stops every process it started.
 async function withRegister(body) {
@@ -28,8 +29,8 @@ async function withRegister(body) {
   const start = async (args = ["--service"]) => {
     const child = spawn(exe, args, { cwd: dir, stdio: "ignore" });
     children.add(child);
-    const ended = new Promise((r) => child.once("exit", () => { children.delete(child); r(); }));
-    const stop = () => { child.kill(); return ended; };
+    child.once("exit", () => children.delete(child));
+    const stop = () => stopProcessTree(child);
     for (let i = 0; i < 150; i++) {
       if (await fetch(`http://127.0.0.1:${port}/api/ready`).then((r) => r.ok, () => false)) {
         return { code: null, stop };
@@ -39,15 +40,20 @@ async function withRegister(body) {
     }
     throw new Error("neither running nor finished");
   };
+  let failure = null;
   try {
     await body({ exe, staged, at, download, start, port });
-  } finally {
-    for (const child of children) {
-      child.kill();
-      await new Promise((r) => child.once("exit", r).once("error", r));
-    }
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (e) {
+    failure = e;
   }
+  try {
+    for (const child of [...children]) await stopProcessTree(child);
+    await removeTree(dir);
+  } catch (cleanupError) {
+    if (!failure) throw cleanupError;
+    console.error(`cleanup of ${dir} failed: ${cleanupError.message}`);
+  }
+  if (failure) throw failure;
 }
 
 test("a waiting update installs at the morning start, once, before the first sale", () =>

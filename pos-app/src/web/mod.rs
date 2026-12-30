@@ -464,7 +464,6 @@ async fn api_config(State(s): State<Arc<AppState>>) -> Json<Value> {
     let Ok(cfg) = s.read_cfg() else {
         return Json(json!({"error": "interní chyba konfigurace"}));
     };
-    let (idle1, idle2) = cfg.pole_idle_lines();
     Json(json!({
         "mode": cfg.server.mode,
         "playground": cfg.is_playground(),
@@ -472,7 +471,6 @@ async fn api_config(State(s): State<Arc<AppState>>) -> Json<Value> {
         "printer_enabled": cfg.server.printer_enabled,
         "scanner_mode": cfg.hardware.scanner_mode,
         "drawer_mode": cfg.hardware.drawer_mode,
-        "pole_idle": [idle1, idle2],
         "settings_lost": cfg.settings_lost,
         "qr_enabled": crate::qrpay::czech_iban(&cfg.shop.bank_account).is_ok(),
         "shop": { "name": cfg.shop.name, "ico": cfg.shop.ico, "dic": cfg.shop.dic },
@@ -3142,14 +3140,22 @@ async fn api_printer_toggle(
 }
 
 #[derive(Deserialize)]
-struct DisplayReq {
-    line1: String,
-    line2: String,
+#[serde(untagged)]
+enum DisplayReq {
+    Idle { idle: bool },
+    Lines { line1: String, line2: String },
 }
 
 /// POST /api/display — live customer pole display update via latest-value coalescing slot.
 async fn api_pole_display(State(s): State<Arc<AppState>>, Json(req): Json<DisplayReq>) -> Response {
-    s.queue_pole_display(req.line1, req.line2);
+    match req {
+        DisplayReq::Idle { idle } => {
+            if idle {
+                s.queue_pole_idle();
+            }
+        }
+        DisplayReq::Lines { line1, line2 } => s.queue_pole_display(line1, line2),
+    }
     Json(json!({"ok": true})).into_response()
 }
 
@@ -3921,7 +3927,7 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
         };
         merge_hw_candidate(&base, &req)
     };
-    if let Err(e) = candidate.validate() {
+    if let Err(e) = candidate.validate().and_then(|()| candidate.validate_pole_port_for_save()) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
     let hw_json = serde_json::to_value(&candidate).unwrap_or_else(|_| json!({}));
@@ -4041,7 +4047,7 @@ async fn api_hw_test_pole(
         };
         merge_hw_candidate(&cfg.hardware, &req.hw)
     };
-    if let Err(e) = candidate.validate() {
+    if let Err(e) = candidate.validate().and_then(|()| candidate.validate_pole_port_for_save()) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
     let l1 = req.line1.unwrap_or_else(|| "POS TEST — ČŘŠŽ".into());
@@ -4059,7 +4065,7 @@ async fn api_hw_test_pole(
             "port": port,
             "protocol": proto,
             "codepage": cp,
-            "msg": format!("Test odeslán na displej ({port}, protokol {proto}, kódování {cp})."),
+            "msg": "Odesláno. Vidíte na displeji 123,45 Kč? Pokud ne, zkontrolujte kabel, nebo klikněte na „Nevím, najít ho“.",
         }))
         .into_response(),
         Err(e) => {
