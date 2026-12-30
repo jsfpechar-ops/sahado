@@ -125,7 +125,7 @@
             <option value="none">Ne, nemáme</option>
           </select>
         </div>
-        <div>
+        <div id="hw-po-pick-wrap">
           <label for="hw-po-pick">Kam je připojený</label>
           <select id="hw-po-pick"><option value="">— vyberte nebo zadejte níže —</option></select>
         </div>
@@ -158,8 +158,17 @@
             <option value="ascii">Bez diakritiky (ASCII — vždy čitelné)</option>
           </select>
         </div>
+        <div id="hw-po-idle1-wrap">
+          <label for="hw-po-idle1">Text na displeji v klidu — 1. řádek</label>
+          <input id="hw-po-idle1" maxlength="20" placeholder="nechat prázdné = výchozí">
+        </div>
+        <div id="hw-po-idle2-wrap">
+          <label for="hw-po-idle2">Text na displeji v klidu — 2. řádek</label>
+          <input id="hw-po-idle2" maxlength="20" placeholder="nechat prázdné = výchozí">
+        </div>
       </div>
-      <div class="hw-actions">
+      <div id="hw-po-idle-hint" class="muted" style="margin-top:6px"></div>
+      <div class="hw-actions" id="hw-po-actions">
         <button type="button" id="hw-btn-test-pole" class="ghost">Zkusit displej</button>
         <button type="button" id="hw-btn-probe-pole" class="ghost">Nevím, najít ho</button>
         <button type="button" id="hw-btn-cycle-pole" class="ghost">Divné znaky? Zkusit jinak</button>
@@ -209,6 +218,7 @@
   el("hw-btn-tech").onclick = () => root.classList.toggle("show-tech");
   let scanData = { windows_printers: [], serial_ports: [], presets: { printers: [], poles: [] } };
   let savedHw = {};
+  let shopName = "";
   let serialPollActive = false;
   let serialPollSeq = 0;
 
@@ -244,6 +254,28 @@
     el("hw-sc-pick-wrap").classList.toggle("hidden", sm !== "serial");
     el("hw-sc-port-wrap").classList.toggle("hidden", sm !== "serial");
     el("hw-sc-test-wrap").classList.toggle("hidden", sm === "none");
+
+    const poOff = el("hw-po-transport").value === "none";
+    el("hw-po-pick-wrap").classList.toggle("hidden", poOff);
+    el("hw-po-idle1-wrap").classList.toggle("hidden", poOff);
+    el("hw-po-idle2-wrap").classList.toggle("hidden", poOff);
+    el("hw-po-idle-hint").classList.toggle("hidden", poOff);
+    el("hw-po-actions").classList.toggle("hidden", poOff);
+    updatePoleIdleHint();
+  }
+
+  function updatePoleIdleHint() {
+    const l1 = el("hw-po-idle1").value.trim().slice(0, 20);
+    const l2 = el("hw-po-idle2").value.trim().slice(0, 20);
+    const sn = shopName.trim().slice(0, 20);
+    const fmt = (s) => (s ? `„${s}“` : "(prázdný řádek)");
+    if (!l1 && !l2) {
+      const d1 = sn || "Vítejte!";
+      const d2 = sn ? "Vítejte!" : "";
+      el("hw-po-idle-hint").textContent = `Prázdné = výchozí text: ${fmt(d1)} / ${fmt(d2)}`;
+    } else {
+      el("hw-po-idle-hint").textContent = `Na displeji v klidu bude: ${fmt(l1)} / ${fmt(l2)}`;
+    }
   }
 
   function populatePresets(presets) {
@@ -357,6 +389,8 @@
       pole_baud: parseInt(el("hw-po-baud").value, 10) || 9600,
       pole_protocol: el("hw-po-proto").value,
       pole_codepage: el("hw-po-cp").value,
+      pole_idle_line1: el("hw-po-idle1").value.trim(),
+      pole_idle_line2: el("hw-po-idle2").value.trim(),
       pole_usb_vid: usbField(poMeta, poPort, "pole_port", "pole_usb_vid", "usb_vid"),
       pole_usb_pid: usbField(poMeta, poPort, "pole_port", "pole_usb_pid", "usb_pid"),
       pole_usb_serial: usbField(poMeta, poPort, "pole_port", "pole_usb_serial", "serial_number"),
@@ -389,6 +423,8 @@
     el("hw-po-proto").value = hw.pole_protocol || "epson";
     el("hw-po-baud").value = String(hw.pole_baud || 9600);
     el("hw-po-cp").value = hw.pole_codepage || hw.codepage || "cp852";
+    el("hw-po-idle1").value = hw.pole_idle_line1 || "";
+    el("hw-po-idle2").value = hw.pole_idle_line2 || "";
 
     el("hw-sc-mode").value = hw.scanner_mode || "none";
     el("hw-sc-port").value = hw.scanner_port || "";
@@ -443,6 +479,9 @@
   };
   el("hw-pr-transport").onchange = updateVisibility;
   el("hw-dr-mode").onchange = updateVisibility;
+  el("hw-po-transport").onchange = updateVisibility;
+  el("hw-po-idle1").oninput = updatePoleIdleHint;
+  el("hw-po-idle2").oninput = updatePoleIdleHint;
   el("hw-sc-mode").onchange = updateVisibility;
 
   el("hw-pr-pick").onchange = () => { if (el("hw-pr-pick").value) el("hw-pr-port").value = el("hw-pr-pick").value; };
@@ -498,6 +537,7 @@
           el("hw-po-transport").value = "serial";
           el("hw-po-port").value = polePort.port_name;
           populateSerialPickers();
+          updateVisibility();
         }
         const scanPort = (scanData.serial_ports || []).find((p) => p.suggested_role === "scanner");
         if (scanPort && !el("hw-sc-port").value) {
@@ -637,6 +677,7 @@
   (async function init() {
     try {
       const d = await (await fetch("/api/admin/hardware")).json();
+      shopName = d.shop_name || "";
       populatePresets(d.presets);
       applyHardwareToForm(d.hardware || {});
       el("hw-mock-note").classList.toggle("hidden", !d.mock_hardware);

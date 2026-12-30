@@ -123,6 +123,16 @@ impl AppState {
         }
         self.pole_notify.notify_one();
     }
+    /// Show the configured idle/welcome message on the customer pole display.
+    pub fn queue_pole_idle(&self) {
+        let idle = match self.read_cfg() {
+            Ok(cfg) if cfg.hardware.pole_transport != "none" => Some(cfg.pole_idle_lines()),
+            _ => None,
+        };
+        if let Some((l1, l2)) = idle {
+            self.queue_pole_display(l1, l2);
+        }
+    }
     pub fn wake_eet(&self) {
         self.eet_notify.notify_one();
     }
@@ -718,6 +728,7 @@ async fn async_main(lowspec: bool, config: Config) {
     tokio::spawn(eet::worker::run_outbox_worker(state.clone()));
     tokio::spawn(hardware::worker::run_device_worker(state.clone()));
     tokio::spawn(hardware::worker::run_pole_worker(state.clone()));
+    state.queue_pole_idle();
     tokio::spawn(ops::watch_hardware(state.clone()));
     tokio::spawn(ops::run_core_maintenance_loop(state.clone()));
 

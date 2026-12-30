@@ -464,6 +464,7 @@ async fn api_config(State(s): State<Arc<AppState>>) -> Json<Value> {
     let Ok(cfg) = s.read_cfg() else {
         return Json(json!({"error": "interní chyba konfigurace"}));
     };
+    let (idle1, idle2) = cfg.pole_idle_lines();
     Json(json!({
         "mode": cfg.server.mode,
         "playground": cfg.is_playground(),
@@ -471,6 +472,7 @@ async fn api_config(State(s): State<Arc<AppState>>) -> Json<Value> {
         "printer_enabled": cfg.server.printer_enabled,
         "scanner_mode": cfg.hardware.scanner_mode,
         "drawer_mode": cfg.hardware.drawer_mode,
+        "pole_idle": [idle1, idle2],
         "settings_lost": cfg.settings_lost,
         "qr_enabled": crate::qrpay::czech_iban(&cfg.shop.bank_account).is_ok(),
         "shop": { "name": cfg.shop.name, "ico": cfg.shop.ico, "dic": cfg.shop.dic },
@@ -3805,6 +3807,7 @@ async fn api_hw_get(State(s): State<Arc<AppState>>) -> Json<Value> {
     };
     Json(json!({
         "hardware": c.hardware,
+        "shop_name": c.shop.name,
         "mock_hardware": c.server.mock_hardware,
         "printer_enabled": c.server.printer_enabled,
         "presets": crate::hardware::discovery::presets(),
@@ -3850,6 +3853,8 @@ struct HardwarePatchReq {
     pole_baud: Option<u32>,
     pole_protocol: Option<String>,
     pole_codepage: Option<String>,
+    pole_idle_line1: Option<String>,
+    pole_idle_line2: Option<String>,
     pole_usb_vid: Option<Option<u16>>,
     pole_usb_pid: Option<Option<u16>>,
     pole_usb_serial: Option<Option<String>>,
@@ -3890,6 +3895,8 @@ fn merge_hw_candidate(base: &crate::config::HardwareCfg, req: &HardwarePatchReq)
     if let Some(v) = req.pole_baud { c.pole_baud = v; }
     if let Some(v) = &req.pole_protocol { c.pole_protocol = v.trim().into(); }
     if let Some(v) = &req.pole_codepage { c.pole_codepage = v.trim().into(); }
+    if let Some(v) = &req.pole_idle_line1 { c.pole_idle_line1 = v.trim().chars().take(20).collect(); }
+    if let Some(v) = &req.pole_idle_line2 { c.pole_idle_line2 = v.trim().chars().take(20).collect(); }
     if let Some(v) = req.pole_usb_vid { c.pole_usb_vid = v; }
     if let Some(v) = req.pole_usb_pid { c.pole_usb_pid = v; }
     if let Some(v) = &req.pole_usb_serial { c.pole_usb_serial = v.clone().filter(|s| !s.trim().is_empty()); }
@@ -3933,6 +3940,7 @@ async fn api_hw_post(State(s): State<Arc<AppState>>, Json(req): Json<HardwarePat
     let mock = s.read_cfg().map(|c| c.server.mock_hardware).unwrap_or(false);
     s.hardware.reload_config(&candidate);
     s.scanner.reconfigure(&candidate, !mock);
+    s.queue_pole_idle();
     Json(json!({
         "ok": true,
         "hardware": candidate,

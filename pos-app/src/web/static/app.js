@@ -122,12 +122,27 @@ updateClock();
 setInterval(updateClock, 15000);
 
 /* Fire-and-forget live update to the customer pole display (never blocks checkout). */
+let poleIdleTimer = null;
 function updatePoleDisplay(line1, line2) {
+  if (poleIdleTimer) { clearTimeout(poleIdleTimer); poleIdleTimer = null; }
   fetch("/api/display", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
     body: JSON.stringify({ line1, line2 }),
   }).catch(() => {});
+}
+function showPoleIdle() {
+  const idle = state.config && Array.isArray(state.config.pole_idle)
+    ? state.config.pole_idle
+    : [(state.config?.shop?.name || "").trim() || "Vítejte!", (state.config?.shop?.name || "").trim() ? "Vítejte!" : ""];
+  updatePoleDisplay(idle[0] || "", idle[1] || "");
+}
+function schedulePoleIdle(delayMs) {
+  if (poleIdleTimer) clearTimeout(poleIdleTimer);
+  poleIdleTimer = setTimeout(() => {
+    poleIdleTimer = null;
+    if (!state.cart.length && !state.pendingPay) showPoleIdle();
+  }, delayMs);
 }
 
 async function openCashDrawer() {
@@ -216,6 +231,7 @@ async function loadConfig() {
   $("pm-qr").classList.toggle("hidden", !state.config.qr_enabled);
   if (state.config.scanner_mode === "serial") startSerialScannerLoop();
   renderCart();
+  if (!state.cart.length) showPoleIdle();
 }
 
 function vatAccentClass(rate) {
@@ -451,7 +467,8 @@ function renderCart() {
         forgetPendingCart();
         showUndo(removed, i);
         renderCart();
-        updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
+        if (state.cart.length) updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
+        else showPoleIdle();
       };
       right.appendChild(price);
       right.appendChild(disc);
@@ -795,7 +812,7 @@ function emptyCart() {
   setBuyer(null);
   if (state.firstGroup !== undefined) showFirstGroup();
   renderCart();
-  updatePoleDisplay("Celkem", "0,00 Kč");
+  showPoleIdle();
 }
 
 /* --- Orders put aside ("Odložit"): kept in this browser, also after a restart --- */
@@ -1553,6 +1570,7 @@ function closePay() {
   $("sale-done").classList.add("hidden");
   $("pay-form").classList.remove("hidden");
   document.querySelector(".checkout-left").style.visibility = "";
+  if (!state.cart.length) showPoleIdle();
   blockTaps(document.querySelector("main"), 500);
 }
 // A tapped note keeps no focus, so the next Enter or Space confirms instead of adding it again.
@@ -1819,6 +1837,7 @@ function showCompletedSale(data, recovered, checkoutId, pendingEntry) {
   }
   playSound("sold");
   showPaidScreen(data, pending);
+  schedulePoleIdle(20000);
   if (checkoutId && (data.print_status === "pending" || data.print_status === "submitted" || data.drawer_status === "pending" || !data.pok)) {
     watchCheckoutStatus(checkoutId, data.receipt_no);
   }
@@ -2470,6 +2489,7 @@ function applyCompletedStorno(data, fallbackAccount, checkoutId) {
   }
   $("refund-modal").classList.remove("hidden");
   playSound("sold");
+  schedulePoleIdle(20000);
   setLastReceiptNo(data.receipt_no);
   if (data.print_failed || data.print_status === "failed" || data.print_status === "unknown") {
     setFailedPrintBanner(data.receipt_no, data.print_status === "unknown");
