@@ -158,6 +158,14 @@
             <option value="ascii">Bez diakritiky (ASCII — vždy čitelné)</option>
           </select>
         </div>
+        <div id="hw-po-idle1-wrap">
+          <label for="hw-po-idle1">Uvítací text — 1. řádek</label>
+          <input id="hw-po-idle1" maxlength="20" placeholder="název obchodu">
+        </div>
+        <div id="hw-po-idle2-wrap">
+          <label for="hw-po-idle2">Uvítací text — 2. řádek</label>
+          <input id="hw-po-idle2" maxlength="20" placeholder="Vítejte!">
+        </div>
       </div>
       <div class="hw-actions">
         <button type="button" id="hw-btn-test-pole" class="ghost">Zkusit displej</button>
@@ -244,6 +252,10 @@
     el("hw-sc-pick-wrap").classList.toggle("hidden", sm !== "serial");
     el("hw-sc-port-wrap").classList.toggle("hidden", sm !== "serial");
     el("hw-sc-test-wrap").classList.toggle("hidden", sm === "none");
+
+    const poOff = el("hw-po-transport").value === "none";
+    el("hw-po-idle1-wrap").classList.toggle("hidden", poOff);
+    el("hw-po-idle2-wrap").classList.toggle("hidden", poOff);
   }
 
   function populatePresets(presets) {
@@ -357,6 +369,8 @@
       pole_baud: parseInt(el("hw-po-baud").value, 10) || 9600,
       pole_protocol: el("hw-po-proto").value,
       pole_codepage: el("hw-po-cp").value,
+      pole_idle_line1: el("hw-po-idle1").value.trim(),
+      pole_idle_line2: el("hw-po-idle2").value.trim(),
       pole_usb_vid: usbField(poMeta, poPort, "pole_port", "pole_usb_vid", "usb_vid"),
       pole_usb_pid: usbField(poMeta, poPort, "pole_port", "pole_usb_pid", "usb_pid"),
       pole_usb_serial: usbField(poMeta, poPort, "pole_port", "pole_usb_serial", "serial_number"),
@@ -389,6 +403,8 @@
     el("hw-po-proto").value = hw.pole_protocol || "epson";
     el("hw-po-baud").value = String(hw.pole_baud || 9600);
     el("hw-po-cp").value = hw.pole_codepage || hw.codepage || "cp852";
+    el("hw-po-idle1").value = hw.pole_idle_line1 || "";
+    el("hw-po-idle2").value = hw.pole_idle_line2 || "";
 
     el("hw-sc-mode").value = hw.scanner_mode || "none";
     el("hw-sc-port").value = hw.scanner_port || "";
@@ -443,6 +459,7 @@
   };
   el("hw-pr-transport").onchange = updateVisibility;
   el("hw-dr-mode").onchange = updateVisibility;
+  el("hw-po-transport").onchange = updateVisibility;
   el("hw-sc-mode").onchange = updateVisibility;
 
   el("hw-pr-pick").onchange = () => { if (el("hw-pr-pick").value) el("hw-pr-port").value = el("hw-pr-pick").value; };

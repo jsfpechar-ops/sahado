@@ -109,6 +109,9 @@ pub struct HardwareCfg {
     pub pole_protocol: String,
     /// "cp852" | "win1250" | "ascii" (empty => inherit `codepage`).
     pub pole_codepage: String,
+    /// Optional custom 2×20 idle/welcome lines (both empty => shop name + "Vítejte!").
+    pub pole_idle_line1: String,
+    pub pole_idle_line2: String,
     pub pole_usb_vid: Option<u16>,
     pub pole_usb_pid: Option<u16>,
     pub pole_usb_serial: Option<String>,
@@ -233,6 +236,8 @@ impl Default for HardwareCfg {
             pole_baud: 9600,
             pole_protocol: "epson".into(),
             pole_codepage: String::new(),
+            pole_idle_line1: String::new(),
+            pole_idle_line2: String::new(),
             pole_usb_vid: None,
             pole_usb_pid: None,
             pole_usb_serial: None,
@@ -600,6 +605,23 @@ impl Config {
             cfg.cloud.worker_url = DEFAULT_WORKER_URL.into();
         }
         Ok(cfg)
+    }
+
+    /// Two 20-char lines shown on the customer pole display when idle.
+    /// When both configured lines are blank, defaults to the shop name + "Vítejte!".
+    pub fn pole_idle_lines(&self) -> (String, String) {
+        let l1 = self.hardware.pole_idle_line1.trim();
+        let l2 = self.hardware.pole_idle_line2.trim();
+        if l1.is_empty() && l2.is_empty() {
+            let shop = self.shop.name.trim();
+            if shop.is_empty() {
+                ("Vítejte!".into(), String::new())
+            } else {
+                (shop.into(), "Vítejte!".into())
+            }
+        } else {
+            (l1.into(), l2.into())
+        }
     }
 
     /// Resolve a possibly-relative configured path against `base_dir`
@@ -1110,6 +1132,8 @@ fn apply_override_json(cfg: &mut Config, v: &serde_json::Value) {
     if let Some(x) = get("hardware", "pole_baud") { if let Some(n) = x.as_u64() { if n <= u32::MAX as u64 { cfg.hardware.pole_baud = n as u32; } } }
     if let Some(x) = get("hardware", "pole_protocol") { if let Some(s) = x.as_str() { cfg.hardware.pole_protocol = s.into(); } }
     if let Some(x) = get("hardware", "pole_codepage") { if let Some(s) = x.as_str() { cfg.hardware.pole_codepage = s.into(); } }
+    if let Some(x) = get("hardware", "pole_idle_line1") { if let Some(s) = x.as_str() { cfg.hardware.pole_idle_line1 = s.into(); } }
+    if let Some(x) = get("hardware", "pole_idle_line2") { if let Some(s) = x.as_str() { cfg.hardware.pole_idle_line2 = s.into(); } }
     apply_opt_u16(&mut cfg.hardware.pole_usb_vid, "pole_usb_vid");
     apply_opt_u16(&mut cfg.hardware.pole_usb_pid, "pole_usb_pid");
     apply_opt_str(&mut cfg.hardware.pole_usb_serial, "pole_usb_serial");
@@ -1688,6 +1712,56 @@ mod tests {
         loaded.apply_overrides_file();
         assert_eq!(loaded.shop.name, "Obchod A", "first writer's patch must not be clobbered");
         assert_eq!(loaded.mail.owner_email, "owner@example.cz", "second writer's patch must not be clobbered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pole_idle_lines_defaults_and_custom_overrides() {
+        let dir = std::env::temp_dir().join(format!("pos-pole-idle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = dev_cfg();
+        cfg.paths.data_dir = dir.display().to_string();
+        cfg.shop.name = "Večerka U Mostu".into();
+
+        // Both blank -> shop name + "Vítejte!"
+        assert_eq!(
+            cfg.pole_idle_lines(),
+            ("Večerka U Mostu".into(), "Vítejte!".into())
+        );
+
+        // Blank shop name too -> "Vítejte!" on line 1
+        cfg.shop.name = "   ".into();
+        assert_eq!(cfg.pole_idle_lines(), ("Vítejte!".into(), String::new()));
+        cfg.shop.name = "Večerka U Mostu".into();
+
+        // Custom line 1 only -> line 2 stays blank
+        cfg.save_overrides(&serde_json::json!({
+            "hardware": {
+                "pole_idle_line1": "Dobrý den",
+                "pole_idle_line2": ""
+            }
+        }))
+        .unwrap();
+        let mut loaded = dev_cfg();
+        loaded.paths.data_dir = dir.display().to_string();
+        loaded.apply_overrides_file();
+        assert_eq!(loaded.pole_idle_lines(), ("Dobrý den".into(), String::new()));
+
+        // Both custom lines
+        cfg.save_overrides(&serde_json::json!({
+            "hardware": {
+                "pole_idle_line1": "Potraviny Novák",
+                "pole_idle_line2": "Hezký den!"
+            }
+        }))
+        .unwrap();
+        let mut loaded2 = dev_cfg();
+        loaded2.paths.data_dir = dir.display().to_string();
+        loaded2.apply_overrides_file();
+        assert_eq!(
+            loaded2.pole_idle_lines(),
+            ("Potraviny Novák".into(), "Hezký den!".into())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
