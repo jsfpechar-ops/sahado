@@ -8,6 +8,7 @@ const http = require("node:http");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const { stopProcessTree, removeTree } = require("./teardown.cjs");
 
 const APP = path.join(__dirname, "..");
 const OFFICIAL_TEST_EET = "https://pg.trzbyeet.gov.cz/eet/services/EETServiceSOAP/v4";
@@ -73,10 +74,8 @@ async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000, aresUrl, scanne
     await sleep(100);
   }
   const stop = async () => {
-    const gone = new Promise((r) => child.once("exit", r));
-    child.kill();
-    await gone;
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await stopProcessTree(child);
+    await removeTree(dir);
   };
   const receipts = async () => (await get("/api/receipts?limit=100")).receipts;
   const lastText = async () => (await get(`/api/receipts/${(await receipts())[0].receipt_no}`)).text;

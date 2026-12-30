@@ -15,6 +15,7 @@ const http = require("node:http");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const { stopProcessTree, removeTree } = require("./teardown.cjs");
 
 const APP = path.join(__dirname, "..");
 const NOWHERE = "http://127.0.0.1:9/none";
@@ -106,7 +107,7 @@ async function spawnPos(dir, port) {
   for (let i = 0; ; i++) {
     if (await fetch(url + "/api/ready").then((r) => r.ok, () => false)) break;
     if (i > 120) {
-      child.kill();
+      await stopProcessTree(child);
       throw new Error("pos.exe did not become ready within 12s");
     }
     await sleep(100);
@@ -120,12 +121,7 @@ async function spawnPos(dir, port) {
     });
     return { status: r.status, ...(await r.json()) };
   };
-  const stop = async () => {
-    if (child.exitCode !== null) return;
-    const gone = new Promise((r) => child.once("exit", r));
-    child.kill();
-    await gone;
-  };
+  const stop = () => stopProcessTree(child);
   return { pid: child.pid, url, get, post, stop };
 }
 
@@ -133,6 +129,7 @@ test("core POS + EET contract holds end-to-end on the compiled binary", async ()
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pos-core-contract-"));
   const eet = await createMockEet();
   let app;
+  let failure = null;
   try {
     const port = await freePort();
     fs.writeFileSync(path.join(dir, "config.toml"), buildConfig(port, eet.url));
@@ -298,9 +295,17 @@ test("core POS + EET contract holds end-to-end on the compiled binary", async ()
     assert.ok(persisted1 && persisted1.pok_code.startsWith("POK-1-"));
     assert.ok(persisted3 && persisted3.pok_code.startsWith("POK-3-"));
     assert.ok(persisted4 && persisted4.pok_code.startsWith("POK-4-"));
+  } catch (e) {
+    failure = e;
+    throw e;
   } finally {
     await app?.stop();
     await eet.stop();
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    try {
+      await removeTree(dir);
+    } catch (cleanupError) {
+      if (!failure) throw cleanupError;
+      console.error(`cleanup of ${dir} failed: ${cleanupError.message}`);
+    }
   }
 });
