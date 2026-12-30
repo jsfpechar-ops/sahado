@@ -1571,7 +1571,7 @@ pub fn run_yearly_archive(state: &Arc<AppState>) {
         for &year in &years {
             let resumed = {
                 let mut db = state.lock_db()?;
-                crate::archive::resume_interrupted_delete(&mut db, &archive_dir, year)?
+                crate::archive::resume_interrupted_delete(&mut db, &archive_dir, year, mode)?
             };
             if resumed {
                 continue;
@@ -1590,7 +1590,7 @@ pub fn run_yearly_archive(state: &Arc<AppState>) {
         Ok(years) => set_status(state, "archive", "ok", None, &format!("roční archiv vytvořen: {years:?}")),
         Err(e) => {
             tracing::warn!("yearly archive failed: {e}");
-            set_status(state, "archive", "warn", None, &format!("roční archiv selhal: {e}"));
+            set_status(state, "archive", "error", None, &format!("roční archiv selhal: {e}"));
         }
     }
     refresh_archive_blocker(state);
@@ -2790,6 +2790,53 @@ mod tests {
         // recovering one key does not clear the error from another key
         set_status(&state, "last_health", "ok", None, "OK");
         assert_eq!(overall_health(&state), "warn");
+    }
+
+    #[test]
+    fn yearly_archive_keeps_rows_and_reports_error_when_the_marked_zip_is_truncated() {
+        let state = test_state();
+        let dir = std::env::temp_dir().join(format!("pos_ops_yearly_archive_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut cfg = state.write_cfg().unwrap();
+            cfg.server.mode = "production".into();
+            cfg.paths.data_dir = dir.display().to_string();
+        }
+        let this_year = db::prague_now().year();
+        let archive_dir = dir.join("backups").join("archive");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        let name = "archive_production_2021.db.zip";
+        let zipped = crate::archive::zip_bytes("pos.db", b"not really a database").unwrap();
+        std::fs::write(archive_dir.join(name), &zipped[..zipped.len() / 2]).unwrap();
+        {
+            let conn = state.lock_db().unwrap();
+            conn.execute(
+                "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) VALUES (1,1,'2021-06-15T10:00:00+02:00','cash',1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                &format!("INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale) VALUES (2,2,'{this_year}-06-15T10:00:00+02:00','cash',1000)"),
+                [],
+            )
+            .unwrap();
+            db::set_meta(&conn, "archive_deleting_year_2021", name).unwrap();
+        }
+
+        run_yearly_archive(&state);
+
+        let conn = state.lock_db().unwrap();
+        let old_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sales WHERE substr(ts,1,4) = '2021'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old_rows, 1, "the old receipt is kept");
+        assert_eq!(db::get_meta(&conn, "archive_deleting_year_2021").unwrap().as_deref(), Some(name));
+        let level: String = conn
+            .query_row("SELECT level FROM ops_status WHERE key = 'archive'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(level, "error");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
