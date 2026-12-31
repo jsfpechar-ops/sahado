@@ -27,7 +27,9 @@ entered by the user through the app's own UI.** Nobody should ever have to edit
 6. **Restore**: for the technician, `/admin` → Zálohy → "Pro technika": find the
    latest backup, preview it, then confirm; it overwrites the live DB, so an
    explicit confirm is required. No passphrase is asked for.
-7. **Language**: all user-facing UI and messages in Czech, no jargon, no English
+7. **Language**: Vietnamese is the default screen language, Czech is one tap away,
+   and receipts are always Czech. The source text in the code stays Czech; `i18n-vi.js`
+   holds the Vietnamese. No jargon, no English
    error dumps — map EET/SMTP/HTTP errors to short Czech explanations.
 8. **Safe defaults**: with `cloud.enabled=false` and `mail.enabled=false` the
    POS must work fully offline — the defaults stay that way until the user (via

@@ -1,7 +1,9 @@
-// Czech (default, per UX_REQUIREMENTS rule 7) or Vietnamese.
+// Vietnamese (default, per UX_REQUIREMENTS rule 7) or Czech, one tap away.
+// Receipts are always Czech (they are never translated).
 (() => {
   const read = () => { try { return localStorage.getItem("pos_lang"); } catch (e) { return null; } };
-  let lang = read() === "vi" ? "vi" : "cs";
+  let lang = read() === "cs" ? "cs" : "vi";
+  document.documentElement.lang = lang;
 
   const norm = (s) => s.replace(/\s+/g, " ").trim();
   const exact = new Map();
@@ -71,9 +73,25 @@
     if (next !== current) write(next);
   }
 
+  // data-vi="…" on an element whose own text is one text node: that text is shown
+  // in Vietnamese (the value of data-vi) and its Czech text otherwise. Use it where
+  // the same Czech words already have another Vietnamese text in i18n-vi.js.
+  function viText(el) {
+    let slots = seen.get(el);
+    if (!slots) seen.set(el, (slots = {}));
+    const current = el.textContent;
+    let slot = slots.viText;
+    if (!slot || current !== slot.shown) slot = slots.viText = { cs: current, shown: current };
+    const next = lang === "vi" ? el.getAttribute("data-vi") : slot.cs;
+    slot.shown = next;
+    if (next !== current) el.textContent = next;
+  }
+
   function visit(node) {
     if (node.nodeType === 3) {
-      if (node.parentElement && !node.parentElement.closest(SKIP)) swap(node, "text", node.data, (v) => (node.data = v));
+      if (node.parentElement && !node.parentElement.closest(SKIP) && !node.parentElement.hasAttribute("data-vi")) {
+        swap(node, "text", node.data, (v) => (node.data = v));
+      }
       return;
     }
     if (node.nodeType !== 1) return;
@@ -81,6 +99,10 @@
       for (const a of ATTRS) {
         if (node.hasAttribute(a)) swap(node, a, node.getAttribute(a), (v) => node.setAttribute(a, v));
       }
+    }
+    if (node.hasAttribute("data-vi") && node.childNodes.length === 1 && node.firstChild.nodeType === 3) {
+      viText(node);
+      return;
     }
     // An <option> without a value sends its text to the register: pin the Czech.
     if (node.tagName === "OPTION" && !node.hasAttribute("value")) node.setAttribute("value", node.textContent);
@@ -105,6 +127,10 @@
     document.documentElement.lang = next;
     visit(document.documentElement);
     for (const b of document.querySelectorAll(".lang-switch button")) b.classList.toggle("on", b.dataset.lang === next);
+    for (const b of document.querySelectorAll("[data-lang-toggle]")) {
+      b.textContent = NAMES[next === "vi" ? "cs" : "vi"];
+      b.lang = next === "vi" ? "cs" : "vi";
+    }
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -120,6 +146,11 @@
         b.onclick = () => setLang(code);
         box.appendChild(b);
       }
+    }
+    // Settings pages: one button that names the other language.
+    for (const b of document.querySelectorAll("[data-lang-toggle]")) {
+      b.setAttribute("data-noi18n", "");
+      b.onclick = () => setLang(lang === "vi" ? "cs" : "vi");
     }
     setLang(lang);
     new MutationObserver((changes) => {

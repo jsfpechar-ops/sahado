@@ -12,7 +12,8 @@
     opts = opts || {};
     var timeoutMs = opts.timeoutMs || DEFAULT_TIMEOUT_MS;
     var fallback = opts.fallback || NETWORK_MSG;
-    var label = button ? button.textContent : "";
+    // The same nodes go back afterwards, so an icon in the button survives.
+    var label = button ? Array.from(button.childNodes) : [];
     if (button) {
       if (button.disabled) return null;
       button.disabled = true;
@@ -31,7 +32,7 @@
       if (button) {
         button.disabled = false;
         button.removeAttribute("aria-busy");
-        button.textContent = label;
+        if (opts.busy) button.replaceChildren.apply(button, label);
       }
     }
   }

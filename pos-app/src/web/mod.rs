@@ -9,6 +9,8 @@ pub mod static_assets {
     pub const HW_WIZARD_JS: &str = include_str!("static/hw-wizard.js");
     pub const UI_ASYNC_JS: &str = include_str!("static/ui-async.js");
     pub const STYLE_CSS: &str = include_str!("static/style.css");
+    pub const SETTINGS_CSS: &str = include_str!("static/settings.css");
+    pub const SETTINGS_UI_JS: &str = include_str!("static/settings-ui.js");
     pub const ADMIN_HTML: &str = include_str!("static/admin.html");
     pub const SETUP_HTML: &str = include_str!("static/setup.html");
     pub const LOGO_MARK: &[u8] = include_bytes!("static/logo-mark.png");
@@ -41,6 +43,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/hw-wizard.js", get(hw_wizard_js))
         .route("/ui-async.js", get(ui_async_js))
         .route("/style.css", get(style_css))
+        .route("/settings.css", get(settings_css))
+        .route("/settings-ui.js", get(settings_ui_js))
         .route("/favicon.ico", get(logo_mark))
         .route("/logo-mark.png", get(logo_mark))
         .route("/logo-splash.webp", get(logo_splash))
@@ -461,6 +465,26 @@ async fn style_css() -> Response {
             (header::CACHE_CONTROL, "no-store"),
         ],
         static_assets::STYLE_CSS,
+    )
+        .into_response()
+}
+async fn settings_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        static_assets::SETTINGS_CSS,
+    )
+        .into_response()
+}
+async fn settings_ui_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        static_assets::SETTINGS_UI_JS,
     )
         .into_response()
 }
@@ -2646,9 +2670,31 @@ async fn api_ops_events(State(s): State<Arc<AppState>>, Query(q): Query<OpsEvent
     Json(json!({ "events": crate::ops::events(&s, limit, q.code.as_deref()) }))
 }
 
+/// The newer of two RFC3339 backup times (compared as times, not text). None when neither is known or valid.
+fn newest_backup_ts(local: Option<&str>, cloud: Option<&str>) -> Option<String> {
+    let parse = |v: Option<&str>| -> Option<(time::OffsetDateTime, String)> {
+        let v = v?;
+        let dt = time::OffsetDateTime::parse(v, &time::format_description::well_known::Rfc3339).ok()?;
+        Some((dt, v.to_string()))
+    };
+    match (parse(local), parse(cloud)) {
+        (Some(a), Some(b)) => Some(if b.0 > a.0 { b.1 } else { a.1 }),
+        (Some(a), None) => Some(a.1),
+        (None, Some(b)) => Some(b.1),
+        (None, None) => None,
+    }
+}
+
 async fn api_cloud_status(State(s): State<Arc<AppState>>) -> Json<Value> {
     let Ok(cfg) = s.read_cfg().map(|c| c.clone()) else {
         return Json(json!({"error": "interní chyba konfigurace"}));
+    };
+    let (local_ts, cloud_ts) = match s.lock_db() {
+        Ok(conn) => (
+            db::get_meta(&conn, "last_local_backup_ts").ok().flatten(),
+            db::get_meta(&conn, "last_cloud_backup_ts").ok().flatten(),
+        ),
+        Err(_) => (None, None),
     };
     Json(json!({
         "enabled": cfg.cloud.enabled,
@@ -2659,6 +2705,7 @@ async fn api_cloud_status(State(s): State<Arc<AppState>>) -> Json<Value> {
         "github_repo": crate::updater::GITHUB_REPO,
         "version": env!("CARGO_PKG_VERSION"),
         "status": crate::cloud::read_persisted_status(&s),
+        "last_ok_backup": newest_backup_ts(local_ts.as_deref(), cloud_ts.as_deref()),
     }))
 }
 
@@ -4290,6 +4337,23 @@ async fn api_hw_probe_pole(
 mod tests {
     use super::{sanitize_alnum_opt, setup_completeness};
     use std::collections::HashMap;
+
+    #[test]
+    fn newest_backup_ts_compares_times_not_text() {
+        use super::newest_backup_ts;
+        // Same instant written with different offsets: the later instant wins, whatever the text order.
+        assert_eq!(
+            newest_backup_ts(Some("2026-05-01T10:00:00+02:00"), Some("2026-05-01T09:30:00Z")).as_deref(),
+            Some("2026-05-01T10:00:00+02:00")
+        );
+        assert_eq!(
+            newest_backup_ts(Some("2026-05-01T08:00:00Z"), Some("2026-05-01T09:00:00Z")).as_deref(),
+            Some("2026-05-01T09:00:00Z")
+        );
+        assert_eq!(newest_backup_ts(Some("not a time"), None), None);
+        assert_eq!(newest_backup_ts(None, Some("2026-05-01T09:00:00Z")).as_deref(), Some("2026-05-01T09:00:00Z"));
+        assert_eq!(newest_backup_ts(None, None), None);
+    }
 
     #[test]
     fn buyer_text_is_single_line_without_csv_separators() {
