@@ -431,6 +431,33 @@ test("unified add-ons: deposit (extra) and recycling fee (included) highlight in
   assert.equal(addonRows, 2, "both chained add-ons highlighted in POS cart");
   const totalText = await c.page.locator("#pay-bar-total").textContent();
   assert.match(totalText, /128,00/);
+  assert.equal(await c.page.textContent("#item-count"), "2 kusy", "add-ons are not counted as pieces");
+
+  // A scanned piece on position 2 brings its own deposit, which must not count either.
+  assert.equal((await app.post("/api/admin/barcodes", { code: "8594001112223", label: "Pivo 0,5l", price_czk: "25", button_position: 2, vat_rate: b2.vat_rate })).status, 200);
+  await c.scan("8594001112223");
+  assert.equal(await c.page.textContent("#item-count"), "3 kusy");
+  const lastProductRow = () => c.page.locator("#cart .row:not(.is-addon)").last();
+  await lastProductRow().locator(".row-qty-pill").click();
+  await c.shown("qty-modal");
+  await c.page.fill("#qty-value", "3");
+  await c.page.click("#qty-apply");
+  assert.equal(await c.page.textContent("#item-count"), "5 kusů");
+  assert.deepEqual(await c.page.evaluate(() => state.cart.filter((r) => r.is_addon).map((r) => r.qty)), [1, 1, 3], "deposit follows its piece");
+
+  await lastProductRow().locator(".row-del").click();
+  assert.equal(await c.page.textContent("#item-count"), "2 kusy");
+  await c.page.click("#undo-btn");
+  assert.equal(await c.page.textContent("#item-count"), "5 kusů");
+  await lastProductRow().locator(".row-del").click();
+  assert.equal(await c.page.textContent("#item-count"), "2 kusy");
+
+  await c.page.locator("#cart .row:not(.is-addon) .row-del").nth(1).click();
+  assert.equal(await c.page.locator("#cart .row.is-addon").count(), 1);
+  assert.equal(await c.page.textContent("#item-count"), "1 kus");
+  await c.page.click("#undo-btn");
+  assert.equal(await c.page.locator("#cart .row.is-addon").count(), 2);
+  assert.equal(await c.page.textContent("#item-count"), "2 kusy");
 
   await c.page.click("#btn-pay");
   await c.shown("pay-modal");
@@ -1280,4 +1307,234 @@ test("scanner_mode enables počet kusů, scan merge, N×+scan, and row stepper",
     await oc.browser.close();
     await other.stop();
   }
+});
+
+// A shop of its own, so tests with add-ons, a bank account or held answers never share settings.
+async function freshShop(setup, run) {
+  const shop = await startApp({ eetUrl: eet.url, scannerMode: "keyboard_wedge" });
+  try {
+    await setup?.(shop);
+    const cashier = await openCashier(shop);
+    try {
+      await run(cashier, shop);
+      assert.deepEqual(cashier.errors, [], "JavaScript errors");
+    } finally {
+      await cashier.browser.close();
+    }
+  } finally {
+    await shop.stop();
+  }
+}
+
+async function setDeposit(shop, position) {
+  const dep = await shop.post("/api/admin/addons", { name: "Záloha láhev", price_czk: "3", vat_rate: 0, included_in_price: false });
+  assert.equal(dep.status, 200);
+  const b = (await shop.get("/api/admin/buttons")).buttons.find((x) => x.position === position);
+  assert.equal((await shop.post("/api/admin/buttons", { buttons: [{ ...b, recycling_fee_hale: 0, addon_id: dep.addon.id }] })).status, 200);
+}
+
+const cartRows = (page) => page.evaluate(() => state.cart.map((r) => ({ addon: !!r.is_addon, qty: r.qty || 1 })));
+
+test("a deposit leaves the cart only with its product, and Undo brings both back", async () => {
+  await freshShop((shop) => setDeposit(shop, 2), async (c) => {
+    const { page } = c;
+    await c.add("25", 2);
+    assert.equal(await page.locator("#cart .row.is-addon").count(), 1);
+    assert.equal(await page.locator("#cart .row.is-addon .row-del").count(), 0, "a deposit has no ✕ of its own");
+    assert.equal(await page.locator("#cart .row.is-addon .row-qty-pill").count(), 0, "a deposit has no quantity of its own");
+    await page.locator("#cart .row.is-addon .row-qty-static").click();
+    assert.equal(await c.visible("qty-modal"), false, "tapping a deposit's quantity opens nothing");
+    assert.deepEqual(await cartRows(page), [{ addon: false, qty: 1 }, { addon: true, qty: 1 }]);
+
+    await page.locator("#cart .row:not(.is-addon) .row-del").click();
+    assert.deepEqual(await cartRows(page), []);
+    await page.click("#undo-btn");
+    assert.deepEqual(await cartRows(page), [{ addon: false, qty: 1 }, { addon: true, qty: 1 }]);
+  });
+});
+
+test("2 scans + deposit + 1 more = 3 products and 3 deposits (84 Kč), and +/- keeps each deposit in step", async () => {
+  const code = "8594001112223";
+  await freshShop(async (shop) => {
+    await setDeposit(shop, 1);
+    const vat = (await shop.get("/api/admin/buttons")).buttons.find((x) => x.position === 1).vat_rate;
+    assert.equal((await shop.post("/api/admin/barcodes", { code, label: "Pivo 0,5l", price_czk: "25", button_position: 1, vat_rate: vat })).status, 200);
+  }, async (c) => {
+    const { page } = c;
+    await c.scan(code);
+    await c.scan(code);
+    assert.deepEqual(await cartRows(page), [{ addon: false, qty: 2 }, { addon: true, qty: 2 }], "the second scan merges, deposit included");
+
+    await c.add("25", 1);
+    assert.deepEqual(await cartRows(page), [
+      { addon: false, qty: 2 }, { addon: true, qty: 2 },
+      { addon: false, qty: 1 }, { addon: true, qty: 1 },
+    ]);
+    assert.equal(await page.textContent("#item-count"), "3 kusy");
+    assert.match(await page.textContent("#pay-bar-total"), /84,00/);
+
+    await page.locator("#cart .row:not(.is-addon) .row-qty-pill").first().click();
+    await c.shown("qty-modal");
+    await page.click("#qty-plus");
+    await page.click("#qty-apply");
+    assert.deepEqual(await cartRows(page), [
+      { addon: false, qty: 3 }, { addon: true, qty: 3 },
+      { addon: false, qty: 1 }, { addon: true, qty: 1 },
+    ]);
+    assert.match(await page.textContent("#pay-bar-total"), /112,00/);
+
+    await page.locator("#cart .row:not(.is-addon) .row-qty-pill").first().click();
+    await c.shown("qty-modal");
+    await page.click("#qty-minus");
+    await page.click("#qty-minus");
+    await page.click("#qty-apply");
+    assert.deepEqual(await cartRows(page), [
+      { addon: false, qty: 1 }, { addon: true, qty: 1 },
+      { addon: false, qty: 1 }, { addon: true, qty: 1 },
+    ]);
+    assert.match(await page.textContent("#pay-bar-total"), /56,00/);
+    assert.equal(await page.textContent("#item-count"), "2 kusy");
+  });
+});
+
+test("a deposit pair that no longer matches blocks Pay, and a sale when it breaks behind the Pay screen", async () => {
+  await freshShop((shop) => setDeposit(shop, 2), async (c) => {
+    const { page } = c;
+    await c.add("25", 2);
+    await page.evaluate(() => { state.cart = state.cart.filter((r) => !r.is_addon); });
+    await page.click("#btn-pay");
+    await page.waitForFunction(() => /Příplatek nesedí/.test(document.getElementById("toast")?.textContent || ""));
+    assert.equal(await c.visible("pay-modal"), false);
+  });
+
+  await freshShop((shop) => setDeposit(shop, 2), async (c, shop) => {
+    const { page } = c;
+    await c.add("25", 2);
+    await page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await page.evaluate(() => { state.cart = state.cart.filter((r) => !r.is_addon); });
+    const before = (await shop.receipts()).length;
+    await page.click("#pay-confirm");
+    await page.waitForFunction(() => /Příplatek nesedí/.test(document.getElementById("toast")?.textContent || ""));
+    assert.equal((await shop.receipts()).length, before, "nothing is booked");
+  });
+});
+
+test("a barcode answer that arrives after Pay opens changes neither the cart nor the sale", async () => {
+  await freshShop((shop) => shop.post("/api/admin/barcodes", { code: "8590000000028", label: "Kava", vat_rate: 12, price_czk: "35,40", button_position: 1 }), async (c, shop) => {
+    const { page } = c;
+    await c.add("10");
+    const cartBefore = await c.cart();
+    let release;
+    const held = new Promise((r) => (release = r));
+    await page.route(/\/api\/barcode\//, async (r) => { await held; await r.continue(); });
+    await c.scan("8590000000028");
+    await page.click("#btn-pay");
+    await c.shown("pay-modal");
+    assert.equal(await page.textContent("#pay-total"), "10,00 Kč");
+
+    release();
+    await page.waitForFunction(() => /Platba probíhá/.test(document.getElementById("toast")?.textContent || ""));
+    await page.unroute(/\/api\/barcode\//);
+    assert.deepEqual(await c.cart(), cartBefore);
+    assert.equal(await page.textContent("#pay-total"), "10,00 Kč");
+
+    assert.match(await c.pay("cash"), /K ÚHRADĚ:\s+10,00/);
+    assert.equal((await shop.receipts()).length, 1);
+  });
+});
+
+test("a sale whose cart changed behind the Pay screen is not booked at the old amount", async () => {
+  await freshShop(null, async (c, shop) => {
+    const { page } = c;
+    await c.add("10");
+    await page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await page.evaluate(() => { state.cart.push({ ...state.cart[0], label: "Pojistka", price_czk: "5,00" }); });
+    await page.click("#pay-confirm");
+    await page.waitForFunction(() => /Částka se změnila/.test(document.getElementById("toast")?.textContent || ""));
+    assert.equal((await shop.receipts()).length, 0);
+    assert.equal(await page.textContent("#pay-total"), "15,00 Kč");
+
+    await page.click("#pay-confirm");
+    assert.match(await c.finish(), /K ÚHRADĚ:\s+15,00/);
+  });
+});
+
+const withBankAccount = async (shop) => {
+  assert.equal((await shop.post("/api/admin/shop", { bank_account: "19-2000145399/0800" })).status, 200);
+};
+
+test("QR confirm stays off until the code picture has loaded", async () => {
+  await freshShop(withBankAccount, async (c) => {
+    const { page } = c;
+    await c.add("35");
+    let release;
+    const held = new Promise((r) => (release = r));
+    await page.route(/\/api\/qr-payment\?/, async (r) => { await held; await r.continue(); });
+    await page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await page.click("#pm-qr");
+    await page.waitForFunction(() => state.pendingPay.qrNo);
+    assert.equal(await page.isDisabled("#pay-confirm"), true, "no confirm while the picture is pending");
+    assert.equal(await page.textContent("#qr-status"), "Načítám QR kód…");
+
+    release();
+    await page.waitForFunction(() => !document.getElementById("pay-confirm").disabled);
+    assert.equal(await page.evaluate(() => document.getElementById("qr-code").naturalWidth > 0), true);
+    assert.equal(await c.visible("qr-status"), false);
+    await page.unroute(/\/api\/qr-payment\?/);
+  });
+});
+
+test("a QR code that fails to load says so and retries the same reservation", async () => {
+  await freshShop(withBankAccount, async (c) => {
+    const { page } = c;
+    await c.add("35");
+    let broken = true;
+    await page.route(/\/api\/qr-payment\?/, (r) => (broken ? r.fulfill({ status: 500, body: "chyba" }) : r.continue()));
+    await page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await page.click("#pm-qr");
+    await c.shown("qr-retry");
+    assert.equal(await page.isDisabled("#pay-confirm"), true, "no confirm for a code that is not on screen");
+    assert.equal(await page.textContent("#qr-status"), "QR kód se nepodařilo načíst");
+    const reserved = await page.evaluate(() => state.pendingPay.qrNo);
+
+    broken = false;
+    await page.click("#qr-retry");
+    await page.waitForFunction(() => !document.getElementById("pay-confirm").disabled);
+    assert.equal(await c.visible("qr-retry"), false);
+    assert.equal(await page.evaluate(() => state.pendingPay.qrNo), reserved, "the same variable symbol");
+    await page.unroute(/\/api\/qr-payment\?/);
+  });
+});
+
+test("a failed QR picture is fetched again after Card and back to QR for the same total", async () => {
+  await freshShop(withBankAccount, async (c) => {
+    const { page } = c;
+    await c.add("35");
+    let broken = true;
+    let requests = 0;
+    await page.route(/\/api\/qr-payment\?/, (r) => {
+      requests++;
+      return broken ? r.fulfill({ status: 503, body: "" }) : r.continue();
+    });
+    await page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await page.click("#pm-qr");
+    await c.shown("qr-retry");
+    assert.equal(requests, 1);
+    assert.equal(await page.isDisabled("#pay-confirm"), true);
+
+    broken = false;
+    await page.click("#pm-card");
+    await page.click("#pm-qr");
+    for (let i = 0; i < 100 && requests < 2; i++) await sleep(50);
+    assert.equal(requests, 2, "the picture was asked for again");
+    await page.waitForFunction(() => !document.getElementById("pay-confirm").disabled);
+    assert.equal(await page.evaluate(() => document.getElementById("qr-code").naturalWidth > 0), true);
+    assert.equal(await c.visible("qr-retry"), false);
+    await page.unroute(/\/api\/qr-payment\?/);
+  });
 });

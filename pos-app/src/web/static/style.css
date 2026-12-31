@@ -398,7 +398,10 @@ a.topbar-icon-btn { text-decoration: none; }
 .checkout-methods { grid-auto-flow: column; grid-template-columns: none; grid-auto-columns: 1fr; }
 .qr-pad { display: flex; gap: 20px; align-items: center; }
 .qr-pad img { width: 270px; height: 270px; flex: none; border: 1px solid #eceef2; }
+.qr-picture { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 270px; flex: none; }
 .qr-pad p { margin-bottom: 12px; line-height: 1.4; }
+.qr-pad .qr-status { margin: 0; font-weight: 700; color: #334155; text-align: center; }
+.qr-pad .qr-status.err { color: #b00020; }
 
 .received-bar {
   display: flex; align-items: center; justify-content: space-between;

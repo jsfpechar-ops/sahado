@@ -1320,4 +1320,11 @@ window.POS_VI = {
 "Smazat příplatek {0}?": "Xóa phụ phí {0}?",
 "Odebere se ze všeho zboží, kde je nastavený.": "Sẽ gỡ khỏi tất cả hàng hóa đang dùng phụ phí này.",
 "Cena musí být vyšší než příplatek „{0}“ ({1}).": "Giá phải cao hơn phụ phí „{0}“ ({1}).",
+"Platba probíhá — zboží naskenujte znovu po dokončení.": "Đang thanh toán — quét lại hàng sau khi xong thanh toán.",
+"Zboží NEBYLO přidáno. Naskenujte ho znovu.": "CHƯA thêm hàng. Quét lại món này.",
+"Příplatek nesedí s položkou. Odeberte položku křížkem a přidejte ji znovu.": "Phụ phí không khớp với món hàng. Bấm ✕ để xóa món hàng rồi thêm lại.",
+"Částka se změnila, platba NEBYLA uložena. Zkontrolujte částku a potvrďte znovu.": "Số tiền đã đổi, thanh toán CHƯA được lưu. Kiểm tra số tiền rồi xác nhận lại.",
+"Načítám QR kód…": "Đang tải mã QR…",
+"QR kód se nepodařilo načíst": "Không tải được mã QR",
+"Zkusit znovu": "Thử lại",
 };
