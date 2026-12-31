@@ -88,13 +88,12 @@ impl DeviceLane {
         T: Send + 'static,
         F: FnOnce() -> Result<T, HardwareError> + Send + 'static,
     {
-        let deadline = Instant::now() + timeout;
         if self.wedged() {
             return Err(self.error(
                 "předchozí příkaz stále neskončil, zkontrolujte kabel, papír a zapnutí".into(),
             ));
         }
-        let permit = match tokio::time::timeout_at(deadline, self.turn.clone().acquire_owned()).await {
+        let permit = match tokio::time::timeout(timeout, self.turn.clone().acquire_owned()).await {
             Ok(Ok(permit)) => permit,
             _ => {
                 return Err(self.error(format!(
@@ -104,6 +103,7 @@ impl DeviceLane {
             }
         };
 
+        let deadline = Instant::now() + timeout;
         let turn = Turn {
             running_until: self.running_until.clone(),
             _permit: permit,
@@ -469,5 +469,27 @@ mod tests {
         );
         let ok = lane.call(Duration::from_secs(5), || Ok::<_, HardwareError>(1)).await;
         assert_eq!(ok.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn driver_call_returning_just_after_its_timeout_frees_the_lane() {
+        let lane = DeviceLane::new("displej");
+        let late = lane
+            .call(Duration::from_millis(50), || {
+                std::thread::sleep(Duration::from_millis(120));
+                Ok::<_, HardwareError>(1)
+            })
+            .await;
+        assert!(late.is_err());
+
+        let mut recovered = false;
+        for _ in 0..200 {
+            if lane.call(Duration::from_secs(1), || Ok::<_, HardwareError>(2)).await.is_ok() {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(recovered, "the lane must accept the next job once the late call returns");
     }
 }
