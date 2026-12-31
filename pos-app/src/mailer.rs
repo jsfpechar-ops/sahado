@@ -482,7 +482,7 @@ async fn send_email_via_cloud_worker(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|e| format!("http client: {e}"))?;
+        .map_err(|e| plain_mail_failure(None, &format!("http client: {e}")))?;
     let resp = client
         .post(&url)
         .header("X-Device-Id", cfg.cloud.device_id.trim())
@@ -491,7 +491,9 @@ async fn send_email_via_cloud_worker(
         .send()
         .await
         .map_err(|e| {
-            format!("E-mail přes cloud se neodeslal. Zkontrolujte internet a připojení záloh. (Pro technika: {e})")
+            let raw = e.to_string();
+            tracing::warn!("cloud mail relay unreachable: {raw}");
+            plain_mail_failure(None, &raw)
         })?;
     if !resp.status().is_success() {
         let status = resp.status();
@@ -500,11 +502,43 @@ async fn send_email_via_cloud_worker(
             .ok()
             .and_then(|v| v.get("error").and_then(serde_json::Value::as_str).map(str::to_string))
             .unwrap_or(text);
-        return Err(format!(
-            "E-mail přes cloud se neodeslal ({status}): {detail}"
-        ));
+        tracing::warn!("cloud mail relay rejected the e-mail (HTTP {status}): {detail}");
+        return Err(plain_mail_failure(Some(status.as_u16()), &detail));
     }
     Ok(())
+}
+
+/// Plain Czech for a failed e-mail send, shown on the shopkeeper's screen. `status` is
+/// the HTTP status of the answer, when there was one, and `detail` the raw provider or
+/// transport text. The raw text belongs in the log, never on the screen.
+fn plain_mail_failure(status: Option<u16>, detail: &str) -> String {
+    let provider = status_after(detail, "rejected email (").or(status);
+    let text = detail.to_lowercase();
+    let msg = match provider {
+        Some(401 | 403) => "E-mailová služba odmítla přihlášení. Požádejte technika, ať zkontroluje klíč e-mailové služby.",
+        Some(422) => "E-mailová služba odmítla adresu odesílatele nebo příjemce. Zkontrolujte e-mail účetní v Nastavení.",
+        Some(429) => "E-mailová služba má dočasně limit na počet zpráv. Zkuste to za chvíli znovu.",
+        Some(500..=599) => "E-mailová služba má dočasné potíže. Zkuste to později.",
+        Some(_) => "E-mailová služba zprávu odmítla. Zkuste to znovu, a když to nepůjde, zavolejte technika.",
+        None if text.contains("535") || text.contains("authentication") || text.contains("credentials") || text.contains("password") => {
+            "Přihlášení k e-mailu selhalo. Zkontrolujte e-mail a heslo pro aplikace v Nastavení."
+        }
+        None if text.contains("timed out") || text.contains("timeout") => {
+            "E-mailový server neodpověděl včas. Zkontrolujte internet a zkuste to znovu."
+        }
+        None if text.contains("dns") || text.contains("lookup") || text.contains("connect") || text.contains("unreachable") => {
+            "Nepodařilo se spojit s e-mailovým serverem. Zkontrolujte internet."
+        }
+        None => "E-mail se neodeslal. Zkuste to znovu, a když to nepůjde, zavolejte technika.",
+    };
+    msg.to_string()
+}
+
+/// The three digits right after the first `marker` in `text`, read as an HTTP status.
+fn status_after(text: &str, marker: &str) -> Option<u16> {
+    let rest = text.split(marker).nth(1)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).take(3).collect();
+    digits.parse().ok()
 }
 
 fn subject_with_firm(shop_name: &str, subject: &str) -> String {
@@ -574,9 +608,14 @@ async fn send_email_to(
         .subject(&full_subject)
         .multipart(multi)
         .map_err(|e| e.to_string())?;
-    let transport = build_transport(cfg)?;
+    let transport = build_transport(cfg).map_err(|e| {
+        tracing::error!("smtp transport could not be built: {e}");
+        plain_mail_failure(None, &e)
+    })?;
     transport.send(msg).await.map_err(|e| {
-        format!("E-mail se neodeslal. Zkontrolujte internet, svůj e-mail a heslo pro aplikace. (Pro technika: {e})")
+        let raw = e.to_string();
+        tracing::warn!("smtp send failed: {raw}");
+        plain_mail_failure(None, &raw)
     })?;
     Ok(())
 }
@@ -808,7 +847,7 @@ pub fn plan_missing_reports_for(
     conn: &Connection,
     today: Date,
     quarterly: bool,
-    is_vat_payer: bool,
+    fallback_vat_payer: bool,
 ) -> DbResult<Vec<PlannedReport>> {
     let mut planned = Vec::new();
     // P2-12: if accountant mail was turned on at a known date, skip periods
@@ -831,7 +870,7 @@ pub fn plan_missing_reports_for(
                 continue;
             }
         }
-        let (vat, files) = period_csv_files(conn, &months, is_vat_payer)?;
+        let (vat, files) = period_csv_files(conn, &months, fallback_vat_payer)?;
         let attachments: Vec<StoredAttachment> = files
             .into_iter()
             .map(|(name, content_utf8)| StoredAttachment { name, content_utf8 })
@@ -2246,5 +2285,61 @@ mod tests {
         assert_eq!(cell_of(prehled, ';', "CELKEM_MESIC", "Pocet_uctenek"), "2");
         assert_eq!(hale_of(&cell_of(prehled, ';', "CELKEM_MESIC", "Storna_celkem")), -121_000);
         assert_eq!(hale_of(&cell_of(prehled, ';', "CELKEM_MESIC", "Trzba_celkem_s_DPH")), 0);
+    }
+
+    #[test]
+    fn mail_failures_read_as_plain_czech_without_provider_details() {
+        let cases = [
+            (Some(502), r#"brevo rejected email (401): {"code":"unauthorized","message":"Key not found"}"#, "odmítla přihlášení"),
+            (Some(502), r#"resend rejected email (403): {"name":"forbidden"}"#, "odmítla přihlášení"),
+            (Some(502), r#"brevo rejected email (422): {"message":"sender not verified"}"#, "adresu odesílatele"),
+            (Some(502), r#"brevo rejected email (429): {"message":"Too many requests"}"#, "limit na počet zpráv"),
+            (Some(502), "resend rejected email (500): internal error", "dočasné potíže"),
+            (None, "permanent error (535): 5.7.8 Authentication credentials invalid", "Přihlášení k e-mailu selhalo"),
+            (None, "Connection timed out after 30 seconds", "neodpověděl včas"),
+        ];
+        for (status, raw, expected) in cases {
+            let msg = plain_mail_failure(status, raw);
+            assert!(msg.contains(expected), "{raw} -> {msg}");
+            for leak in ["401", "403", "422", "429", "500", "502", "535", "HTTP", "brevo", "resend", "Key not found", "Too many", "sender not verified", "5.7.8", "timed out after"] {
+                assert!(!msg.contains(leak), "{raw} leaked {leak} into {msg}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_rejection_reaches_the_shopkeeper_without_provider_details() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let app = Router::new().route(
+            "/api/mail/send",
+            post(|| async {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "error": "brevo rejected email (401): {\"message\":\"Key not found\"}"
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = Config::load().unwrap();
+        cfg.server.mode = "production".into();
+        cfg.mail.smtp_user.clear();
+        cfg.mail.smtp_password.clear();
+        cfg.mail.accountant_email = "ucetni@example.cz".into();
+        cfg.cloud.enabled = true;
+        cfg.cloud.worker_url = format!("http://{addr}");
+        cfg.cloud.device_id = "shop-01".into();
+        cfg.cloud.device_key = "dev-secret-key".into();
+
+        let err = send_report(&cfg, "Test", "Telo", vec![]).await.unwrap_err();
+        srv.abort();
+        assert!(err.contains("odmítla přihlášení"), "{err}");
+        assert!(!err.contains("401") && !err.contains("brevo") && !err.contains("Key not found"), "{err}");
     }
 }
