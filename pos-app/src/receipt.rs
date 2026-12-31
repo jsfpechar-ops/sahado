@@ -170,7 +170,12 @@ fn render_receipt_inner(cfg: &Config, sale: &Sale, is_copy: bool) -> String {
         } else {
             format!("  Sleva ({})", it.discount_label.trim())
         };
-        wrapped(&mut lines, &it.label);
+        let display_label = if it.is_addon {
+            format!("+ {}", it.label)
+        } else {
+            it.label.clone()
+        };
+        wrapped(&mut lines, &display_label);
         let qty_text = format!("  {qty} ks x {}", fmt_czk_comma(orig_unit_hale));
         let item_mode = if is_vat_payer { kind } else { DocKind::SaleReceipt };
         match item_mode {
@@ -935,6 +940,38 @@ mod tests {
         // Sale without any electronics prints no RP lines at all.
         let plain = render_receipt(&cfg80, &test_sale(10_000));
         assert!(!plain.contains("recykl. příspěvku"), "{plain}");
+    }
+
+    #[test]
+    fn chained_addon_lines_are_highlighted_with_plus_prefix_on_receipt() {
+        let mut cfg = test_cfg();
+        cfg.hardware.printer_cols = 42;
+        let mut sale = test_sale(2_800);
+        sale.items = vec![
+            SaleItemInput {
+                position: 1,
+                label: "Pivo 0,5l".into(),
+                vat_rate: 12,
+                qty: 1,
+                line_hale: 2_500,
+                ..Default::default()
+            },
+            SaleItemInput {
+                position: 0,
+                label: "Záloha láhev".into(),
+                vat_rate: 0,
+                qty: 1,
+                line_hale: 300,
+                is_addon: true,
+                ..Default::default()
+            },
+        ];
+        let txt = render_receipt(&cfg, &sale);
+        assert!(txt.contains("Pivo 0,5l\n"), "{txt}");
+        assert!(txt.contains("+ Záloha láhev\n"), "{txt}");
+        for line in txt.lines() {
+            assert!(line.chars().count() <= cfg.hardware.printer_cols, "line too wide: {line:?}");
+        }
     }
 
     #[test]

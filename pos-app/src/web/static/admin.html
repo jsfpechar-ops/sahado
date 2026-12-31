@@ -226,9 +226,15 @@
       <div class="seg glass" role="tablist" aria-label="Zboží" id="zbozi-tabs">
         <button role="tab" id="tab-goods" data-tab="goods" aria-selected="true" aria-controls="panel-goods" class="on">Na pokladně</button>
         <button role="tab" id="tab-barcodes" data-tab="barcodes" aria-selected="false" aria-controls="panel-barcodes"><i data-ic="scan-barcode"></i>Čárové kódy</button>
+        <button role="tab" id="tab-addons" data-tab="addons" aria-selected="false" aria-controls="panel-addons">Příplatky</button>
       </div>
       <div id="panel-goods" role="tabpanel" aria-labelledby="tab-goods">
         <div id="goods-list"></div>
+      </div>
+      <div id="panel-addons" role="tabpanel" aria-labelledby="tab-addons" hidden>
+        <p class="cap" style="margin:0 0 16px">Zálohy na obaly nebo recyklační příspěvky. Přiřaďte je u zboží — pokladna je pak přidá automaticky.</p>
+        <div class="say cap sb" id="addons-msg" role="status"></div>
+        <section class="card list" id="addons-list"></section>
       </div>
       <div id="panel-barcodes" role="tabpanel" aria-labelledby="tab-barcodes" hidden>
         <div class="search glass">
@@ -257,6 +263,10 @@
       <div data-dock="goods">
         <div class="say cap" id="goods-result" role="status" style="color:var(--text-primary)"><i data-ic="pencil"></i><span>Zboží změníte klepnutím</span></div>
         <button id="btn-goods-add" class="btn cta"><i data-ic="plus"></i>Přidat zboží</button>
+      </div>
+      <div data-dock="addons" hidden>
+        <div class="say cap" id="addons-dock-hint" role="status" style="color:var(--text-primary)"><i data-ic="pencil"></i><span>Příplatek změníte klepnutím</span></div>
+        <button id="btn-addon-add" class="btn cta"><i data-ic="plus"></i>Přidat příplatek</button>
       </div>
     </div>
   </section>
@@ -450,7 +460,7 @@
       </div>
       <div class="f"><label id="g-vat-lbl">DPH</label><div class="seg glass" id="g-vat" role="group" aria-labelledby="g-vat-lbl" style="margin:0"></div></div>
       <details style="margin-top:16px">
-        <summary class="more">Zobrazení, obrázek, recyklace<i data-ic="chevron-down"></i></summary>
+        <summary class="more">Zobrazení, obrázek, příplatek<i data-ic="chevron-down"></i></summary>
         <div class="card">
           <label class="switch"><span class="sb">Ukazovat na pokladně</span><span class="sp"></span><input type="checkbox" class="sw" id="g-active" role="switch"></label>
           <div class="f"><label>Obrázek (nemusí být)</label>
@@ -461,7 +471,7 @@
               <button type="button" id="g-image-remove" class="btn hidden">Odebrat</button>
             </div>
           </div>
-          <div class="f"><label for="g-rp">Recyklační příspěvek v Kč za 1 ks (jen elektro, jinak prázdné)</label><input id="g-rp" class="in" inputmode="decimal" placeholder="např. 1,50"></div>
+          <div class="f"><label for="g-addon">Příplatek (záloha, recyklace)</label><select id="g-addon" class="in"></select></div>
           <div class="f"><label for="g-max">Zeptat se, když je cena vyšší než (Kč)</label><input id="g-max" class="in" inputmode="numeric"></div>
           <div class="f">
             <button type="button" id="g-rename-open" class="btn">Přejmenovat skupinu</button>
@@ -492,9 +502,9 @@
       <div class="f"><label for="adm-bc-price">Cena v Kč (prázdné = napíšete ji při prodeji)</label><input id="adm-bc-price" class="in" inputmode="decimal" placeholder="např. 35,00"></div>
       <div class="f"><label for="adm-bc-btn">Druh zboží</label><select id="adm-bc-btn" class="in"></select></div>
       <details style="margin-top:16px">
-        <summary class="more">Recyklační příspěvek<i data-ic="chevron-down"></i></summary>
+        <summary class="more">Příplatek<i data-ic="chevron-down"></i></summary>
         <div class="card">
-          <div class="f"><label for="adm-bc-rp">Recyklační příspěvek v Kč za 1 ks (jen elektro, jinak prázdné)</label><input id="adm-bc-rp" class="in" inputmode="decimal" placeholder="např. 1,50"></div>
+          <div class="f"><label for="adm-bc-addon">Příplatek (záloha, recyklace)</label><select id="adm-bc-addon" class="in"></select></div>
         </div>
       </details>
       <div class="say cap sb" id="adm-bc-res" role="status"></div>
@@ -503,6 +513,26 @@
         <button type="button" id="btn-bc-save" class="btn cta">Uložit</button>
       </div>
       <button type="button" id="btn-bc-delete" class="btn del" hidden style="margin-top:16px;width:100%">Smazat</button>
+    </div>
+  </div>
+</div>
+
+<!-- Add-on window (příplatky: záloha, recyklační příspěvek) -->
+<div id="addon-modal" class="sui layer hidden">
+  <div class="dim">
+    <div class="sheet glass" role="dialog" aria-modal="true" aria-labelledby="addon-title">
+      <h2 class="head" id="addon-title">Přidat příplatek</h2>
+      <div class="f" style="margin-top:16px"><label for="addon-name">Název</label><input id="addon-name" class="in" maxlength="40" placeholder="např. Záloha láhev nebo Recyklační příspěvek"></div>
+      <div class="f"><label for="addon-price">Cena v Kč</label><input id="addon-price" class="in" inputmode="decimal" placeholder="např. 3,00"></div>
+      <div class="f"><label id="addon-vat-lbl">DPH</label><div class="seg glass" id="addon-vat" role="group" aria-labelledby="addon-vat-lbl" style="margin:0"></div></div>
+      <label class="switch" style="margin-top:16px"><span class="sb">Zahrnuto v ceně zboží</span><span class="sp"></span><input type="checkbox" class="sw" id="addon-included" role="switch"></label>
+      <div class="cap" style="margin-top:8px">Zapněte pro recyklační příspěvek elektro (odečte se z ceny zboží). Pro zálohu na obal nechte vypnuté (přičte se navíc).</div>
+      <div class="say cap sb" id="addon-res" role="status"></div>
+      <div class="two">
+        <button type="button" id="btn-addon-cancel" class="btn">Zrušit</button>
+        <button type="button" id="btn-addon-save" class="btn cta">Uložit</button>
+      </div>
+      <button type="button" id="btn-addon-delete" class="btn del" hidden style="margin-top:16px;width:100%">Smazat</button>
     </div>
   </div>
 </div>
@@ -1430,7 +1460,7 @@ function openBarcode(it) {
   $("adm-bc-code").readOnly = !!it; // another code is another product
   $("adm-bc-label").value = it ? it.label : "";
   $("adm-bc-price").value = it && it.price_hale ? fmtHale(it.price_hale).replace(" Kč", "") : "";
-  $("adm-bc-rp").value = it && it.recycling_fee_hale ? fmtHale(it.recycling_fee_hale).replace(" Kč", "") : "";
+  populateAddonSelect($("adm-bc-addon"), it ? it.addon_id : null, "Podle druhu zboží (žádný)");
   $("adm-bc-btn").value = it ? `${it.button_position}:${it.vat_rate}` : "";
   $("btn-bc-delete").hidden = !it;
   setSay("adm-bc-res", null, "");
@@ -1489,7 +1519,7 @@ $("btn-bc-save").onclick = async () => {
         code: $("adm-bc-code").value.trim(),
         label: $("adm-bc-label").value.trim(),
         price_czk: $("adm-bc-price").value.trim() || null,
-        recycling_fee_czk: $("adm-bc-rp").value.trim() || null,
+        addon_id: $("adm-bc-addon").value ? parseInt($("adm-bc-addon").value, 10) : null,
         button_position: parseInt(posStr, 10) || 1,
         vat_rate: parseInt(vatStr, 10) || 0,
       }),
@@ -1558,6 +1588,157 @@ $("btn-bc-import").onclick = async () => {
   $("adm-bc-csv").value = "";
   loadBarcodesAdmin();
 };
+/* --- Add-ons (příplatky: záloha na obal, recyklační příspěvek) --- */
+let adminAddons = [];
+let addonEditing = null;
+let addonRelease = null;
+
+function addonOptionText(a) {
+  const price = fmtHale(a.price_hale);
+  return a.included_in_price
+    ? `${a.name} (${price} v ceně, DPH ${a.vat_rate} %)`
+    : `${a.name} (+${price}, DPH ${a.vat_rate} %)`;
+}
+
+function populateAddonSelect(sel, selectedId, emptyLabel) {
+  const opts = [new Option(emptyLabel || "Žádný", "")];
+  for (const a of adminAddons) {
+    opts.push(new Option(addonOptionText(a), String(a.id)));
+  }
+  sel.replaceChildren(...opts);
+  sel.value = selectedId ? String(selectedId) : "";
+}
+
+function chooseAddonVat(rate) {
+  document.querySelectorAll("#addon-vat button").forEach((b) => {
+    const on = Number(b.dataset.rate) === rate;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
+  slideChoice($("addon-vat"));
+}
+
+async function loadAddons() {
+  try {
+    const d = await (await fetch("/api/admin/addons")).json();
+    adminAddons = d.addons || [];
+  } catch (_) {
+    adminAddons = [];
+  }
+  const box = $("addons-list");
+  if (!box) return;
+  box.replaceChildren();
+  if (!adminAddons.length) {
+    const p = document.createElement("div");
+    p.className = "it";
+    const c = document.createElement("div");
+    c.className = "cap";
+    c.textContent = "Zatím nemáte žádné příplatky. Přidejte např. Záloha láhev (3 Kč, 0 %) nebo Recyklační příspěvek (4 Kč, 21 %).";
+    p.append(c);
+    box.append(p);
+    return;
+  }
+  for (const a of adminAddons) {
+    const row = document.createElement("div");
+    row.className = "it";
+    const m = document.createElement("div");
+    m.className = "m";
+    const name = document.createElement("div");
+    name.className = "sb";
+    name.dataset.noi18n = "";
+    name.textContent = a.name;
+    const meta = document.createElement("div");
+    meta.className = "cap";
+    meta.textContent = `${fmtHale(a.price_hale)} · DPH ${a.vat_rate} % · ${a.included_in_price ? "v ceně zboží" : "přičte se k ceně"}`;
+    m.append(name, meta);
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn sm";
+    btn.textContent = "Změnit";
+    btn.onclick = () => openAddon(a);
+    row.append(m, btn);
+    box.append(row);
+  }
+}
+
+function openAddon(a) {
+  addonEditing = a;
+  $("addon-title").textContent = a ? "Změnit příplatek" : "Přidat příplatek";
+  $("addon-name").value = a ? a.name : "";
+  $("addon-price").value = a ? fmtHale(a.price_hale).replace(" Kč", "") : "";
+  $("addon-vat").replaceChildren(...vatRates.map((rate) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.rate = rate;
+    btn.textContent = `${rate} %`;
+    btn.onclick = () => chooseAddonVat(rate);
+    return btn;
+  }));
+  chooseAddonVat(a ? a.vat_rate : 0);
+  $("addon-included").checked = !!(a && a.included_in_price);
+  $("btn-addon-delete").hidden = !a;
+  setSay("addon-res", null, "");
+  $("addon-modal").classList.remove("hidden");
+  addonRelease = holdFocus($("addon-modal").querySelector(".sheet"), closeAddon);
+  $("addon-name").focus();
+}
+
+function closeAddon() {
+  $("addon-modal").classList.add("hidden");
+  if (addonRelease) { addonRelease(); addonRelease = null; }
+}
+
+$("btn-addon-add").onclick = () => openAddon(null);
+$("btn-addon-cancel").onclick = closeAddon;
+$("btn-addon-save").onclick = async () => {
+  const name = $("addon-name").value.trim();
+  const price_czk = $("addon-price").value.trim();
+  if (!name) { setSay("addon-res", false, "Napište název příplatku."); return; }
+  if (!price_czk) { setSay("addon-res", false, "Napište cenu příplatku v Kč."); return; }
+  const vat_rate = Number(document.querySelector("#addon-vat .on")?.dataset.rate ?? 0);
+  const included_in_price = $("addon-included").checked;
+  const out = await posAction($("btn-addon-save"), { busy: "Ukládám…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/addons", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify({
+        id: addonEditing ? addonEditing.id : null,
+        name,
+        price_czk,
+        vat_rate,
+        included_in_price,
+      }),
+    }, signal);
+    return { ok, message: ok ? "Uloženo." : `Chyba: ${data.error || "neplatné údaje"}` };
+  });
+  if (!out) return;
+  if (!out.ok) { setSay("addon-res", false, out.message); return; }
+  closeAddon();
+  setSay("addons-msg", true, out.message);
+  await loadAddons();
+  await loadGoods();
+};
+
+$("btn-addon-delete").onclick = async () => {
+  const a = addonEditing;
+  if (!a) return;
+  const ok = await posConfirm({ title: `Smazat příplatek ${a.name}?`, body: "Odebere se ze všeho zboží, kde je nastavený.", ok: "Smazat", cancel: "Ne, nechat", danger: true });
+  if (!ok) return;
+  const out = await posAction($("btn-addon-delete"), { busy: "Mažu…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const { ok: dok, data } = await posJson(`/api/admin/addons/${a.id}`, {
+      method: "DELETE",
+      headers: { "X-Requested-With": "pos-ui" },
+    }, signal);
+    return { ok: dok, message: dok ? "Smazáno." : (data.error || "Smazání selhalo.") };
+  });
+  if (!out) return;
+  if (!out.ok) { setSay("addon-res", false, out.message); return; }
+  closeAddon();
+  setSay("addons-msg", true, out.message);
+  await loadAddons();
+  await loadGoods();
+};
+
 /* --- Goods: shown as on the register, click one to change it --- */
 let goods = [];
 let vatRates = [21, 12, 0];
@@ -1587,7 +1768,11 @@ function nextNewGoods(groupName) {
 const groupFull = (name) => goods.filter((x) => x.group === name && x.active).length >= 15;
 
 async function loadGoods() {
-  const d = await (await fetch("/api/admin/buttons")).json();
+  const [d] = await Promise.all([
+    fetch("/api/admin/buttons").then((r) => r.json()),
+    loadAddons(),
+  ]);
+  const addonById = new Map(adminAddons.map((a) => [a.id, a]));
   const all = d.buttons || [];
   maxButtonPos = all.reduce((m, b) => Math.max(m, b.position), 0);
   spareGoods = all.filter(isLegacySpare);
@@ -1617,7 +1802,9 @@ async function loadGoods() {
       lbl.textContent = b.label;
       const cap = document.createElement("span");
       cap.className = "cap";
-      cap.textContent = b.active ? `DPH ${b.vat_rate} %` : "skryté";
+      const ad = b.addon_id ? addonById.get(b.addon_id) : null;
+      const adTxt = ad ? ` · ${ad.included_in_price ? "vč." : "+"} ${fmtHale(ad.price_hale)}` : "";
+      cap.textContent = b.active ? `DPH ${b.vat_rate} %${adTxt}` : "skryté";
       tile.append(lbl, cap);
       if (b.image) {
         const img = document.createElement("img");
@@ -1665,7 +1852,7 @@ function editGoods(b, isNew) {
   }));
   chooseVat(b.vat_rate);
   $("g-active").checked = b.active;
-  $("g-rp").value = b.recycling_fee_hale ? fmtHale(b.recycling_fee_hale).replace(" Kč", "") : "";
+  populateAddonSelect($("g-addon"), b.addon_id, "Žádný");
   $("g-max").value = b.typical_max_czk;
   $("g-image").value = "";
   showPicture(b.image || "");
@@ -1744,12 +1931,7 @@ $("g-save").onclick = async () => {
   const group = $("g-group").value === "+" ? $("g-group-new").value.trim() : $("g-group").value;
   if ($("g-group").value === "+" && !group) { $("g-result").textContent = "Napište název nové skupiny."; return; }
   if (!$("g-label").value.trim()) { $("g-result").textContent = "Napište název zboží."; return; }
-  const rpRaw = $("g-rp").value.trim().replace(/\s*(Kč|Kc)\s*$/i, "").replace(/\s+/g, "").replace(",", ".");
-  let rpHale = 0;
-  if (rpRaw !== "") {
-    if (!/^\d+(\.\d{1,2})?$/.test(rpRaw)) { $("g-result").textContent = "Recyklační příspěvek napište jako částku v Kč (např. 1,50)."; return; }
-    rpHale = Math.round(Number(rpRaw) * 100);
-  }
+  const addonId = $("g-addon").value ? parseInt($("g-addon").value, 10) : null;
   const out = await posAction($("g-save"), { busy: "Ukládám…", fallback: "Pokladna neodpovídá." }, async () => {
     const error = await saveGoods([{
       position: editedGoods.position,
@@ -1757,7 +1939,8 @@ $("g-save").onclick = async () => {
       group,
       vat_rate: Number(document.querySelector("#g-vat .on").dataset.rate),
       typical_max_czk: parseInt($("g-max").value.replace(/\s/g, ""), 10) || editedGoods.typical_max_czk,
-      recycling_fee_hale: rpHale,
+      recycling_fee_hale: 0,
+      addon_id: addonId,
       active: $("g-active").checked,
       image: picture,
     }]);
@@ -1798,11 +1981,11 @@ $("g-rename-save").onclick = async () => {
 
 /* --- One page per settings view: hash -> page, tabs inside firma and zbozi --- */
 const VIEWS = { dnes: "Dnešní přehled", nastaveni: "Nastavení", firma: "Firma a EET", eet: "Firma a EET", dph: "Firma a EET",
-  zbozi: "Zboží", carove: "Zboží", tiskarna: "Zařízení", qr: "QR platba", ucetni: "E-mail účetní", zalohy: "Zálohy", technik: "Pro technika" };
-const PAGE_OF = { nastaveni: "nastaveni", firma: "firma", eet: "firma", dph: "firma", zbozi: "zbozi", carove: "zbozi",
+  zbozi: "Zboží", carove: "Zboží", priplatky: "Zboží", tiskarna: "Zařízení", qr: "QR platba", ucetni: "E-mail účetní", zalohy: "Zálohy", technik: "Pro technika" };
+const PAGE_OF = { nastaveni: "nastaveni", firma: "firma", eet: "firma", dph: "firma", zbozi: "zbozi", carove: "zbozi", priplatky: "zbozi",
   tiskarna: "tiskarna", qr: "qr", ucetni: "ucetni", zalohy: "zalohy", technik: "technik" };
 const FIRMA_TAB = { company: "firma", eet: "eet", dph: "dph" };
-const ZBOZI_TAB = { goods: "zbozi", barcodes: "carove" };
+const ZBOZI_TAB = { goods: "zbozi", barcodes: "carove", addons: "priplatky" };
 let hwScannerOn = null; // null = not known yet
 
 function currentView() {
@@ -1862,8 +2045,12 @@ function selectZboziTab(tab) {
   slideChoice($("zbozi-tabs"));
   $("panel-goods").hidden = tab !== "goods";
   $("panel-barcodes").hidden = tab !== "barcodes";
-  $("zbozi-dock").hidden = tab !== "goods";
-  $("zbozi-main").classList.toggle("bar", tab === "goods");
+  $("panel-addons").hidden = tab !== "addons";
+  const showDock = tab === "goods" || tab === "addons";
+  $("zbozi-dock").hidden = !showDock;
+  $("zbozi-dock").querySelector('[data-dock="goods"]').hidden = tab !== "goods";
+  $("zbozi-dock").querySelector('[data-dock="addons"]').hidden = tab !== "addons";
+  $("zbozi-main").classList.toggle("bar", showDock);
 }
 
 // Dock with only a button: solo. A line with text in it: the bar is wider.
@@ -1888,10 +2075,11 @@ function showView() {
   if (PAGE_OF[view] === "firma") selectFirmaTab(FIRMA_TAB[view] || "company");
   if (PAGE_OF[view] === "zbozi") {
     // Without a scanner the barcode tab is hidden and #carove opens the goods tab.
-    $("zbozi-tabs").hidden = hwScannerOn === false;
-    const tab = view === "carove" && hwScannerOn !== false ? "barcodes" : "goods";
+    $("tab-barcodes").hidden = hwScannerOn === false;
+    const tab = view === "priplatky" ? "addons" : (view === "carove" && hwScannerOn !== false ? "barcodes" : "goods");
     selectZboziTab(tab);
     if (tab === "barcodes") loadBarcodesAdmin();
+    if (tab === "addons") loadAddons();
     loadHardwareFlags();
   }
   if (view === "technik") refreshOps();
@@ -1901,6 +2089,7 @@ addEventListener("hashchange", () => {
   // Back in the browser: a window of the old page must not stay over the new one.
   closeGoods();
   closeBarcode();
+  closeAddon();
   showView();
 });
 
@@ -2335,41 +2524,70 @@ function renderAutoZControls(ap, fromPoll = true, syncOwnerEmail = false) {
   }
 }
 
+let autoZPending = null;
+
 async function saveAutoZSettings(includeOwnerEmail = false) {
   const enabled = $("z-auto-enabled").checked;
   const daily_email = $("z-auto-email").checked;
-  const monthly_print = $("z-auto-monthly").checked;
-  const hour = Number($("z-auto-hour").value);
   $("z-auto-hour").disabled = !enabled && !daily_email;
   $("z-auto-owner-wrap").classList.toggle("hidden", !daily_email);
 
-  const payload = { enabled, hour, daily_email, monthly_print };
-  if (includeOwnerEmail) {
-    payload.owner_email = $("z-auto-owner-email").value.trim();
+  if (autoZSaving > 0) {
+    autoZPending = { includeOwnerEmail: Boolean(autoZPending?.includeOwnerEmail || includeOwnerEmail) };
+    return;
   }
-  const st = $("z-auto-status");
-  st.className = "muted";
-  st.textContent = "ukládám…";
-  const seq = ++autoZSeq;
+
+  let next = { includeOwnerEmail };
   autoZSaving++;
   try {
-    const r = await fetch("/api/admin/daily-report/auto", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-      body: JSON.stringify(payload),
-    });
-    const d = await r.json().catch(() => ({}));
-    if (seq !== autoZSeq) return;
-    if (!r.ok) {
-      st.className = "err";
-      st.textContent = d.error || "Nepodařilo se uložit.";
-      return;
-    }
-    renderAutoZControls(d, false, includeOwnerEmail);
-  } catch (_) {
-    if (seq === autoZSeq) {
-      st.className = "err";
-      st.textContent = "Nepodařilo se uložit.";
+    while (next) {
+      const incEmail = next.includeOwnerEmail;
+      next = null;
+      const curEnabled = $("z-auto-enabled").checked;
+      const curDailyEmail = $("z-auto-email").checked;
+      const curMonthlyPrint = $("z-auto-monthly").checked;
+      const hour = Number($("z-auto-hour").value);
+      $("z-auto-hour").disabled = !curEnabled && !curDailyEmail;
+      $("z-auto-owner-wrap").classList.toggle("hidden", !curDailyEmail);
+
+      const payload = { enabled: curEnabled, hour, daily_email: curDailyEmail, monthly_print: curMonthlyPrint };
+      if (incEmail) {
+        payload.owner_email = $("z-auto-owner-email").value.trim();
+      }
+      const st = $("z-auto-status");
+      st.className = "muted";
+      st.textContent = "ukládám…";
+      const seq = ++autoZSeq;
+      try {
+        const r = await fetch("/api/admin/daily-report/auto", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+          body: JSON.stringify(payload),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (autoZPending) {
+          next = autoZPending;
+          autoZPending = null;
+          continue;
+        }
+        if (seq !== autoZSeq) continue;
+        if (!r.ok) {
+          st.className = "err";
+          st.textContent = d.error || "Nepodařilo se uložit.";
+          continue;
+        }
+        renderAutoZControls(d, false, incEmail);
+      } catch (_) {
+        if (autoZPending) {
+          next = autoZPending;
+          autoZPending = null;
+          continue;
+        }
+        if (seq === autoZSeq) {
+          st.className = "err";
+          st.textContent = "Nepodařilo se uložit.";
+        }
+      }
     }
   } finally {
     autoZSaving = Math.max(0, autoZSaving - 1);

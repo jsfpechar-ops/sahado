@@ -308,6 +308,15 @@ function showGroup(group) {
       btn.appendChild(img);
     }
     btn.appendChild(badge);
+    if (b.addon) {
+      const ab = document.createElement("span");
+      ab.className = "sku-addon";
+      ab.textContent = b.addon.included_in_price
+        ? `vč. ${fmtShortCzk(b.addon.price_hale)} Kč`
+        : `+${fmtShortCzk(b.addon.price_hale)} Kč`;
+      ab.title = b.addon.name;
+      btn.appendChild(ab);
+    }
     btn.appendChild(lbl);
     btn.onclick = () => {
       // Scanned goods waiting for a price keep their own name and VAT rate.
@@ -414,7 +423,8 @@ function restoreDraftCart() {
     const parsed = JSON.parse(raw);
     // Not from another day, and not when a VAT rate has changed since: the server would refuse it every time.
     const rates = new Set(state.config?.vat_rates || state.buttons.map((b) => b.vat_rate).concat(0));
-    const valid = (it) => (it.barcode ? rates.has(it.vat_rate)
+    const valid = (it) => (it.is_addon ? rates.has(it.vat_rate)
+      : it.barcode ? rates.has(it.vat_rate)
       : state.buttons.some((b) => b.position === it.position && b.vat_rate === it.vat_rate));
     if (Array.isArray(parsed?.cart) && parsed.cart.length && parsed.day === new Date().toDateString()) {
       if (!parsed.cart.every(valid)) {
@@ -426,6 +436,30 @@ function restoreDraftCart() {
       if (parsed.buyer) setBuyer(parsed.buyer);
     }
   } catch (e) {}
+}
+
+let cartUidSeq = 1;
+function nextCartUid() {
+  return `ci-${Date.now().toString(36)}-${cartUidSeq++}`;
+}
+function findLinkedAddonIndex(parent) {
+  if (!parent || !parent.uid) return -1;
+  return state.cart.findIndex((r) => r.is_addon && r.parent_uid === parent.uid);
+}
+function makeAddonCartItem(addon, qty, parentUid) {
+  return {
+    position: 0,
+    addon_id: addon.id,
+    is_addon: true,
+    parent_uid: parentUid,
+    included_in_price: !!addon.included_in_price,
+    label: addon.name,
+    vat_rate: addon.vat_rate,
+    qty,
+    unit_price_hale: addon.price_hale,
+    price_czk: fmtPriceInput(addon.price_hale * qty),
+    barcode: null,
+  };
 }
 
 function renderCart() {
@@ -442,17 +476,23 @@ function renderCart() {
   } else {
     for (const [i, it] of state.cart.entries()) {
       const row = document.createElement("div");
-      row.className = "row";
+      row.className = "row" + (it.is_addon ? " is-addon" : "");
       const left = document.createElement("div");
       left.className = "row-left";
       const label = document.createElement("span");
       label.className = "row-label";
-      label.textContent = it.label;
+      label.textContent = it.is_addon ? `+ ${it.label}` : it.label;
       const vat = document.createElement("span");
       vat.className = "row-vat";
       vat.textContent = `${it.vat_rate}%`;
       const scannerOn = isScannerEnabled();
       left.appendChild(label);
+      if (it.is_addon) {
+        const atag = document.createElement("span");
+        atag.className = "row-addon-tag";
+        atag.textContent = it.included_in_price ? "v ceně" : "příplatek";
+        left.appendChild(atag);
+      }
       if (!scannerOn) left.appendChild(vat);
       if (it.discount && it.discount.cartTag) {
         const tag = document.createElement("span");
@@ -512,15 +552,21 @@ function renderCart() {
       } else {
         price.textContent = `${it.price_czk} Kč`;
       }
-      price.title = "Sleva na položku";
-      price.onclick = () => openDiscountModal(i);
-      const disc = document.createElement("button");
-      disc.type = "button";
-      disc.className = "row-disc" + (it.discount ? " discounted" : "");
-      disc.textContent = "%";
-      disc.title = "Sleva na položku";
-      disc.setAttribute("aria-label", "Sleva na položku");
-      disc.onclick = () => openDiscountModal(i);
+      if (!it.is_addon) {
+        price.title = "Sleva na položku";
+        price.onclick = () => openDiscountModal(i);
+      }
+      right.appendChild(price);
+      if (!it.is_addon) {
+        const disc = document.createElement("button");
+        disc.type = "button";
+        disc.className = "row-disc" + (it.discount ? " discounted" : "");
+        disc.textContent = "%";
+        disc.title = "Sleva na položku";
+        disc.setAttribute("aria-label", "Sleva na položku");
+        disc.onclick = () => openDiscountModal(i);
+        right.appendChild(disc);
+      }
       const del = document.createElement("button");
       del.type = "button";
       del.className = "row-del";
@@ -528,14 +574,18 @@ function renderCart() {
       del.setAttribute("aria-label", "Odebrat položku");
       del.onclick = () => {
         const [removed] = state.cart.splice(i, 1);
+        const removedList = [removed];
+        const linkedIdx = findLinkedAddonIndex(removed);
+        if (linkedIdx >= 0) {
+          const [linked] = state.cart.splice(linkedIdx, 1);
+          removedList.push(linked);
+        }
         forgetPendingCart();
-        showUndo(removed, i);
+        showUndo(removedList.length > 1 ? removedList : removed, i);
         renderCart();
         if (state.cart.length) updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
         else showPoleIdle();
       };
-      right.appendChild(price);
-      right.appendChild(disc);
       right.appendChild(del);
       row.appendChild(right);
       c.appendChild(row);
@@ -556,9 +606,10 @@ function renderCart() {
 let undoLine = null;
 let undoTimer = 0;
 
-function showUndo(item, index) {
-  undoLine = { item, index };
-  $("undo-text").textContent = `Smazáno: ${item.label}`;
+function showUndo(itemOrItems, index) {
+  const items = Array.isArray(itemOrItems) ? itemOrItems : [itemOrItems];
+  undoLine = { items, index };
+  $("undo-text").textContent = `Smazáno: ${items[0].label}`;
   $("undo-row").classList.remove("hidden");
   clearTimeout(undoTimer);
   undoTimer = setTimeout(dismissUndo, 8000);
@@ -572,9 +623,9 @@ function dismissUndo() {
 
 $("undo-btn").onclick = () => {
   if (!undoLine) return;
-  const { item, index } = undoLine;
+  const { items, index } = undoLine;
   dismissUndo();
-  state.cart.splice(Math.min(index, state.cart.length), 0, item);
+  state.cart.splice(Math.min(index, state.cart.length), 0, ...items);
   const pending = loadPendingCheckout();
   if (pending && pending.cart === null) savePendingCheckout({ ...pending, cart: state.cart.slice() });
   renderCart();
@@ -648,7 +699,7 @@ function updateDiscountPreview() {
 
 function openDiscountModal(index) {
   const it = state.cart[index];
-  if (!it) return;
+  if (!it || it.is_addon) return;
   discIndex = index;
   discReplaceOnDigit = Boolean(it.discount);
   const origPrice = it.orig_price_czk || it.price_czk;
@@ -797,16 +848,22 @@ function updateQtyPreview() {
     apply.disabled = false;
     return;
   }
+  const linkedIdx = findLinkedAddonIndex(it);
+  const linked = linkedIdx >= 0 ? state.cart[linkedIdx] : null;
   const nextHale = it.unit_price_hale * n;
   const curHale = czkToHale(it.price_czk) ?? 0;
-  if (cartTotalHale() - curHale + nextHale > MAX_AMOUNT_HALE) {
+  const linkedNextHale = linked ? linked.unit_price_hale * n : 0;
+  const linkedCurHale = linked ? (czkToHale(linked.price_czk) ?? 0) : 0;
+  if (cartTotalHale() - curHale - linkedCurHale + nextHale + linkedNextHale > MAX_AMOUNT_HALE) {
     prev.className = "disc-preview err";
     prev.textContent = "Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat.";
     apply.disabled = true;
     return;
   }
   prev.className = "disc-preview";
-  prev.textContent = `Celkem: ${fmtCzk(nextHale)}`;
+  prev.textContent = linked
+    ? `Celkem: ${fmtCzk(nextHale + linkedNextHale)}`
+    : `Celkem: ${fmtCzk(nextHale)}`;
   apply.disabled = false;
 }
 
@@ -1225,24 +1282,48 @@ function addItemForButton(button) {
   // Scanned goods were waiting for this price, but other goods were tapped: never drop them in silence.
   const waiting = state.selected?.barcode && state.selected.barcode !== button.barcode ? state.selected.label : "";
   const commit = () => {
+    const qty = parsed.qty || 1;
+    const addon = button.addon || null;
+    const addonLineHale = addon ? addon.price_hale * qty : 0;
+    let mainHale = parsed.hale;
+    if (addon && addon.included_in_price) {
+      if (parsed.hale <= addonLineHale) {
+        toast(`Cena musí být vyšší než příplatek „${addon.name}“ (${fmtCzk(addonLineHale)}).`, true);
+        playSound("error");
+        return;
+      }
+      mainHale = parsed.hale - addonLineHale;
+    } else if (addon) {
+      if (cartTotalHale() + parsed.hale + addonLineHale > MAX_AMOUNT_HALE) {
+        toast("Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat.", true);
+        playSound("error");
+        return;
+      }
+    }
     const displayLabel = parsed.suffix
       ? `${button.label} (${parsed.suffix})`
       : button.label;
     playSound("item");
+    const uid = addon ? nextCartUid() : null;
     state.cart.push({
+      uid,
       position: button.position,
       label: displayLabel,
       vat_rate: button.vat_rate,
-      qty: parsed.qty || 1,
-      price_czk: parsed.price_czk,
+      qty,
+      price_czk: fmtPriceInput(mainHale),
       label_suffix: parsed.suffix,
       barcode: button.barcode || null,
     });
+    if (addon) {
+      state.cart.push(makeAddonCartItem(addon, qty, uid));
+    }
+    const shownTotalHale = mainHale + addonLineHale;
     state.price = "";
     state.selected = null;
     showGroup(state.group);
     syncPriceInput();
-    $("display-line1").textContent = `Přidáno: ${displayLabel} (${fmtCzk(parsed.hale)})`;
+    $("display-line1").textContent = `Přidáno: ${displayLabel} (${fmtCzk(shownTotalHale)})`;
     renderCart();
     updatePoleDisplay(displayLabel, fmtCzk(cartTotalHale()));
     if (waiting) toast(`Pípnuté zboží NEBYLO přidáno: ${waiting}. Pípněte ho znovu.`, true);
@@ -1273,10 +1354,18 @@ function adjustCartItemQty(index, delta) {
   if (!it || !(it.unit_price_hale > 0) || it.discount) return;
   const curQty = it.qty || 1;
   const nextQty = curQty + delta;
+  const linkedIdx = findLinkedAddonIndex(it);
+  const linked = linkedIdx >= 0 ? state.cart[linkedIdx] : null;
   if (nextQty <= 0) {
     const [removed] = state.cart.splice(index, 1);
+    const removedList = [removed];
+    const lIdx = findLinkedAddonIndex(removed);
+    if (lIdx >= 0) {
+      const [lRemoved] = state.cart.splice(lIdx, 1);
+      removedList.push(lRemoved);
+    }
     forgetPendingCart();
-    showUndo(removed, index);
+    showUndo(removedList.length > 1 ? removedList : removed, index);
     renderCart();
     if (state.cart.length) updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
     else showPoleIdle();
@@ -1285,54 +1374,87 @@ function adjustCartItemQty(index, delta) {
   if (nextQty > 9999) return;
   const nextHale = it.unit_price_hale * nextQty;
   const curHale = czkToHale(it.price_czk) ?? 0;
-  if (cartTotalHale() - curHale + nextHale > MAX_AMOUNT_HALE) {
+  const linkedNextHale = linked ? linked.unit_price_hale * nextQty : 0;
+  const linkedCurHale = linked ? (czkToHale(linked.price_czk) ?? 0) : 0;
+  if (cartTotalHale() - curHale - linkedCurHale + nextHale + linkedNextHale > MAX_AMOUNT_HALE) {
     toast("Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat.", true);
     playSound("error");
     return;
   }
   it.qty = nextQty;
   it.price_czk = fmtPriceInput(nextHale);
+  if (linked) {
+    linked.qty = nextQty;
+    linked.price_czk = fmtPriceInput(linkedNextHale);
+  }
   forgetPendingCart();
   renderCart();
   updatePoleDisplay(it.label, fmtCzk(cartTotalHale()));
 }
 
-function addScannedItemToCart(position, label, vatRate, unitHale, qty, code) {
+function addScannedItemToCart(position, label, vatRate, unitHale, qty, code, addon = null) {
   const addQty = Math.min(9999, Math.max(1, qty || 1));
-  const addHale = unitHale * addQty;
-  if (cartTotalHale() + addHale > MAX_AMOUNT_HALE) {
+  let mainUnitHale = unitHale;
+  if (addon && addon.included_in_price) {
+    if (unitHale <= addon.price_hale) {
+      toast(`Cena musí být vyšší než příplatek „${addon.name}“ (${fmtCzk(addon.price_hale)}).`, true);
+      playSound("error");
+      return false;
+    }
+    mainUnitHale = unitHale - addon.price_hale;
+  }
+  const addonUnitHale = addon ? addon.price_hale : 0;
+  const addMainHale = mainUnitHale * addQty;
+  const addAddonHale = addonUnitHale * addQty;
+  if (cartTotalHale() + addMainHale + addAddonHale > MAX_AMOUNT_HALE) {
     toast("Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat.", true);
     playSound("error");
     return false;
   }
   const existing = state.cart.find(
-    (row) => row.barcode === code && !row.discount && row.unit_price_hale === unitHale
+    (row) => !row.is_addon && row.barcode === code && !row.discount && row.unit_price_hale === mainUnitHale
   );
   if (existing && (existing.qty || 1) + addQty <= 9999) {
     existing.qty = (existing.qty || 1) + addQty;
-    existing.price_czk = fmtPriceInput(unitHale * existing.qty);
+    existing.price_czk = fmtPriceInput(mainUnitHale * existing.qty);
+    const linkedIdx = findLinkedAddonIndex(existing);
+    if (linkedIdx >= 0) {
+      const linked = state.cart[linkedIdx];
+      linked.qty = existing.qty;
+      linked.price_czk = fmtPriceInput(linked.unit_price_hale * linked.qty);
+    } else if (addon) {
+      if (!existing.uid) existing.uid = nextCartUid();
+      const exIdx = state.cart.indexOf(existing);
+      state.cart.splice(exIdx + 1, 0, makeAddonCartItem(addon, addQty, existing.uid));
+    }
     playSound("item");
     $("display-line1").textContent = `Naskenováno: ${label}`;
     renderCart();
     updatePoleDisplay(label, fmtCzk(cartTotalHale()));
-    toast(`Naskenováno: ${label} (${existing.qty} ks — ${existing.price_czk} Kč)`);
+    toast(`Naskenováno: ${label} (${existing.qty} ks — ${fmtPriceInput((mainUnitHale + addonUnitHale) * existing.qty)} Kč)`);
     return true;
   }
-  const priceStr = fmtPriceInput(addHale);
+  const priceStr = fmtPriceInput(addMainHale);
+  const shownPriceStr = fmtPriceInput(addMainHale + addAddonHale);
   playSound("item");
+  const uid = addon ? nextCartUid() : null;
   state.cart.push({
+    uid,
     position,
     label,
     vat_rate: vatRate,
     qty: addQty,
-    unit_price_hale: unitHale,
+    unit_price_hale: mainUnitHale,
     price_czk: priceStr,
     barcode: code,
   });
+  if (addon) {
+    state.cart.push(makeAddonCartItem(addon, addQty, uid));
+  }
   $("display-line1").textContent = `Naskenováno: ${label}`;
   renderCart();
   updatePoleDisplay(label, fmtCzk(cartTotalHale()));
-  toast(addQty > 1 ? `Naskenováno: ${label} (${addQty} ks — ${priceStr} Kč)` : `Naskenováno: ${label} (${priceStr} Kč)`);
+  toast(addQty > 1 ? `Naskenováno: ${label} (${addQty} ks — ${shownPriceStr} Kč)` : `Naskenováno: ${label} (${shownPriceStr} Kč)`);
   return true;
 }
 
@@ -1366,12 +1488,12 @@ async function handleBarcodeScan(code) {
       const it = d.item;
       if (it.price_hale && it.price_hale > 0) {
         const qty = consumePendingScanQty();
-        addScannedItemToCart(it.button_position, it.label, it.vat_rate, it.price_hale, qty, it.code);
+        addScannedItemToCart(it.button_position, it.label, it.vat_rate, it.price_hale, qty, it.code, it.addon || null);
       } else {
         const b = state.buttons.find((x) => x.position === it.button_position) || state.buttons[0];
         if (b) {
           // Keep the barcode: the server takes the label and VAT rate from it.
-          const scannedBtn = { ...b, label: it.label, vat_rate: it.vat_rate, barcode: it.code };
+          const scannedBtn = { ...b, label: it.label, vat_rate: it.vat_rate, barcode: it.code, addon: it.addon || b.addon || null };
           if (state.price && parsePriceInput(state.price).ok) {
             selectButton(scannedBtn);
             return;
@@ -1453,7 +1575,8 @@ $("bc-save-add").onclick = async () => {
     pendingUnknownCode = null;
     pendingScanQtyValue = 1;
     $("barcode-modal").classList.add("hidden");
-    if (addScannedItemToCart(position, label, vat_rate, hale, addQty, code)) {
+    const btnForCode = state.buttons.find((x) => x.position === position);
+    if (addScannedItemToCart(position, label, vat_rate, hale, addQty, code, btnForCode?.addon || null)) {
       const priceStr = fmtPriceInput(hale * addQty);
       toast(addQty > 1 ? `Uloženo a přidáno: ${label} (${addQty} ks — ${priceStr} Kč)` : `Uloženo a přidáno: ${label} (${priceStr} Kč)`);
     }
@@ -1611,10 +1734,11 @@ function renderPaperPreview() {
     const rate = it.vat_rate || 0;
 
     const row = document.createElement("div");
-    row.className = "pr-item";
+    row.className = "pr-item" + (it.is_addon ? " is-addon" : "");
     const top = document.createElement("div");
     top.className = "pr-item-name";
-    top.textContent = `${idx + 1}  ${discHale > 0 ? (it.orig_label ?? it.label) : it.label}`;
+    const baseName = discHale > 0 ? (it.orig_label ?? it.label) : it.label;
+    top.textContent = it.is_addon ? `+ ${baseName}` : `${idx + 1}  ${baseName}`;
     const sub = document.createElement("div");
     sub.className = "pr-item-sub";
     const left = document.createElement("span");
@@ -1893,6 +2017,7 @@ function goodsSignature(cart, buyer) {
       it.label_suffix || "",
       it.discount ? it.discount.discHale : 0,
       it.discount ? it.discount.label : "",
+      it.addon_id || 0,
     ]),
     buyer: Object.keys(BUYER_FIELDS).map((k) => (buyer && buyer[k]) || ""),
   });
@@ -1909,6 +2034,7 @@ function cartSignature(cart, buyer, paymentMethod, qrVs, cashGivenHale) {
       it.label_suffix || "",
       it.discount ? it.discount.discHale : 0,
       it.discount ? it.discount.label : "",
+      it.addon_id || 0,
     ]),
     buyer: Object.keys(BUYER_FIELDS).map((k) => (buyer && buyer[k]) || ""),
     pm: paymentMethod || "",
@@ -1978,6 +2104,7 @@ function clearPendingCheckoutById(checkoutId) {
 // The cashier removed goods after a failed sale: a reload must not bring them
 // back. The key stays, so a sale that was saved after all is still found.
 function forgetPendingCart() {
+  restoreWanted = false;
   const list = loadPendingCheckouts();
   if (!list.length) return;
   let changed = false;
@@ -2149,11 +2276,14 @@ async function reconcilePendingCheckout(restoreCart = false) {
           }
         }
         toast(`Předchozí prodej byl uložen — účtenka č. ${data.receipt_no}`);
-      } else if (!anyRestored && restoreWanted && !state.cart.length && Array.isArray(pending.cart) && pending.cart.length) {
-        state.cart = pending.cart;
-        setBuyer(pending);
-        renderCart();
-        anyRestored = true;
+      } else if (!anyRestored && restoreWanted && !state.cart.length) {
+        const fresh = loadPendingCheckouts().find((x) => x.checkout_id === pending.checkout_id);
+        if (Array.isArray(fresh?.cart) && fresh.cart.length) {
+          state.cart = fresh.cart;
+          setBuyer(fresh);
+          renderCart();
+          anyRestored = true;
+        }
       }
     }
     restoreWanted = false;
@@ -2264,6 +2394,7 @@ async function commitSale() {
       discount_hale: it.discount ? it.discount.discHale : 0,
       discount_label: it.discount ? it.discount.label : "",
       vat_rate: it.vat_rate,
+      addon_id: it.addon_id || null,
     })),
     payment_method: p.method,
     qr_vs: qrVs,

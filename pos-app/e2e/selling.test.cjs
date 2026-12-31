@@ -387,6 +387,67 @@ test("v0.4.2: Card + Enter, Space through checkout, per-item RP, and monthly sum
   assert.deepEqual(c.errors, [], "JavaScript errors");
 });
 
+test("unified add-ons: deposit (extra) and recycling fee (included) highlight in POS and receipt", async () => {
+  const depRes = await app.post("/api/admin/addons", {
+    name: "Záloha láhev",
+    price_czk: "3",
+    vat_rate: 0,
+    included_in_price: false,
+  });
+  assert.equal(depRes.status, 200);
+  const depId = depRes.addon.id;
+
+  const rpRes = await app.post("/api/admin/addons", {
+    name: "Recyklační příspěvek",
+    price_czk: "4",
+    vat_rate: 21,
+    included_in_price: true,
+  });
+  assert.equal(rpRes.status, 200);
+  const rpId = rpRes.addon.id;
+
+  const btns = (await app.get("/api/admin/buttons")).buttons;
+  const b2 = btns.find((b) => b.position === 2);
+  const b3 = btns.find((b) => b.position === 3);
+  assert.equal(
+    (await app.post("/api/admin/buttons", {
+      buttons: [
+        { ...b2, recycling_fee_hale: 0, addon_id: depId },
+        { ...b3, recycling_fee_hale: 0, addon_id: rpId },
+      ],
+    })).status,
+    200
+  );
+
+  await c.page.reload();
+  await c.page.waitForSelector("#grid button");
+
+  // 25 Kč + 3 Kč extra deposit = 28 Kč
+  await c.add("25", 2);
+  // 100 Kč with 4 Kč included recycling fee -> 96 Kč + 4 Kč = 100 Kč
+  await c.add("100", 3);
+
+  const addonRows = await c.page.locator("#cart .row.is-addon").count();
+  assert.equal(addonRows, 2, "both chained add-ons highlighted in POS cart");
+  const totalText = await c.page.locator("#pay-bar-total").textContent();
+  assert.match(totalText, /128,00/);
+
+  await c.page.click("#btn-pay");
+  await c.shown("pay-modal");
+  const previewAddons = await c.page.locator("#pay-receipt-items .pr-item.is-addon").count();
+  assert.equal(previewAddons, 2, "both chained add-ons highlighted in checkout receipt preview");
+
+  const rcpt = await c.pay("cash");
+  assert.match(rcpt, /\+ Záloha láhev/);
+  assert.match(rcpt, /\+ Recyklační příspěvek/);
+  assert.match(rcpt, /96,00 Kč/);
+  assert.match(rcpt, /128,00 Kč/);
+
+  await fetch(`${app.url}/api/admin/addons/${depId}`, { method: "DELETE", headers: { "X-Requested-With": "pos-ui" } });
+  await fetch(`${app.url}/api/admin/addons/${rpId}`, { method: "DELETE", headers: { "X-Requested-With": "pos-ui" } });
+  assert.deepEqual(c.errors, [], "JavaScript errors");
+});
+
 test("v0.4.4: per-item discount presets, clear, and custom Kč off on a scanned item", async () => {
   await app.post("/api/admin/barcodes", {
     code: "8594000000444",

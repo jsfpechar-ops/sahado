@@ -170,6 +170,23 @@ a.topbar-icon-btn { text-decoration: none; }
   display: flex; justify-content: space-between; align-items: center; gap: 8px;
   padding: 4px 0; border-bottom: 1.5px solid #cbd5e1; font-size: 1.02rem;
 }
+.cart .row.is-addon {
+  background: var(--accent-tint);
+  border-left: 4px solid var(--accent);
+  border-radius: 0 4px 4px 0;
+  padding: 4px 4px 4px var(--s1);
+  font-size: .95rem;
+}
+.cart .row.is-addon .row-label { font-weight: 700; color: var(--accent); }
+.row-addon-tag {
+  font-size: .75rem; font-weight: 700; color: var(--accent); background: var(--surface);
+  border: 1.5px solid var(--accent); padding: 1px 6px; border-radius: 999px; flex: none; white-space: nowrap;
+}
+.sku-addon {
+  position: absolute; top: 6px; left: 6px; z-index: 1;
+  font-size: .78rem; font-weight: 700; color: var(--accent); background: var(--accent-tint);
+  border: 1px solid var(--accent); padding: 2px 7px; border-radius: 5px; line-height: 1.2;
+}
 .undo-row {
   flex: none; display: flex; justify-content: space-between; align-items: center; gap: 8px;
   padding: 6px 12px; background: #fef3c7; border-top: 2px solid #d97706; font-size: .92rem; font-weight: 600; color: #0f172a;
@@ -308,6 +325,12 @@ a.topbar-icon-btn { text-decoration: none; }
 .paper-receipt-head { text-align: center; font-weight: 800; font-size: 1rem; margin-bottom: 12px; color: #0f172a; }
 .paper-receipt-items { flex: 1; border-top: 1.5px dashed #94a3b8; padding-top: 8px; }
 .pr-item { padding: 5px 0; border-bottom: 1px dotted #cbd5e1; }
+.pr-item.is-addon {
+  background: var(--accent-tint);
+  border-left: 3px solid var(--accent);
+  padding: 5px 6px 5px var(--s1);
+}
+.pr-item.is-addon .pr-item-name { color: var(--accent); font-size: .88rem; }
 .pr-item-name { font-size: .92rem; font-weight: 700; color: #0f172a; }
 .pr-item-sub { display: flex; justify-content: space-between; font-size: .85rem; font-weight: 600; color: #475569; margin-top: 2px; }
 .paper-receipt-footer { border-top: 1.5px dashed #94a3b8; margin-top: 12px; padding-top: 8px; font-size: .88rem; }

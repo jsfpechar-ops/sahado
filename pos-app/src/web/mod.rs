@@ -58,6 +58,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/setup/status", get(api_setup_status))
         .route("/api/config", get(api_config))
         .route("/api/buttons", get(api_buttons))
+        .route("/api/addons", get(api_addons_list))
         .route("/api/qr-payment", get(api_qr_payment))
         .route("/api/qr-payment/next", get(api_qr_next))
         .route("/api/qr-payment/reserve", post(api_qr_reserve))
@@ -110,6 +111,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/hardware/probe-pole", post(api_hw_probe_pole))
         .route("/api/admin/hardware/setup-usb-printer", post(api_hw_setup_usb_printer))
         .route("/api/admin/buttons", get(api_admin_buttons_get).post(api_admin_buttons_post))
+        .route("/api/admin/addons", get(api_admin_addons_list).post(api_admin_addons_upsert))
+        .route("/api/admin/addons/{id}", delete(api_admin_addons_delete))
         .route("/api/admin/barcodes", get(api_barcodes_list).post(api_barcodes_upsert))
         .route(
             "/api/admin/barcodes/import",
@@ -678,11 +681,19 @@ async fn api_qr_print(State(s): State<Arc<AppState>>, Json(q): Json<QrQuery>) ->
 
 async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
     let state_c = s.clone();
-    let buttons = tokio::task::spawn_blocking(move || {
+    let (buttons, addons) = tokio::task::spawn_blocking(move || {
         state_c
             .lock_db()
             .ok()
-            .and_then(|db| db::list_buttons(&db).ok())
+            .map(|db| {
+                let btns = db::list_buttons(&db).unwrap_or_default();
+                let ads: std::collections::HashMap<i64, db::Addon> = db::list_addons(&db)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|a| (a.id, a))
+                    .collect();
+                (btns, ads)
+            })
             .unwrap_or_default()
     })
     .await
@@ -691,6 +702,8 @@ async fn api_buttons(State(s): State<Arc<AppState>>) -> Json<Value> {
         "position": b.position, "label": b.label,
         "vat_rate": b.vat_rate, "typical_max_czk": b.typical_max_czk,
         "recycling_fee_hale": b.recycling_fee_hale,
+        "addon_id": b.addon_id,
+        "addon": b.addon_id.and_then(|id| addons.get(&id)),
         "group": b.group,
         "image": b.image,
     })).collect::<Vec<_>>()))
@@ -727,6 +740,9 @@ struct ItemReq {
     /// VAT rate the cashier SAW on screen. When sent, it must match the rate the
     /// server is about to book, otherwise the sale is refused.
     vat_rate: Option<i64>,
+    /// When set, this line is a chained add-on (příplatek) looked up from `addons`.
+    #[serde(default)]
+    addon_id: Option<i64>,
 }
 
 /// Buyer name / address: single line, no CSV separators, sensible length.
@@ -975,30 +991,37 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             if hale <= 0 {
                 return Err((StatusCode::BAD_REQUEST, "částka musí být kladná".into()));
             }
-            let from_barcode = it
-                .barcode
-                .as_deref()
-                .and_then(|c| db::lookup_barcode(&db, c).ok().flatten());
-            let (position, label, vat_rate, unit_rp_hale) = if let Some(bp) = from_barcode {
-                let rp = if bp.recycling_fee_hale > 0 {
-                    bp.recycling_fee_hale
-                } else {
-                    db.query_row(
-                        "SELECT recycling_fee_hale FROM buttons WHERE position=?1",
-                        rusqlite::params![bp.button_position],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap_or(0)
-                };
-                (bp.button_position, bp.label, bp.vat_rate as i64, rp)
+            let (position, label, vat_rate, unit_rp_hale, is_addon) = if let Some(aid) = it.addon_id {
+                match db::get_addon(&db, aid).ok().flatten() {
+                    Some(a) => (0i64, a.name, a.vat_rate as i64, 0i64, true),
+                    None => return Err((StatusCode::BAD_REQUEST, format!("neznámý příplatek {aid}"))),
+                }
             } else {
-                match db.query_row(
-                    "SELECT label, vat_rate, recycling_fee_hale FROM buttons WHERE position=?1 AND active=1",
-                    rusqlite::params![it.position],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-                ) {
-                    Ok((l, v, rp)) => (it.position, l, v, rp),
-                    Err(_) => return Err((StatusCode::BAD_REQUEST, format!("neznámá položka {}", it.position))),
+                let from_barcode = it
+                    .barcode
+                    .as_deref()
+                    .and_then(|c| db::lookup_barcode(&db, c).ok().flatten());
+                if let Some(bp) = from_barcode {
+                    let rp = if bp.recycling_fee_hale > 0 {
+                        bp.recycling_fee_hale
+                    } else {
+                        db.query_row(
+                            "SELECT recycling_fee_hale FROM buttons WHERE position=?1",
+                            rusqlite::params![bp.button_position],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                    };
+                    (bp.button_position, bp.label, bp.vat_rate as i64, rp, false)
+                } else {
+                    match db.query_row(
+                        "SELECT label, vat_rate, recycling_fee_hale FROM buttons WHERE position=?1 AND active=1",
+                        rusqlite::params![it.position],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+                    ) {
+                        Ok((l, v, rp)) => (it.position, l, v, rp, false),
+                        Err(_) => return Err((StatusCode::BAD_REQUEST, format!("neznámá položka {}", it.position))),
+                    }
                 }
             };
             if let Some(shown) = it.vat_rate {
@@ -1063,6 +1086,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
                 orig_item_id: None,
                 zaklad_hale: None,
                 dph_hale: None,
+                is_addon,
             });
         }
         if items.is_empty() {
@@ -3454,8 +3478,92 @@ async fn api_barcode_lookup(State(s): State<Arc<AppState>>, Path(code): Path<Str
         Err(e) => return lock_err_response(e),
     };
     match db::lookup_barcode(&db, &code) {
-        Ok(Some(item)) => Json(json!({ "found": true, "item": item })).into_response(),
+        Ok(Some(item)) => {
+            let eff_addon_id = item.addon_id.or_else(|| {
+                db.query_row(
+                    "SELECT addon_id FROM buttons WHERE position=?1",
+                    rusqlite::params![item.button_position],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .ok()
+                .flatten()
+            });
+            let addon = eff_addon_id.and_then(|id| db::get_addon(&db, id).ok().flatten());
+            let mut item_val = serde_json::to_value(&item).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = item_val.as_object_mut() {
+                obj.insert("addon".into(), json!(addon));
+            }
+            Json(json!({ "found": true, "item": item_val })).into_response()
+        }
         Ok(None) => Json(json!({ "found": false, "code": code.trim() })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn api_addons_list(State(s): State<Arc<AppState>>) -> Response {
+    let db = match s.lock_db() {
+        Ok(db) => db,
+        Err(e) => return lock_err_response(e),
+    };
+    match db::list_addons(&db) {
+        Ok(addons) => Json(json!({ "addons": addons })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn api_admin_addons_list(State(s): State<Arc<AppState>>) -> Response {
+    api_addons_list(State(s)).await
+}
+
+#[derive(Deserialize)]
+struct AddonUpsertReq {
+    id: Option<i64>,
+    name: String,
+    price_czk: String,
+    vat_rate: u8,
+    #[serde(default)]
+    included_in_price: bool,
+}
+
+async fn api_admin_addons_upsert(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<AddonUpsertReq>,
+) -> Response {
+    let price_hale = match parse_czk(req.price_czk.trim()) {
+        Some(h) if h > 0 => h,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("neplatná cena příplatku: {}", req.price_czk.trim())})),
+            )
+                .into_response()
+        }
+    };
+    let rates = s
+        .read_cfg()
+        .ok()
+        .and_then(|c| crate::config::VatRates::from_cfg(&c.vat).ok())
+        .unwrap_or_default();
+    let db = match s.lock_db() {
+        Ok(db) => db,
+        Err(e) => return lock_err_response(e),
+    };
+    match db::upsert_addon(&db, req.id, &req.name, price_hale, req.vat_rate, req.included_in_price, &rates) {
+        Ok(addon) => Json(json!({ "ok": true, "addon": addon })).into_response(),
+        Err(db::DbError::Invalid(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn api_admin_addons_delete(State(s): State<Arc<AppState>>, Path(id): Path<i64>) -> Response {
+    let mut db = match s.lock_db() {
+        Ok(db) => db,
+        Err(e) => return lock_err_response(e),
+    };
+    match db::delete_addon(&mut db, id) {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
@@ -3488,6 +3596,8 @@ struct BarcodeUpsertReq {
     price_czk: Option<String>,
     button_position: Option<i64>,
     recycling_fee_czk: Option<String>,
+    #[serde(default)]
+    addon_id: Option<i64>,
 }
 
 async fn api_barcodes_upsert(
@@ -3532,6 +3642,7 @@ async fn api_barcodes_upsert(
         price_hale,
         button_position: req.button_position.unwrap_or(1),
         recycling_fee_hale,
+        addon_id: req.addon_id,
     };
     let db = match s.lock_db() {
         Ok(db) => db,
