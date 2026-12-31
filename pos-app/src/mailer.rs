@@ -534,6 +534,12 @@ fn plain_mail_failure(status: Option<u16>, detail: &str) -> String {
     msg.to_string()
 }
 
+fn lettre_build_failure(e: impl std::fmt::Display) -> String {
+    let raw = e.to_string();
+    tracing::warn!("smtp message could not be built: {raw}");
+    plain_mail_failure(None, &raw)
+}
+
 /// The three digits right after the first `marker` in `text`, read as an HTTP status.
 fn status_after(text: &str, marker: &str) -> Option<u16> {
     let rest = text.split(marker).nth(1)?;
@@ -594,12 +600,12 @@ async fn send_email_to(
     let mut multi = MultiPart::mixed().singlepart(SinglePart::plain(subjekt));
     {
         let ct = lettre::message::header::ContentType::parse("text/plain; charset=utf-8")
-            .map_err(|e| e.to_string())?;
+            .map_err(lettre_build_failure)?;
         multi = multi.singlepart(Attachment::new("subjekt.txt".to_string()).body(subjekt_txt.into_bytes(), ct));
     }
     for (name, bytes) in attachments {
         let ct = lettre::message::header::ContentType::parse("text/csv; charset=utf-8")
-            .map_err(|e| e.to_string())?;
+            .map_err(lettre_build_failure)?;
         multi = multi.singlepart(Attachment::new(name).body(bytes, ct));
     }
     let msg = Message::builder()
@@ -607,7 +613,7 @@ async fn send_email_to(
         .to(recipient.parse().map_err(|_| "E-mail příjemce není napsaný správně. Opravte ho v Nastavení, E-mail účetní.")?)
         .subject(&full_subject)
         .multipart(multi)
-        .map_err(|e| e.to_string())?;
+        .map_err(lettre_build_failure)?;
     let transport = build_transport(cfg).map_err(|e| {
         tracing::error!("smtp transport could not be built: {e}");
         plain_mail_failure(None, &e)
