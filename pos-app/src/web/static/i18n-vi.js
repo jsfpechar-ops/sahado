@@ -1275,4 +1275,5 @@ window.POS_VI = {
 "Ne, nechat staré": "Không, giữ hàng cũ",
 "Tohle není soubor certifikátu. Vyberte soubor, který končí na .p12.": "Đây không phải file chứng thư. Hãy chọn file có đuôi .p12.",
 "Pokladna neodpovídá. Zkuste to znovu.": "Máy không phản hồi. Hãy thử lại.",
+"Pípnuté zboží NEBYLO přidáno: {0}. Pípněte ho znovu.": "CHƯA thêm hàng đã quét: {0}. Hãy quét lại.",
 };

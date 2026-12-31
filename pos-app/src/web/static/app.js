@@ -1063,6 +1063,8 @@ function addItemForButton(button) {
     return;
   }
   const maxHale = button.typical_max_czk * 100;
+  // Scanned goods were waiting for this price, but other goods were tapped: never drop them in silence.
+  const waiting = state.selected?.barcode && state.selected.barcode !== button.barcode ? state.selected.label : "";
   const commit = () => {
     const displayLabel = parsed.suffix
       ? `${button.label} (${parsed.suffix})`
@@ -1084,6 +1086,7 @@ function addItemForButton(button) {
     $("display-line1").textContent = `Přidáno: ${displayLabel} (${fmtCzk(parsed.hale)})`;
     renderCart();
     updatePoleDisplay(displayLabel, fmtCzk(cartTotalHale()));
+    if (waiting) toast(`Pípnuté zboží NEBYLO přidáno: ${waiting}. Pípněte ho znovu.`, true);
   };
   if (parsed.hale > maxHale) {
     ask(`Opravdu zadat částku ${fmtCzk(parsed.hale)}?`, "Ano, zadat", "Ne, opravit", commit);
@@ -2319,7 +2322,7 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "," || e.key === ".") {
     appendKeypadChar(",");
     e.preventDefault();
-  } else if (e.key === "*" || e.key === "x" || e.key === "X") {
+  } else if (e.key === "*" || e.key === "×" || e.key === "x" || e.key === "X") {
     appendKeypadChar("×");
     e.preventDefault();
   } else if (e.key === "Backspace") {

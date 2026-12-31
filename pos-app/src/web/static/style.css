@@ -838,7 +838,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 }
 @media (max-height: 560px) {
   /* No room for two rows here: one row that slides sideways. */
-  .pos-body { --foot: 60px; }
+  .pos-body { --foot: 64px; }
   #groups:has(button:nth-child(6)) { display: flex; height: var(--foot); overflow-x: auto; }
   #groups:has(button:nth-child(6)) button { flex: 1 0 auto; min-width: 96px; padding: 0 10px; }
 }

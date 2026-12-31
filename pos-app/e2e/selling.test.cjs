@@ -1072,3 +1072,33 @@ test("tapping a goods group presses in, switches at once and never delays or los
     await other.stop();
   }
 });
+
+test("scanned goods waiting for a price are never dropped in silence, and × works from any keyboard", async () => {
+  const other = await startApp({ eetUrl: eet.url, scannerMode: "keyboard_wedge" });
+  const oc = await openCashier(other, { viewport: { width: 853, height: 533 } });
+  try {
+    const { page } = oc;
+    assert.equal((await other.post("/api/admin/barcodes", { code: "8594001234567", label: "Mýdlo", price_czk: null, button_position: 1, vat_rate: 21 })).status, 200);
+    await oc.scan("8594001234567");
+    await oc.type("30");
+    await page.click('#grid button[data-pos="2"]');
+    assert.equal((await oc.cart()).length, 1);
+    await page.waitForFunction(() => /NEBYLO přidáno: Mýdlo/.test(document.querySelector(".toast")?.textContent || ""));
+    // The scanned goods themselves take the price as before, without a warning.
+    await page.waitForTimeout(400);
+    await oc.scan("8594001234567");
+    await oc.type("30");
+    await page.click('#grid button[data-pos="1"]');
+    assert.deepEqual((await oc.cart()).at(-1), "Mýdlo");
+    // Czech keyboards write × with AltGr, which the browser reports as Ctrl+Alt.
+    await oc.type("2");
+    await page.evaluate(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "×", ctrlKey: true, altKey: true, bubbles: true, cancelable: true })));
+    await oc.type("25");
+    await page.click('#grid button[data-pos="3"]');
+    assert.equal(await page.evaluate(() => state.cart.at(-1).price_czk), "50,00");
+    assert.deepEqual(oc.errors, [], "JavaScript errors");
+  } finally {
+    await oc.browser.close();
+    await other.stop();
+  }
+});
