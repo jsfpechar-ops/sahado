@@ -726,7 +726,9 @@ test("default scanner_mode=none hides scanner prompts/controls while manual keyp
     await nc.page.click('#grid .sku-tile[data-pos="1"]');
     assert.deepEqual(await nc.cart(), ["Položka 01"]);
     assert.equal(await nc.page.textContent("#item-count"), "1 kus");
-    assert.equal(await nc.page.locator(".row-qty").count(), 0);
+    assert.equal(await nc.page.locator(".row-qty-pill").count(), 0);
+    assert.equal(await nc.page.locator(".row-qty-static").count(), 0);
+    assert.equal(await nc.page.locator(".has-unit-pill").count(), 0);
     await nc.page.keyboard.press("Enter");
     await nc.shown("pay-modal");
     await nc.page.keyboard.press("k");
@@ -1162,7 +1164,8 @@ test("scanner_mode enables počet kusů, scan merge, N×+scan, and row stepper",
     await oc.scan("8594009990001");
     await oc.scan("8594009990001");
     assert.deepEqual(await oc.cart(), ["Pilsner 0,5l"]);
-    assert.equal(await page.textContent(".row-qty-val"), "2 ks");
+    assert.equal(await page.textContent(".row-qty-pill .row-unit-num"), "2");
+    assert.equal(await page.textContent(".row-qty-pill .row-unit-pill"), "ks");
     assert.equal(await page.textContent("#item-count"), "2 kusy");
     assert.equal(await page.textContent("#display-line2"), "70,00 Kč");
 
@@ -1170,13 +1173,18 @@ test("scanner_mode enables počet kusů, scan merge, N×+scan, and row stepper",
     await oc.type("3*");
     await oc.scan("8594009990001");
     assert.deepEqual(await oc.cart(), ["Pilsner 0,5l"]);
-    assert.equal(await page.textContent(".row-qty-val"), "5 ks");
+    assert.equal(await page.textContent(".row-qty-pill .row-unit-num"), "5");
     assert.equal(await page.textContent("#item-count"), "5 kusů");
     assert.equal(await page.textContent("#display-line2"), "175,00 Kč");
 
-    // Stepper + and − adjust quantity; checkout prints "4 ks x 35,00".
-    await page.click('.row-qty-btn[aria-label="Odebrat 1 kus"]');
-    assert.equal(await page.textContent(".row-qty-val"), "4 ks");
+    // Tapping the ks pill opens the quantity modal; stepping down to 4 prints "4 ks x 35,00".
+    await page.click(".row-qty-pill");
+    await oc.shown("qty-modal");
+    await page.click("#qty-minus");
+    assert.equal(await page.inputValue("#qty-value"), "4");
+    await page.click("#qty-apply");
+    await page.waitForSelector("#qty-modal", { state: "hidden" });
+    assert.equal(await page.textContent(".row-qty-pill .row-unit-num"), "4");
     assert.equal(await page.textContent("#item-count"), "4 kusy");
     assert.equal(await page.textContent("#display-line2"), "140,00 Kč");
 

@@ -314,6 +314,39 @@
   </div>
 </div>
 
+<div id="qty-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="qty-title" data-initial="qty-value">
+  <div class="modal-box disc-modal-box">
+    <div class="disc-head">
+      <h2 id="qty-title">Počet kusů</h2>
+      <div id="qty-item" class="disc-item"></div>
+    </div>
+    <div class="qty-input-row">
+      <button type="button" id="qty-minus" class="ghost qty-step-btn" aria-label="Odebrat 1 kus">−</button>
+      <input id="qty-value" inputmode="numeric" placeholder="1" aria-label="Počet kusů">
+      <button type="button" id="qty-plus" class="ghost qty-step-btn" aria-label="Přidat 1 kus">+</button>
+    </div>
+    <div id="qty-preview" class="disc-preview"></div>
+    <div class="disc-keypad" id="qty-keypad">
+      <button type="button" data-qk="7">7</button>
+      <button type="button" data-qk="8">8</button>
+      <button type="button" data-qk="9">9</button>
+      <button type="button" data-qk="4">4</button>
+      <button type="button" data-qk="5">5</button>
+      <button type="button" data-qk="6">6</button>
+      <button type="button" data-qk="1">1</button>
+      <button type="button" data-qk="2">2</button>
+      <button type="button" data-qk="3">3</button>
+      <button type="button" data-qk="clear" class="disc-key-op">C</button>
+      <button type="button" data-qk="0">0</button>
+      <button type="button" data-qk="back" class="disc-key-op" aria-label="Smazat znak">⌫</button>
+    </div>
+    <div class="modal-actions">
+      <button type="button" id="qty-cancel" class="ghost" data-back>Zpět</button>
+      <button type="button" id="qty-apply" class="primary">Potvrdit</button>
+    </div>
+  </div>
+</div>
+
 <!-- Full-screen GoKasa-style Checkout / Payment screen -->
 <div id="pay-modal" class="checkout-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pay-title" data-initial="pm-cash">
   <div class="checkout-topbar">
