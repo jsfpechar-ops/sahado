@@ -507,6 +507,82 @@ test("U04: frequent controls are at least 44 by 44 CSS px and a removed row can 
   }
 });
 
+test("U04: keypad keys are at least 44 px tall at every size, each one can be pressed, and desktop screens do not scroll", { timeout: 300000 }, async () => {
+  report.u04keypad = {};
+  for (const s of SIZES) {
+    const c = await openCashier(app, { viewport: { width: s.width, height: s.height }, deviceScaleFactor: s.dsf });
+    try {
+      await c.add("10");
+      const m = await c.page.evaluate(() => {
+        const overflowY = document.documentElement.scrollHeight - document.documentElement.clientHeight;
+        const keys = [...document.querySelectorAll(".gk-keypad button")].map((k) => {
+          k.scrollIntoView({ block: "center" });
+          const r = k.getBoundingClientRect();
+          const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return { label: k.textContent.trim(), h: Math.round(r.height * 10) / 10, pressable: !!top && k.contains(top) };
+        });
+        return { overflowY, keys };
+      });
+      report.u04keypad[s.name] = { minH: Math.min(...m.keys.map((k) => k.h)), overflowY: m.overflowY };
+      if (s.width > 700) assert.ok(m.overflowY <= 0, `${s.name}: the cashier screen scrolls by ${m.overflowY} px`);
+      for (const k of m.keys) {
+        assert.ok(k.h >= 44, `${s.name}: keypad key "${k.label}" is ${k.h} px tall, below 44`);
+        assert.equal(k.pressable, true, `${s.name}: keypad key "${k.label}" is covered by something else`);
+      }
+    } finally {
+      await c.browser.close();
+    }
+  }
+});
+
+test("U04: with both warnings showing, the keypad keeps 44 px keys and the Pay bar visible at 800x600 and 853x533 at 150%", { timeout: 180000 }, async () => {
+  report.u04banners = {};
+  for (const s of SIZES.filter((x) => x.name === "800x600" || x.name === "853x533@150pct")) {
+    const c = await openCashier(app, { viewport: { width: s.width, height: s.height }, deviceScaleFactor: s.dsf });
+    try {
+      const { page } = c;
+      await c.add("10");
+      await c.add("20", 2);
+      await page.evaluate(() => setFailedPrintBanner(4242));
+      assert.equal(await c.visible("banner"), true, "the test-mode warning is showing");
+      assert.equal(await c.visible("print-fail-bar"), true, "the print warning is showing");
+      const m = await page.evaluate(() => {
+        const box = (el) => el.getBoundingClientRect();
+        const keys = [...document.querySelectorAll(".gk-keypad button")];
+        const keypad = box(document.querySelector(".gk-keypad"));
+        const pay = box(document.getElementById("btn-pay"));
+        const hits = keys.map((k) => {
+          k.scrollIntoView({ block: "center" });
+          const r = k.getBoundingClientRect();
+          const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return { h: r.height, pressable: !!top && k.contains(top) };
+        });
+        return {
+          overflowY: document.documentElement.scrollHeight - document.documentElement.clientHeight,
+          overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          keypadInView: keypad.top >= 0 && keypad.bottom <= window.innerHeight + 0.5,
+          payInView: pay.top >= 0 && pay.bottom <= window.innerHeight + 0.5,
+          minKeyH: Math.min(...hits.map((h) => h.h)),
+          unreachable: hits.filter((h) => !h.pressable).length,
+          bannerClipped: document.getElementById("banner").scrollHeight > document.getElementById("banner").clientHeight + 1,
+          printClipped: document.getElementById("print-fail-bar").scrollHeight > document.getElementById("print-fail-bar").clientHeight + 1,
+        };
+      });
+      report.u04banners[s.name] = m;
+      assert.equal(m.overflowY, 0, `${s.name}: the screen does not scroll`);
+      assert.equal(m.overflowX, 0, `${s.name}: no horizontal overflow`);
+      assert.ok(m.minKeyH >= 44, `${s.name}: keypad key is ${m.minKeyH} px tall, below 44`);
+      assert.equal(m.unreachable, 0, `${s.name}: every keypad key can be pressed`);
+      assert.equal(m.keypadInView, true, `${s.name}: the keypad is fully on screen`);
+      assert.equal(m.payInView, true, `${s.name}: the Pay bar is fully on screen`);
+      assert.equal(m.bannerClipped, false, `${s.name}: the test-mode warning is not clipped`);
+      assert.equal(m.printClipped, false, `${s.name}: the print warning is not clipped`);
+    } finally {
+      await c.browser.close();
+    }
+  }
+});
+
 test("U05: setup and admin form fields have accessible names, and ARES fills the company", { timeout: 120000 }, async () => {
   const unlabelled = (page) => page.evaluate(() => [...document.querySelectorAll("input, select, textarea")]
     .filter((el) => !["hidden", "submit", "button", "reset", "image"].includes(el.type))

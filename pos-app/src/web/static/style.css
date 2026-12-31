@@ -735,8 +735,8 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 @media (max-height: 620px) {
   .pos-body { --head: 48px; --foot: 48px; }
   .pos-topbar { padding: 4px 10px; }
-  .gk-keypad { gap: 4px; padding: 6px 10px; }
-  .gk-keypad button { min-height: 38px; padding: 4px; font-size: 1.02rem; }
+  .gk-keypad { gap: 2px; padding: 4px 8px; }
+  .gk-keypad button { min-height: 44px; padding: 4px; font-size: 1.02rem; }
 }
 /* On a phone the page scrolls, so the groups stay above the goods. */
 @media (max-width: 700px) { .groups { order: -1; } }
