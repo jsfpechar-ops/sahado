@@ -1641,6 +1641,9 @@ pub fn archive_blocker_message(blockers: &[crate::archive::ArchiveBlocker], now:
     let parts: Vec<String> = blockers
         .iter()
         .map(|b| {
+            if let (0, Some(older)) = (b.unconfirmed, b.waits_for_year) {
+                return format!("rok {}: storno odkazuje na účtenku z roku {older}, která ještě není archivována", b.year);
+            }
             let age = b
                 .oldest_created_at
                 .as_deref()
@@ -2921,7 +2924,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         db::migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 26);
+        assert_eq!(version, 27);
         for table in ["ops_status", "ops_events"] {
             let n: i64 = conn
                 .query_row(
@@ -3337,12 +3340,17 @@ mod tests {
             year: 2025,
             unconfirmed: 3,
             oldest_created_at: Some("2026-07-05T12:00:00Z".into()),
+            waits_for_year: None,
         }];
         let (lvl, msg) = archive_blocker_message(&blockers, now);
         assert_eq!(lvl, "warn");
         assert!(msg.contains("rok 2025"), "{msg}");
         assert!(msg.contains("3 účtenek"), "{msg}");
         assert!(msg.contains("nejstarší 10 dní"), "{msg}");
+
+        let storno = [ArchiveBlocker { year: 2025, unconfirmed: 0, oldest_created_at: None, waits_for_year: Some(2024) }];
+        let (_, msg) = archive_blocker_message(&storno, now);
+        assert!(msg.contains("rok 2025") && msg.contains("roku 2024"), "{msg}");
     }
 
     #[test]

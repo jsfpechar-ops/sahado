@@ -398,7 +398,7 @@ function fmtPieceCount(n) {
 }
 
 function cartPieceCount() {
-  return state.cart.reduce((sum, it) => sum + (it.qty || 1), 0);
+  return state.cart.reduce((sum, it) => sum + (it.is_addon ? 0 : it.qty || 1), 0);
 }
 
 // P2-1: persist the unpaid cart across page reload, browser crash, or accidental gear tap.
@@ -432,7 +432,8 @@ function restoreDraftCart() {
         return;
       }
       state.cart = parsed.cart;
-      toast("Nedokončený nákup je zpátky.");
+      if (cartPairsOk()) toast("Nedokončený nákup je zpátky.");
+      else toast(PAIR_BROKEN_MSG, true);
       if (parsed.buyer) setBuyer(parsed.buyer);
     }
   } catch (e) {}
@@ -445,6 +446,28 @@ function nextCartUid() {
 function findLinkedAddonIndex(parent) {
   if (!parent || !parent.uid) return -1;
   return state.cart.findIndex((r) => r.is_addon && r.parent_uid === parent.uid);
+}
+function linkedAddonRow(parent) {
+  const i = findLinkedAddonIndex(parent);
+  return i >= 0 ? state.cart[i] : null;
+}
+function parentRowOf(addon) {
+  return state.cart.find((r) => !r.is_addon && r.uid && r.uid === addon.parent_uid) || null;
+}
+// A linked add-on (deposit, recycling fee) leaves and changes only together with its product row.
+function isLinkedAddon(it) {
+  return !!(it.is_addon && it.parent_uid && parentRowOf(it));
+}
+// A product with an add-on and its add-on row go together: one add-on row per product, same quantity.
+const PAIR_BROKEN_MSG = "Příplatek nesedí s položkou. Odeberte položku křížkem a přidejte ji znovu.";
+function cartPairsOk(cart = state.cart) {
+  const products = cart.filter((r) => !r.is_addon && r.uid);
+  const addons = cart.filter((r) => r.is_addon);
+  if (addons.length !== products.length) return false;
+  return products.every((p) => {
+    const linked = addons.filter((a) => a.parent_uid === p.uid);
+    return linked.length === 1 && (linked[0].qty || 1) === (p.qty || 1);
+  });
 }
 function makeAddonCartItem(addon, qty, parentUid) {
   return {
@@ -510,7 +533,7 @@ function renderCart() {
       if (scannerOn) {
         vat.classList.add("row-vat-col");
         right.appendChild(vat);
-        const canEditQty = it.unit_price_hale > 0 && !it.discount;
+        const canEditQty = it.unit_price_hale > 0 && !it.discount && !isLinkedAddon(it);
         const qtyEl = document.createElement(canEditQty ? "button" : "span");
         if (canEditQty) {
           qtyEl.type = "button";
@@ -586,7 +609,8 @@ function renderCart() {
         if (state.cart.length) updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
         else showPoleIdle();
       };
-      right.appendChild(del);
+      // A linked add-on leaves only with its product row, so it has no delete button of its own.
+      if (!isLinkedAddon(it)) right.appendChild(del);
       row.appendChild(right);
       c.appendChild(row);
     }
@@ -806,7 +830,7 @@ let qtyReplaceOnDigit = false;
 function openQtyModal(index) {
   if (!isScannerEnabled()) return;
   const it = state.cart[index];
-  if (!it || !(it.unit_price_hale > 0) || it.discount) return;
+  if (!it || isLinkedAddon(it) || !(it.unit_price_hale > 0) || it.discount) return;
   qtyIndex = index;
   qtyReplaceOnDigit = true;
   $("qty-item").textContent = `${it.label} — ${fmtCzk(it.unit_price_hale)} / ks`;
@@ -1044,6 +1068,7 @@ function emptyCart() {
   // Do NOT clear the pending checkout here: if the last sale was saved but its
   // answer got lost, the reconnect check still has to find it.
   cancelAresLookup();
+  checkoutGen++;
   state.cart = [];
   forgetPendingCart();
   dismissUndo();
@@ -1138,6 +1163,7 @@ function openParked(ts) {
   dismissUndo();
   saveParked(loadParked().filter((o) => o.ts !== ts));
   if (order.pending) savePendingCheckout(order.pending);
+  checkoutGen++;
   state.cart = order.cart;
   renderCart();
   updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
@@ -1351,7 +1377,7 @@ function consumePendingScanQty() {
 function adjustCartItemQty(index, delta) {
   if (!isScannerEnabled()) return;
   const it = state.cart[index];
-  if (!it || !(it.unit_price_hale > 0) || it.discount) return;
+  if (!it || isLinkedAddon(it) || !(it.unit_price_hale > 0) || it.discount) return;
   const curQty = it.qty || 1;
   const nextQty = curQty + delta;
   const linkedIdx = findLinkedAddonIndex(it);
@@ -1413,19 +1439,15 @@ function addScannedItemToCart(position, label, vatRate, unitHale, qty, code, add
   }
   const existing = state.cart.find(
     (row) => !row.is_addon && row.barcode === code && !row.discount && row.unit_price_hale === mainUnitHale
+      && (addon ? linkedAddonRow(row)?.addon_id === addon.id : !linkedAddonRow(row))
   );
   if (existing && (existing.qty || 1) + addQty <= 9999) {
     existing.qty = (existing.qty || 1) + addQty;
     existing.price_czk = fmtPriceInput(mainUnitHale * existing.qty);
-    const linkedIdx = findLinkedAddonIndex(existing);
-    if (linkedIdx >= 0) {
-      const linked = state.cart[linkedIdx];
+    const linked = linkedAddonRow(existing);
+    if (linked) {
       linked.qty = existing.qty;
       linked.price_czk = fmtPriceInput(linked.unit_price_hale * linked.qty);
-    } else if (addon) {
-      if (!existing.uid) existing.uid = nextCartUid();
-      const exIdx = state.cart.indexOf(existing);
-      state.cart.splice(exIdx + 1, 0, makeAddonCartItem(addon, addQty, existing.uid));
     }
     playSound("item");
     $("display-line1").textContent = `Naskenováno: ${label}`;
@@ -1478,12 +1500,27 @@ function routeScan(code) {
   handleBarcodeScan(code);
 }
 
+// Counts every opened Pay screen and every emptied or replaced cart. A barcode answer that
+// started under an older number was looked up for a cart that is no longer on screen.
+let checkoutGen = 0;
+function dropLateScan() {
+  const paying = !$("pay-modal").classList.contains("hidden") && !paidSale;
+  toast(paying
+    ? "Platba probíhá — zboží naskenujte znovu po dokončení."
+    : "Zboží NEBYLO přidáno. Naskenujte ho znovu.", true);
+}
+
 async function handleBarcodeScan(code) {
   const clean = String(code || "").trim();
   if (clean.length < 3) return;
+  const gen = checkoutGen;
   try {
     const r = await fetch(`/api/barcode/${encodeURIComponent(clean)}`);
     const d = await r.json();
+    if (gen !== checkoutGen || !$("pay-modal").classList.contains("hidden")) {
+      dropLateScan();
+      return;
+    }
     if (d.found && d.item) {
       const it = d.item;
       if (it.price_hale && it.price_hale > 0) {
@@ -1546,6 +1583,7 @@ $("bc-save-add").onclick = async () => {
   const position = parseInt(posStr, 10) || 1;
   const vat_rate = parseInt(vatStr, 10) || 0;
   const code = pendingUnknownCode;
+  const gen = checkoutGen;
   bcSaveInFlight = true;
   const saveBtn = $("bc-save-add");
   const cancelBtn = $("bc-cancel");
@@ -1575,6 +1613,10 @@ $("bc-save-add").onclick = async () => {
     pendingUnknownCode = null;
     pendingScanQtyValue = 1;
     $("barcode-modal").classList.add("hidden");
+    if (gen !== checkoutGen) {
+      dropLateScan();
+      return;
+    }
     const btnForCode = state.buttons.find((x) => x.position === position);
     if (addScannedItemToCart(position, label, vat_rate, hale, addQty, code, btnForCode?.addon || null)) {
       const priceStr = fmtPriceInput(hale * addQty);
@@ -1825,6 +1867,7 @@ const METHOD_NAMES = { cash: "Hotově", card: "Karta", qr: "QR kód" };
 
 function openPayModal(method) {
   if (!state.cart.length || priceIsWaiting()) return;
+  if (!cartPairsOk()) { toast(PAIR_BROKEN_MSG, true); return; }
   if (cartTotalHale() > FULL_DOCUMENT_LIMIT_HALE) { askDocumentType(); return; }
   showPayModal(method);
 }
@@ -1832,6 +1875,7 @@ function openPayModal(method) {
 function showPayModal(method) {
   const wanted = method || "cash";
   const chosen = wanted === "cash" && cartTotalHale() > CASH_LIMIT_HALE ? "card" : wanted;
+  checkoutGen++;
   // Default received = exact total so cashier can tap Confirm immediately for exact cash,
   // or tap any coin/banknote (first tap starts counting from 0).
   state.pendingPay = { method: chosen, received: payableHale(chosen), tapped: false };
@@ -1852,6 +1896,8 @@ function updatePayModal() {
   const total = payableHale(p.method);
   // Until the cashier taps a coin or note, "received" follows the exact amount.
   if (!p.tapped) p.received = total;
+  p.shownCartHale = cartTotalHale();
+  p.shownTotalHale = total;
   $("pay-total").textContent = fmtCzk(total);
   $("cash-pad").classList.toggle("hidden", p.method !== "cash");
   for (const m of ["cash", "card", "qr"]) {
@@ -1861,16 +1907,22 @@ function updatePayModal() {
   }
   slideChoice(document.querySelector(".checkout-methods"));
   $("qr-pad").classList.toggle("hidden", p.method !== "qr");
-  const code = p.method === "qr" && p.qrNo ? `/api/qr-payment?amount_hale=${total}&vs=${p.qrNo}` : "";
-  $("qr-code").style.visibility = code ? "visible" : "hidden";
-  if (code && $("qr-code").getAttribute("src") !== code) $("qr-code").src = code;
+  if (p.method === "qr" && p.qrAmountHale !== total) reserveQr(p);
+  const qrWaiting = p.method === "qr" && !p.qrNo;
+  const qrReserveFailed = qrWaiting && p.qrReserveFailed === total;
+  const qrReady = syncQrPicture(
+    p.method === "qr" && p.qrNo ? `${total}|${p.qrNo}` : "",
+    `/api/qr-payment?amount_hale=${total}&vs=${p.qrNo}`,
+    qrWaiting && !qrReserveFailed,
+    qrReserveFailed
+  );
   $("pay-confirm").textContent = p.method === "qr" ? "PENÍZE PŘIŠLY, POTVRDIT" : "POTVRDIT PLATBU";
   $("received").textContent = fmtPriceInput(p.received);
   const ch = p.received - total;
   $("change-lbl").textContent = ch < 0 ? "JEŠTĚ CHYBÍ" : "VRÁTIT";
   $("change").textContent = fmtCzk(Math.abs(ch));
   $("change").className = "change-val" + (ch < 0 ? " err" : "");
-  const ok = p.method === "card" || (p.method === "qr" ? !!p.qrNo : p.received >= total);
+  const ok = p.method === "card" || (p.method === "qr" ? qrReady : p.received >= total);
   $("pay-confirm").disabled = !ok;
   renderPaperPreview();
   if (p.method === "cash" && ch > 0) {
@@ -1891,17 +1943,68 @@ $("pm-card").onclick = () => {
   state.pendingPay.method = "card";
   updatePayModal();
 };
-$("pm-qr").onclick = async () => {
+// The QR picture belongs to one exact (amount, variable symbol) request. Until the picture of
+// that request has loaded the confirm button stays off; a failed picture offers a retry.
+// Every new request, and every return to QR, asks the server again under a new address.
+let qrPictureSeq = 0;
+function syncQrPicture(token, url, reserving, reserveFailed) {
+  const img = $("qr-code");
+  if (img.dataset.qrToken !== token) {
+    img.dataset.qrToken = token;
+    img.dataset.qrReady = "";
+    img.dataset.qrFailed = "";
+    img.dataset.qrSrc = token ? `${url}&n=${++qrPictureSeq}` : "";
+    if (token) img.src = img.dataset.qrSrc;
+  }
+  const ready = !!token && img.dataset.qrReady === img.dataset.qrSrc && img.complete && img.naturalWidth > 0;
+  const failed = !!token && img.dataset.qrFailed === img.dataset.qrSrc;
+  img.style.visibility = ready ? "visible" : "hidden";
+  const status = failed ? "QR kód se nepodařilo načíst"
+    : reserveFailed ? "QR kód se nepodařilo vytvořit."
+    : (token || reserving) ? "Načítám QR kód…" : "";
+  const bad = failed || reserveFailed;
+  $("qr-status").textContent = status;
+  $("qr-status").classList.toggle("err", bad);
+  $("qr-status").classList.toggle("hidden", !status || ready);
+  $("qr-retry").classList.toggle("hidden", !bad);
+  return ready;
+}
+// Only the address the picture was asked for under counts: an older request finishing late changes nothing.
+$("qr-code").addEventListener("load", () => {
+  const img = $("qr-code");
+  if (!img.dataset.qrSrc || img.getAttribute("src") !== img.dataset.qrSrc) return;
+  img.dataset.qrReady = img.dataset.qrSrc;
+  if (state.pendingPay) updatePayModal();
+});
+$("qr-code").addEventListener("error", () => {
+  const img = $("qr-code");
+  if (!img.dataset.qrSrc || img.getAttribute("src") !== img.dataset.qrSrc) return;
+  img.dataset.qrFailed = img.dataset.qrSrc;
+  if (state.pendingPay) updatePayModal();
+});
+$("qr-retry").onclick = () => {
   const p = state.pendingPay;
-  if (!p) return;
-  p.method = "qr"; // at once: nothing may be confirmed as cash meanwhile
-  const amountHale = payableHale("qr");
-  if (p.qrNo && p.qrAmountHale === amountHale) {
-    updatePayModal();
+  if (p && !p.qrNo) {
+    reserveQr(p);
     return;
   }
+  $("qr-code").dataset.qrToken = "";
+  updatePayModal();
+};
+
+// One bank variable symbol per QR amount, asked again whenever the amount on screen changes.
+async function reserveQr(p) {
+  const amountHale = payableHale("qr");
+  if (p.qrAmountHale === amountHale && (p.qrNo || p.qrPending === amountHale)) return;
   p.qrNo = null;
   p.qrAmountHale = amountHale;
+  p.qrPending = amountHale;
+  p.qrReserveFailed = null;
+  const failed = () => {
+    if (state.pendingPay !== p || p.qrAmountHale !== amountHale) return;
+    p.qrReserveFailed = amountHale;
+    updatePayModal();
+  };
   updatePayModal();
   try {
     // Atomically reserve a unique bank variable symbol bound to this exact amount.
@@ -1913,6 +2016,7 @@ $("pm-qr").onclick = async () => {
     const d = await r.json();
     if (!r.ok) {
       toast(d.error || "Nepodařilo se připravit QR kód.", true);
+      failed();
       return;
     }
     if (state.pendingPay === p && p.qrAmountHale === amountHale) {
@@ -1921,8 +2025,29 @@ $("pm-qr").onclick = async () => {
     }
   } catch (e) {
     toast("Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
+    failed();
+  } finally {
+    if (p.qrPending === amountHale) p.qrPending = null;
   }
+}
+$("pm-qr").onclick = () => {
+  const p = state.pendingPay;
+  if (!p) return;
+  p.method = "qr"; // at once: nothing may be confirmed as cash meanwhile
+  reserveQr(p);
+  updatePayModal();
 };
+
+// What the cashier saw on the Pay screen must be what gets booked: a cart changed behind it blocks the sale.
+function paySnapshotMatches(p) {
+  const total = payableHale(p.method);
+  const img = $("qr-code");
+  const qrLoaded = img.dataset.qrToken === `${total}|${p.qrNo}` && !!img.dataset.qrSrc
+    && img.dataset.qrReady === img.dataset.qrSrc && img.complete && img.naturalWidth > 0;
+  return p.shownCartHale === cartTotalHale() && p.shownTotalHale === total
+    && (p.method !== "cash" || p.received >= total)
+    && (p.method !== "qr" || (!!p.qrNo && p.qrAmountHale === total && qrLoaded));
+}
 // A paper code for the customer, so nobody has to turn the screen around.
 $("qr-print").onclick = async () => {
   if (!state.pendingPay || !state.pendingPay.qrNo) return;
@@ -2215,6 +2340,7 @@ function showCompletedSale(data, recovered, checkoutId, pendingEntry) {
     toast(`V bance bude variabilní symbol ${qrVs}, účtenka má číslo ${data.receipt_no}. Poznamenejte si to.`, true);
   }
   clearPendingCheckoutById(checkoutId || (pending && pending.checkout_id));
+  checkoutGen++;
   state.cart = [];
   setBuyer(null);
   renderCart();
@@ -2318,6 +2444,12 @@ async function commitSale() {
   const p = state.pendingPay;
   if (!p || !state.cart.length) return;
   if (saleInFlight) return;
+  if (!cartPairsOk()) { toast(PAIR_BROKEN_MSG, true); return; }
+  if (!paySnapshotMatches(p)) {
+    updatePayModal();
+    toast("Částka se změnila, platba NEBYLA uložena. Zkontrolujte částku a potvrďte znovu.", true);
+    return;
+  }
   saleInFlight = true;
   dismissUndo();
   $("pay-confirm").disabled = true;
@@ -2702,6 +2834,7 @@ document.addEventListener("keydown", (e) => {
     const isOwnActionBtn = ae && (
       ae.id === "pay-cancel" ||
       ae.id === "qr-print" ||
+      ae.id === "qr-retry" ||
       ae.id === "btn-rcv-clear" ||
       ae.id === "btn-exact" ||
       ae.classList.contains("czk-coin") ||

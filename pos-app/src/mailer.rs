@@ -2,7 +2,7 @@
 //! Czech Excel CSV: UTF-8 BOM + ';' delimiter + decimal comma.
 //! Catch-up scheduler is resilient to powered-off nights.
 
-use crate::config::Config;
+use crate::config::{Config, ShopCfg};
 use crate::db::{DbError, DbResult};
 use crate::vat::fmt_czk_comma;
 use rusqlite::{params, Connection};
@@ -534,6 +534,12 @@ fn plain_mail_failure(status: Option<u16>, detail: &str) -> String {
     msg.to_string()
 }
 
+fn lettre_build_failure(e: impl std::fmt::Display) -> String {
+    let raw = e.to_string();
+    tracing::warn!("smtp message could not be built: {raw}");
+    plain_mail_failure(None, &raw)
+}
+
 /// The three digits right after the first `marker` in `text`, read as an HTTP status.
 fn status_after(text: &str, marker: &str) -> Option<u16> {
     let rest = text.split(marker).nth(1)?;
@@ -552,6 +558,7 @@ fn subject_with_firm(shop_name: &str, subject: &str) -> String {
 
 async fn send_email_to(
     cfg: &Config,
+    shop: &ShopCfg,
     recipient: &str,
     subject: &str,
     body_text: &str,
@@ -559,7 +566,7 @@ async fn send_email_to(
 ) -> Result<(), String> {
     // Subjekt blok: identita provozovny v těle mailu + jako subjekt.txt příloha
     // (CSV zůstává strojově čisté pro účetní software).
-    let s = &cfg.shop;
+    let s = shop;
     let full_subject = subject_with_firm(&s.name, subject);
     let subjekt = format!(
         "Subjekt:\n  Název: {name}\n  Adresa: {address}\n  IČO: {ico}\n  DIČ: {dic}\n  Provozovatel: {pr}\n  Provozovna č.: {pc}\n\n{body}",
@@ -594,12 +601,12 @@ async fn send_email_to(
     let mut multi = MultiPart::mixed().singlepart(SinglePart::plain(subjekt));
     {
         let ct = lettre::message::header::ContentType::parse("text/plain; charset=utf-8")
-            .map_err(|e| e.to_string())?;
+            .map_err(lettre_build_failure)?;
         multi = multi.singlepart(Attachment::new("subjekt.txt".to_string()).body(subjekt_txt.into_bytes(), ct));
     }
     for (name, bytes) in attachments {
         let ct = lettre::message::header::ContentType::parse("text/csv; charset=utf-8")
-            .map_err(|e| e.to_string())?;
+            .map_err(lettre_build_failure)?;
         multi = multi.singlepart(Attachment::new(name).body(bytes, ct));
     }
     let msg = Message::builder()
@@ -607,7 +614,7 @@ async fn send_email_to(
         .to(recipient.parse().map_err(|_| "E-mail příjemce není napsaný správně. Opravte ho v Nastavení, E-mail účetní.")?)
         .subject(&full_subject)
         .multipart(multi)
-        .map_err(|e| e.to_string())?;
+        .map_err(lettre_build_failure)?;
     let transport = build_transport(cfg).map_err(|e| {
         tracing::error!("smtp transport could not be built: {e}");
         plain_mail_failure(None, &e)
@@ -620,8 +627,16 @@ async fn send_email_to(
     Ok(())
 }
 
+/// The shop a report is sent under: the snapshot its period was booked with, else `current`.
+pub fn seller_or(seller_json: Option<&str>, current: &ShopCfg) -> ShopCfg {
+    seller_json
+        .and_then(|j| serde_json::from_str::<ShopCfg>(j).ok())
+        .unwrap_or_else(|| current.clone())
+}
+
 pub async fn send_report(
     cfg: &Config,
+    shop: &ShopCfg,
     subject: &str,
     body_text: &str,
     attachments: Vec<(String, Vec<u8>)>,
@@ -633,7 +648,7 @@ pub async fn send_report(
             "Chybí e-mail účetní. Doplňte ho v Nastavení, E-mail účetní."
         }
     })?;
-    send_email_to(cfg, recipient, subject, body_text, attachments).await
+    send_email_to(cfg, shop, recipient, subject, body_text, attachments).await
 }
 
 /// Send an operational alert to the shop owner / support contact independently
@@ -646,7 +661,7 @@ pub async fn send_owner_alert(
     let recipient = cfg
         .owner_alert_recipient()
         .ok_or("no owner_email or smtp_user configured for operational alerts")?;
-    send_email_to(cfg, recipient, subject, body_text, vec![]).await?;
+    send_email_to(cfg, &cfg.shop, recipient, subject, body_text, vec![]).await?;
     Ok(recipient.to_string())
 }
 
@@ -712,6 +727,7 @@ struct PendingReportRow {
     subject: String,
     body: String,
     attachments_json: String,
+    seller_json: Option<String>,
 }
 
 fn utc_iso_now() -> String {
@@ -812,6 +828,7 @@ pub struct PlannedReport {
     subject: String,
     body: String,
     attachments_json: String,
+    seller_json: Option<String>,
 }
 
 /// Builds the CSV packages of every missing closed reporting period (monthly or
@@ -871,6 +888,7 @@ pub fn plan_missing_reports_for(
             }
         }
         let (vat, files) = period_csv_files(conn, &months, fallback_vat_payer)?;
+        let seller_json = crate::db::period_seller_json(conn, &months)?;
         let attachments: Vec<StoredAttachment> = files
             .into_iter()
             .map(|(name, content_utf8)| StoredAttachment { name, content_utf8 })
@@ -889,6 +907,7 @@ pub fn plan_missing_reports_for(
             subject: format!("POS {cadence} balíček {period_label}"),
             body,
             attachments_json: serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into()),
+            seller_json,
         });
     }
     Ok(planned)
@@ -902,9 +921,9 @@ pub fn store_pending_reports(conn: &Connection, planned: &[PlannedReport]) -> Db
     for p in planned {
         enqueued += conn.execute(
             r#"INSERT OR IGNORE INTO pending_reports
-               (report_key, subject, body, attachments_json, created_at, attempts, last_error, next_retry_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL, ?5)"#,
-            params![p.report_key, p.subject, p.body, p.attachments_json, now_s],
+               (report_key, subject, body, attachments_json, seller_json, created_at, attempts, last_error, next_retry_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?6)"#,
+            params![p.report_key, p.subject, p.body, p.attachments_json, p.seller_json, now_s],
         )?;
     }
     Ok(enqueued)
@@ -1129,7 +1148,7 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
             return;
         };
         db.prepare(
-            r#"SELECT report_key, subject, body, attachments_json
+            r#"SELECT report_key, subject, body, attachments_json, seller_json
                FROM pending_reports
                WHERE next_retry_at <= ?1
                ORDER BY created_at ASC
@@ -1142,6 +1161,7 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
                     subject: r.get(1)?,
                     body: r.get(2)?,
                     attachments_json: r.get(3)?,
+                    seller_json: r.get(4)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()
@@ -1172,7 +1192,8 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
                 continue;
             }
         };
-        match send_report(&cfg, &row.subject, &row.body, attachments).await {
+        let shop = seller_or(row.seller_json.as_deref(), &cfg.shop);
+        match send_report(&cfg, &shop, &row.subject, &row.body, attachments).await {
             Ok(()) => {
                 let sent_at = OffsetDateTime::now_utc()
                     .format(&Rfc3339)
@@ -2076,6 +2097,7 @@ mod tests {
 
         send_report(
             &cfg,
+            &cfg.shop,
             "Podklady 2026-11",
             "Telo zpravy",
             vec![("prehled.csv".into(), b"a;b\n1;2\n".to_vec())],
@@ -2098,6 +2120,19 @@ mod tests {
             .decode(atts[1]["content_base64"].as_str().unwrap())
             .unwrap();
         assert_eq!(csv_bytes, b"a;b\n1;2\n");
+
+        let mut booked = cfg.shop.clone();
+        booked.name = "Zapsaný obchod".into();
+        booked.dic = "CZ12345678".into();
+        send_report(&cfg, &booked, "Podklady 2026-10", "Telo zpravy", vec![])
+            .await
+            .expect("cloud relay send_report with a booked seller");
+        let (_, _, second) = captured.lock().unwrap().take().expect("received request");
+        assert_eq!(second["subject"], "Zapsaný obchod — Podklady 2026-10");
+        let subjekt = base64::engine::general_purpose::STANDARD
+            .decode(second["attachments"][0]["content_base64"].as_str().unwrap())
+            .unwrap();
+        assert!(String::from_utf8(subjekt).unwrap().contains("dic=CZ12345678"));
 
         srv.abort();
     }
@@ -2239,6 +2274,20 @@ mod tests {
     }
 
     #[test]
+    fn queued_period_report_keeps_the_seller_it_was_booked_with() {
+        let mut conn = test_db();
+        book_as_seller(&mut conn, "2026-07-10T10:00:00+02:00", 125_000, "CZ12345678", None);
+        let planned = plan_missing_reports_for(&conn, date!(2026 - 8 - 5), false, true).unwrap();
+        assert_eq!(planned.len(), 1);
+
+        let mut current = Config::load().unwrap().shop;
+        current.dic.clear();
+        let seller = seller_or(planned[0].seller_json.as_deref(), &current);
+        assert_eq!(seller.dic, "CZ12345678");
+        assert_eq!(seller_or(None, &current).dic, "");
+    }
+
+    #[test]
     fn period_with_no_receipts_follows_the_current_setting() {
         let conn = test_db();
         assert_eq!(period_vat_registered(&conn, &[(2026, 7)]).unwrap(), None);
@@ -2337,7 +2386,7 @@ mod tests {
         cfg.cloud.device_id = "shop-01".into();
         cfg.cloud.device_key = "dev-secret-key".into();
 
-        let err = send_report(&cfg, "Test", "Telo", vec![]).await.unwrap_err();
+        let err = send_report(&cfg, &cfg.shop, "Test", "Telo", vec![]).await.unwrap_err();
         srv.abort();
         assert!(err.contains("odmítla přihlášení"), "{err}");
         assert!(!err.contains("401") && !err.contains("brevo") && !err.contains("Key not found"), "{err}");
