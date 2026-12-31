@@ -78,7 +78,7 @@ fn render_receipt_inner(cfg: &Config, sale: &Sale, is_copy: bool) -> String {
     let seat = if shop.sidlo.trim().is_empty() { &shop.address } else { &shop.sidlo };
     centered(&mut lines, seat);
     if shop.dic.trim().is_empty() {
-        centered(&mut lines, &format!("IČO: {}", shop.ico));
+        centered(&mut lines, &format!("IČO: {}  Neplátce DPH", shop.ico));
     } else {
         centered(&mut lines, &format!("IČO: {}  DIČ: {}", shop.ico, shop.dic));
     }
@@ -358,7 +358,7 @@ fn render_period_report(
     out.push_str(&format!("{}\n", center(title, w)));
     out.push_str(&format!("{}\n", center(&cfg.shop.name, w)));
     if cfg.shop.dic.trim().is_empty() {
-        out.push_str(&format!("IČO: {}\n", cfg.shop.ico));
+        out.push_str(&format!("IČO: {}  Neplátce DPH\n", cfg.shop.ico));
     } else {
         out.push_str(&format!("IČO: {}  DIČ: {}\n", cfg.shop.ico, cfg.shop.dic));
     }
@@ -1076,5 +1076,15 @@ mod tests {
         let txt = render_z_report(&cfg, &rep);
         assert!(txt.contains("21% zákl:"), "{txt}");
         assert!(!txt.contains("23% zákl:"), "{txt}");
+    }
+
+    #[test]
+    fn receipt_shows_neplatce_dph_when_dic_empty() {
+        let mut cfg = test_cfg();
+        cfg.shop.dic.clear();
+        let sale = test_sale(10_000);
+        let txt = render_receipt(&cfg, &sale);
+        assert!(txt.contains("Neplátce DPH"), "{txt}");
+        assert!(!txt.contains("DIČ:"), "{txt}");
     }
 }
