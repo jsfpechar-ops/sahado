@@ -2104,6 +2104,7 @@ function clearPendingCheckoutById(checkoutId) {
 // The cashier removed goods after a failed sale: a reload must not bring them
 // back. The key stays, so a sale that was saved after all is still found.
 function forgetPendingCart() {
+  restoreWanted = false;
   const list = loadPendingCheckouts();
   if (!list.length) return;
   let changed = false;
@@ -2275,11 +2276,14 @@ async function reconcilePendingCheckout(restoreCart = false) {
           }
         }
         toast(`Předchozí prodej byl uložen — účtenka č. ${data.receipt_no}`);
-      } else if (!anyRestored && restoreWanted && !state.cart.length && Array.isArray(pending.cart) && pending.cart.length) {
-        state.cart = pending.cart;
-        setBuyer(pending);
-        renderCart();
-        anyRestored = true;
+      } else if (!anyRestored && restoreWanted && !state.cart.length) {
+        const fresh = loadPendingCheckouts().find((x) => x.checkout_id === pending.checkout_id);
+        if (Array.isArray(fresh?.cart) && fresh.cart.length) {
+          state.cart = fresh.cart;
+          setBuyer(fresh);
+          renderCart();
+          anyRestored = true;
+        }
       }
     }
     restoreWanted = false;

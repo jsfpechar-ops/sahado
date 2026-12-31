@@ -2524,41 +2524,70 @@ function renderAutoZControls(ap, fromPoll = true, syncOwnerEmail = false) {
   }
 }
 
+let autoZPending = null;
+
 async function saveAutoZSettings(includeOwnerEmail = false) {
   const enabled = $("z-auto-enabled").checked;
   const daily_email = $("z-auto-email").checked;
-  const monthly_print = $("z-auto-monthly").checked;
-  const hour = Number($("z-auto-hour").value);
   $("z-auto-hour").disabled = !enabled && !daily_email;
   $("z-auto-owner-wrap").classList.toggle("hidden", !daily_email);
 
-  const payload = { enabled, hour, daily_email, monthly_print };
-  if (includeOwnerEmail) {
-    payload.owner_email = $("z-auto-owner-email").value.trim();
+  if (autoZSaving > 0) {
+    autoZPending = { includeOwnerEmail: Boolean(autoZPending?.includeOwnerEmail || includeOwnerEmail) };
+    return;
   }
-  const st = $("z-auto-status");
-  st.className = "muted";
-  st.textContent = "ukládám…";
-  const seq = ++autoZSeq;
+
+  let next = { includeOwnerEmail };
   autoZSaving++;
   try {
-    const r = await fetch("/api/admin/daily-report/auto", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-      body: JSON.stringify(payload),
-    });
-    const d = await r.json().catch(() => ({}));
-    if (seq !== autoZSeq) return;
-    if (!r.ok) {
-      st.className = "err";
-      st.textContent = d.error || "Nepodařilo se uložit.";
-      return;
-    }
-    renderAutoZControls(d, false, includeOwnerEmail);
-  } catch (_) {
-    if (seq === autoZSeq) {
-      st.className = "err";
-      st.textContent = "Nepodařilo se uložit.";
+    while (next) {
+      const incEmail = next.includeOwnerEmail;
+      next = null;
+      const curEnabled = $("z-auto-enabled").checked;
+      const curDailyEmail = $("z-auto-email").checked;
+      const curMonthlyPrint = $("z-auto-monthly").checked;
+      const hour = Number($("z-auto-hour").value);
+      $("z-auto-hour").disabled = !curEnabled && !curDailyEmail;
+      $("z-auto-owner-wrap").classList.toggle("hidden", !curDailyEmail);
+
+      const payload = { enabled: curEnabled, hour, daily_email: curDailyEmail, monthly_print: curMonthlyPrint };
+      if (incEmail) {
+        payload.owner_email = $("z-auto-owner-email").value.trim();
+      }
+      const st = $("z-auto-status");
+      st.className = "muted";
+      st.textContent = "ukládám…";
+      const seq = ++autoZSeq;
+      try {
+        const r = await fetch("/api/admin/daily-report/auto", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+          body: JSON.stringify(payload),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (autoZPending) {
+          next = autoZPending;
+          autoZPending = null;
+          continue;
+        }
+        if (seq !== autoZSeq) continue;
+        if (!r.ok) {
+          st.className = "err";
+          st.textContent = d.error || "Nepodařilo se uložit.";
+          continue;
+        }
+        renderAutoZControls(d, false, incEmail);
+      } catch (_) {
+        if (autoZPending) {
+          next = autoZPending;
+          autoZPending = null;
+          continue;
+        }
+        if (seq === autoZSeq) {
+          st.className = "err";
+          st.textContent = "Nepodařilo se uložit.";
+        }
+      }
     }
   } finally {
     autoZSaving = Math.max(0, autoZSaving - 1);
