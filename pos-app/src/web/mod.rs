@@ -2590,20 +2590,21 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
     let is_vat_payer = !cfg.shop.dic.trim().is_empty();
     let (archive_dir, mode) = archive_place(&s);
     let st = s.clone();
+    let ym_task = ym.clone();
     let built = tokio::task::spawn_blocking(move || {
         crate::ops::with_live_snapshot(&st, |db| {
             crate::archive::with_month(db, &archive_dir, mode, y, m, |c| {
                 let mut files = vec![(
-                    format!("ucetni_doklady_{ym}.csv"),
+                    format!("ucetni_doklady_{ym_task}.csv"),
                     crate::mailer::build_ucetni_doklady_csv(c, y, m, false)?.into_bytes(),
                 )];
                 if is_vat_payer {
                     files.push((
-                        format!("prehled_DPH_{ym}.csv"),
+                        format!("prehled_DPH_{ym_task}.csv"),
                         crate::mailer::build_prehled_dph_csv(c, y, m)?.into_bytes(),
                     ));
                     files.push((
-                        format!("doklady_A4_nad_10000_{ym}.csv"),
+                        format!("doklady_A4_nad_10000_{ym_task}.csv"),
                         crate::mailer::build_doklady_a4_csv(c, y, m)?.into_bytes(),
                     ));
                 }
