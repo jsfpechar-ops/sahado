@@ -119,10 +119,14 @@ const productionReady = (st) => Array.isArray(st.production_blockers) && st.prod
 
 async function refreshStatus() {
   try {
-    const st = await (await fetch("/api/setup/status")).json();
+    const res = await fetch("/api/setup/status");
+    const st = await res.json();
+    if (!res.ok || (st.mode !== "playground" && st.mode !== "production")) {
+      throw new Error("status unavailable");
+    }
     const practice = st.mode === "playground";
     const ready = productionReady(st);
-    $("setup-mode").textContent = practice ? "Cvičný režim" : st.mode === "production" ? "Ostrý provoz" : "";
+    $("setup-mode").textContent = practice ? "Cvičný režim" : "Ostrý provoz";
     $("btn-finish").textContent = practice
       ? ready ? "Zapnout ostrý provoz" : "Otevřít cvičnou pokladnu"
       : "Dokončit nastavení";
@@ -134,6 +138,7 @@ async function refreshStatus() {
       `<b class="${st.complete ? "ok" : "err"}">${st.complete ? (practice ? "cvičný režim připraven" : "nastavení dokončeno") : "nastavení není dokončeno"}</b></div>`;
     return st;
   } catch (e) {
+    $("setup-mode").textContent = "";
     $("checklist").textContent = LOAD_FAIL;
     return {};
   }

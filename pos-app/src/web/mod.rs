@@ -2420,9 +2420,17 @@ async fn api_ucetni_periods(State(s): State<Arc<AppState>>) -> Response {
     let st = s.clone();
     let periods = tokio::task::spawn_blocking(move || {
         crate::ops::with_live_snapshot(&st, |db| {
-            let live = crate::archive::months_with_sales(db).map_err(|e| e.to_string())?;
-            let archived = crate::archive::archived_months(db, &archive_dir, mode);
-            Ok((live, archived))
+            let read = |conn: &rusqlite::Connection| -> Result<(Vec<String>, Vec<String>), String> {
+                let live = crate::archive::months_with_sales(conn).map_err(|e| e.to_string())?;
+                let archived = crate::archive::archived_months(conn, &archive_dir, mode);
+                Ok((live, archived))
+            };
+            if db.is_autocommit() {
+                let snapshot = db.unchecked_transaction().map_err(|e| e.to_string())?;
+                read(&snapshot)
+            } else {
+                read(db)
+            }
         })
     })
     .await

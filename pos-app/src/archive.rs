@@ -408,7 +408,7 @@ pub fn newest_archive_for_year(dir: &Path, mode: &str, year: i32) -> Option<Stri
         .rfind(|n| parse_archive_name(n, mode).is_some_and(|(y, _)| y == year))
 }
 
-/// Months ("YYYY-MM") in the same completed archives used by exports.
+/// Months ("YYYY-MM") in the same verified archives used by exports.
 pub fn archived_months(live: &Connection, dir: &Path, mode: &str) -> Vec<String> {
     let mut years: Vec<i32> = archive_files(dir, mode)
         .iter()
@@ -418,7 +418,15 @@ pub fn archived_months(live: &Connection, dir: &Path, mode: &str) -> Vec<String>
     years.dedup();
     let mut months = Vec::new();
     for year in years {
-        match with_completed_archive(live, dir, mode, year, months_with_sales) {
+        let found = match db::get_meta(live, &deleting_meta_key(year)).map_err(|e| e.to_string()) {
+            Ok(Some(in_progress)) => {
+                with_deleting_archive(live, dir, year, mode, &in_progress, months_with_sales)
+                    .map(|(m, _)| Some(m))
+            }
+            Ok(None) => with_completed_archive(live, dir, mode, year, months_with_sales),
+            Err(e) => Err(e),
+        };
+        match found {
             Ok(Some(found)) => months.extend(found),
             Ok(None) => {}
             Err(e) => tracing::warn!("archiv roku {year} nelze přečíst: {e}"),
@@ -1095,10 +1103,10 @@ pub fn commit_interrupted_archive_recovery(
                 "UPDATE sales \
                     SET storno_of_archived = storno_of, \
                         storno_of = NULL \
-                  WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR}) \
+                  WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR} AND receipt_no <= ?2) \
                     AND NOT ({IN_YEAR})"
             ),
-            [&y],
+            rusqlite::params![&y, built.expected.last_no],
         )
         .map_err(err)?;
         tx.execute(
@@ -1176,10 +1184,10 @@ pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchi
                 "UPDATE sales \
                     SET storno_of_archived = storno_of, \
                         storno_of = NULL \
-                  WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR}) \
+                  WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR} AND receipt_no <= ?2) \
                     AND NOT ({IN_YEAR})"
             ),
-            [&y],
+            rusqlite::params![&y, expected.last_no],
         )
         .map_err(err)?;
         // Also detach same-year storno_of pointers (the verified archive zip
@@ -2262,6 +2270,20 @@ mod tests {
 
         std::fs::copy(d.join(newer), verified).unwrap();
         assert!(with_month(&live, &d, "production", 2027, 6, count).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn archived_months_during_interrupted_delete_uses_marked_verified_archive() {
+        let d = dir("archived_months_interrupted");
+        let (live, _name) = interrupted_2027(&d, true);
+        let newer = "archive_production_2027_2.db.zip";
+        write_archive(&d, newer, &["2027-07-14T10:00:00+02:00".to_string()], false);
+
+        assert_eq!(archived_months(&live, &d, "production"), vec!["2027-06".to_string()]);
+
+        live.execute("DELETE FROM app_meta WHERE key = ?1", [deleting_sha_key(2027)]).unwrap();
+        assert!(archived_months(&live, &d, "production").is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
