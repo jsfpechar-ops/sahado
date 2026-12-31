@@ -1177,16 +1177,35 @@ test("scanner_mode enables počet kusů, scan merge, N×+scan, and row stepper",
     assert.equal(await page.textContent("#item-count"), "5 kusů");
     assert.equal(await page.textContent("#display-line2"), "175,00 Kč");
 
-    // Tapping the ks pill opens the quantity modal; stepping down to 4 prints "4 ks x 35,00".
+    // Tapping the ks pill opens the quantity modal; HID scan while open is blocked; stepping down to 4 prints "4 ks x 35,00".
     await page.click(".row-qty-pill");
     await oc.shown("qty-modal");
     await page.click("#qty-minus");
     assert.equal(await page.inputValue("#qty-value"), "4");
+    await oc.scan("8594009990001");
+    assert.equal(await page.inputValue("#qty-value"), "4");
+    await page.waitForFunction(() => /Zboží NEBYLO přidáno/.test(document.querySelector(".toast")?.textContent || ""));
     await page.click("#qty-apply");
     await page.waitForSelector("#qty-modal", { state: "hidden" });
     assert.equal(await page.textContent(".row-qty-pill .row-unit-num"), "4");
     assert.equal(await page.textContent("#item-count"), "4 kusy");
     assert.equal(await page.textContent("#display-line2"), "140,00 Kč");
+
+    // Typing N× + scanning a price-prompted barcode keeps the scanned SKU selected.
+    assert.equal((await other.post("/api/admin/barcodes", {
+      code: "8594009990009",
+      label: "Tisk bez ceny",
+      price_czk: null,
+      button_position: 2,
+      vat_rate: 12,
+    })).status, 200);
+    await oc.type("2*");
+    await oc.scan("8594009990009");
+    await oc.type("30");
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await oc.cart(), ["Pilsner 0,5l", "Tisk bez ceny (2 × 30 Kč)"]);
+    assert.equal(await page.textContent("#item-count"), "6 kusů");
+    assert.equal(await page.textContent("#display-line2"), "200,00 Kč");
 
     await page.click("#btn-pay");
     await oc.shown("pay-modal");
@@ -1194,6 +1213,7 @@ test("scanner_mode enables počet kusů, scan merge, N×+scan, and row stepper",
     await oc.finish();
     const receipt = await other.lastText();
     assert.match(receipt, /4 ks\s+21 %.*140,00/);
+    assert.match(receipt, /Tisk bez ceny/);
     assert.deepEqual(oc.errors, [], "JavaScript errors");
   } finally {
     await oc.browser.close();

@@ -212,41 +212,6 @@ a.topbar-icon-btn { text-decoration: none; }
 .row-price.discounted { display: flex; flex-direction: column; align-items: flex-end; }
 .row-price-orig { font-size: .78rem; font-weight: 600; color: #475569; text-decoration: line-through; }
 .row-price-new { font-weight: 800; color: #b91c1c; }
-.qty-sheet {
-  padding: var(--s3); gap: var(--s2); border-radius: var(--s3);
-  background: rgba(255, 255, 255, .88);
-  -webkit-backdrop-filter: blur(8px) saturate(1.3);
-  backdrop-filter: blur(8px) saturate(1.3);
-  border: 2px solid var(--border);
-  box-shadow: inset 0 3px 0 -1px #fff, inset 3px 0 0 -1px rgba(255, 255, 255, .8), inset 0 -2px 0 -1px rgba(255, 255, 255, .7);
-}
-.qty-sheet h2 { font-size: 1.5rem; line-height: 1.33; font-weight: 600; color: var(--text-primary); }
-.qty-sheet .disc-item { font-size: 1rem; line-height: 1.4; font-weight: 400; color: var(--text-secondary); }
-.qty-sheet .disc-preview { font-size: 1rem; line-height: 1.4; font-weight: 600; color: var(--accent); }
-.qty-sheet .disc-preview.err { color: var(--danger); }
-.qty-input-row { display: flex; gap: var(--s1); align-items: stretch; }
-.qty-input-row input {
-  flex: 1; min-width: 0; min-height: var(--s5); border-radius: var(--s2);
-  border: 2px solid var(--border); background: var(--surface); color: var(--text-primary);
-  font-size: 1.5rem; line-height: 1.33; font-weight: 600;
-  font-variant-numeric: tabular-nums; text-align: center; padding: var(--s1);
-}
-.qty-step-btn {
-  min-width: 56px; min-height: var(--s5); border-radius: var(--s2);
-  border: 2px solid var(--border); background: var(--surface); color: var(--text-primary);
-  display: inline-flex; align-items: center; justify-content: center;
-}
-.qty-ic { width: 24px; height: 24px; display: block; flex: none; }
-.qty-sheet .disc-keypad { gap: var(--s1); }
-.qty-sheet .disc-keypad button {
-  min-height: var(--s5); border-radius: var(--s2); font-size: 1.25rem; line-height: 1.2; font-weight: 600;
-  border: 2px solid var(--border); background: var(--surface); color: var(--text-primary);
-  display: inline-flex; align-items: center; justify-content: center;
-}
-.qty-sheet .disc-keypad button.disc-key-op { background: var(--surface-muted); }
-.qty-sheet .modal-actions { gap: var(--s1); }
-.qty-sheet .modal-actions button { min-height: var(--s5); border-radius: var(--s2); font-weight: 600; }
-.qty-sheet #qty-apply { background: var(--accent); border-color: var(--accent); color: #fff; }
 .row-disc {
   border: 1.5px solid #94a3b8; background: #f8fafc; color: #1e293b;
   font-size: .92rem; font-weight: 800; cursor: pointer; border-radius: 6px;
@@ -459,6 +424,42 @@ input[type="checkbox"] { width: 24px; height: 24px; cursor: pointer; vertical-al
 .modal-box button, .modal-box a.primary, .modal-box a.ghost { min-height: 44px; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .modal-actions button, .modal-actions a { min-height: 44px; }
+.qty-sheet {
+  padding: var(--s3); gap: var(--s2); border-radius: var(--s3);
+  background: rgba(255, 255, 255, .88);
+  -webkit-backdrop-filter: blur(8px) saturate(1.3);
+  backdrop-filter: blur(8px) saturate(1.3);
+  border: 2px solid var(--border);
+  box-shadow: inset 0 3px 0 -1px #fff, inset 3px 0 0 -1px rgba(255, 255, 255, .8), inset 0 -2px 0 -1px rgba(255, 255, 255, .7);
+}
+.qty-sheet h2 { font-size: 1.5rem; line-height: 1.33; font-weight: 600; color: var(--text-primary); }
+.qty-sheet .disc-item { font-size: 1rem; line-height: 1.4; font-weight: 400; color: var(--text-secondary); }
+.qty-sheet .disc-preview { font-size: 1rem; line-height: 1.4; font-weight: 600; color: var(--accent); }
+.qty-sheet .disc-preview.err { color: var(--danger); }
+.qty-input-row { display: flex; gap: var(--s1); align-items: stretch; }
+.qty-sheet .qty-input-row input {
+  flex: 1; min-width: 0; min-height: var(--s5); border-radius: var(--s2);
+  border: 2px solid var(--border); background: var(--surface); color: var(--text-primary);
+  font-size: 1.5rem; line-height: 1.33; font-weight: 600;
+  font-variant-numeric: tabular-nums; text-align: center; padding: var(--s1);
+}
+.qty-sheet .qty-step-btn {
+  min-width: 56px; min-height: var(--s5); padding: 0 var(--s1); border-radius: var(--s2);
+  border: 2px solid var(--border); background: var(--surface); color: var(--text-primary);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.qty-ic { width: 24px; height: 24px; display: block; flex: none; }
+.qty-sheet .disc-keypad { gap: var(--s1); }
+.qty-sheet .disc-keypad button {
+  min-height: var(--s5); border-radius: var(--s2); font-size: 1.25rem; line-height: 1.2; font-weight: 600;
+  border: 2px solid var(--border); background: var(--surface); color: var(--text-primary);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.qty-sheet .disc-keypad button.disc-key-op { background: var(--surface-muted); }
+.qty-sheet > .modal-actions { position: static; margin: 0; padding: 0; background: transparent; border-top: 0; gap: var(--s1); }
+.qty-sheet .modal-actions button { min-height: var(--s5); border-radius: var(--s2); font-weight: 600; }
+.qty-sheet .modal-actions button.ghost { border-color: var(--border); color: var(--text-primary); }
+.qty-sheet #qty-apply:not(:disabled) { background: var(--accent); border-color: var(--accent); color: #fff; }
 .done-box { max-width: 500px; }
 .receipt-preview {
   background: #fff; border: 2px solid #94a3b8; max-height: 55vh; overflow: auto;
