@@ -280,13 +280,14 @@ fn fingerprint(conn: &Connection, year: i32) -> DbResult<Fingerprint> {
 
 /// Years old enough to move. Counted from the newest sale as well as from the
 /// clock, so a PC with a wrong date cannot archive recent sales. A year with a
-/// receipt still waiting for the tax office stays; cross-year refunds in newer
-/// live years have their `storno_of` preserved in `storno_of_archived` when the
-/// old year is removed (P1-3).
+/// receipt still waiting for the tax office stays, and so does a year whose storno
+/// reverses a receipt of an older year that is still live; cross-year refunds in
+/// newer live years have their `storno_of` preserved in `storno_of_archived` when
+/// the old year is removed (P1-3).
 pub fn years_to_archive(conn: &Connection, this_year: i32) -> DbResult<Vec<i32>> {
     let mut out = Vec::new();
     for year in candidate_years(conn, this_year)? {
-        if unconfirmed(conn, year)?.0 == 0 {
+        if unconfirmed(conn, year)?.0 == 0 && storno_waits_for(conn, year)?.is_none() {
             out.push(year);
         }
     }
@@ -294,23 +295,41 @@ pub fn years_to_archive(conn: &Connection, this_year: i32) -> DbResult<Vec<i32>>
 }
 
 /// A year that is old enough but cannot move yet: receipts the tax office has not
-/// confirmed. `oldest_created_at` is the oldest of those receipts.
+/// confirmed, or a storno still reversing a receipt of the older live year
+/// `waits_for_year`. `oldest_created_at` is the oldest of the unconfirmed receipts.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ArchiveBlocker {
     pub year: i32,
     pub unconfirmed: i64,
     pub oldest_created_at: Option<String>,
+    pub waits_for_year: Option<i32>,
 }
 
 pub fn archive_blockers(conn: &Connection, this_year: i32) -> DbResult<Vec<ArchiveBlocker>> {
     let mut out = Vec::new();
     for year in candidate_years(conn, this_year)? {
         let (unconfirmed, oldest_created_at) = unconfirmed(conn, year)?;
-        if unconfirmed > 0 {
-            out.push(ArchiveBlocker { year, unconfirmed, oldest_created_at });
+        let waits_for_year = storno_waits_for(conn, year)?;
+        if unconfirmed > 0 || waits_for_year.is_some() {
+            out.push(ArchiveBlocker { year, unconfirmed, oldest_created_at, waits_for_year });
         }
     }
     Ok(out)
+}
+
+/// The oldest live year that a storno of `year` reverses a receipt of. The archive copy
+/// of `year` would hold that storno without its receipt and fail the foreign-key check.
+fn storno_waits_for(conn: &Connection, year: i32) -> DbResult<Option<i32>> {
+    let older: Option<String> = conn.query_row(
+        &format!(
+            "SELECT MIN(substr(ts,1,4)) FROM sales \
+             WHERE receipt_no IN (SELECT storno_of FROM sales WHERE storno_of IS NOT NULL AND {IN_YEAR}) \
+             AND substr(ts,1,4) < ?1"
+        ),
+        [year.to_string()],
+        |r| r.get(0),
+    )?;
+    Ok(older.and_then(|y| y.parse().ok()))
 }
 
 /// Old enough by the clock and by the newest sale, before the EET check. Both ends
@@ -1313,7 +1332,7 @@ mod tests {
             assert!(years_to_archive(&conn, 2030).unwrap().is_empty(), "{status} must block");
             assert_eq!(
                 archive_blockers(&conn, 2030).unwrap(),
-                vec![ArchiveBlocker { year: 2027, unconfirmed: 1, oldest_created_at: Some("x".into()) }],
+                vec![ArchiveBlocker { year: 2027, unconfirmed: 1, oldest_created_at: Some("x".into()), waits_for_year: None }],
                 "{status} is reported with its year, count and age"
             );
         }
@@ -1871,6 +1890,33 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk_errors, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn storno_of_a_still_live_older_year_waits_for_that_year_to_archive_first() {
+        let mut conn = shop(&[2026, 2027, 2030]);
+        conn.execute("UPDATE eet_outbox SET status='retry' WHERE sale_id=1", []).unwrap();
+        conn.execute(
+            "INSERT INTO sales(id,receipt_no,ts,payment_method,total_hale,is_storno,storno_of) VALUES (10,10,'2027-02-01T12:00:00+01:00','cash',-1000,1,1)",
+            [],
+        )
+        .unwrap();
+        assert!(years_to_archive(&conn, 2030).unwrap().is_empty());
+        assert_eq!(
+            archive_blockers(&conn, 2030).unwrap(),
+            vec![
+                ArchiveBlocker { year: 2026, unconfirmed: 1, oldest_created_at: Some("x".into()), waits_for_year: None },
+                ArchiveBlocker { year: 2027, unconfirmed: 0, oldest_created_at: None, waits_for_year: Some(2026) },
+            ]
+        );
+
+        conn.execute("UPDATE eet_outbox SET status='sent' WHERE sale_id=1", []).unwrap();
+        assert_eq!(years_to_archive(&conn, 2030).unwrap(), vec![2026]);
+        let d = dir("storno_waits");
+        archive_year(&mut conn, &d, "production", 2026).unwrap();
+        assert_eq!(years_to_archive(&conn, 2030).unwrap(), vec![2027]);
+        assert!(archive_blockers(&conn, 2030).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
