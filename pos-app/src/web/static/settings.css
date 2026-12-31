@@ -137,7 +137,7 @@ body { margin: 0; }
 .sui .q input:focus-visible { outline: none; }
 .sui input.sw { appearance: none; border: 2px solid var(--border); background: var(--surface); padding: 6px; justify-content: flex-start; cursor: pointer; }
 .sui input.sw::before { content: ""; width: 32px; height: 32px; border-radius: 16px; background: var(--border); }
-.sui input.sw:checked { background: var(--accent); border-color: var(--accent); justify-content: flex-end; }
+.sui input.sw:checked { background: var(--accent); border-color: var(--accent); }
 .sui input.sw:checked::before { background: rgba(255,255,255,.92); box-shadow: inset 0 2px 0 #fff; }
 .sui .chk input { appearance: none; width: 32px; height: 32px; border: 2px solid var(--border); border-radius: 8px; flex: none; background: var(--surface) center / 24px no-repeat; cursor: pointer; }
 .sui .chk input:checked { background-color: var(--accent); border-color: var(--accent); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E"); }
@@ -182,12 +182,3 @@ body { margin: 0; }
 /* The step names are links as tall as a finger; the line itself keeps its height. */
 .sui .steps .head .lnk { display: inline-flex; align-items: center; min-height: 48px; margin: -4px 0; }
 body.settings-on { background: #eceff3; }
-/* Every button answers the finger the same way: in at once, back softly. Only the pressed button moves. */
-.sui .btn, .sui .nbtn, .sui .pill, .sui .g, .sui .seg button, .sui .more, .sui summary.it, .sui .sw, .sui .chk input { transition: transform .14s ease-out, background-color .14s ease-out, border-color .14s ease-out; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
-.sui .btn:active:not(:disabled), .sui .nbtn:active, .sui .seg button:active, .sui .sw:active, .sui .chk input:active { transform: scale(.95); transition-duration: .04s; }
-.sui .pill:active, .sui .g:active { transform: scale(.97); background: var(--surface-page); transition-duration: .04s; }
-.sui .more:active, .sui summary.it:active { transform: scale(.99); transition-duration: .04s; }
-.sui .btn.cta:active:not(:disabled) { background: #083f82; }
-.sui .btn.del:active:not(:disabled) { background: #7a0c18; }
-@media (prefers-reduced-motion: reduce) { .sui *:active { transform: none !important; transition: none !important; } }
-

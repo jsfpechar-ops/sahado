@@ -243,6 +243,7 @@
       el(id).classList.toggle("on", on);
       el(id).setAttribute("aria-pressed", on ? "true" : "false");
     }
+    slideChoice(el("hw-pr-w80").parentElement);
   }
 
   function updateVisibility() {

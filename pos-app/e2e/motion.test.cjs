@@ -1,0 +1,166 @@
+// Movement: every button answers the finger, and the highlight slides to the new choice
+// without ever getting in the way of the next tap.
+const { test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { startApp, openCashier: open } = require("./helpers.cjs");
+
+let app;
+const browsers = [];
+const openCashier = async (on) => {
+  const c = await open(on);
+  browsers.push(c.browser);
+  return c;
+};
+before(async () => {
+  app = await startApp({ scannerMode: "keyboard_wedge" });
+  const { buttons } = await app.get("/api/admin/buttons");
+  const names = ["Oblečení", "Boty", "Domácnost", "Jídlo"];
+  const saved = await app.post("/api/admin/buttons", { buttons: buttons.map((b, i) => ({ ...b, group: names[i % 4] })) });
+  assert.equal(saved.status, 200, JSON.stringify(saved));
+});
+after(async () => {
+  await Promise.all(browsers.map((b) => b.close()));
+  await app?.stop();
+});
+
+const SETTLED = 750;
+const rest = (page) => page.locator(".slide-hl, .slide-plate, [data-slide], [data-pressed]").count();
+
+test("every button, link and switch on every screen changes when it is pressed", async () => {
+  const c = await openCashier(app);
+  const { page } = c;
+  const cdp = await c.context.newCDPSession(page);
+  const dead = [];
+  let checked = 0;
+  const check = async (screen) => {
+    // Everything is shown and nothing moves, so also windows and folds are read.
+    await page.addStyleTag({ content: "*,*::before,*::after{transition:none!important;animation:none!important}.hidden,[hidden]{display:block!important}" });
+    await page.evaluate(() => {
+      document.querySelectorAll("details").forEach((d) => (d.open = true));
+      document.querySelectorAll("[hidden]").forEach((e) => (e.hidden = false));
+    });
+    await cdp.send("DOM.enable");
+    await cdp.send("CSS.enable");
+    const { root } = await cdp.send("DOM.getDocument", { depth: 0 });
+    const { nodeIds } = await cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId,
+      selector: "button:not(:disabled), a[href], summary, select:not(:disabled), input[type=checkbox]:not(:disabled), input[type=file]" });
+    await Promise.all(nodeIds.map(async (nodeId) => {
+      const { object } = await cdp.send("DOM.resolveNode", { nodeId });
+      const look = async () => (await cdp.send("Runtime.callFunctionOn", { objectId: object.objectId, returnByValue: true,
+        functionDeclaration: "function(){const s=getComputedStyle(this);return [s.scale+s.filter, this.tagName+'#'+this.id+'.'+this.className]}" })).result.value;
+      const [atRest] = await look();
+      await cdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["active"] });
+      const [pressed, name] = await look();
+      checked++;
+      if (atRest === pressed) dead.push(`${screen}: ${name}`);
+    }));
+  };
+  await c.add("1000");
+  await check("sales");
+  for (const path of ["/admin#dnes", "/admin#zbozi", "/setup#firma"]) {
+    await page.goto(app.url + path);
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await check(path);
+  }
+  assert.ok(checked > 250, `only ${checked} buttons were read`);
+  assert.deepEqual(dead, []);
+});
+
+test("even the shortest tap is seen, and scrolling is not a press", async () => {
+  const c = await openCashier(app);
+  const { page } = c;
+  const tile = page.locator("#grid button").first();
+  const box = await tile.boundingBox();
+  await page.evaluate(() => addEventListener("pointerup", () => { window.afterTap = document.querySelectorAll("[data-pressed]").length; }));
+  await page.mouse.move(box.x + 20, box.y + 20);
+  await page.mouse.down();
+  // The shade is there in the same moment, without any delay.
+  assert.equal(await tile.evaluate((e) => getComputedStyle(e).filter), "brightness(0.9)");
+  await page.mouse.up();
+  assert.equal(await page.evaluate(() => window.afterTap), 1, "still pressed in after the finger has left");
+  await page.waitForTimeout(SETTLED);
+  assert.equal(await rest(page), 0, "and back");
+  await tile.dispatchEvent("pointerdown", { button: 0, bubbles: true });
+  await tile.dispatchEvent("pointercancel", { bubbles: true });
+  await page.waitForTimeout(30);
+  assert.equal(await page.locator("[data-pressed]").count(), 0);
+  assert.deepEqual(c.errors, []);
+});
+
+// Where the highlight ends must be exactly where the chosen button is.
+const lands = (page, box) => page.evaluate((sel) => {
+  const el = document.querySelector(sel), hl = el.querySelector(".slide-hl"), on = el.querySelector(".on, .selected:not(.slide-hl)");
+  if (!hl) return "no highlight";
+  hl.getAnimations().forEach((a) => { a.pause(); a.currentTime = 459.9; });
+  // The button itself may still be springing back: its centre does not move.
+  const a = hl.getBoundingClientRect(), b = on.getBoundingClientRect();
+  const off = Math.max(Math.abs(a.left + a.right - b.left - b.right), Math.abs(a.top + a.bottom - b.top - b.bottom)) / 2;
+  const size = Math.abs(hl.offsetWidth - on.offsetWidth);
+  hl.getAnimations().forEach((x) => x.play());
+  return off < 1 && size <= 1 ? "ok" : `off by ${off} px, size by ${size} px`;
+}, box);
+
+test("the highlight slides in goods groups, payment, discount, flags and settings", async () => {
+  const c = await openCashier(app);
+  const { page } = c;
+  const slides = async (box, button) => {
+    await page.click(button);
+    assert.equal(await lands(page, box), "ok", `${box} -> ${button}`);
+    await page.waitForTimeout(SETTLED);
+    assert.equal(await rest(page), 0, `${box}: nothing is left behind`);
+  };
+  await slides("#groups", "#groups button:nth-child(4)");
+  await slides("#groups", "#groups button:nth-child(2)");
+  await slides(".lang-switch", ".lang-switch button:not(.on)");
+  await slides(".lang-switch", ".lang-switch button:not(.on)");
+  await c.add("1000");
+  await page.click(".row-disc");
+  await slides(".disc-mode", "#disc-mode-pct");
+  await page.click("#disc-cancel");
+  await page.click("#btn-pay");
+  assert.equal(await page.locator(".checkout-methods .slide-hl").count(), 0, "a window opens at rest");
+  await slides(".checkout-methods", "#pm-card");
+  await slides(".checkout-methods", "#pm-cash");
+  await page.goto(app.url + "/admin#firma");
+  await page.waitForTimeout(400);
+  await slides("#firma-tabs", "#tab-dph");
+  await slides("#firma-tabs", "#tab-company");
+  assert.deepEqual(c.errors, []);
+});
+
+test("tapping faster than the highlight moves always ends on the last button", async () => {
+  const c = await openCashier(app);
+  const { page } = c;
+  const tabs = await page.locator("#groups button").evaluateAll((l) => l.map((b) => b.getBoundingClientRect()).map((r) => [r.left + r.width / 2, r.top + r.height / 2]));
+  for (let i = 0; i < 60; i++) {
+    const n = (i * 7 + (i % 3)) % tabs.length;
+    await page.mouse.click(...tabs[n]);
+    if (i % 5 === 0) await page.waitForTimeout((i * 37) % 200);
+    const want = await page.locator(`#groups > button:nth-child(${n + 1})`).textContent();
+    assert.equal(await page.evaluate(() => state.group), want);
+    assert.ok((await page.locator("#groups .slide-hl").count()) <= 1);
+  }
+  // The goods take a tap while the highlight is still moving.
+  await page.keyboard.type("45", { delay: 110 });
+  await page.mouse.click(...tabs[(await page.evaluate(() => [...document.querySelectorAll("#groups > button")].findIndex((b) => !b.classList.contains("on"))))]);
+  const label = await page.locator("#grid .sku-lbl").first().textContent();
+  await page.locator("#grid button").first().click({ force: true });
+  assert.deepEqual(await c.cart(), [label]);
+  await page.waitForTimeout(SETTLED);
+  assert.equal(await rest(page), 0);
+  assert.deepEqual(c.errors, []);
+});
+
+test("with movement switched off in Windows nothing slides, but the press is still seen", async () => {
+  const c = await openCashier(app);
+  const { page } = c;
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.click("#groups button:nth-child(3)");
+  assert.equal(await page.locator(".slide-hl").count(), 0);
+  const b = await page.locator("#groups button").first().boundingBox();
+  await page.mouse.move(b.x + 20, b.y + 20);
+  await page.mouse.down();
+  const look = await page.locator("#groups button").first().evaluate((e) => [getComputedStyle(e).scale, getComputedStyle(e).filter]);
+  assert.deepEqual(look, ["none", "brightness(0.9)"]);
+  await page.mouse.up();
+});

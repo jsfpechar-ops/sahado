@@ -128,6 +128,7 @@
     document.documentElement.lang = next;
     visit(document.documentElement);
     for (const b of document.querySelectorAll(".lang-switch button")) b.classList.toggle("on", b.dataset.lang === next);
+    document.querySelectorAll(".lang-switch").forEach(slideChoice);
     for (const b of document.querySelectorAll("[data-lang-toggle]")) {
       b.textContent = NAMES[next === "vi" ? "cs" : "vi"];
       b.lang = next === "vi" ? "cs" : "vi";

@@ -10,6 +10,8 @@ pub mod static_assets {
     pub const UI_ASYNC_JS: &str = include_str!("static/ui-async.js");
     pub const STYLE_CSS: &str = include_str!("static/style.css");
     pub const SETTINGS_CSS: &str = include_str!("static/settings.css");
+    pub const MOTION_CSS: &str = include_str!("static/motion.css");
+    pub const MOTION_JS: &str = include_str!("static/motion.js");
     pub const SETTINGS_UI_JS: &str = include_str!("static/settings-ui.js");
     pub const ADMIN_HTML: &str = include_str!("static/admin.html");
     pub const SETUP_HTML: &str = include_str!("static/setup.html");
@@ -44,6 +46,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ui-async.js", get(ui_async_js))
         .route("/style.css", get(style_css))
         .route("/settings.css", get(settings_css))
+        .route("/motion.css", get(motion_css))
+        .route("/motion.js", get(motion_js))
         .route("/settings-ui.js", get(settings_ui_js))
         .route("/favicon.ico", get(logo_mark))
         .route("/logo-mark.png", get(logo_mark))
@@ -485,6 +489,26 @@ async fn settings_ui_js() -> Response {
             (header::CACHE_CONTROL, "no-store"),
         ],
         static_assets::SETTINGS_UI_JS,
+    )
+        .into_response()
+}
+async fn motion_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        static_assets::MOTION_CSS,
+    )
+        .into_response()
+}
+async fn motion_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        static_assets::MOTION_JS,
     )
         .into_response()
 }

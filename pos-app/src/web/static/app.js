@@ -287,6 +287,7 @@ function showGroup(group) {
     t.classList.toggle("on", on);
     t.setAttribute("aria-pressed", String(on));
   });
+  slideChoice($("groups"));
   const grid = $("grid");
   grid.innerHTML = "";
   for (const b of state.buttons.filter((x) => x.group === group)) {
@@ -582,6 +583,7 @@ function setDiscountMode(mode) {
   $("disc-mode-pct").setAttribute("aria-pressed", String(isPct));
   $("disc-mode-czk").classList.toggle("selected", !isPct);
   $("disc-mode-czk").setAttribute("aria-pressed", String(!isPct));
+  slideChoice(document.querySelector(".disc-mode"));
   updateDiscountPreview();
 }
 
@@ -1496,6 +1498,7 @@ function updatePayModal() {
     pill.classList.toggle("selected", p.method === m);
     pill.setAttribute("aria-pressed", String(p.method === m));
   }
+  slideChoice(document.querySelector(".checkout-methods"));
   $("qr-pad").classList.toggle("hidden", p.method !== "qr");
   const code = p.method === "qr" && p.qrNo ? `/api/qr-payment?amount_hale=${total}&vs=${p.qrNo}` : "";
   $("qr-code").style.visibility = code ? "visible" : "hidden";

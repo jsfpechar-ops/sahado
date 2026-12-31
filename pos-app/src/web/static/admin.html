@@ -7,6 +7,8 @@
 <link rel="icon" type="image/png" href="/logo-mark.png">
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/settings.css">
+<link rel="stylesheet" href="/motion.css">
+<script src="/motion.js"></script>
 <script src="/i18n-vi.js"></script>
 <script src="/i18n.js"></script>
 </head>
@@ -1615,6 +1617,7 @@ function chooseVat(rate) {
     b.classList.toggle("on", on);
     b.setAttribute("aria-pressed", String(on));
   });
+  slideChoice($("g-vat"));
 }
 
 function editGoods(b, isNew) {
@@ -1806,6 +1809,7 @@ function selectFirmaTab(tab) {
     b.classList.toggle("on", on);
     b.setAttribute("aria-selected", String(on));
   });
+  slideChoice($("firma-tabs"));
   for (const p of ["company", "eet", "dph"]) $("panel-" + p).hidden = p !== tab;
   syncFirma();
 }
@@ -1823,6 +1827,7 @@ function selectZboziTab(tab) {
     b.classList.toggle("on", on);
     b.setAttribute("aria-selected", String(on));
   });
+  slideChoice($("zbozi-tabs"));
   $("panel-goods").hidden = tab !== "goods";
   $("panel-barcodes").hidden = tab !== "barcodes";
   $("zbozi-dock").hidden = tab !== "goods";
