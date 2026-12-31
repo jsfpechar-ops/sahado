@@ -1327,4 +1327,8 @@ window.POS_VI = {
 "Načítám QR kód…": "Đang tải mã QR…",
 "QR kód se nepodařilo načíst": "Không tải được mã QR",
 "Zkusit znovu": "Thử lại",
+"Nepodařilo se připravit QR kód.": "Chưa chuẩn bị được mã QR.",
+"Předchozí platba za stejný košík zatím nemá odpověď. Počkejte na ověření.": "Thanh toán trước cho cùng giỏ hàng chưa có phản hồi. Hãy đợi xác minh.",
+"Pokladna neodpovídá. Počkejte na ověření předchozí platby, aby se prodej neuložil dvakrát.": "Máy tính tiền không phản hồi. Hãy đợi xác minh thanh toán trước để không lưu bán hàng hai lần.",
+"Pokladna neodpovídá. Zboží se neuložilo, zkuste to znovu.": "Máy tính tiền không phản hồi. Hàng chưa được lưu, hãy thử lại.",
 };
