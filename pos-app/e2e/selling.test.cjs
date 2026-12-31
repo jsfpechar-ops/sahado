@@ -548,6 +548,39 @@ test("automatic daily Z-report toggle, inline owner email, and hour picker persi
   }
 });
 
+// Every 10 s the register looks for a sale or refund whose answer got lost and finishes it by itself.
+// Tests of the person pressing again hold that back, or it may be faster than the press.
+const pausePoll = async () => {
+  await c.page.evaluate(() => { window.realPoll = window.reconcilePendingCheckout; window.reconcilePendingCheckout = async () => {}; });
+  return { resume: () => c.page.evaluate(() => { window.reconcilePendingCheckout = window.realPoll; }) };
+};
+
+test("a refund and a sale whose answer got lost are finished by themselves, once", async () => {
+  await c.add("100");
+  const before = (await app.receipts()).length;
+  const lose = async (r) => { await r.fetch(); await r.abort(); };
+  await c.page.route("**/api/sale", lose);
+  await c.page.click("#btn-pay");
+  await c.shown("pay-modal");
+  await c.page.click("#pay-confirm");
+  const text = await c.finish(); // nobody presses anything again
+  await c.page.unroute("**/api/sale");
+  assert.match(text, /100,00/);
+  assert.equal((await app.receipts()).length, before + 1);
+  assert.deepEqual(await c.cart(), []);
+
+  const receiptNo = (await app.receipts())[0].receipt_no;
+  await c.pickStorno(receiptNo);
+  await c.page.route("**/api/storno", lose);
+  await c.page.click("#storno-confirm");
+  await c.shown("refund-modal");
+  await c.page.unroute("**/api/storno");
+  assert.match(await c.page.textContent("#refund-amount"), /100,00 Kč/);
+  assert.equal(await c.visible("storno-modal"), false);
+  await c.page.click("#refund-ok");
+  assert.equal((await app.receipts()).filter((r) => r.storno_of === receiptNo).length, 1);
+});
+
 test("P0: lost refund response locks edits and renders payout from saved server result", async () => {
   await c.add("100");
   await c.page.click("#btn-pay");
@@ -562,6 +595,7 @@ test("P0: lost refund response locks edits and renders payout from saved server 
   // Server commits the refund, but the HTTP reply is dropped before the browser receives it.
   await c.page.route("**/api/storno", async (r) => { await r.fetch(); await r.abort(); });
   await c.page.route("**/api/sale/by-checkout/*", (r) => r.abort());
+  const poll = await pausePoll();
   await c.page.click("#storno-confirm");
   await c.page.waitForFunction(() => !stornoInFlight);
 
@@ -573,6 +607,7 @@ test("P0: lost refund response locks edits and renders payout from saved server 
   await c.page.unroute("**/api/storno");
   await c.page.unroute("**/api/sale/by-checkout/*");
   await c.page.click("#storno-confirm");
+  await poll.resume();
   await c.page.waitForSelector("#storno-modal", { state: "hidden" });
   await c.shown("refund-modal");
   assert.match(await c.page.textContent("#refund-amount"), /40,00 Kč/);
@@ -733,13 +768,16 @@ test("switching payment method after a lost checkout answer never books a double
     await c.shown("pay-modal");
     await c.page.click("#pay-confirm");
     await c.page.waitForTimeout(300);
+    const poll = await pausePoll();
 
     // Second attempt: cashier switches to CARD for the same cart.
     await c.page.click("#btn-pay");
     await c.shown("pay-modal");
     await c.page.keyboard.press("k");
     assert.equal(await c.page.evaluate(() => state.pendingPay.method), "card");
+    await c.page.waitForSelector("#pay-confirm:not(.no-tap)");
     await c.page.click("#pay-confirm");
+    await poll.resume();
     await c.finish();
   } finally {
     await c.page.unroute("**/api/sale");

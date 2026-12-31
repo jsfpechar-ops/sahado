@@ -151,6 +151,7 @@ test("U01: test-mode and print warnings stay visible and clickable when Pay open
       m.cash = await page.evaluate(HIT_PROBE, "pm-cash");
       m.card = await page.evaluate(HIT_PROBE, "pm-card");
       await page.locator("#pay-confirm").scrollIntoViewIfNeeded();
+      await page.waitForSelector("#pay-confirm:not(.no-tap)"); // it ignores taps for half a second after opening
       m.confirm = await page.evaluate(HIT_PROBE, "pay-confirm");
 
       const target = (t) => t.w >= 43.5 && t.h >= 43.5;
