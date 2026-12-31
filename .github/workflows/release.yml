@@ -88,6 +88,8 @@ jobs:
   release:
     needs: [test]
     runs-on: windows-latest
+    outputs:
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
       # NOTE: actions/checkout cannot be used here — this repo uses the
       # sha256 object format and the stock runner git is sha1-only
@@ -105,6 +107,7 @@ jobs:
 
       # A pushed tag names the version and must be reachable from main. With the button it comes from Cargo.toml.
       - name: Decide the version tag
+        id: version
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -140,6 +143,8 @@ jobs:
           }
           Write-Host "Publishing $tag"
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $isPrerelease = if ($tag -match '-') { 'true' } else { 'false' }
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Install Rust (stable, MSVC target)
         uses: dtolnay/rust-toolchain@stable
@@ -185,6 +190,31 @@ jobs:
         run: |
           $env:POS_BIN = (Resolve-Path dist/pos.exe).Path
           node --test pos-app/e2e/core-pos-eet.test.cjs
+
+      - name: Cache E2E dependencies and Chromium
+        id: e2e-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            pos-app/e2e/node_modules
+            ~/AppData/Local/ms-playwright
+          key: e2e-${{ runner.os }}-${{ hashFiles('pos-app/e2e/package.json') }}
+
+      - name: Install E2E dependencies and Chromium
+        if: steps.e2e-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          Set-Location pos-app/e2e
+          npm install
+          npx playwright install chromium
+
+      - name: Browser E2E on the exact release binary (dist/pos.exe)
+        shell: pwsh
+        run: |
+          $env:POS_BIN = (Resolve-Path dist/pos.exe).Path
+          Set-Location pos-app/e2e
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Assemble the replacement-PC bundle
         shell: pwsh
@@ -264,6 +294,9 @@ jobs:
 
   deploy-cloud-helper:
     needs: [release]
+    # Only a stable release may change live cloud infrastructure. Gated on the
+    # exact value, so a missing or unexpected output skips the deploy.
+    if: needs.release.outputs.is_prerelease == 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Download source tarball
