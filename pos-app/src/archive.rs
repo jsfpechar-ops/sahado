@@ -183,7 +183,7 @@ fn sale_records_of_year(
         let mut stmt = conn.prepare(&format!(
             "SELECT s.receipt_no, i.position, i.label, i.vat_rate, i.qty, i.line_hale, \
                     i.orig_item_id, i.recycling_fee_hale, i.discount_hale, i.discount_label, \
-                    i.zaklad_hale, i.dph_hale \
+                    i.zaklad_hale, i.dph_hale, i.is_addon \
              FROM sale_items i \
              JOIN sales s ON s.id = i.sale_id \
              WHERE {IN_YEAR} \
@@ -206,6 +206,7 @@ fn sale_records_of_year(
                 hash_str(h, &r.get::<_, String>(9)?);
                 hash_opt_i64(h, r.get(10)?);
                 hash_opt_i64(h, r.get(11)?);
+                hash_i64(h, r.get(12)?);
             }
         }
     }
@@ -620,6 +621,7 @@ pub fn build_archive(source: &Connection, dir: &Path, mode: &str, year: i32) -> 
             "PRAGMA foreign_keys = OFF; PRAGMA journal_mode = DELETE;
              BEGIN;
              DELETE FROM eet_outbox WHERE sale_id IN ({others});
+             DELETE FROM print_jobs WHERE sale_id IN ({others});
              DELETE FROM sale_items WHERE sale_id IN ({others});
              DELETE FROM sales WHERE id IN ({others});
              DELETE FROM eet_config; DELETE FROM ops_events;
@@ -628,6 +630,9 @@ pub fn build_archive(source: &Connection, dir: &Path, mode: &str, year: i32) -> 
              VACUUM;"
         ))
         .map_err(err)?;
+        if copy.prepare("PRAGMA foreign_key_check").map_err(err)?.exists([]).map_err(err)? {
+            return Err(format!("archiv roku {year} porušuje cizí klíče — nic se nesmazalo"));
+        }
         let check: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(err)?;
         if check != "ok" || fingerprint(&copy, year).map_err(|e| e.to_string())? != expected {
             return Err(format!("archiv roku {year} nesouhlasí s databází — nic se nesmazalo"));
@@ -1314,6 +1319,58 @@ mod tests {
         }
         let conn = shop(&[2027, 2030]);
         assert!(archive_blockers(&conn, 2030).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fingerprint_detects_an_add_on_flag_change() {
+        let conn = shop(&[2027, 2030]);
+        let before = fingerprint(&conn, 2027).unwrap();
+        conn.execute("UPDATE sale_items SET is_addon = 1 WHERE sale_id = 1", []).unwrap();
+        assert_ne!(fingerprint(&conn, 2027).unwrap(), before);
+    }
+
+    #[test]
+    fn a_year_with_add_on_lines_archives_and_matches() {
+        let mut conn = shop(&[2027, 2030]);
+        conn.execute("UPDATE sale_items SET is_addon = 1 WHERE sale_id = 1", []).unwrap();
+        let d = dir("addon_lines");
+        let path = archive_year(&mut conn, &d, "production", 2027).unwrap();
+        assert_eq!(with_archive(&path, |c| fingerprint(c, 2027)).unwrap().sales, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn archive_copy_drops_out_of_year_print_jobs_and_has_no_dangling_keys() {
+        let mut conn = shop(&[2027, 2030]);
+        conn.execute(
+            "INSERT INTO print_jobs (sale_id, receipt_no, kind, status, created_at, updated_at) \
+             VALUES (2, 2, 'receipt', 'printed', 'x', 'x')",
+            [],
+        )
+        .unwrap();
+        let d = dir("print_jobs");
+        let path = archive_year(&mut conn, &d, "production", 2027).unwrap();
+        let (jobs, violations) = with_archive(&path, |c| {
+            let jobs: i64 = c.query_row("SELECT COUNT(*) FROM print_jobs", [], |r| r.get(0))?;
+            let mut stmt = c.prepare("PRAGMA foreign_key_check")?;
+            let violations = stmt.query_map([], |_| Ok(()))?.count();
+            Ok((jobs, violations))
+        })
+        .unwrap();
+        assert_eq!(jobs, 0, "the 2030 print job belongs to another year's copy");
+        assert_eq!(violations, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn archive_refuses_a_copy_with_foreign_key_violations_before_deleting() {
+        let mut conn = shop(&[2027, 2030]);
+        conn.execute("UPDATE sales SET storno_of = 2 WHERE id = 1", []).unwrap();
+        let d = dir("fk_violation");
+        let before = fingerprint(&conn, 2027).unwrap();
+        assert!(archive_year(&mut conn, &d, "production", 2027).is_err());
+        assert_eq!(fingerprint(&conn, 2027).unwrap(), before, "nothing was deleted");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
