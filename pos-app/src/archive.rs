@@ -408,9 +408,8 @@ pub fn newest_archive_for_year(dir: &Path, mode: &str, year: i32) -> Option<Stri
         .rfind(|n| parse_archive_name(n, mode).is_some_and(|(y, _)| y == year))
 }
 
-/// Months ("YYYY-MM") with sales in the yearly archives of one mode. Only the
-/// newest version of each year counts, the one exports read.
-pub fn archived_months(dir: &Path, mode: &str) -> Vec<String> {
+/// Months ("YYYY-MM") in the same verified archives used by exports.
+pub fn archived_months(live: &Connection, dir: &Path, mode: &str) -> Vec<String> {
     let mut years: Vec<i32> = archive_files(dir, mode)
         .iter()
         .filter_map(|n| parse_archive_name(n, mode).map(|(y, _)| y))
@@ -419,10 +418,18 @@ pub fn archived_months(dir: &Path, mode: &str) -> Vec<String> {
     years.dedup();
     let mut months = Vec::new();
     for year in years {
-        let Some(name) = newest_archive_for_year(dir, mode, year) else { continue };
-        match with_archive(&dir.join(&name), months_with_sales) {
-            Ok(found) => months.extend(found),
-            Err(e) => tracing::warn!("archiv {name} nelze přečíst: {e}"),
+        let found = match db::get_meta(live, &deleting_meta_key(year)).map_err(|e| e.to_string()) {
+            Ok(Some(in_progress)) => {
+                with_deleting_archive(live, dir, year, mode, &in_progress, months_with_sales)
+                    .map(|(m, _)| Some(m))
+            }
+            Ok(None) => with_completed_archive(live, dir, mode, year, months_with_sales),
+            Err(e) => Err(e),
+        };
+        match found {
+            Ok(Some(found)) => months.extend(found),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("archiv roku {year} nelze přečíst: {e}"),
         }
     }
     months
@@ -448,7 +455,19 @@ pub fn months_with_sales(conn: &Connection) -> DbResult<Vec<String>> {
 /// copy is brought up to the current schema first, because an archive keeps
 /// the columns of the version that wrote it.
 fn with_archive<T>(path: &Path, f: impl FnOnce(&Connection) -> DbResult<T>) -> Result<T, String> {
-    let data = unzip_bytes(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+    with_checked_archive(path, None, f)
+}
+
+fn with_checked_archive<T>(
+    path: &Path,
+    expected_sha: Option<&str>,
+    f: impl FnOnce(&Connection) -> DbResult<T>,
+) -> Result<T, String> {
+    let zip = std::fs::read(path).map_err(|e| e.to_string())?;
+    if expected_sha.is_some_and(|expected| hex::encode(Sha256::digest(&zip)) != expected) {
+        return Err("kontrolní součet archivu nesouhlasí".into());
+    }
+    let data = unzip_bytes(&zip)?;
     let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("archive");
     let tmp = path.with_file_name(format!("{stem}.{}.reading", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
@@ -473,6 +492,46 @@ fn deleting_sha_key(year: i32) -> String {
     format!("archive_deleting_sha256_{year}")
 }
 
+fn completed_meta_key(year: i32) -> String {
+    format!("archive_completed_year_{year}")
+}
+
+fn completed_sha_key(year: i32) -> String {
+    format!("archive_completed_sha256_{year}")
+}
+
+/// A later live receipt must be reconciled before replacing an already completed year.
+pub(crate) fn require_unarchived_year(live: &Connection, year: i32) -> Result<(), String> {
+    if db::get_meta(live, &completed_meta_key(year)).map_err(|e| e.to_string())?.is_some() {
+        return Err(format!("rok {year} už má ověřený archiv a obsahuje živé účtenky — kontaktujte technika"));
+    }
+    Ok(())
+}
+
+/// Archives completed before their name was recorded keep their previous selection rule.
+fn with_completed_archive<T>(
+    live: &Connection,
+    dir: &Path,
+    mode: &str,
+    year: i32,
+    f: impl FnOnce(&Connection) -> DbResult<T>,
+) -> Result<Option<T>, String> {
+    let Some(name) = db::get_meta(live, &completed_meta_key(year)).map_err(|e| e.to_string())? else {
+        return newest_archive_for_year(dir, mode, year)
+            .map(|name| with_archive(&dir.join(name), f))
+            .transpose();
+    };
+    if parse_archive_name(&name, mode).map(|(y, _)| y) != Some(year) {
+        return Err(format!("ověřený archiv roku {year} nepatří k tomuto roku a režimu"));
+    }
+    let expected = db::get_meta(live, &completed_sha_key(year))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("ověřený archiv roku {year} nemá uložený kontrolní součet"))?;
+    with_checked_archive(&dir.join(name), Some(&expected), f)
+        .map(Some)
+        .map_err(|e| format!("ověřený archiv roku {year} nelze přečíst: {e}"))
+}
+
 /// Run an accountant export for a month, from the archive when the month has
 /// already left the live database OR while a verified batched delete of that
 /// year is in progress / was interrupted (so exports never omit already-deleted
@@ -485,21 +544,44 @@ pub fn with_month<T>(
     month: u8,
     f: impl Fn(&Connection) -> DbResult<T>,
 ) -> Result<T, String> {
+    if !live.is_autocommit() {
+        return with_month_snapshot(live, dir, mode, year, month, f);
+    }
+    // Keep the marker, sales, line items and EET rows in one view while the
+    // archive worker commits deletes in separate transactions.
+    let snapshot = live.unchecked_transaction().map_err(|e| e.to_string())?;
+    with_month_snapshot(&snapshot, dir, mode, year, month, f)
+}
+
+fn with_month_snapshot<T>(
+    live: &Connection,
+    dir: &Path,
+    mode: &str,
+    year: i32,
+    month: u8,
+    f: impl Fn(&Connection) -> DbResult<T>,
+) -> Result<T, String> {
     if let Some(in_progress) = db::get_meta(live, &deleting_meta_key(year)).map_err(|e| e.to_string())? {
-        verify_deleting_archive(live, dir, year, mode, &in_progress)?;
-        return with_archive(&dir.join(&in_progress), f);
+        return with_deleting_archive(live, dir, year, mode, &in_progress, f).map(|(value, _)| value);
     }
-    let in_live: i64 = live
-        .query_row(
-            "SELECT COUNT(*) FROM sales WHERE substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31'",
-            [format!("{year:04}-{month:02}")],
+    let month_string = format!("{year:04}-{month:02}");
+    let has_sales = |conn: &Connection| -> DbResult<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sales WHERE substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31')",
+            [&month_string],
             |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    match newest_archive_for_year(dir, mode, year) {
-        Some(name) if in_live == 0 => with_archive(&dir.join(name), f),
-        _ => f(live).map_err(|e| e.to_string()),
+        )?)
+    };
+    if has_sales(live).map_err(|e| e.to_string())? {
+        if db::get_meta(live, &completed_meta_key(year)).map_err(|e| e.to_string())?.is_some()
+            && with_completed_archive(live, dir, mode, year, has_sales)? == Some(true)
+        {
+            return Err(format!("měsíc {month_string} obsahuje živé i archivované účtenky — kontaktujte technika"));
+        }
+    } else if let Some(value) = with_completed_archive(live, dir, mode, year, &f)? {
+        return Ok(value);
     }
+    f(live).map_err(|e| e.to_string())
 }
 
 /// A verified yearly archive file, waiting for `remove_archived_year`. `expected` is
@@ -565,7 +647,7 @@ pub fn build_archive(source: &Connection, dir: &Path, mode: &str, year: i32) -> 
         }
         // Hashed before the check: a file that changes afterwards no longer matches.
         let sha = crate::cloud::sha256_file(&target)?;
-        if with_archive(&target, |c| fingerprint(c, year)).is_ok_and(|f| f == expected) {
+        if with_checked_archive(&target, Some(&sha), |c| fingerprint(c, year)).is_ok_and(|f| f == expected) {
             break Some(sha);
         }
         n += 1;
@@ -594,28 +676,59 @@ pub fn build_archive(source: &Connection, dir: &Path, mode: &str, year: i32) -> 
 /// Core's checkout.
 const ARCHIVE_DELETE_BATCH: i64 = 200;
 
-fn delete_year_in_batches(live: &mut Connection, year: i32) -> Result<(), String> {
+fn delete_year_in_batches(
+    live: &mut Connection,
+    year: i32,
+    archive_name: &str,
+    sha256: &str,
+    last_receipt_no: i64,
+) -> Result<(), String> {
     let err = |e: rusqlite::Error| e.to_string();
     let y = year.to_string();
     // Delete newest IDs first so any same-year storno is removed before the
     // receipt it references; Step 2 also clears same-year `storno_of` before
     // batch deletion starts so out-of-order replays never hit FK errors either.
-    let batch_ids_sql = format!("SELECT id FROM sales WHERE {IN_YEAR} ORDER BY id DESC LIMIT ?2");
+    let batch_ids_sql = format!("SELECT id FROM sales WHERE {IN_YEAR} AND receipt_no <= ?2 ORDER BY id DESC LIMIT ?3");
     loop {
         let tx = live
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err)?;
+        let name_key = deleting_meta_key(year);
+        let sha_key = deleting_sha_key(year);
+        let name = db::get_meta(&tx, &name_key).map_err(|e| e.to_string())?;
+        let sha = db::get_meta(&tx, &sha_key).map_err(|e| e.to_string())?;
+        if name.as_deref() != Some(archive_name) || sha.as_deref() != Some(sha256) {
+            let completed_name = db::get_meta(&tx, &completed_meta_key(year)).map_err(|e| e.to_string())?;
+            let completed_sha = db::get_meta(&tx, &completed_sha_key(year)).map_err(|e| e.to_string())?;
+            if name.is_none() && sha.is_none() && completed_name.as_deref() == Some(archive_name)
+                && completed_sha.as_deref() == Some(sha256)
+            {
+                return Ok(());
+            }
+            return Err(format!("rozpracovaný archiv roku {year} se mezitím změnil — další účtenky se nesmazaly"));
+        }
         let ids: Vec<i64> = {
             let mut stmt = tx.prepare(&batch_ids_sql).map_err(err)?;
             let mapped = stmt
-                .query_map(rusqlite::params![&y, ARCHIVE_DELETE_BATCH], |r| r.get(0))
+                .query_map(rusqlite::params![&y, last_receipt_no, ARCHIVE_DELETE_BATCH], |r| r.get(0))
                 .map_err(err)?;
             mapped.collect::<Result<Vec<_>, _>>().map_err(err)?
         };
         if ids.is_empty() {
+            // A new receipt can be issued by Core between the worker's batches.
+            let remaining: bool = tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM sales WHERE {IN_YEAR})"),
+                [&y], |r| r.get(0),
+            ).map_err(err)?;
+            if remaining {
+                return Err(format!("v roce {year} přibyly účtenky po ověření archivu — zůstaly v pokladně"));
+            }
+            // Commit the source used by exports in the same transaction that removes the marker.
+            db::set_meta(&tx, &completed_meta_key(year), archive_name).map_err(|e| e.to_string())?;
+            db::set_meta(&tx, &completed_sha_key(year), sha256).map_err(|e| e.to_string())?;
             tx.execute(
                 "DELETE FROM app_meta WHERE key IN (?1, ?2)",
-                rusqlite::params![deleting_meta_key(year), deleting_sha_key(year)],
+                rusqlite::params![name_key, sha_key],
             )
             .map_err(err)?;
             tx.commit().map_err(err)?;
@@ -659,13 +772,14 @@ fn remaining_live_matches_source(
 /// or lacks a recorded SHA-256 (legacy marker) cannot establish completeness
 /// across already-deleted batches and must never delete live rows or serve
 /// unverified exports.
-fn verify_deleting_archive(
+fn with_deleting_archive<T>(
     live: &Connection,
     archive_dir: &Path,
     year: i32,
     mode: &str,
     name: &str,
-) -> Result<(), String> {
+    f: impl FnOnce(&Connection) -> DbResult<T>,
+) -> Result<(T, VerifiedDeletion), String> {
     let refuse = |why: String| format!("archiv roku {year} ({name}) {why} — nic se nesmazalo");
     if parse_archive_name(name, mode).map(|(y, _)| y) != Some(year) {
         return Err(refuse("nepatří k tomuto roku a režimu".into()));
@@ -683,25 +797,26 @@ fn verify_deleting_archive(
     if recorded.trim().is_empty() {
         return Err(refuse("má prázdný kontrolní součet SHA-256".into()));
     }
-    let actual = crate::cloud::sha256_file(&path).map_err(|e| refuse(format!("nejde přečíst: {e}")))?;
-    if actual != recorded {
-        return Err(refuse("se od začátku mazání změnil".into()));
-    }
     let remaining = sale_records_of_year(live, year, false).map_err(|e| e.to_string())?;
-    let (check, archived) = with_archive(&path, |c| {
-        Ok((
-            c.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))?,
-            sale_records_of_year(c, year, false)?,
-        ))
+    let (value, last_receipt_no) = with_checked_archive(&path, Some(&recorded), |c| {
+        let check: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(db::DbError::Invalid("archiv je poškozený".into()));
+        }
+        let archived = sale_records_of_year(c, year, false)?;
+        if !remaining_live_matches_source(&remaining, &archived) {
+            return Err(db::DbError::Invalid("archiv neobsahuje shodné všechny zbylé účtenky roku".into()));
+        }
+        let last_receipt_no = archived.last_key_value().map_or(0, |(&no, _)| no);
+        Ok((f(c)?, last_receipt_no))
     })
-    .map_err(|e| refuse(format!("nejde přečíst: {e}")))?;
-    if check != "ok" {
-        return Err(refuse("je poškozený".into()));
-    }
-    if !remaining_live_matches_source(&remaining, &archived) {
-        return Err(refuse("neobsahuje shodné všechny zbylé účtenky roku".into()));
-    }
-    Ok(())
+    .map_err(|e| refuse(format!("nejde ověřit nebo přečíst: {e}")))?;
+    Ok((value, VerifiedDeletion { sha256: recorded, last_receipt_no }))
+}
+
+struct VerifiedDeletion {
+    sha256: String,
+    last_receipt_no: i64,
 }
 
 /// If a previous batched delete of `year` was interrupted mid-way, finish deleting the
@@ -717,8 +832,8 @@ pub fn resume_interrupted_delete(
     let Some(name) = db::get_meta(live, &deleting_meta_key(year)).map_err(|e| e.to_string())? else {
         return Ok(false);
     };
-    verify_deleting_archive(live, archive_dir, year, mode, &name)?;
-    delete_year_in_batches(live, year)?;
+    let (_, verified) = with_deleting_archive(live, archive_dir, year, mode, &name, |_| Ok(()))?;
+    delete_year_in_batches(live, year, &name, &verified.sha256, verified.last_receipt_no)?;
     Ok(true)
 }
 
@@ -817,7 +932,7 @@ pub fn inspect_interrupted_archives(
             .is_some_and(|s| !s.trim().is_empty());
         let remaining = sale_records_of_year(live, year, false).map_err(|e| e.to_string())?;
         let live_sales_remaining = remaining.len() as i64;
-        let error = verify_deleting_archive(live, &archive_dir, year, mode, &archive_name).err();
+        let error = with_deleting_archive(live, &archive_dir, year, mode, &archive_name, |_| Ok(())).err();
 
         let pre_path = find_pre_archive_backup(backup_dir, mode, year);
         let pre_archive_backup = pre_path
@@ -947,14 +1062,12 @@ pub fn commit_interrupted_archive_recovery(
     built: &BuiltArchive,
 ) -> Result<String, String> {
     let err = |e: rusqlite::Error| e.to_string();
-    let Some(_marker) = db::get_meta(live, &deleting_meta_key(year)).map_err(|e| e.to_string())? else {
+    let Some(marker) = db::get_meta(live, &deleting_meta_key(year)).map_err(|e| e.to_string())? else {
         return Err(format!("rok {year} nemá rozpracovanou archivaci k obnovení"));
     };
-    if !built.path.is_file() || crate::cloud::sha256_file(&built.path)? != built.sha256 {
-        return Err(format!("obnovený archiv roku {year} se od ověření změnil — nic se nesmazalo"));
-    }
+    let marker_sha = db::get_meta(live, &deleting_sha_key(year)).map_err(|e| e.to_string())?;
     let remaining = sale_records_of_year(live, year, false).map_err(|e| e.to_string())?;
-    let archived = with_archive(&built.path, |c| sale_records_of_year(c, year, false))
+    let archived = with_checked_archive(&built.path, Some(&built.sha256), |c| sale_records_of_year(c, year, false))
         .map_err(|e| format!("obnovený archiv roku {year} nejde ověřit ({e}) — nic se nesmazalo"))?;
     if !remaining_live_matches_source(&remaining, &archived) {
         return Err(format!(
@@ -977,6 +1090,11 @@ pub fn commit_interrupted_archive_recovery(
         let tx = live
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err)?;
+        if db::get_meta(&tx, &deleting_meta_key(year)).map_err(|e| e.to_string())?.as_deref() != Some(&marker)
+            || db::get_meta(&tx, &deleting_sha_key(year)).map_err(|e| e.to_string())? != marker_sha
+        {
+            return Err(format!("rozpracovaný archiv roku {year} se během obnovy změnil — nic se nesmazalo"));
+        }
         db::set_meta(&tx, "receipt_no_floor", &floor.to_string()).map_err(|e| e.to_string())?;
         db::set_meta(&tx, &deleting_meta_key(year), &archive_name).map_err(|e| e.to_string())?;
         db::set_meta(&tx, &deleting_sha_key(year), &built.sha256).map_err(|e| e.to_string())?;
@@ -985,22 +1103,22 @@ pub fn commit_interrupted_archive_recovery(
                 "UPDATE sales \
                     SET storno_of_archived = storno_of, \
                         storno_of = NULL \
-                  WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR}) \
+                  WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR} AND receipt_no <= ?2) \
                     AND NOT ({IN_YEAR})"
             ),
-            [&y],
+            rusqlite::params![&y, built.expected.last_no],
         )
         .map_err(err)?;
         tx.execute(
-            &format!("UPDATE sales SET storno_of = NULL WHERE ({IN_YEAR}) AND storno_of IS NOT NULL"),
-            [&y],
+            &format!("UPDATE sales SET storno_of = NULL WHERE ({IN_YEAR}) AND receipt_no <= ?2 AND storno_of IS NOT NULL"),
+            rusqlite::params![&y, built.expected.last_no],
         )
         .map_err(err)?;
         tx.commit().map_err(err)?;
     }
 
-    verify_deleting_archive(live, archive_dir, year, mode, &archive_name)?;
-    delete_year_in_batches(live, year)?;
+    let (_, verified) = with_deleting_archive(live, archive_dir, year, mode, &archive_name, |_| Ok(()))?;
+    delete_year_in_batches(live, year, &archive_name, &verified.sha256, verified.last_receipt_no)?;
     Ok(archive_name)
 }
 
@@ -1052,6 +1170,10 @@ pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchi
         let tx = live
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err)?;
+        require_unarchived_year(&tx, year)?;
+        if db::get_meta(&tx, &deleting_meta_key(year)).map_err(|e| e.to_string())?.is_some() {
+            return Err(format!("archivace roku {year} už probíhá — nic se nesmazalo"));
+        }
         db::set_meta(&tx, "receipt_no_floor", &floor.to_string())
             .map_err(|e| e.to_string())?;
         db::set_meta(&tx, &deleting_meta_key(year), &archive_name)
@@ -1062,18 +1184,18 @@ pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchi
                 "UPDATE sales \
                     SET storno_of_archived = storno_of, \
                         storno_of = NULL \
-                  WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR}) \
+                  WHERE storno_of IN (SELECT receipt_no FROM sales WHERE {IN_YEAR} AND receipt_no <= ?2) \
                     AND NOT ({IN_YEAR})"
             ),
-            [&y],
+            rusqlite::params![&y, expected.last_no],
         )
         .map_err(err)?;
         // Also detach same-year storno_of pointers (the verified archive zip
         // already holds the full unmodified year) so deleting across batches
         // can never trip FOREIGN KEY (storno_of) REFERENCES sales(receipt_no).
         tx.execute(
-            &format!("UPDATE sales SET storno_of = NULL WHERE ({IN_YEAR}) AND storno_of IS NOT NULL"),
-            [&y],
+            &format!("UPDATE sales SET storno_of = NULL WHERE ({IN_YEAR}) AND receipt_no <= ?2 AND storno_of IS NOT NULL"),
+            rusqlite::params![&y, expected.last_no],
         )
         .map_err(err)?;
         tx.commit().map_err(err)?;
@@ -1081,7 +1203,7 @@ pub fn remove_archived_year(live: &mut Connection, year: i32, built: &BuiltArchi
 
     // 3. Delete archived rows in bounded batches (<= ARCHIVE_DELETE_BATCH sales
     //    per IMMEDIATE transaction) and clear the in-progress marker when done.
-    delete_year_in_batches(live, year)
+    delete_year_in_batches(live, year, &archive_name, &built.sha256, expected.last_no)
 }
 
 /// Both halves on one connection, for tests and for callers that already hold the lock.
@@ -1295,7 +1417,7 @@ mod tests {
         let live = shop(&[2030]);
         let count = |c: &Connection| Ok(c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0))?);
         assert_eq!(with_month(&live, &d, "production", 2027, 6, count).unwrap(), 10);
-        assert_eq!(archived_months(&d, "production"), vec!["2027-06".to_string()]);
+        assert_eq!(archived_months(&live, &d, "production"), vec!["2027-06".to_string()]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1310,7 +1432,7 @@ mod tests {
             })?)
         };
         assert_eq!(with_month(&live, &d, "production", 2022, 6, rates).unwrap(), (1, 0));
-        assert_eq!(archived_months(&d, "production"), vec!["2022-06".to_string()]);
+        assert_eq!(archived_months(&live, &d, "production"), vec!["2022-06".to_string()]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2129,6 +2251,74 @@ mod tests {
         assert!(resume_interrupted_delete(&mut live, &d, 2027, "production").unwrap());
         assert_eq!(fingerprint(&live, 2027).unwrap().sales, 0);
         assert_eq!(db::get_meta(&live, &deleting_meta_key(2027)).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn completed_year_reads_the_verified_archive_even_when_a_newer_zip_exists() {
+        let d = dir("completed_verified_archive");
+        let (mut live, name) = interrupted_2027(&d, true);
+        let verified = d.join(name);
+        let count = |c: &Connection| Ok(c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0))?);
+        let expected = with_archive(&verified, count).unwrap();
+        let newer = "archive_production_2027_2.db.zip";
+        write_archive(&d, newer, &["2027-07-14T10:00:00+02:00".to_string()], false);
+
+        assert!(resume_interrupted_delete(&mut live, &d, 2027, "production").unwrap());
+        assert_eq!(with_month(&live, &d, "production", 2027, 6, count).unwrap(), expected);
+        assert_eq!(archived_months(&live, &d, "production"), vec!["2027-06".to_string()]);
+
+        std::fs::copy(d.join(newer), verified).unwrap();
+        assert!(with_month(&live, &d, "production", 2027, 6, count).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn archived_months_during_interrupted_delete_uses_marked_verified_archive() {
+        let d = dir("archived_months_interrupted");
+        let (live, _name) = interrupted_2027(&d, true);
+        let newer = "archive_production_2027_2.db.zip";
+        write_archive(&d, newer, &["2027-07-14T10:00:00+02:00".to_string()], false);
+
+        assert_eq!(archived_months(&live, &d, "production"), vec!["2027-06".to_string()]);
+
+        live.execute("DELETE FROM app_meta WHERE key = ?1", [deleting_sha_key(2027)]).unwrap();
+        assert!(archived_months(&live, &d, "production").is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_receipt_booked_after_archive_verification_survives_the_delete() {
+        let d = dir("receipt_after_verification");
+        let (mut live, name) = interrupted_2027(&d, true);
+        let (_, verified) = with_deleting_archive(&live, &d, 2027, "production", &name, |_| Ok(())).unwrap();
+        live.execute(
+            "INSERT INTO sales(receipt_no,ts,payment_method,total_hale) VALUES (10,'2027-06-15T10:00:00+02:00','cash',1000)",
+            [],
+        ).unwrap();
+        assert!(delete_year_in_batches(&mut live, 2027, &name, &verified.sha256, verified.last_receipt_no).is_err());
+        assert!(db::get_sale(&live, 10).unwrap().is_some());
+        assert_eq!(fingerprint(&live, 2027).unwrap().sales, 1);
+        assert_eq!(db::get_meta(&live, &deleting_meta_key(2027)).unwrap().as_deref(), Some(name.as_str()));
+        assert!(resume_interrupted_delete(&mut live, &d, 2027, "production").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn completed_archive_cannot_be_replaced_by_a_late_partial_year() {
+        let d = dir("late_receipt_after_archive");
+        let mut live = shop(&[2027, 2030]);
+        let path = archive_year(&mut live, &d, "production", 2027).unwrap();
+        live.execute(
+            "INSERT INTO sales(receipt_no,ts,payment_method,total_hale) VALUES (10,'2027-06-15T10:00:00+02:00','cash',1000)",
+            [],
+        ).unwrap();
+        let count = |c: &Connection| Ok(c.query_row("SELECT COUNT(*) FROM sales", [], |r| r.get::<_, i64>(0))?);
+        assert!(with_month(&live, &d, "production", 2027, 6, count).is_err());
+        let replacement = build_archive(&live, &d, "production", 2027).unwrap();
+        assert!(remove_archived_year(&mut live, 2027, &replacement).is_err());
+        assert_eq!(with_archive(&path, count).unwrap(), 1);
+        assert!(db::get_sale(&live, 10).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&d);
     }
 

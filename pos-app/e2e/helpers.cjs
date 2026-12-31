@@ -143,7 +143,7 @@ async function openCashier(app, { ares = true, lang = "cs", viewport = { width: 
     browser, context, page, errors, visible, shown,
     // A scanner types very fast and ends with Enter; a person types slowly.
     scan: async (code) => {
-      await page.keyboard.type(code, { delay: 8 });
+      await page.keyboard.type(code, { delay: 0 });
       await page.keyboard.press("Enter");
       await page.waitForTimeout(350);
     },

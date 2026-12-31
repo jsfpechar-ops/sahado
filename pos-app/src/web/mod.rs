@@ -2418,18 +2418,27 @@ async fn api_ucetni_export(
 async fn api_ucetni_periods(State(s): State<Arc<AppState>>) -> Response {
     let (archive_dir, mode) = archive_place(&s);
     let st = s.clone();
-    let live = tokio::task::spawn_blocking(move || {
-        crate::ops::with_live_snapshot(&st, |db| crate::archive::months_with_sales(db).map_err(|e| e.to_string()))
+    let periods = tokio::task::spawn_blocking(move || {
+        crate::ops::with_live_snapshot(&st, |db| {
+            let read = |conn: &rusqlite::Connection| -> Result<(Vec<String>, Vec<String>), String> {
+                let live = crate::archive::months_with_sales(conn).map_err(|e| e.to_string())?;
+                let archived = crate::archive::archived_months(conn, &archive_dir, mode);
+                Ok((live, archived))
+            };
+            if db.is_autocommit() {
+                let snapshot = db.unchecked_transaction().map_err(|e| e.to_string())?;
+                read(&snapshot)
+            } else {
+                read(db)
+            }
+        })
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
-    let live = match live {
+    let (live, archived) = match periods {
         Ok(months) => months,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     };
-    let archived = tokio::task::spawn_blocking(move || crate::archive::archived_months(&archive_dir, mode))
-        .await
-        .unwrap_or_default();
     let now = db::prague_now();
     let mut months: std::collections::BTreeSet<String> = live.iter().chain(archived.iter()).cloned().collect();
     months.insert(format!("{:04}-{:02}", now.year(), u8::from(now.month())));
