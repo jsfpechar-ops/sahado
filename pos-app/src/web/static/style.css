@@ -846,3 +846,22 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   #groups:has(button:nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; height: auto; }
   #groups:has(button:nth-child(4)) button { height: 48px; }
 }
+
+/* Every button answers the finger the same way: in at once, back softly. Only the pressed button moves. */
+.pos-topbar button, .pos-topbar a, .gk-pay-bar, .checkout-confirm, .cart-clear-btn, .row-disc, .row-del, .rcv-tool, .pm-pill,
+.checkout-close, #btn-drawer, .modal-box button, .modal-box a.primary, .gk-keypad button {
+  transition: transform .14s ease-out, background-color .14s ease-out, border-color .14s ease-out; touch-action: manipulation;
+}
+.pos-topbar button:active:not(:disabled), .pos-topbar a:active, .cart-clear-btn:active:not(:disabled), .row-disc:active, .row-del:active,
+.rcv-tool:active, .pm-pill:active, .checkout-close:active, .modal-box button:active:not(:disabled), .modal-box a.primary:active {
+  transform: scale(.94); transition-duration: .04s;
+}
+/* The big ones move less, so they feel the same under the finger. */
+.gk-pay-bar:active:not(:disabled), .checkout-confirm:active:not(:disabled), #btn-drawer:active:not(:disabled) { transform: scale(.98); transition-duration: .04s; }
+#btn-pay:active:not(:disabled), .checkout-confirm:active:not(:disabled) { background: #14532d; }
+#grid .sku-tile:active { transform: scale(.96); }
+.gk-keypad button:active { transform: scale(.96); transition-duration: .04s; }
+.gk-keypad button.gk-clr:active { background: #fca5a5; }
+@media (prefers-reduced-motion: reduce) {
+  .pos-body button:active, .pos-body a:active, #grid .sku-tile:active { transform: none !important; }
+}

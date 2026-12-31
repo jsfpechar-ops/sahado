@@ -731,3 +731,44 @@ test("audit guards: update bar blocks mid-sale restart, banner close buttons >=4
     await c.browser.close();
   }
 });
+
+test("every button answers a press at once and comes back, on the sales screen and in settings", { timeout: 60000 }, async () => {
+  const c = await openPlain("/");
+  try {
+    const { page } = c;
+    await page.waitForSelector("#grid button");
+    const silent = [];
+    const press = async (sel) => {
+      const el = page.locator(sel).first();
+      await el.scrollIntoViewIfNeeded();
+      const look = () => el.evaluate((e) => { const s = getComputedStyle(e); return s.transform === "none" ? 1 : new DOMMatrix(s.transform).a; });
+      const r = await el.boundingBox();
+      await page.mouse.move(r.x + r.width / 2, r.y + r.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(80);
+      const down = await look();
+      await page.mouse.move(1, 1); // lifted elsewhere: nothing is pressed
+      await page.mouse.up();
+      await page.waitForTimeout(220);
+      if (!(down < 1) || (await look()) !== 1) silent.push(`${sel}: ${down}`);
+    };
+    for (const sel of ["#grid button", '.gk-keypad [data-k="5"]', '.gk-keypad [data-k="clear"]', "#btn-drawer", "#btn-printer-toggle", "#btn-sound", 'a[href="/admin"]', "#btn-storno", "#btn-fullscreen", ".lang-switch button", "#btn-park"]) await press(sel);
+    await page.keyboard.type("50", { delay: 110 });
+    await page.click("#grid button >> nth=0");
+    for (const sel of ["#btn-pay", ".row-disc", ".row-del", "#btn-clear-cart"]) await press(sel);
+    assert.equal(await page.evaluate(() => state.cart.length), 1, "a press lifted elsewhere does nothing");
+    await page.click("#btn-pay");
+    await page.waitForSelector("#pay-modal:not(.hidden)");
+    for (const sel of ["#pm-card", ".czk-note", ".czk-coin", "#btn-exact", "#pay-confirm", "#pay-cancel"]) await press(sel);
+    for (const [hash, sels] of [["nastaveni", [".pill", ".nav:visible .nbtn"]], ["firma", ['[role="tab"]:visible', "#btn-shop-find", "summary.more:visible", "#btn-shop-save"]],
+      ["zbozi", ["#goods-list .g", "#btn-goods-add"]], ["ucetni", ["#mail-enabled"]], ["technik", ["summary.it:visible"]]]) {
+      await page.goto(`${app.url}/admin#${hash}`);
+      await page.waitForLoadState("networkidle").catch(() => {});
+      for (const sel of sels) await press(sel);
+    }
+    assert.deepEqual(silent, []);
+    assert.deepEqual(c.errors, []);
+  } finally {
+    await c.browser.close();
+  }
+});
