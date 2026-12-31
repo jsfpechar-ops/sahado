@@ -748,7 +748,11 @@ async function loadForms() {
     $("btn-test").title = "Jen ve zkušebním režimu";
   }
   const s = await (await fetch("/api/admin/settings")).json();
-  if (s) { $("s-eic").value = s.eic; $("s-jednotka").value = s.evidencni_jednotka; $("s-zarizeni").value = s.pokladni_zarizeni; }
+  if (s) {
+    $("s-eic").value = isTestEic(s.eic) ? "" : (s.eic || "");
+    $("s-jednotka").value = s.evidencni_jednotka;
+    $("s-zarizeni").value = s.pokladni_zarizeni;
+  }
   const vat = await (await fetch("/api/admin/vat")).json();
   $("vat-basic").value = vat.basic_rate; $("vat-reduced").value = vat.reduced_rate;
   vatOld = { basic: Number(vat.basic_rate), reduced: Number(vat.reduced_rate) };
@@ -770,10 +774,12 @@ async function loadForms() {
   $("c-autoupdate").checked = !!cl.auto_update;
   $("c-repo").textContent = cl.github_repo || "";
   const sh = await (await fetch("/api/admin/shop")).json();
-  $("sh-name").value = sh.name || ""; $("sh-addr").value = sh.address || "";
+  $("sh-name").value = isTestName(sh.name) ? "" : (sh.name || "");
+  $("sh-addr").value = isTestAddr(sh.address) ? "" : (sh.address || "");
   $("sh-sidlo").value = sh.sidlo || ""; $("sh-zapis").value = sh.zapis_rejstrik || "";
   $("sh-footer").value = sh.receipt_footer || "";
-  $("sh-ico").value = sh.ico || ""; $("sh-dic").value = sh.dic || "";
+  $("sh-ico").value = (sh.ico || "").trim() === TEST_ICO ? "" : (sh.ico || "");
+  $("sh-dic").value = isTestEic(sh.dic) ? "" : (sh.dic || "");
   $("qr-account").value = sh.bank_account || ""; showQrTry(sh.bank_account);
   $("sh-prov").value = sh.provozovatel || ""; $("sh-pc").value = sh.provozovna_cislo || "";
 }
@@ -889,7 +895,14 @@ $("btn-qr-save").onclick = async () => {
   setSay("qr-result", true, out.message);
   showQrTry(account);
 };
+const TEST_ICO = "00000019";
 const TEST_EICS = new Set(["CZ00000019", "CZ683555118", "CZ8551015704"]);
+const isTestName = (v) => {
+  const u = (v || "").trim().toUpperCase();
+  return u.includes("TEST PROVOZOVNA") || u.includes("PLAYGROUND");
+};
+const isTestAddr = (v) => (v || "").trim().toLowerCase() === "testovaci 1, 100 00 praha";
+const isTestEic = (v) => TEST_EICS.has((v || "").trim().toUpperCase());
 const prefillEic = (dic) => {
   const v = (dic || "").trim().toUpperCase();
   if (!/^CZ\d{8,10}$/.test(v) || TEST_EICS.has(v)) return;

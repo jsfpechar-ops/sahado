@@ -191,27 +191,39 @@ async function refreshStatus() {
   return ok ? st : null;
 }
 
+const TEST_ICO = "00000019";
+const TEST_EICS = new Set(["CZ00000019", "CZ683555118", "CZ8551015704"]);
+const isTestName = (v) => {
+  const u = (v || "").trim().toUpperCase();
+  return u.includes("TEST PROVOZOVNA") || u.includes("PLAYGROUND");
+};
+const isTestAddr = (v) => (v || "").trim().toLowerCase() === "testovaci 1, 100 00 praha";
+const isTestEic = (v) => TEST_EICS.has((v || "").trim().toUpperCase());
+
 async function loadCurrent() {
   try {
     const [shop, settings] = await Promise.all([
       fetch("/api/admin/shop").then(r => r.json()),
       fetch("/api/admin/settings").then(r => r.json()),
     ]);
-    $("sh-name").value = shop.name || "";
-    $("sh-addr").value = shop.address || "";
+    $("sh-name").value = isTestName(shop.name) ? "" : (shop.name || "");
+    $("sh-addr").value = isTestAddr(shop.address) ? "" : (shop.address || "");
     $("sh-sidlo").value = shop.sidlo || ""; $("sh-zapis").value = shop.zapis_rejstrik || "";
     $("sh-footer").value = shop.receipt_footer || "";
-    $("sh-ico").value = shop.ico || "";
-    $("sh-dic").value = shop.dic || "";
+    $("sh-ico").value = (shop.ico || "").trim() === TEST_ICO ? "" : (shop.ico || "");
+    $("sh-dic").value = isTestEic(shop.dic) ? "" : (shop.dic || "");
     $("sh-prov").value = shop.provozovatel || "";
     $("sh-pc").value = shop.provozovna_cislo || "";
-    if (settings) { $("s-eic").value = settings.eic; $("s-jednotka").value = settings.evidencni_jednotka; $("s-zarizeni").value = settings.pokladni_zarizeni; }
+    if (settings) {
+      $("s-eic").value = isTestEic(settings.eic) ? "" : (settings.eic || "");
+      $("s-jednotka").value = settings.evidencni_jednotka;
+      $("s-zarizeni").value = settings.pokladni_zarizeni;
+    }
   } catch (e) {
     setSay("shop-result", false, LOAD_FAIL);
   }
 }
 
-const TEST_EICS = new Set(["CZ00000019", "CZ683555118", "CZ8551015704"]);
 const prefillEic = (dic) => {
   const v = (dic || "").trim().toUpperCase();
   if (!/^CZ\d{8,10}$/.test(v) || TEST_EICS.has(v)) return;
