@@ -427,12 +427,13 @@ function restoreDraftCart() {
       : it.barcode ? rates.has(it.vat_rate)
       : state.buttons.some((b) => b.position === it.position && b.vat_rate === it.vat_rate));
     if (Array.isArray(parsed?.cart) && parsed.cart.length && parsed.day === new Date().toDateString()) {
-      if (!parsed.cart.every(valid) || !cartPairsOk(parsed.cart)) {
+      if (!parsed.cart.every(valid)) {
         toast("Nedokončený nákup nejde obnovit. Zadejte ho znovu.", true);
         return;
       }
       state.cart = parsed.cart;
-      toast("Nedokončený nákup je zpátky.");
+      if (cartPairsOk()) toast("Nedokončený nákup je zpátky.");
+      else toast(PAIR_BROKEN_MSG, true);
       if (parsed.buyer) setBuyer(parsed.buyer);
     }
   } catch (e) {}
