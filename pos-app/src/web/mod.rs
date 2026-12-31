@@ -34,6 +34,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -808,12 +809,42 @@ fn require_checkout_id(raw: Option<&str>) -> Result<String, Response> {
     Ok(s.to_string())
 }
 
+/// Identity of a checkout request. `v2:` also covers each line's add-on, so a retry that
+/// swaps the add-on under the same checkout_id is a conflict, not a replay.
 fn sale_request_fingerprint(
     req: &SaleRequest,
     buyer_ico: &Option<String>,
     buyer_dic: &Option<String>,
     buyer_name: &Option<String>,
     buyer_address: &Option<String>,
+) -> String {
+    format!("v2:{}", sale_fingerprint_body(req, buyer_ico, buyer_dic, buyer_name, buyer_address, true))
+}
+
+/// The `v1` form written before add-on identity was part of the fingerprint.
+fn legacy_sale_request_fingerprint(
+    req: &SaleRequest,
+    buyer_ico: &Option<String>,
+    buyer_dic: &Option<String>,
+    buyer_name: &Option<String>,
+    buyer_address: &Option<String>,
+) -> String {
+    sale_fingerprint_body(req, buyer_ico, buyer_dic, buyer_name, buyer_address, false)
+}
+
+/// A stored fingerprint replays the same checkout when it is the current `v2:` one or a
+/// `v1` one written before the upgrade.
+fn fingerprint_matches(stored: &str, fingerprint: &str, legacy_fingerprint: &str) -> bool {
+    stored == fingerprint || stored == legacy_fingerprint
+}
+
+fn sale_fingerprint_body(
+    req: &SaleRequest,
+    buyer_ico: &Option<String>,
+    buyer_dic: &Option<String>,
+    buyer_name: &Option<String>,
+    buyer_address: &Option<String>,
+    with_addon: bool,
 ) -> String {
     let items: Vec<Value> = req
         .items
@@ -822,16 +853,20 @@ fn sale_request_fingerprint(
             let price = parse_czk(&it.price_czk)
                 .map(|h| json!(h))
                 .unwrap_or_else(|| json!(it.price_czk.trim()));
-            json!([
-                it.position,
+            let mut row = vec![
+                json!(it.position),
                 price,
-                it.barcode.as_deref().map(str::trim).unwrap_or(""),
-                it.qty.unwrap_or(1),
-                it.label_suffix.as_deref().map(str::trim).unwrap_or(""),
-                it.discount_hale.unwrap_or(0),
-                it.discount_label.as_deref().map(str::trim).unwrap_or(""),
-                it.vat_rate,
-            ])
+                json!(it.barcode.as_deref().map(str::trim).unwrap_or("")),
+                json!(it.qty.unwrap_or(1)),
+                json!(it.label_suffix.as_deref().map(str::trim).unwrap_or("")),
+                json!(it.discount_hale.unwrap_or(0)),
+                json!(it.discount_label.as_deref().map(str::trim).unwrap_or("")),
+                json!(it.vat_rate),
+            ];
+            if with_addon {
+                row.push(json!(it.addon_id));
+            }
+            json!(row)
         })
         .collect();
     json!({
@@ -903,6 +938,50 @@ fn sale_response_json(
     })
 }
 
+/// A goods line resolved from its barcode or button. The add-on is the barcode's, else the
+/// button's, the same one `api_barcode_lookup` shows the cashier.
+struct CheckoutGoods {
+    position: i64,
+    label: String,
+    vat_rate: i64,
+    legacy_fee_hale: i64,
+    addon_id: Option<i64>,
+}
+
+fn resolve_checkout_product(db: &rusqlite::Connection, it: &ItemReq) -> Result<CheckoutGoods, (StatusCode, String)> {
+    let from_barcode = it.barcode.as_deref().and_then(|c| db::lookup_barcode(db, c).ok().flatten());
+    if let Some(bp) = from_barcode {
+        let (button_fee, button_addon): (i64, Option<i64>) = db
+            .query_row(
+                "SELECT recycling_fee_hale, addon_id FROM buttons WHERE position=?1",
+                rusqlite::params![bp.button_position],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or((0, None));
+        return Ok(CheckoutGoods {
+            position: bp.button_position,
+            label: bp.label,
+            vat_rate: bp.vat_rate as i64,
+            legacy_fee_hale: if bp.recycling_fee_hale > 0 { bp.recycling_fee_hale } else { button_fee },
+            addon_id: bp.addon_id.or(button_addon),
+        });
+    }
+    db.query_row(
+        "SELECT label, vat_rate, recycling_fee_hale, addon_id FROM buttons WHERE position=?1 AND active=1",
+        rusqlite::params![it.position],
+        |r| {
+            Ok(CheckoutGoods {
+                position: it.position,
+                label: r.get(0)?,
+                vat_rate: r.get(1)?,
+                legacy_fee_hale: r.get(2)?,
+                addon_id: r.get(3)?,
+            })
+        },
+    )
+    .map_err(|_| (StatusCode::BAD_REQUEST, format!("neznámá položka {}", it.position)))
+}
+
 async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) -> Response {
     if let Some(resp) = settings_lost_response(&s) {
         return resp;
@@ -925,6 +1004,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
     let buyer_name = clean_buyer_text(req.buyer_name.as_deref());
     let buyer_address = clean_buyer_text(req.buyer_address.as_deref());
     let fingerprint = sale_request_fingerprint(&req, &buyer_ico, &buyer_dic, &buyer_name, &buyer_address);
+    let legacy_fingerprint = legacy_sale_request_fingerprint(&req, &buyer_ico, &buyer_dic, &buyer_name, &buyer_address);
 
     // 1. Check for an existing operation BEFORE revalidating against today's catalog.
     {
@@ -938,9 +1018,9 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         match existing {
             Ok(Ok(Some((sale, stored_fp, job)))) => {
                 if sale.is_storno
-                    || stored_fp
-                        .as_deref()
-                        .is_some_and(|stored| stored != fingerprint)
+                    || stored_fp.as_deref().is_some_and(|stored| {
+                        !fingerprint_matches(stored, &fingerprint, &legacy_fingerprint)
+                    })
                 {
                     return (
                         StatusCode::CONFLICT,
@@ -984,6 +1064,9 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
 
         let mut items = Vec::with_capacity(req.items.len());
         let mut total: i64 = 0;
+        // Per add-on id: quantity the goods lines need, and quantity the add-on lines bring.
+        let mut required_addons: BTreeMap<i64, i64> = BTreeMap::new();
+        let mut supplied_addons: BTreeMap<i64, i64> = BTreeMap::new();
         for it in &req.items {
             let Some(hale) = parse_czk(&it.price_czk) else {
                 return Err((StatusCode::BAD_REQUEST, format!("neplatná částka: {}", it.price_czk)));
@@ -991,38 +1074,32 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             if hale <= 0 {
                 return Err((StatusCode::BAD_REQUEST, "částka musí být kladná".into()));
             }
+            let qty = it.qty.unwrap_or(1).clamp(1, 9999);
             let (position, label, vat_rate, unit_rp_hale, is_addon) = if let Some(aid) = it.addon_id {
-                match db::get_addon(&db, aid).ok().flatten() {
-                    Some(a) => (0i64, a.name, a.vat_rate as i64, 0i64, true),
-                    None => return Err((StatusCode::BAD_REQUEST, format!("neznámý příplatek {aid}"))),
+                let Some(a) = db::get_addon(&db, aid).ok().flatten() else {
+                    return Err((StatusCode::BAD_REQUEST, format!("neznámý příplatek {aid}")));
+                };
+                let expected = a.price_hale.saturating_mul(qty);
+                if hale != expected {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "Cena příplatku „{}“ neodpovídá ceníku (očekáváno {} Kč). Obnovte stránku a zkuste nákup znovu.",
+                            a.name,
+                            crate::vat::fmt_czk_comma(expected)
+                        ),
+                    ));
                 }
+                *supplied_addons.entry(aid).or_insert(0) += qty;
+                (0i64, a.name, a.vat_rate as i64, 0i64, true)
             } else {
-                let from_barcode = it
-                    .barcode
-                    .as_deref()
-                    .and_then(|c| db::lookup_barcode(&db, c).ok().flatten());
-                if let Some(bp) = from_barcode {
-                    let rp = if bp.recycling_fee_hale > 0 {
-                        bp.recycling_fee_hale
-                    } else {
-                        db.query_row(
-                            "SELECT recycling_fee_hale FROM buttons WHERE position=?1",
-                            rusqlite::params![bp.button_position],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .unwrap_or(0)
-                    };
-                    (bp.button_position, bp.label, bp.vat_rate as i64, rp, false)
-                } else {
-                    match db.query_row(
-                        "SELECT label, vat_rate, recycling_fee_hale FROM buttons WHERE position=?1 AND active=1",
-                        rusqlite::params![it.position],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
-                    ) {
-                        Ok((l, v, rp)) => (it.position, l, v, rp, false),
-                        Err(_) => return Err((StatusCode::BAD_REQUEST, format!("neznámá položka {}", it.position))),
-                    }
+                let goods = resolve_checkout_product(&db, it)?;
+                if let Some(aid) = goods.addon_id {
+                    *required_addons.entry(aid).or_insert(0) += qty;
                 }
+                // A linked add-on line already carries the fee, so the goods line must not repeat it.
+                let unit_rp = if goods.addon_id.is_some() { 0 } else { goods.legacy_fee_hale };
+                (goods.position, goods.label, goods.vat_rate, unit_rp, false)
             };
             if let Some(shown) = it.vat_rate {
                 if shown != vat_rate {
@@ -1052,10 +1129,12 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
                 Some(sfx) => format!("{label} ({sfx})"),
                 None => label,
             };
-            let qty = it.qty.unwrap_or(1).clamp(1, 9999);
             let discount_hale = it.discount_hale.unwrap_or(0);
             if discount_hale < 0 || hale.checked_add(discount_hale).map_or(true, |v| v > crate::vat::MAX_AMOUNT_HALE) {
                 return Err((StatusCode::BAD_REQUEST, "neplatná výše slevy u položky".into()));
+            }
+            if is_addon && discount_hale > 0 {
+                return Err((StatusCode::BAD_REQUEST, "Na příplatek nelze poskytnout slevu.".into()));
             }
             let discount_label = if discount_hale > 0 {
                 it.discount_label
@@ -1091,6 +1170,24 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         }
         if items.is_empty() {
             return Err((StatusCode::BAD_REQUEST, "prázdný nákup".into()));
+        }
+        let addon_ids: BTreeSet<i64> = required_addons.keys().chain(supplied_addons.keys()).copied().collect();
+        for aid in addon_ids {
+            let need = required_addons.get(&aid).copied().unwrap_or(0);
+            let have = supplied_addons.get(&aid).copied().unwrap_or(0);
+            if need == have {
+                continue;
+            }
+            let name = db::get_addon(&db, aid)
+                .ok()
+                .flatten()
+                .map_or_else(|| format!("#{aid}"), |a| a.name);
+            let msg = match (need, have) {
+                (n, 0) => format!("K zboží chybí příplatek „{name}“ ({n}×). Obnovte stránku a zkuste nákup znovu."),
+                (0, h) => format!("Příplatek „{name}“ ({h}×) nemá v nákupu přiřazené zboží. Obnovte stránku a zkuste nákup znovu."),
+                (n, h) => format!("Množství příplatku „{name}“ nesouhlasí se zbožím (zboží {n}×, příplatek {h}×). Obnovte stránku a zkuste nákup znovu."),
+            };
+            return Err((StatusCode::BAD_REQUEST, msg));
         }
 
         let any_buyer = buyer_ico.is_some() || buyer_dic.is_some() || buyer_name.is_some() || buyer_address.is_some();
@@ -3617,9 +3714,11 @@ async fn api_barcodes_upsert(
         },
         None => None,
     };
-    let recycling_fee_hale = match req.recycling_fee_czk.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let explicit_fee_hale = match req.recycling_fee_czk.as_deref().map(str::trim) {
+        None => None,
+        Some("") => Some(0),
         Some(p) => match parse_czk(p) {
-            Some(h) if h >= 0 => h,
+            Some(h) if h >= 0 => Some(h),
             _ => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -3628,25 +3727,29 @@ async fn api_barcodes_upsert(
                     .into_response()
             }
         },
-        None => 0,
     };
     let rates = s
         .read_cfg()
         .ok()
         .and_then(|c| crate::config::VatRates::from_cfg(&c.vat).ok())
         .unwrap_or_default();
+    let code = req.code.trim().to_string();
+    let db = match s.lock_db() {
+        Ok(db) => db,
+        Err(e) => return lock_err_response(e),
+    };
+    let recycling_fee_hale = match db::barcode_fee_for_save(&db, &code, explicit_fee_hale, req.addon_id) {
+        Ok(fee) => fee,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    };
     let item = db::BarcodeProduct {
-        code: req.code.trim().to_string(),
+        code,
         label: req.label.trim().to_string(),
         vat_rate: req.vat_rate,
         price_hale,
         button_position: req.button_position.unwrap_or(1),
         recycling_fee_hale,
         addon_id: req.addon_id,
-    };
-    let db = match s.lock_db() {
-        Ok(db) => db,
-        Err(e) => return lock_err_response(e),
     };
     match db::upsert_barcode(&db, &item, &rates) {
         Ok(()) => Json(json!({ "ok": true, "item": item })).into_response(),
@@ -5287,5 +5390,157 @@ mod tests {
             reply(super::api_storno(axum::extract::State(s.clone()), axum::Json(storno_body(item_id, 5_000, Some(-5_000), Some("chk-ref-1")))).await).await
         });
         assert_eq!(st_mut, axum::http::StatusCode::CONFLICT);
+    }
+
+    fn checkout_req(checkout_id: &str, items: serde_json::Value) -> super::SaleRequest {
+        serde_json::from_value(serde_json::json!({
+            "checkout_id": checkout_id,
+            "items": items,
+            "payment_method": "cash",
+        }))
+        .unwrap()
+    }
+
+    /// Button 1 carries a 300 Kč add-on and a legacy 200 Kč fee that the add-on replaces.
+    fn state_with_linked_addon() -> (std::sync::Arc<crate::AppState>, i64) {
+        let s = test_state();
+        let rates = crate::config::VatRates::default();
+        let addon_id = {
+            let db = s.db.lock().unwrap();
+            crate::db::seed_buttons(&db, &rates, "Položka", 5000).unwrap();
+            let addon = crate::db::upsert_addon(&db, None, "Záloha láhev", 30_000, 0, false, &rates).unwrap();
+            db.execute(
+                "UPDATE buttons SET addon_id = ?1, recycling_fee_hale = 20000 WHERE position = 1",
+                rusqlite::params![addon.id],
+            )
+            .unwrap();
+            addon.id
+        };
+        (s, addon_id)
+    }
+
+    fn goods_line() -> serde_json::Value {
+        serde_json::json!({"position": 1, "price_czk": "100", "vat_rate": 21})
+    }
+
+    fn addon_line(addon_id: i64, price_czk: &str, qty: i64) -> serde_json::Value {
+        serde_json::json!({"position": 0, "price_czk": price_czk, "qty": qty, "addon_id": addon_id})
+    }
+
+    #[test]
+    fn sale_refuses_unpaired_or_undercharged_addons_before_booking() {
+        let (s, addon_id) = state_with_linked_addon();
+        let cases = [
+            ("chk-pair-missing", serde_json::json!([goods_line()]), "K zboží chybí příplatek"),
+            ("chk-pair-undercharged", serde_json::json!([goods_line(), addon_line(addon_id, "2", 1)]), "neodpovídá ceníku"),
+            (
+                "chk-pair-qty",
+                serde_json::json!([{"position": 1, "price_czk": "200", "qty": 2, "vat_rate": 21}, addon_line(addon_id, "300", 1)]),
+                "nesouhlasí se zbožím",
+            ),
+            ("chk-pair-orphan", serde_json::json!([addon_line(addon_id, "300", 1)]), "nemá v nákupu přiřazené zboží"),
+        ];
+        for (cid, items, expected) in cases {
+            let (st, body) = run(async {
+                reply(super::api_sale(axum::extract::State(s.clone()), axum::Json(checkout_req(cid, items))).await).await
+            });
+            assert_eq!(st, axum::http::StatusCode::BAD_REQUEST, "{cid}");
+            assert!(body["error"].as_str().unwrap_or_default().contains(expected), "{cid}: {body}");
+        }
+        let booked: i64 = s.db.lock().unwrap().query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0)).unwrap();
+        assert_eq!(booked, 0);
+
+        let paired = serde_json::json!([goods_line(), addon_line(addon_id, "300", 1)]);
+        let (st, body) = run(async {
+            reply(super::api_sale(axum::extract::State(s.clone()), axum::Json(checkout_req("chk-pair-ok", paired))).await).await
+        });
+        assert_eq!(st, axum::http::StatusCode::OK);
+        assert_eq!(body["duplicate"], false);
+        let goods_fee: i64 = s
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COALESCE(SUM(i.recycling_fee_hale), 0) FROM sale_items i JOIN sales s ON s.id = i.sale_id WHERE s.receipt_no = ?1",
+                rusqlite::params![body["receipt_no"].as_i64()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(goods_fee, 0, "the linked add-on carries the fee, the goods line must not repeat it");
+    }
+
+    #[test]
+    fn checkout_retry_with_other_addon_conflicts_on_same_checkout_id() {
+        let (s, addon_id) = state_with_linked_addon();
+        let other_id = {
+            let db = s.db.lock().unwrap();
+            crate::db::upsert_addon(&db, None, "Jiný příplatek", 30_000, 0, false, &crate::config::VatRates::default())
+                .unwrap()
+                .id
+        };
+        let items = |aid: i64| serde_json::json!([goods_line(), addon_line(aid, "300", 1)]);
+        let (st1, _) = run(async {
+            reply(super::api_sale(axum::extract::State(s.clone()), axum::Json(checkout_req("chk-fp-1", items(addon_id)))).await).await
+        });
+        assert_eq!(st1, axum::http::StatusCode::OK);
+        let (st2, _) = run(async {
+            reply(super::api_sale(axum::extract::State(s.clone()), axum::Json(checkout_req("chk-fp-1", items(other_id)))).await).await
+        });
+        assert_eq!(st2, axum::http::StatusCode::CONFLICT);
+        let (st3, body3) = run(async {
+            reply(super::api_sale(axum::extract::State(s.clone()), axum::Json(checkout_req("chk-fp-1", items(addon_id)))).await).await
+        });
+        assert_eq!(st3, axum::http::StatusCode::OK);
+        assert_eq!(body3["duplicate"], true);
+    }
+
+    #[test]
+    fn fingerprint_v2_covers_addon_and_stored_v1_still_replays() {
+        let none: Option<String> = None;
+        let fp = |r: &super::SaleRequest| super::sale_request_fingerprint(r, &none, &none, &none, &none);
+        let v1 = |r: &super::SaleRequest| super::legacy_sale_request_fingerprint(r, &none, &none, &none, &none);
+        let with_addon = |aid: i64| checkout_req("chk-fp-unit", serde_json::json!([goods_line(), addon_line(aid, "300", 1)]));
+        let (a, b) = (with_addon(1), with_addon(2));
+
+        assert!(fp(&a).starts_with("v2:"));
+        assert_ne!(fp(&a), fp(&b));
+        assert_ne!(fp(&a), v1(&a));
+        assert!(super::fingerprint_matches(&v1(&a), &fp(&a), &v1(&a)), "a v1 record replays the same request");
+        assert!(!super::fingerprint_matches(&fp(&a), &fp(&b), &v1(&b)), "another add-on is a conflict");
+    }
+
+    #[test]
+    fn sale_replays_checkout_stored_with_v1_fingerprint() {
+        let s = test_state();
+        {
+            let db = s.db.lock().unwrap();
+            crate::db::seed_buttons(&db, &crate::config::VatRates::default(), "Položka", 5000).unwrap();
+        }
+        let (st1, b1) = run(async {
+            reply(super::api_sale(axum::extract::State(s.clone()), axum::Json(checkout_req("chk-v1-1", serde_json::json!([goods_line()])))).await).await
+        });
+        assert_eq!(st1, axum::http::StatusCode::OK);
+
+        let legacy = super::legacy_sale_request_fingerprint(
+            &checkout_req("chk-v1-1", serde_json::json!([goods_line()])),
+            &None,
+            &None,
+            &None,
+            &None,
+        );
+        s.db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE sales SET request_fingerprint = ?1 WHERE checkout_id = ?2",
+                rusqlite::params![legacy, "chk-v1-1"],
+            )
+            .unwrap();
+
+        let (st2, b2) = run(async {
+            reply(super::api_sale(axum::extract::State(s.clone()), axum::Json(checkout_req("chk-v1-1", serde_json::json!([goods_line()])))).await).await
+        });
+        assert_eq!(st2, axum::http::StatusCode::OK);
+        assert_eq!(b2["duplicate"], true);
+        assert_eq!(b2["receipt_no"], b1["receipt_no"]);
     }
 }
