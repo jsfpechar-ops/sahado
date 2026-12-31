@@ -1279,4 +1279,6 @@ window.POS_VI = {
 "Restart se nepovedl. Vypněte a zapněte počítač.": "Không khởi động lại được. Hãy tắt rồi bật lại máy tính.",
 "Napište heslo k certifikátu.": "Hãy gõ mật khẩu chứng thư.",
 "Změna není uložená": "Thay đổi chưa được lưu",
+"Nedokončený nákup nejde obnovit. Zadejte ho znovu.": "Không mở lại được đơn chưa xong. Hãy nhập lại.",
+"Skupina je přejmenovaná. Ostatní změny ještě uložte.": "Đã đổi tên nhóm. Các thay đổi khác vẫn cần bấm lưu.",
 };

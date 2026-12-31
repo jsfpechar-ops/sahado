@@ -469,6 +469,7 @@
               <input id="g-rename-input" class="in" maxlength="16" aria-label="Nový název skupiny">
               <button type="button" id="g-rename-save" class="btn">Uložit název</button>
             </div>
+            <div id="g-rename-say" class="cap" role="status"></div>
           </div>
         </div>
       </details>
@@ -1648,6 +1649,7 @@ function editGoods(b, isNew) {
   $("g-image").value = "";
   showPicture(b.image || "");
   $("g-rename-row").hidden = true;
+  $("g-rename-say").textContent = "";
   $("g-result").textContent = "";
   $("goods-modal").classList.remove("hidden");
   goodsRelease = holdFocus($("goods-modal").querySelector(".sheet"), closeGoods);
@@ -1750,6 +1752,7 @@ $("g-save").onclick = async () => {
 // Rename a group: an input inside the goods window, no prompt().
 $("g-rename-open").onclick = () => {
   $("g-rename-row").hidden = false;
+  $("g-rename-say").textContent = "";
   $("g-rename-input").value = editedGoods?.group || "";
   $("g-rename-input").focus();
 };
@@ -1759,9 +1762,17 @@ $("g-rename-save").onclick = async () => {
   if (!name) { $("g-result").textContent = "Zboží bez skupiny nejde přejmenovat."; return; }
   if (!next || next === name) return;
   const error = await saveGoods(goods.filter((b) => b.group === name).map((b) => ({ ...b, group: next })));
-  if (error) { $("g-result").textContent = error; return; }
-  closeGoods();
-  setSay("goods-result", true, "Uloženo.");
+  $("g-result").textContent = error;
+  if (error) return;
+  // Only the name of the group is saved. The window stays open, so other changes in it are not lost.
+  editedGoods = { ...editedGoods, group: next };
+  const options = [...$("g-group").options], old = options.find((o) => o.value === name);
+  if (options.some((o) => o.value === next)) {
+    if (old?.selected) $("g-group").value = next;
+    old?.remove();
+  } else if (old) { old.value = next; old.textContent = next; }
+  $("g-rename-row").hidden = true;
+  $("g-rename-say").textContent = "Skupina je přejmenovaná. Ostatní změny ještě uložte.";
 };
 
 /* --- One page per settings view: hash -> page, tabs inside firma and zbozi --- */
@@ -1865,7 +1876,12 @@ function showView() {
   if (view === "technik") refreshOps();
   scrollTo(0, 0);
 }
-addEventListener("hashchange", showView);
+addEventListener("hashchange", () => {
+  // Back in the browser: a window of the old page must not stay over the new one.
+  closeGoods();
+  closeBarcode();
+  showView();
+});
 
 async function loadHardwareFlags() {
   const d = await (await fetch("/api/admin/hardware")).json().catch(() => ({}));

@@ -5,6 +5,7 @@
   const HOLD = 110;
   const PRESSABLE = "button, summary, a[href], input[type=checkbox], input[type=radio], input[type=file]";
   let pressed = null; // { el, t, timer }
+  let down = null; // the same press, for a tap on the edge
   function release(after) {
     const p = pressed;
     if (!p) return;
@@ -15,14 +16,31 @@
   addEventListener("pointerdown", (e) => {
     noteVisible();
     release(0);
+    down = null;
     const el = e.button === 0 && e.target.closest?.(PRESSABLE);
     if (!el || el.disabled) return;
+    // The place of the button at rest: the centre does not move and offsetWidth does not know the scale.
+    const r = el.getBoundingClientRect();
+    down = { el, x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2, w: (el.offsetWidth || r.width) / 2, h: (el.offsetHeight || r.height) / 2, up: 0 };
     el.setAttribute("data-pressed", "");
     pressed = { el, t: performance.now(), timer: 0 };
   }, true);
+  // A pressed button is a little smaller, so a tap on its very edge ends beside it and the browser
+  // gives the click to whatever is behind. It belongs to the button that was pressed.
+  const inside = (e) => Math.abs(e.clientX - down.x) <= down.w && Math.abs(e.clientY - down.y) <= down.h;
+  addEventListener("pointerup", () => { if (down) down.up = performance.now(); }, true);
+  addEventListener("click", (e) => {
+    if (!down || !e.isTrusted || !e.detail) return; // detail 0: made by the keyboard or by a script
+    const d = down, mine = d.up && performance.now() - d.up < 500 && inside(e);
+    down = null;
+    if (!mine || !d.el.isConnected || d.el.contains(e.target) || d.el.closest(".no-tap")) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    d.el.click();
+  }, true);
   addEventListener("pointerup", () => { if (pressed) release(HOLD - (performance.now() - pressed.t)); }, true);
   // The finger started to scroll or left the window: not a press.
-  addEventListener("pointercancel", () => release(0), true);
+  addEventListener("pointercancel", () => { down = null; release(0); }, true);
   addEventListener("blur", () => release(0));
 
   // 2. The highlight slides from the old choice to the new one. slideChoice(box) is called after the

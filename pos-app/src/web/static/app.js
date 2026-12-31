@@ -409,10 +409,14 @@ function restoreDraftCart() {
     if (!raw) return;
     const parsed = JSON.parse(raw);
     // Not from another day, and not when a VAT rate has changed since: the server would refuse it every time.
-    const rates = new Set(state.buttons.map((b) => b.vat_rate));
-    const valid = (it) => (it.barcode ? rates.has(it.vat_rate) || it.vat_rate === 0
+    const rates = new Set(state.config?.vat_rates || state.buttons.map((b) => b.vat_rate).concat(0));
+    const valid = (it) => (it.barcode ? rates.has(it.vat_rate)
       : state.buttons.some((b) => b.position === it.position && b.vat_rate === it.vat_rate));
-    if (Array.isArray(parsed?.cart) && parsed.cart.length && parsed.day === new Date().toDateString() && parsed.cart.every(valid)) {
+    if (Array.isArray(parsed?.cart) && parsed.cart.length && parsed.day === new Date().toDateString()) {
+      if (!parsed.cart.every(valid)) {
+        toast("Nedokončený nákup nejde obnovit. Zadejte ho znovu.", true);
+        return;
+      }
       state.cart = parsed.cart;
       toast("Nedokončený nákup je zpátky.");
       if (parsed.buyer) setBuyer(parsed.buyer);

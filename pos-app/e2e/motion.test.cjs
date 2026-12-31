@@ -183,3 +183,39 @@ test("a browser that cannot animate still sells", async () => {
   await c.pay("cash");
   assert.deepEqual(c.errors, []);
 });
+
+test("a tap on the very edge of a button counts once, and one that ends elsewhere does not", async () => {
+  const c = await openCashier(app);
+  const { page } = c;
+  await page.evaluate(() => {
+    window.clicked = [];
+    document.addEventListener("click", (e) => { clicked.push(e.target.closest("button, a, label")?.id || e.target.className); }, true);
+  });
+  // `to`: where the finger leaves, from the left edge of the button.
+  const press = async (sel, from, to = from) => {
+    const b = await page.locator(sel).boundingBox();
+    await page.evaluate(() => { clicked.length = 0; });
+    await page.mouse.move(b.x + from, b.y + b.height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(90);
+    await page.mouse.move(b.x + to, b.y + b.height / 2);
+    await page.mouse.up();
+    await page.waitForTimeout(500);
+    return page.evaluate(() => clicked.slice());
+  };
+  for (let i = 0; i < 2; i++) await c.add("1000");
+  await press("#groups > button:nth-child(2)", 1);
+  assert.equal(await page.evaluate(() => document.querySelector("#groups > button:nth-child(2)").classList.contains("on")), true);
+  await press("#btn-pay", 1);
+  await c.shown("pay-modal");
+  assert.deepEqual(await press("#pm-card", 1), ["pm-card"]);
+  assert.equal(await page.getAttribute("#pm-card", "aria-pressed"), "true");
+  assert.deepEqual(await press("#pm-cash", 1), ["pm-cash"]);
+  assert.notDeepEqual(await press("#pm-card", 20, -30), ["pm-card"], "the finger left the button");
+  assert.equal(await page.getAttribute("#pm-cash", "aria-pressed"), "true");
+  const before = (await app.receipts()).length;
+  await press("#pay-confirm", 1);
+  await c.finish();
+  assert.equal((await app.receipts()).length, before + 1, "one tap, one receipt");
+  assert.deepEqual(c.errors, []);
+});

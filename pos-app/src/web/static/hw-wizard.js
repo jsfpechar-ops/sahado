@@ -516,12 +516,19 @@
   function renderList() {
     for (const d of DEVS) {
       const s = deviceState(d);
-      if (savedForm[d] && savedForm[d] !== formOf(d)) { s.text = "Změna není uložená"; s.warn = true; }
+      const unsaved = !!savedForm[d] && savedForm[d] !== formOf(d);
+      if (unsaved) { s.text = "Změna není uložená"; s.warn = true; }
       const st = el("hw-state-" + d);
       const m = rowMsg[d];
       if (m) {
         st.className = "cap";
         window.setSay ? window.setSay(st.id, m.ok, m.msg) : (st.textContent = m.msg);
+        if (unsaved) { // a successful test does not mean it is saved
+          const line = document.createElement("div");
+          line.className = "warn";
+          line.textContent = s.text;
+          st.append(line);
+        }
       } else {
         st.replaceChildren(document.createTextNode(s.text));
         st.className = "cap" + (s.warn ? " warn" : "");
@@ -558,11 +565,14 @@
       if (autoFillEmpty) setSummary(false, out.message);
       return;
     }
+    // Filling in the lists is not a change made by the person.
+    const untouched = DEVS.filter((d) => savedForm[d] && savedForm[d] === formOf(d));
     try {
       scanData = out.data;
       populatePresets(scanData.presets);
       populatePrinterPicker();
       populateSerialPickers();
+      untouched.forEach((d) => rememberForm(d));
       const np = (scanData.windows_printers || []).length;
       const ns = (scanData.serial_ports || []).length;
       if (autoFillEmpty) {
@@ -593,6 +603,8 @@
         if (scanPort && !el("hw-sc-port").value) {
           el("hw-sc-port").value = scanPort.port_name;
           populateSerialPickers();
+          // "We have none" stays none; the port is only ready in case they switch it on.
+          if (el("hw-sc-mode").value === "none" && untouched.includes("scanner")) rememberForm("scanner");
         }
         // Found is not saved yet: go to the device, so the next step is on the screen.
         if (found && view === "list") {
