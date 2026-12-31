@@ -451,8 +451,9 @@ function renderCart() {
       const vat = document.createElement("span");
       vat.className = "row-vat";
       vat.textContent = `${it.vat_rate}%`;
+      const scannerOn = isScannerEnabled();
       left.appendChild(label);
-      left.appendChild(vat);
+      if (!scannerOn) left.appendChild(vat);
       if (it.discount && it.discount.cartTag) {
         const tag = document.createElement("span");
         tag.className = "row-disc-tag";
@@ -465,9 +466,10 @@ function renderCart() {
 
       const right = document.createElement("div");
       right.className = "row-right";
-      const scannerOn = isScannerEnabled();
       const rowQty = it.qty || 1;
       if (scannerOn) {
+        vat.classList.add("row-vat-col");
+        right.appendChild(vat);
         const canEditQty = it.unit_price_hale > 0 && !it.discount;
         const qtyEl = document.createElement(canEditQty ? "button" : "span");
         if (canEditQty) {
