@@ -30,14 +30,14 @@ test("every button, link and switch on every screen changes when it is pressed",
   const c = await openCashier(app);
   const { page } = c;
   const cdp = await c.context.newCDPSession(page);
-  const dead = [];
-  let checked = 0;
+  const dead = [], unseen = new Set(), read = new Set();
   const check = async (screen) => {
     // Everything is shown and nothing moves, so also windows and folds are read.
-    await page.addStyleTag({ content: "*,*::before,*::after{transition:none!important;animation:none!important}.hidden,[hidden]{display:block!important}" });
+    await page.addStyleTag({ content: "*,*::before,*::after{transition:none!important;animation:none!important}" });
     await page.evaluate(() => {
       document.querySelectorAll("details").forEach((d) => (d.open = true));
-      document.querySelectorAll("[hidden]").forEach((e) => (e.hidden = false));
+      // On the element itself, so a refresh of the page in the background cannot hide it again.
+      document.querySelectorAll(".hidden, [hidden]").forEach((e) => e.style.setProperty("display", "block", "important"));
     });
     await cdp.send("DOM.enable");
     await cdp.send("CSS.enable");
@@ -47,23 +47,26 @@ test("every button, link and switch on every screen changes when it is pressed",
     await Promise.all(nodeIds.map(async (nodeId) => {
       const { object } = await cdp.send("DOM.resolveNode", { nodeId });
       const look = async () => (await cdp.send("Runtime.callFunctionOn", { objectId: object.objectId, returnByValue: true,
-        functionDeclaration: "function(){const s=getComputedStyle(this);return [s.scale+s.filter, this.tagName+'#'+this.id+'.'+this.className]}" })).result.value;
-      const [atRest] = await look();
+        functionDeclaration: "function(){const s=getComputedStyle(this);return [s.scale+s.filter, this.tagName+'#'+this.id+'.'+this.className+' in '+(this.parentElement.id||this.parentElement.className), this.getClientRects().length>0]}" })).result.value;
+      const [atRest, name, drawn] = await look();
+      if (!drawn) { unseen.add(name); return; } // belongs to another screen: read there
+      read.add(name);
       await cdp.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["active"] });
-      const [pressed, name] = await look();
-      checked++;
+      const [pressed] = await look();
       if (atRest === pressed) dead.push(`${screen}: ${name}`);
     }));
   };
   await c.add("1000");
   await check("sales");
-  for (const path of ["/admin#dnes", "/admin#zbozi", "/setup#firma"]) {
+  for (const path of ["/admin#dnes", "/admin#zbozi", "/admin#eet", "/admin#dph", "/setup#firma"]) {
     await page.goto(app.url + path);
+    await page.reload(); // a new #name alone does not load the page again
     await page.waitForLoadState("networkidle").catch(() => {});
     await check(path);
   }
-  assert.ok(checked > 250, `only ${checked} buttons were read`);
   assert.deepEqual(dead, []);
+  assert.deepEqual([...unseen].filter((n) => !read.has(n)), [], "never drawn on any screen, so not checked");
+  assert.ok(read.size > 150, `only ${read.size} different buttons were read`);
 });
 
 test("even the shortest tap is seen, and scrolling is not a press", async () => {
@@ -163,4 +166,20 @@ test("with movement switched off in Windows nothing slides, but the press is sti
   const look = await page.locator("#groups button").first().evaluate((e) => [getComputedStyle(e).scale, getComputedStyle(e).filter]);
   assert.deepEqual(look, ["none", "brightness(0.9)"]);
   await page.mouse.up();
+});
+
+test("a browser that cannot animate still sells", async () => {
+  const c = await openCashier(app);
+  const { page } = c;
+  await page.evaluate(() => { Element.prototype.animate = () => { throw new Error("no animations here"); }; });
+  await page.click("#groups button:nth-child(3)");
+  await page.click("#groups button:nth-child(1)");
+  assert.equal(await page.locator(".slide-hl, .slide-plate").count(), 0);
+  await c.add("1000");
+  await page.click("#btn-pay");
+  await page.click("#pm-card");
+  assert.equal(await page.evaluate(() => getComputedStyle(document.getElementById("pm-card")).backgroundColor), "rgb(22, 101, 52)");
+  await page.click("#pm-cash");
+  await c.pay("cash");
+  assert.deepEqual(c.errors, []);
 });

@@ -4,12 +4,13 @@
   // 1. Pressing. ":active" ends with the finger, so a quick tap could pass unseen: the pressed look stays at least HOLD ms.
   const HOLD = 110;
   const PRESSABLE = "button, summary, a[href], input[type=checkbox], input[type=radio], input[type=file]";
-  let pressed = null;
-  function release(at) {
+  let pressed = null; // { el, t, timer }
+  function release(after) {
     const p = pressed;
     if (!p) return;
-    pressed = null;
-    setTimeout(() => p.el.removeAttribute("data-pressed"), at);
+    clearTimeout(p.timer);
+    const off = () => { p.el.removeAttribute("data-pressed"); if (pressed === p) pressed = null; };
+    if (after > 0) p.timer = setTimeout(off, after); else off();
   }
   addEventListener("pointerdown", (e) => {
     noteVisible();
@@ -17,9 +18,9 @@
     const el = e.button === 0 && e.target.closest?.(PRESSABLE);
     if (!el || el.disabled) return;
     el.setAttribute("data-pressed", "");
-    pressed = { el, t: performance.now() };
+    pressed = { el, t: performance.now(), timer: 0 };
   }, true);
-  addEventListener("pointerup", () => { if (pressed) release(Math.max(0, HOLD - (performance.now() - pressed.t))); }, true);
+  addEventListener("pointerup", () => { if (pressed) release(HOLD - (performance.now() - pressed.t)); }, true);
   // The finger started to scroll or left the window: not a press.
   addEventListener("pointercancel", () => release(0), true);
   addEventListener("blur", () => release(0));
@@ -64,8 +65,16 @@
     box.querySelectorAll("[data-slide]").forEach((x) => x.removeAttribute("data-slide"));
   }
 
+  // Only decoration: whatever happens here must never stop a sale.
   window.slideChoice = function (box) {
-    if (!box) return;
+    try { if (box) slide(box); } catch (e) {
+      const b = boxes.get(box);
+      if (b) b.run = null;
+      box.querySelectorAll(".slide-hl, .slide-plate").forEach((p) => p.remove());
+      console.warn("slideChoice", e);
+    }
+  };
+  function slide(box) {
     const btn = box.querySelector(":scope > .on, :scope > .selected:not(.slide-hl)");
     let b = boxes.get(box);
     if (!b) boxes.set(box, (b = { btn: null, seen: false, run: null }));
@@ -125,5 +134,5 @@
     const mine = b.run, done = () => { if (b.run === mine) stop(box, b); };
     move.onfinish = done;
     mine.timer = setTimeout(done, LENGTH + 200);
-  };
+  }
 })();
