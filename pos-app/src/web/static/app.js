@@ -253,7 +253,7 @@ async function loadButtons() {
     tab.className = "drawer-icon-btn";
     tab.textContent = g || "Ostatní";
     tab.dataset.group = g;
-    tab.onclick = () => showGroup(g);
+    tab.onclick = () => openGroup(g);
     nav.appendChild(tab);
   }
   nav.classList.toggle("hidden", groups.length < 2);
@@ -271,9 +271,21 @@ async function loadButtons() {
   showFirstGroup();
 }
 
+// A tap on a group shows its goods from the top. The goods themselves are never animated:
+// a fade on the scrolling grid once left them visible but deaf to touch in Chromium.
+function openGroup(group) {
+  const changed = state.group !== group;
+  showGroup(group);
+  if (changed) $("grid").scrollTop = 0;
+}
+
 function showGroup(group) {
   state.group = group;
-  document.querySelectorAll("#groups button").forEach((t) => t.classList.toggle("on", t.dataset.group === group));
+  document.querySelectorAll("#groups button").forEach((t) => {
+    const on = t.dataset.group === group;
+    t.classList.toggle("on", on);
+    t.setAttribute("aria-pressed", String(on));
+  });
   const grid = $("grid");
   grid.innerHTML = "";
   for (const b of state.buttons.filter((x) => x.group === group)) {

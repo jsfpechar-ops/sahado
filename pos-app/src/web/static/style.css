@@ -816,6 +816,13 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 #groups button:nth-child(8) { background: #a21caf; }
 #groups button.on { border-color: #fff; box-shadow: 0 0 0 4px #0f172a; }
 #groups button.on::before { display: none; }
+/* Pressing: the button goes in under the finger at once and comes back softly. */
+#groups button { transition: transform .14s ease-out, border-color .14s ease-out, box-shadow .14s ease-out; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+#groups button:active { transform: scale(.94); transition-duration: .04s; }
+@media (prefers-reduced-motion: reduce) {
+  #groups button { transition: none; }
+  #groups button:active { transform: none; }
+}
 /* More than five groups: two rows, so every name fits. */
 #groups:has(button:nth-child(6)) { display: grid; grid-template-columns: repeat(4, 1fr); height: 131px; overflow: visible; }
 #groups:has(button:nth-child(6)) button { height: auto; min-height: 44px; }
@@ -838,18 +845,4 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 @media (max-width: 700px) and (min-height: 561px) {
   #groups:has(button:nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; height: auto; }
   #groups:has(button:nth-child(4)) button { height: 48px; }
-}
-/* Order lines: name | VAT | price in straight columns, whatever the length of the name.
-   A discount goes under the name, so it never pushes the VAT out of its column. */
-.row-left { flex: 1 1 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
-.row-vat { min-width: 44px; text-align: center; }
-.row-disc-tag { grid-column: 1; justify-self: start; }
-.row-right .row-price { min-width: 108px; text-align: right; }
-@media (max-width: 1100px) {
-  /* Narrow order: the VAT sits under the name, so the name keeps the whole width. */
-  .row-left { grid-template-columns: auto minmax(0, 1fr); gap: 2px 6px; }
-  .row-left .row-label { grid-column: 1 / -1; }
-  .row-vat { min-width: 40px; padding: 1px 4px; }
-  .row-disc-tag { grid-column: 2; }
-  .row-right .row-price { min-width: 88px; margin-right: 6px; }
 }
