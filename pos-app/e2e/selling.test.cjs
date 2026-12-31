@@ -703,7 +703,7 @@ test("default scanner_mode=none hides scanner prompts/controls while manual keyp
     const emptyText = await nc.page.textContent(".cart-empty");
     assert.equal(emptyText, "Napište cenu a klikněte na zboží");
     assert.doesNotMatch(emptyText, /čtečkou/i);
-    assert.equal(await nc.page.textContent("#item-count"), "0 položek");
+    assert.equal(await nc.page.textContent("#item-count"), "0 kusů");
 
     const adminPage = await nc.context.newPage();
     try {
@@ -725,7 +725,7 @@ test("default scanner_mode=none hides scanner prompts/controls while manual keyp
     await nc.page.keyboard.type("45", { delay: 10 });
     await nc.page.click('#grid .sku-tile[data-pos="1"]');
     assert.deepEqual(await nc.cart(), ["Položka 01"]);
-    assert.equal(await nc.page.textContent("#item-count"), "1 položka");
+    assert.equal(await nc.page.textContent("#item-count"), "1 kus");
     assert.equal(await nc.page.locator(".row-qty").count(), 0);
     await nc.page.keyboard.press("Enter");
     await nc.shown("pay-modal");

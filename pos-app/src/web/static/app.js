@@ -382,12 +382,6 @@ function payableHale(method) {
   return method === "cash" ? Math.floor((total + 50) / 100) * 100 : total;
 }
 
-function fmtItemCount(n) {
-  if (n === 1) return "1 položka";
-  if (n >= 2 && n <= 4) return `${n} položky`;
-  return `${n} položek`;
-}
-
 function fmtPieceCount(n) {
   if (n === 1) return "1 kus";
   if (n >= 2 && n <= 4) return `${n} kusy`;
@@ -547,9 +541,7 @@ function renderCart() {
   const formatted = fmtCzk(total);
   $("display-line2").textContent = formatted;
   $("pay-bar-total").textContent = formatted;
-  $("item-count").textContent = isScannerEnabled()
-    ? fmtPieceCount(cartPieceCount())
-    : fmtItemCount(state.cart.length);
+  $("item-count").textContent = fmtPieceCount(cartPieceCount());
   $("item-count").classList.toggle("hidden", total >= 1000000); // keep a long total on one line
   $("btn-pay").disabled = state.cart.length === 0;
   if (total <= FULL_DOCUMENT_LIMIT_HALE) setBuyer(null);
