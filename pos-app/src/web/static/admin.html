@@ -702,13 +702,19 @@ $("btn-restart").onclick = async () => {
   if (!ok) return;
   $("btn-restart").disabled = true;
   setSay("ops-action-res", null, "Restartuji pokladnu… čekám na obnovení spojení…");
-  restartAndReload();
+  restartAndReload("ops-action-res", "btn-restart");
 };
 
-async function restartAndReload() {
+// resultId, button: where to say that the restart was refused, and what to give back then.
+async function restartAndReload(resultId, button) {
   try {
-    await fetch("/api/admin/restart", { method: "POST", headers: { "X-Requested-With": "pos-ui" } });
-  } catch (_) {}
+    const r = await fetch("/api/admin/restart", { method: "POST", headers: { "X-Requested-With": "pos-ui" } });
+    if (!r.ok) {
+      setSay(resultId, false, "Restart se nepovedl. Vypněte a zapněte počítač.");
+      if (button) $(button).disabled = false;
+      return;
+    }
+  } catch (_) { /* the program going down cuts the answer off: that is a restart */ }
   await new Promise((done) => setTimeout(done, 1500)); // the old program is still closing
   const poll = setInterval(async () => {
     try {
@@ -1255,6 +1261,7 @@ $("btn-upload-cert").onclick = async () => {
   const f = $("cert-file").files[0];
   certSaid = true;
   if (!f) { setSay("cert-result", false, "Nejdřív vyberte soubor certifikátu."); $("cert-file-btn").focus(); return; }
+  if (!$("cert-pw").value) { setFieldError("cert-pw", "Napište heslo k certifikátu."); return; }
   const out = await posAction($("btn-upload-cert"), { busy: "Nahrávám…", timeoutMs: 60000, fallback: "Certifikát se nepodařilo nahrát. Zkuste to znovu." }, async (signal) => {
     const fd = new FormData();
     fd.append("cert", f);
@@ -1946,7 +1953,7 @@ $("btn-go-live").onclick = async () => {
   });
   if (!out) return;
   setSay("live-result", out.ok, out.message);
-  if (out.ok) { $("btn-go-live").disabled = true; restartAndReload(); }
+  if (out.ok) { $("btn-go-live").disabled = true; restartAndReload("live-result", "btn-go-live"); }
 };
 $("btn-go-demo").onclick = async () => {
   const ok = await posConfirm({ title: "Zapnout zkušební režim?", body: "Účtenky pak nebudou platné, dokud nepřepnete zpět.", ok: "Zapnout zkušební režim", cancel: "Ne, nic neměnit", danger: true });
@@ -1961,7 +1968,7 @@ $("btn-go-demo").onclick = async () => {
   });
   if (!out) return;
   setSay("live-result", out.ok, out.message);
-  if (out.ok) { $("btn-go-demo").disabled = true; restartAndReload(); }
+  if (out.ok) { $("btn-go-demo").disabled = true; restartAndReload("live-result", "btn-go-demo"); }
 };
 
 $("btn-vat-save").onclick = async () => {
@@ -1989,7 +1996,7 @@ $("btn-vat-save").onclick = async () => {
   });
   if (!out) return;
   setResult("vat-result", out.ok, out.message);
-  if (out.ok) restartAndReload();
+  if (out.ok) restartAndReload("vat-result");
 };
 
 

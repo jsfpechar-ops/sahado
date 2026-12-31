@@ -465,6 +465,7 @@
     for (const d of DEVS) el("hw-panel-" + d).hidden = v !== d;
     renderNav();
     syncDock();
+    if (v === "list") renderList();
     window.scrollTo(0, 0);
   }
 
@@ -503,9 +504,18 @@
     return { text: NOT_FOUND, warn: true, test: "Vyzkoušet" };
   }
 
+  // What the form looked like when it was last loaded or saved. A device that differs is not saved yet,
+  // and the list says so instead of showing the old state as if nothing was waiting.
+  let savedForm = {};
+  const formOf = (d) => JSON.stringify(pickFields(d, collectCandidate()));
+  function rememberForm(d) {
+    for (const x of d ? [d] : DEVS) savedForm[x] = formOf(x);
+  }
+
   function renderList() {
     for (const d of DEVS) {
       const s = deviceState(d);
+      if (savedForm[d] && savedForm[d] !== formOf(d)) { s.text = "Změna není uložená"; s.warn = true; }
       const st = el("hw-state-" + d);
       const m = rowMsg[d];
       if (m) {
@@ -809,6 +819,7 @@
     if (!out) return;
     if (out.ok) {
       delete rowMsg[d];
+      rememberForm(d);
       if (out.restart) restartNeeded = true;
     }
     window.setSay("hw-save-res", out.ok, out.message);
@@ -824,7 +835,14 @@
     if (!ok) return;
     el("hw-btn-restart").disabled = true;
     window.setSay("hw-restart-res", null, "Restartuji pokladnu… čekám na obnovení spojení…");
-    try { await postJson("/api/admin/restart", {}); } catch (_) {}
+    try {
+      const r = await postJson("/api/admin/restart", {});
+      if (!r.ok) {
+        window.setSay("hw-restart-res", false, "Restart se nepovedl. Vypněte a zapněte počítač.");
+        el("hw-btn-restart").disabled = false;
+        return;
+      }
+    } catch (_) { /* the program going down cuts the answer off: that is a restart */ }
     await new Promise((done) => setTimeout(done, 1500)); // the old program is still closing
     const poll = setInterval(async () => {
       try {
@@ -847,6 +865,7 @@
       el("hw-mock-note").hidden = !mockHw;
       populatePresets(d.presets);
       applyHardwareToForm(d.hardware || {});
+      rememberForm();
       renderList();
       await refreshOps();
       await runScan(false);

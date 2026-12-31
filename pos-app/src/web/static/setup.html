@@ -297,6 +297,7 @@ $("cert-file").onchange = () => {
 $("btn-upload-cert").onclick = async () => {
   const f = $("cert-file").files[0];
   if (!f) { setSay("cert-result", false, "Nejdřív vyberte soubor certifikátu."); return; }
+  if (!$("cert-pw").value) { setFieldError("cert-pw", "Napište heslo k certifikátu."); return; }
   const out = await posAction($("btn-upload-cert"), { busy: "Nahrávám…", timeoutMs: 60000, fallback: "Certifikát se nepodařilo nahrát. Zkuste to znovu." }, async (signal) => {
     const fd = new FormData();
     fd.append("cert", f);

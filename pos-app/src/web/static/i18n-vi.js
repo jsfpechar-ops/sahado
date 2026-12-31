@@ -1276,4 +1276,7 @@ window.POS_VI = {
 "Tohle není soubor certifikátu. Vyberte soubor, který končí na .p12.": "Đây không phải file chứng thư. Hãy chọn file có đuôi .p12.",
 "Pokladna neodpovídá. Zkuste to znovu.": "Máy không phản hồi. Hãy thử lại.",
 "Pípnuté zboží NEBYLO přidáno: {0}. Pípněte ho znovu.": "CHƯA thêm hàng đã quét: {0}. Hãy quét lại.",
+"Restart se nepovedl. Vypněte a zapněte počítač.": "Không khởi động lại được. Hãy tắt rồi bật lại máy tính.",
+"Napište heslo k certifikátu.": "Hãy gõ mật khẩu chứng thư.",
+"Změna není uložená": "Thay đổi chưa được lưu",
 };

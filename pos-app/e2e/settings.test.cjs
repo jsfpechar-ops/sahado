@@ -447,3 +447,70 @@ test("nonsense in VAT and a wrong certificate file get a plain answer", async ()
   await s.close();
 });
 
+test("an unsaved device says so, each device saves alone, and a refused restart is told", async () => {
+  const other = await startApp();
+  const s = await open("/admin#tiskarna", { on: other });
+  try {
+    const { page } = s;
+    const row = (name) => page.locator("#hw-wizard-root .it", { hasText: name });
+    const back = () => page.locator(".nav:visible .nbtn").first().click();
+    await row("Pokladní zásuvka").getByRole("button", { name: "Nastavit" }).click();
+    await page.selectOption("#hw-dr-mode", "none");
+    await back();
+    assert.match(await row("Pokladní zásuvka").textContent(), /Změna není uložená/);
+    assert.doesNotMatch(await row("Tiskárna").textContent(), /není uložená/);
+    assert.notEqual((await other.get("/api/admin/hardware")).hardware.drawer_mode, "none");
+    await row("Pokladní zásuvka").getByRole("button", { name: "Nastavit" }).click();
+    await page.click("#hw-btn-save");
+    await page.waitForFunction(() => document.getElementById("hw-save-res").textContent.includes("Uloženo"));
+    await back();
+    assert.match(await row("Pokladní zásuvka").textContent(), /Nemáte/);
+    await row("Displej").getByRole("button", { name: "Nastavit" }).click();
+    await page.selectOption("#hw-po-transport", "none");
+    await page.click("#hw-btn-save");
+    await page.waitForFunction(() => document.getElementById("hw-save-res").textContent.includes("Uloženo"));
+    const hw = (await other.get("/api/admin/hardware")).hardware;
+    assert.deepEqual([hw.drawer_mode, hw.pole_transport], ["none", "none"]);
+
+    await page.goto(other.url + "/admin#technik");
+    await page.route("**/api/admin/restart", (r) => r.fulfill({ status: 500, json: { error: "x" } }));
+    await openAllFolds(page);
+    await page.click("#btn-restart");
+    await page.locator('.sheet:visible [data-act="ok"]').click();
+    await page.waitForFunction(() => /nepovedl/.test(document.getElementById("ops-action-res").textContent));
+    assert.equal(await page.isEnabled("#btn-restart"), true);
+
+    await page.goto(other.url + "/admin#eet");
+    await page.setInputFiles("#cert-file", { name: "a.p12", mimeType: "application/x-pkcs12", buffer: Buffer.from("x") });
+    await page.click("#btn-upload-cert");
+    assert.match(await page.textContent("#cert-pw-err"), /Napište heslo/);
+    assert.deepEqual(s.errors, []);
+  } finally {
+    await s.close();
+    await other.stop();
+  }
+});
+
+test("a discount and company details survive a trip to settings, and the full shop name can be read", async () => {
+  const c = await openCashier(app);
+  try {
+    const { page } = c;
+    await c.add("15000", 1); // company details belong to orders over 10 000 Kč
+    await page.click(".cart .row .row-disc");
+    await page.click('.disc-preset[data-pct="20"]');
+    await page.click("#disc-apply");
+    await page.evaluate(() => { setBuyer({ buyer_name: "Firma s.r.o.", buyer_ico: "27082440" }); renderCart(); });
+    const seen = () => page.evaluate(() => [state.cart[0].price_czk, state.cart[0].discount.discHale, cartTotalHale(), getBuyer().buyer_name]);
+    const before = await seen();
+    await page.reload();
+    await page.waitForFunction(() => state.cart.length === 1);
+    assert.deepEqual(await seen(), before);
+    assert.equal(before[3], "Firma s.r.o.");
+    assert.equal(await page.getAttribute("#shop-name", "title"), (await app.get("/api/admin/shop")).name);
+    await page.click("#btn-clear-cart");
+    await page.click("#modal-yes");
+    assert.deepEqual(c.errors, []);
+  } finally {
+    await c.browser.close();
+  }
+});
