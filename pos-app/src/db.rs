@@ -797,6 +797,21 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
             }
         }
     }
+    // v27: the seller snapshot of the period a queued accountant report was built for.
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 27 {
+        let has_col: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('pending_reports') WHERE name = 'seller_json'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut sql = String::new();
+        if has_col == 0 {
+            sql.push_str("ALTER TABLE pending_reports ADD COLUMN seller_json TEXT;\n");
+        }
+        sql.push_str("PRAGMA user_version = 27;\n");
+        run_migration(conn, &sql)?;
+    }
     Ok(())
 }
 
@@ -3312,6 +3327,28 @@ pub fn period_vat_registered(conn: &Connection, months: &[(i32, u8)]) -> DbResul
     Ok(seen_unregistered.then_some(false))
 }
 
+/// Seller snapshot of a reporting period: the `seller_json` of its latest booked receipt
+/// that has one, `None` when no receipt of the months has a snapshot.
+pub fn period_seller_json(conn: &Connection, months: &[(i32, u8)]) -> DbResult<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let mut latest = None;
+    for &(year, month) in months {
+        let ym = format!("{year:04}-{month:02}");
+        let json = conn
+            .query_row(
+                &format!(
+                    "SELECT seller_json FROM sales WHERE {IN_MONTH} AND seller_json IS NOT NULL \
+                     ORDER BY receipt_no DESC LIMIT 1"
+                ),
+                params![ym],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        latest = json.or(latest);
+    }
+    Ok(latest)
+}
+
 pub fn get_sale_by_id(conn: &Connection, id: i64) -> DbResult<Option<Sale>> {
     let mut stmt = conn.prepare(
         r#"SELECT receipt_no FROM sales WHERE id=?1"#,
@@ -4159,7 +4196,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 26);
+        assert_eq!(version, 27);
         let stored: Option<i64> = conn
             .query_row("SELECT received_hale FROM sales WHERE receipt_no = 1", [], |r| r.get(0))
             .unwrap();
@@ -4233,7 +4270,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 26);
+        assert_eq!(version, 27);
         let cols: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('sales') WHERE name='storno_of'",
@@ -4302,7 +4339,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 26);
+        assert_eq!(version, 27);
         // Outbox row survived the rebuild with its id and payload intact.
         let (id, uuid, status): (i64, String, String) = conn
             .query_row(

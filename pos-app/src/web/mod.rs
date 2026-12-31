@@ -2711,16 +2711,18 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
     let built = tokio::task::spawn_blocking(move || {
         crate::ops::with_live_snapshot(&st, |db| {
             crate::archive::with_month(db, &archive_dir, mode, y, m, |c| {
-                crate::mailer::period_csv_files(c, &[(y, m)], fallback_vat_payer)
+                let seller = crate::db::period_seller_json(c, &[(y, m)])?;
+                Ok((crate::mailer::period_csv_files(c, &[(y, m)], fallback_vat_payer)?, seller))
             })
         })
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
-    let (is_vat_payer, csv_files) = match built {
+    let ((is_vat_payer, csv_files), seller_json) = match built {
         Ok(built) => built,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     };
+    let seller = crate::mailer::seller_or(seller_json.as_deref(), &cfg.shop);
     let files: Vec<(String, Vec<u8>)> = csv_files
         .into_iter()
         .map(|(name, content)| (name, content.into_bytes()))
@@ -2732,6 +2734,7 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
     };
     match crate::mailer::send_report(
         &cfg,
+        &seller,
         &format!("POS měsíční balíček {ym} (ruční odeslání)"),
         body,
         files,
@@ -3192,6 +3195,7 @@ async fn api_mail_test(State(s): State<Arc<AppState>>) -> Response {
     let recipient = cfg.mail_recipient().map(|s| s.to_string());
     match crate::mailer::send_report(
         &cfg,
+        &cfg.shop,
         "POS testovací e-mail",
         "Toto je testovací e-mail z POS aplikace. Pokud přišel, nastavení SMTP funguje správně.",
         vec![("test.csv".into(), b"test;hodnota\n1;2\n".to_vec())],
