@@ -1482,6 +1482,8 @@ function showPayModal(method) {
   state.pendingPay = { method: chosen, received: payableHale(chosen), tapped: false };
   $("pay-title").textContent = "Platba";
   $("pay-modal").classList.remove("hidden");
+  // On a small screen "Confirm" appears right under "Pay": a double tap must not pay by itself.
+  blockTaps($("pay-confirm"), 500);
   updatePayModal();
 }
 

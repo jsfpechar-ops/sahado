@@ -219,3 +219,26 @@ test("a tap on the very edge of a button counts once, and one that ends elsewher
   assert.equal((await app.receipts()).length, before + 1, "one tap, one receipt");
   assert.deepEqual(c.errors, []);
 });
+
+test("a double tap on Pay never confirms the payment, at any screen size", async () => {
+  for (const viewport of [{ width: 800, height: 600 }, { width: 1024, height: 600 }, { width: 1024, height: 768 }, { width: 1280, height: 720 }, { width: 1366, height: 768 }]) {
+    const c = await open(app, { viewport });
+    browsers.push(c.browser);
+    const { page } = c;
+    await c.add("50");
+    const before = (await app.receipts()).length;
+    const b = await page.locator("#btn-pay").boundingBox();
+    await page.mouse.dblclick(b.x + b.width / 2, b.y + b.height / 2, { delay: 40 });
+    await page.waitForTimeout(400);
+    const size = `${viewport.width}x${viewport.height}`;
+    assert.equal(await c.visible("pay-modal"), true, size);
+    assert.equal((await app.receipts()).length, before, `${size}: nothing was sold`);
+    await page.click("#pm-card"); // the cashier still chooses
+    await page.click("#pay-confirm");
+    await c.finish();
+    const sold = await app.receipts();
+    assert.deepEqual([sold.length, sold[0].payment_method], [before + 1, "card"], size);
+    assert.deepEqual(c.errors, []);
+    await c.browser.close();
+  }
+});

@@ -3011,6 +3011,21 @@ struct MailPost {
 }
 
 async fn api_mail_post(State(s): State<Arc<AppState>>, Json(req): Json<MailPost>) -> Response {
+    // A mistyped address would only show weeks later, when the accountant gets nothing.
+    for (field, value) in [
+        ("accountant_email", &req.accountant_email),
+        ("smtp_user", &req.smtp_user),
+        ("owner_email", &req.owner_email),
+        ("test_recipient_email", &req.test_recipient_email),
+    ] {
+        if value.as_deref().is_some_and(|v| !v.trim().is_empty() && !is_valid_email_addr(v.trim())) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "Tohle není e-mailová adresa. Opravte ji.", "field": field})),
+            )
+                .into_response();
+        }
+    }
     let mut patch = json!({"mail": {}});
     if let Some(v) = req.enabled { set_json_path(&mut patch, "mail", "enabled", json!(v)); }
     if let Some(v) = req.smtp_user { set_json_path(&mut patch, "mail", "smtp_user", json!(v)); }

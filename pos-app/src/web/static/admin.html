@@ -972,18 +972,26 @@ $("btn-monthly-print").onclick = async () => {
   });
   if (out) setResult("resend-result", out.ok, out.message);
 };
+const MAIL_FIELDS = { accountant_email: "mail-accountant", smtp_user: "mail-user", owner_email: "mail-owner", test_recipient_email: "mail-testrcpt" };
 async function saveMail() {
   const own = $("mail-user").value.trim();
+  let badField = "";
   const out = await posAction($("btn-mail-save"), { busy: "Ukládám…", fallback: SAVE_FAIL }, async (signal) => {
     const { ok, data } = await posJson("/api/admin/mailset", { method: "POST", headers: {"Content-Type":"application/json", "X-Requested-With":"pos-ui"},
       body: JSON.stringify({ enabled: $("mail-enabled").checked, smtp_user: own,
         smtp_password: $("mail-pass").value, accountant_email: $("mail-accountant").value.trim(),
         owner_email: $("mail-owner").value.trim(), report_period: $("mail-period").value,
         test_recipient_email: $("mail-testrcpt").value.trim() || own }) }, signal);
+    badField = MAIL_FIELDS[data?.field] || "";
     return { ok, message: ok ? "Uloženo." : `Neuloženo: ${data.error || SAVE_FAIL}` };
   });
   if (!out) return false;
-  setResult("mail-result", out.ok, out.message);
+  for (const id of Object.values(MAIL_FIELDS)) setFieldError(id, id === badField ? "Tohle není e-mailová adresa. Opravte ji." : "");
+  if (badField) { // the field may be in a closed fold
+    for (let d = $(badField).closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
+    $(badField).focus();
+  }
+  setResult("mail-result", out.ok, badField ? "Neuloženo. Opravte e-mail." : out.message);
   return out.ok;
 }
 $("btn-mail-save").onclick = saveMail;

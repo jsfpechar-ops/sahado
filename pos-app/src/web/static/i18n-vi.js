@@ -1281,4 +1281,6 @@ window.POS_VI = {
 "Změna není uložená": "Thay đổi chưa được lưu",
 "Nedokončený nákup nejde obnovit. Zadejte ho znovu.": "Không mở lại được đơn chưa xong. Hãy nhập lại.",
 "Skupina je přejmenovaná. Ostatní změny ještě uložte.": "Đã đổi tên nhóm. Các thay đổi khác vẫn cần bấm lưu.",
+"Tohle není e-mailová adresa. Opravte ji.": "Đây không phải địa chỉ email. Hãy sửa lại.",
+"Neuloženo. Opravte e-mail.": "Chưa lưu. Hãy sửa email.",
 };
