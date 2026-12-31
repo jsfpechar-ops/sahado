@@ -3230,8 +3230,8 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
         Ok(c) => (c.shop.ico.clone(), c.shop.dic.clone()),
         Err(e) => return lock_err_response(e),
     };
-    let ico = req.ico.clone().unwrap_or(cur_ico);
-    let dic = req.dic.clone().unwrap_or(cur_dic);
+    let ico = req.ico.as_deref().map(str::trim).map(str::to_string).unwrap_or(cur_ico);
+    let dic = req.dic.as_deref().map(str::trim).map(str::to_string).unwrap_or(cur_dic);
     if let Err(e) = crate::config::validate_shop_identity(&ico, &dic) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
@@ -3247,8 +3247,8 @@ async fn api_shop_post(State(s): State<Arc<AppState>>, Json(req): Json<ShopPost>
     }
     if let Some(v) = req.name { set_json_path(&mut patch, "shop", "name", json!(v)); }
     if let Some(v) = req.address { set_json_path(&mut patch, "shop", "address", json!(v)); }
-    if let Some(v) = req.ico { set_json_path(&mut patch, "shop", "ico", json!(v)); }
-    if let Some(v) = req.dic { set_json_path(&mut patch, "shop", "dic", json!(v)); }
+    if req.ico.is_some() { set_json_path(&mut patch, "shop", "ico", json!(ico)); }
+    if req.dic.is_some() { set_json_path(&mut patch, "shop", "dic", json!(dic)); }
     if let Some(v) = req.provozovatel { set_json_path(&mut patch, "shop", "provozovatel", json!(v)); }
     if let Some(v) = req.provozovna_cislo { set_json_path(&mut patch, "shop", "provozovna_cislo", json!(v)); }
     if let Some(v) = req.sidlo { set_json_path(&mut patch, "shop", "sidlo", json!(v)); }
@@ -4457,8 +4457,11 @@ mod tests {
         assert_eq!(super::production_blockers(&cfg, Some(&test_signer), false).len(), 2);
         cfg.shop.name = "Obchod u Nováků".into();
         cfg.shop.address = "Hlavní 10, 110 00 Praha".into();
+        // Non-VAT payer (empty DIČ) with valid IČO and EIČ must not be blocked on identity.
+        cfg.shop.dic.clear();
         assert_eq!(super::production_blockers(&cfg, Some(&test_signer), false).len(), 1);
         assert_eq!(super::production_blockers(&cfg, None, false).len(), 1);
+        cfg.shop.dic = "CZ12345679".into();
 
         // Empty/invalid EET unit or device must also block go-live (P1-6).
         cfg.eet.evidencni_jednotka = "".into();

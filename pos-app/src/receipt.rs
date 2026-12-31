@@ -77,7 +77,11 @@ fn render_receipt_inner(cfg: &Config, sale: &Sale, is_copy: bool) -> String {
     centered(&mut lines, &shop.name);
     let seat = if shop.sidlo.trim().is_empty() { &shop.address } else { &shop.sidlo };
     centered(&mut lines, seat);
-    centered(&mut lines, &format!("IČO: {}  DIČ: {}", shop.ico, shop.dic));
+    if shop.dic.trim().is_empty() {
+        centered(&mut lines, &format!("IČO: {}", shop.ico));
+    } else {
+        centered(&mut lines, &format!("IČO: {}  DIČ: {}", shop.ico, shop.dic));
+    }
     centered(&mut lines, &shop.zapis_rejstrik);
     let branch = [shop.provozovna_cislo.trim(), if shop.sidlo.trim().is_empty() { "" } else { shop.address.trim() }]
         .into_iter()
@@ -353,7 +357,11 @@ fn render_period_report(
     }
     out.push_str(&format!("{}\n", center(title, w)));
     out.push_str(&format!("{}\n", center(&cfg.shop.name, w)));
-    out.push_str(&format!("IČO: {}  DIČ: {}\n", cfg.shop.ico, cfg.shop.dic));
+    if cfg.shop.dic.trim().is_empty() {
+        out.push_str(&format!("IČO: {}\n", cfg.shop.ico));
+    } else {
+        out.push_str(&format!("IČO: {}  DIČ: {}\n", cfg.shop.ico, cfg.shop.dic));
+    }
     out.push_str(&format!("{period_label}: {}\n", report.date));
     out.push_str(&format!("Vytvořeno: {}\n", pretty_ts(&crate::db::now_rfc3339())));
     out.push_str(&eq);

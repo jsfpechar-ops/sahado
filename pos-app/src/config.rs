@@ -1227,7 +1227,8 @@ pub fn validate_pokladni_zarizeni(v: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate Czech IČO (8 digits + modulo-11 check digit) and DIČ (CZ + 8..10 digits).
+/// Validate Czech IČO (8 digits + modulo-11 check digit) and optional DIČ
+/// (empty for non-VAT payers, or CZ + 8..10 digits).
 pub fn validate_shop_identity(ico: &str, dic: &str) -> Result<(), String> {
     let ico_ok = ico.len() == 8 && ico.chars().all(|c| c.is_ascii_digit());
     if !ico_ok {
@@ -1248,6 +1249,10 @@ pub fn validate_shop_identity(ico: &str, dic: &str) -> Result<(), String> {
     };
     if digits.get(7).copied() != Some(expected) {
         return Err("IČO má neplatnou kontrolní číslici — zkontrolujte překlep".into());
+    }
+    let dic = dic.trim();
+    if dic.is_empty() {
+        return Ok(());
     }
     let d = match dic.strip_prefix("CZ") {
         Some(d) => d,
@@ -1388,6 +1393,7 @@ mod tests {
     fn valid_identity() {
         assert!(validate_shop_identity("12345679", "CZ12345679").is_ok());
         assert!(validate_shop_identity("00000019", "CZ00000019").is_ok());
+        assert!(validate_shop_identity("12345679", "").is_ok()); // non-VAT payer without DIČ
         assert!(validate_shop_identity("12345678", "CZ12345678").is_err()); // bad check digit
     }
 
