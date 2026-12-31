@@ -710,8 +710,9 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
 
     // Schema v26: unified add-ons (příplatky: záloha na vratný obal, recyklační
     // příspěvek elektro, …). Migrates any existing per-button/per-barcode
-    // `recycling_fee_hale > 0` cleanly into `addons` with `included_in_price = 1`.
-    // Historical `sale_items.recycling_fee_hale` is preserved for old reprints/stornos.
+    // `recycling_fee_hale > 0` into `addons` with `included_in_price = 1` and links it.
+    // The legacy columns keep their values: a rolled-back v0.5.2 binary still reads
+    // them. Current code ignores them for every product that has an add-on linked.
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < 26 {
         conn.execute_batch("BEGIN IMMEDIATE;")?;
@@ -777,11 +778,11 @@ pub fn migrate(conn: &Connection) -> DbResult<()> {
                     }
                 };
                 conn.execute(
-                    "UPDATE buttons SET addon_id = ?1, recycling_fee_hale = 0 WHERE recycling_fee_hale = ?2 AND vat_rate = ?3 AND addon_id IS NULL",
+                    "UPDATE buttons SET addon_id = ?1 WHERE recycling_fee_hale = ?2 AND vat_rate = ?3 AND addon_id IS NULL",
                     params![addon_id, fee_hale, vat_rate],
                 )?;
                 conn.execute(
-                    "UPDATE barcodes SET addon_id = ?1, recycling_fee_hale = 0 WHERE recycling_fee_hale = ?2 AND vat_rate = ?3 AND addon_id IS NULL",
+                    "UPDATE barcodes SET addon_id = ?1 WHERE recycling_fee_hale = ?2 AND vat_rate = ?3 AND addon_id IS NULL",
                     params![addon_id, fee_hale, vat_rate],
                 )?;
             }
@@ -1062,8 +1063,14 @@ pub fn upsert_addon(
 
 pub fn delete_addon(conn: &mut Connection, id: i64) -> DbResult<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute("UPDATE buttons SET addon_id = NULL WHERE addon_id = ?1", params![id])?;
-    tx.execute("UPDATE barcodes SET addon_id = NULL WHERE addon_id = ?1", params![id])?;
+    tx.execute(
+        "UPDATE buttons SET addon_id = NULL, recycling_fee_hale = 0 WHERE addon_id = ?1",
+        params![id],
+    )?;
+    tx.execute(
+        "UPDATE barcodes SET addon_id = NULL, recycling_fee_hale = 0 WHERE addon_id = ?1",
+        params![id],
+    )?;
     let n = tx.execute("DELETE FROM addons WHERE id = ?1", params![id])?;
     tx.commit()?;
     Ok(n > 0)
@@ -1282,7 +1289,11 @@ pub fn bulk_update_buttons(
                    vat_rate = excluded.vat_rate,
                    typical_max_czk = excluded.typical_max_czk,
                    active = excluded.active,
-                   recycling_fee_hale = COALESCE(?6, buttons.recycling_fee_hale),
+                   recycling_fee_hale = CASE
+                       WHEN ?6 IS NOT NULL THEN ?6
+                       WHEN ?8 = 1 AND ?7 IS NULL AND buttons.addon_id IS NOT NULL THEN 0
+                       ELSE buttons.recycling_fee_hale
+                   END,
                    addon_id = CASE WHEN ?8 = 1 THEN ?7 ELSE buttons.addon_id END"#,
             params![
                 b.position,
@@ -1423,6 +1434,23 @@ pub fn upsert_barcode(conn: &Connection, item: &BarcodeProduct, rates: &VatRates
     Ok(())
 }
 
+/// Legacy recycling fee to store with a barcode save. An explicit amount wins. Otherwise
+/// the saved amount stays, but removing the add-on link removes the fee it replaced.
+pub fn barcode_fee_for_save(
+    conn: &Connection,
+    code: &str,
+    explicit_hale: Option<i64>,
+    addon_id: Option<i64>,
+) -> DbResult<i64> {
+    if let Some(fee) = explicit_hale {
+        return Ok(fee);
+    }
+    Ok(match lookup_barcode(conn, code)? {
+        Some(saved) if saved.addon_id.is_none() || addon_id.is_some() => saved.recycling_fee_hale,
+        _ => 0,
+    })
+}
+
 pub fn delete_barcode(conn: &Connection, code: &str) -> DbResult<bool> {
     let n = conn.execute("DELETE FROM barcodes WHERE code=?1", params![code.trim()])?;
     Ok(n > 0)
@@ -1466,8 +1494,11 @@ fn split_csv_line(line: &str, delim: char) -> Vec<String> {
 }
 
 /// Bulk-import EAN barcodes from CSV text:
-/// `code;label;vat_rate;price_czk;button_position` (supports `;` or `,`,
+/// `code;label;vat_rate;price_czk;button_position;recycling_fee_czk;addon_id` (supports `;` or `,`,
 /// UTF-8 BOM, optional header row, Czech decimal commas, and optional price/position).
+/// An `addon_id` column (found by the header) sets the add-on, and an empty cell clears it.
+/// Without that column the barcode keeps its current add-on. An empty fee cell keeps the
+/// saved fee while the add-on stays linked, so the legacy fee survives for rollback.
 pub fn import_barcodes_csv(
     conn: &mut Connection,
     csv_text: &str,
@@ -1480,6 +1511,9 @@ pub fn import_barcodes_csv(
     let mut imported = 0usize;
     let mut skipped = 0usize;
     let mut errors = Vec::new();
+    // Position of the `addon_id` column in the header. Without it, an import keeps
+    // the add-on each barcode already has, so files from older exports stay safe.
+    let mut addon_col: Option<usize> = None;
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (idx, raw_line) in text.lines().enumerate() {
@@ -1498,6 +1532,7 @@ pub fn import_barcodes_csv(
                 "code" | "ean" | "kod" | "kód" | "barcode" | "carovy_kod" | "čárový kód"
             )
         {
+            addon_col = cols.iter().position(|c| c.trim().eq_ignore_ascii_case("addon_id"));
             continue;
         }
         let label = cols.get(1).map(|s| s.trim()).unwrap_or("");
@@ -1552,11 +1587,11 @@ pub fn import_barcodes_csv(
             .get(5)
             .map(|s| s.trim().trim_end_matches("Kč").trim_end_matches("Kc").trim())
             .unwrap_or("");
-        let recycling_fee_hale = if rp_raw.is_empty() {
-            0
+        let recycling_fee_explicit = if rp_raw.is_empty() {
+            None
         } else {
             match crate::vat::parse_czk(rp_raw) {
-                Some(h) if h >= 0 => h,
+                Some(h) if h >= 0 => Some(h),
                 _ => {
                     skipped += 1;
                     if errors.len() < 20 {
@@ -1566,6 +1601,30 @@ pub fn import_barcodes_csv(
                 }
             }
         };
+        let addon_id = match addon_col {
+            None => lookup_barcode(&tx, code)?.and_then(|saved| saved.addon_id),
+            Some(col) => {
+                let addon_raw = cols.get(col).map(|s| s.trim()).unwrap_or("");
+                if addon_raw.is_empty() {
+                    None
+                } else {
+                    match addon_raw.parse::<i64>() {
+                        Ok(id) => Some(id),
+                        Err(_) => {
+                            skipped += 1;
+                            if errors.len() < 20 {
+                                errors.push(format!("řádek {line_no}: neplatný příplatek '{addon_raw}'"));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+        let recycling_fee_hale = match recycling_fee_explicit {
+            Some(h) => h,
+            None => barcode_fee_for_save(&tx, code, None, addon_id)?,
+        };
 
         let item = BarcodeProduct {
             code: code.to_string(),
@@ -1574,7 +1633,7 @@ pub fn import_barcodes_csv(
             price_hale,
             button_position,
             recycling_fee_hale,
-            addon_id: None,
+            addon_id,
         };
         if let Err(e) = upsert_barcode(&tx, &item, rates) {
             skipped += 1;
@@ -1606,7 +1665,7 @@ fn csv_escape_semi(s: &str) -> String {
 /// Export all saved EAN barcodes as Czech-Excel-friendly UTF-8 BOM semicolon CSV.
 pub fn export_barcodes_csv(conn: &Connection) -> DbResult<String> {
     let items = list_barcodes(conn)?;
-    let mut out = String::from("\u{FEFF}code;label;vat_rate;price_czk;button_position;recycling_fee_czk\r\n");
+    let mut out = String::from("\u{FEFF}code;label;vat_rate;price_czk;button_position;recycling_fee_czk;addon_id\r\n");
     for it in items {
         let price = it
             .price_hale
@@ -1617,14 +1676,16 @@ pub fn export_barcodes_csv(conn: &Connection) -> DbResult<String> {
         } else {
             String::new()
         };
+        let addon = it.addon_id.map(|id| id.to_string()).unwrap_or_default();
         out.push_str(&format!(
-            "{};{};{};{};{};{}\r\n",
+            "{};{};{};{};{};{};{}\r\n",
             csv_escape_semi(&it.code),
             csv_escape_semi(&it.label),
             it.vat_rate,
             price,
             it.button_position,
-            rp
+            rp,
+            addon
         ));
     }
     Ok(out)
@@ -5036,14 +5097,140 @@ mod tests {
         assert_eq!(a150.vat_rate, 21);
         assert!(a150.included_in_price);
 
+        // Legacy columns keep their values so a rolled-back v0.5.2 still reads the fees.
         let btns = list_buttons(&conn).unwrap();
         assert_eq!(btns[0].addon_id, Some(a400.id));
-        assert_eq!(btns[0].recycling_fee_hale, 0);
+        assert_eq!(btns[0].recycling_fee_hale, 400);
         assert_eq!(btns[1].addon_id, Some(a400.id));
+        assert_eq!(btns[1].recycling_fee_hale, 400);
         assert_eq!(btns[2].addon_id, Some(a150.id));
+        assert_eq!(btns[2].recycling_fee_hale, 150);
 
         let bc = lookup_barcode(&conn, "8590000000001").unwrap().unwrap();
         assert_eq!(bc.addon_id, Some(a400.id));
-        assert_eq!(bc.recycling_fee_hale, 0);
+        assert_eq!(bc.recycling_fee_hale, 400);
+    }
+
+    fn sample_barcode(code: &str, addon_id: Option<i64>) -> BarcodeProduct {
+        BarcodeProduct {
+            code: code.into(),
+            label: "Cola".into(),
+            vat_rate: 21,
+            price_hale: Some(3550),
+            button_position: 1,
+            recycling_fee_hale: 0,
+            addon_id,
+        }
+    }
+
+    #[test]
+    fn barcode_csv_export_reimport_keeps_addon_identity() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let rp = upsert_addon(&conn, None, "Recyklační příspěvek", 400, 21, true, &rates).unwrap();
+        upsert_barcode(&conn, &sample_barcode("8594001234567", Some(rp.id)), &rates).unwrap();
+
+        let exported = export_barcodes_csv(&conn).unwrap();
+        assert!(exported.contains(&format!("8594001234567;Cola;21;35,50;1;;{}\r\n", rp.id)));
+
+        let res = import_barcodes_csv(&mut conn, &exported, &rates).unwrap();
+        assert_eq!((res.imported, res.skipped), (1, 0));
+        assert_eq!(lookup_barcode(&conn, "8594001234567").unwrap().unwrap().addon_id, Some(rp.id));
+    }
+
+    #[test]
+    fn barcode_csv_without_addon_column_keeps_existing_addon() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let dep = upsert_addon(&conn, None, "Záloha láhev", 300, 0, false, &rates).unwrap();
+        upsert_barcode(&conn, &sample_barcode("8594001234567", Some(dep.id)), &rates).unwrap();
+
+        let older = "code;label;vat_rate;price_czk;button_position;recycling_fee_czk\r\n\
+                     8594001234567;Cola;21;36,00;2;\r\n\
+                     8594009999999;Nová;21;10;1;\r\n";
+        let res = import_barcodes_csv(&mut conn, older, &rates).unwrap();
+        assert_eq!((res.imported, res.skipped), (2, 0));
+
+        let updated = lookup_barcode(&conn, "8594001234567").unwrap().unwrap();
+        assert_eq!(updated.price_hale, Some(3600));
+        assert_eq!(updated.button_position, 2);
+        assert_eq!(updated.addon_id, Some(dep.id), "older CSV must not clear the add-on");
+        assert_eq!(lookup_barcode(&conn, "8594009999999").unwrap().unwrap().addon_id, None);
+    }
+
+    #[test]
+    fn barcode_csv_addon_column_sets_clears_and_rejects_unknown_ids() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let dep = upsert_addon(&conn, None, "Záloha láhev", 300, 0, false, &rates).unwrap();
+        let rp = upsert_addon(&conn, None, "Recyklační příspěvek", 400, 21, true, &rates).unwrap();
+        upsert_barcode(&conn, &sample_barcode("8594001234567", Some(dep.id)), &rates).unwrap();
+        let addon_of = |conn: &Connection| lookup_barcode(conn, "8594001234567").unwrap().unwrap().addon_id;
+
+        let header = "code;label;vat_rate;price_czk;button_position;recycling_fee_czk;addon_id\r\n";
+        let cleared = format!("{header}8594001234567;Cola;21;35,50;1;;\r\n");
+        assert_eq!(import_barcodes_csv(&mut conn, &cleared, &rates).unwrap().imported, 1);
+        assert_eq!(addon_of(&conn), None, "explicit empty add-on cell clears the link");
+
+        let switched = format!("{header}8594001234567;Cola;21;35,50;1;;{}\r\n", rp.id);
+        assert_eq!(import_barcodes_csv(&mut conn, &switched, &rates).unwrap().imported, 1);
+        assert_eq!(addon_of(&conn), Some(rp.id));
+
+        let unknown = format!("{header}8594001234567;Cola;21;35,50;1;;9999\r\n8594001234567;Cola;21;35,50;1;;abc\r\n");
+        let res = import_barcodes_csv(&mut conn, &unknown, &rates).unwrap();
+        assert_eq!((res.imported, res.skipped), (0, 2));
+        assert_eq!(res.errors.len(), 2);
+        assert_eq!(addon_of(&conn), Some(rp.id), "rejected rows leave the saved link alone");
+    }
+
+    #[test]
+    fn unlinking_or_deleting_an_addon_drops_its_legacy_fee() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        seed_buttons(&conn, &rates, "Zboží", 500).unwrap();
+        let rp = upsert_addon(&conn, None, "Recyklační příspěvek", 400, 21, true, &rates).unwrap();
+        conn.execute(
+            "UPDATE buttons SET recycling_fee_hale = 400, addon_id = ?1 WHERE position IN (1, 2)",
+            params![rp.id],
+        )
+        .unwrap();
+        upsert_barcode(&conn, &sample_barcode("8594001234567", Some(rp.id)), &rates).unwrap();
+        conn.execute("UPDATE barcodes SET recycling_fee_hale = 400", []).unwrap();
+
+        // A save that leaves the add-on alone keeps the legacy fee for rollback.
+        let mut btns = list_all_buttons(&conn).unwrap();
+        let mut keep = btns[0].clone();
+        keep.recycling_fee_hale = None;
+        bulk_update_buttons(&mut conn, &[keep], &rates).unwrap();
+        assert_eq!(list_buttons(&conn).unwrap()[0].recycling_fee_hale, 400);
+
+        // Unlinking the add-on removes the fee it replaced, unless the save sets one.
+        btns[0].addon_id = Some(None);
+        btns[0].recycling_fee_hale = None;
+        bulk_update_buttons(&mut conn, &[btns[0].clone()], &rates).unwrap();
+        let unlinked = list_buttons(&conn).unwrap().into_iter().find(|b| b.position == 1).unwrap();
+        assert_eq!((unlinked.addon_id, unlinked.recycling_fee_hale), (None, 0));
+
+        // Deleting the add-on clears the fee on every product that still carried it.
+        assert!(delete_addon(&mut conn, rp.id).unwrap());
+        let second = list_buttons(&conn).unwrap().into_iter().find(|b| b.position == 2).unwrap();
+        assert_eq!((second.addon_id, second.recycling_fee_hale), (None, 0));
+        let bc = lookup_barcode(&conn, "8594001234567").unwrap().unwrap();
+        assert_eq!((bc.addon_id, bc.recycling_fee_hale), (None, 0));
+    }
+
+    #[test]
+    fn barcode_save_keeps_legacy_fee_unless_it_unlinks_the_addon() {
+        let conn = test_conn();
+        let rates = VatRates::default();
+        let rp = upsert_addon(&conn, None, "Recyklační příspěvek", 400, 21, true, &rates).unwrap();
+        let mut bc = sample_barcode("8594001234567", Some(rp.id));
+        bc.recycling_fee_hale = 400;
+        upsert_barcode(&conn, &bc, &rates).unwrap();
+
+        assert_eq!(barcode_fee_for_save(&conn, "8594001234567", None, Some(rp.id)).unwrap(), 400);
+        assert_eq!(barcode_fee_for_save(&conn, "8594001234567", Some(120), Some(rp.id)).unwrap(), 120);
+        assert_eq!(barcode_fee_for_save(&conn, "8594001234567", None, None).unwrap(), 0);
+        assert_eq!(barcode_fee_for_save(&conn, "8594009999999", None, None).unwrap(), 0);
     }
 }

@@ -822,9 +822,139 @@ fn upgrade_db_from_v0_4_2_schema_v20() {
     assert!(addons[0].included_in_price);
     let b2 = db::list_buttons(&conn).unwrap().into_iter().find(|b| b.position == 2).unwrap();
     assert_eq!(b2.addon_id, Some(addons[0].id));
-    assert_eq!(b2.recycling_fee_hale, 0);
+    assert_eq!(b2.recycling_fee_hale, 500, "legacy fee stays for a rolled-back v0.5.2");
     let old_sale = db::get_sale(&conn, 1).unwrap().unwrap();
     assert_eq!(old_sale.items[0].recycling_fee_hale, 500);
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sale lines as the v0.5.2 binary reads them. Its query has no `is_addon` column.
+fn v052_sale_lines(conn: &Connection, sale_id: i64) -> Vec<(String, i64, i64)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT position, label, vat_rate, qty, line_hale, orig_item_id, recycling_fee_hale, \
+             discount_hale, discount_label, zaklad_hale, dph_hale FROM sale_items WHERE sale_id=?1 ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map(rusqlite::params![sale_id], |r| {
+        Ok((r.get::<_, String>(1)?, r.get::<_, i64>(4)?, r.get::<_, i64>(6)?))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+/// A v0.5.2 database (schema 25) is upgraded, sells a product with its add-on, and is then
+/// read by v0.5.2 again. The legacy fee columns must keep their values and every receipt
+/// must stay readable before and after the sale.
+#[test]
+fn rollback_to_v0_5_2_keeps_legacy_fees_and_receipts_readable() {
+    let dir = unique_temp_dir("v0_5_2_rollback");
+    let mut conn = db::open(&dir.join("pos.db")).unwrap();
+    let rates = VatRates::default();
+    let cfg: Config = toml::from_str(CONFIG_V0_4_0).unwrap();
+
+    db::migrate(&conn).unwrap();
+    db::seed_buttons(&conn, &rates, "Zboží", 5000).unwrap();
+    conn.execute_batch(
+        r#"
+        UPDATE buttons SET recycling_fee_hale = 400 WHERE position = 1;
+        INSERT INTO barcodes (code, label, vat_rate, price_hale, button_position, recycling_fee_hale)
+            VALUES ('8590000000001', 'Pivo', 21, 10000, 1, 150);
+        "#,
+    )
+    .unwrap();
+    let historical = db::commit_sale(
+        &mut conn,
+        &SaleInput {
+            items: vec![SaleItemInput {
+                position: 1,
+                label: "Pivo".into(),
+                vat_rate: 21,
+                qty: 1,
+                line_hale: 10000,
+                recycling_fee_hale: 400,
+                ..Default::default()
+            }],
+            payment_method: "cash".into(),
+            cash_given_hale: Some(10000),
+            checkout_id: Some("v052-sale-1".into()),
+            ..Default::default()
+        },
+        &rates,
+    )
+    .unwrap();
+    let before = db::get_sale(&conn, historical.receipt_no).unwrap().unwrap();
+    assert!(receipt::render_receipt_copy(&cfg, &before).contains("Pivo"));
+    // Schema 25 is the current layout without the v26 additions.
+    conn.execute_batch(
+        r#"
+        DROP TABLE addons;
+        ALTER TABLE buttons DROP COLUMN addon_id;
+        ALTER TABLE barcodes DROP COLUMN addon_id;
+        ALTER TABLE sale_items DROP COLUMN is_addon;
+        PRAGMA user_version = 25;
+        "#,
+    )
+    .unwrap();
+
+    db::migrate(&conn).unwrap();
+    let btn = db::list_buttons(&conn).unwrap().into_iter().find(|b| b.position == 1).unwrap();
+    let addon_id = btn.addon_id.expect("the legacy fee must be linked to an add-on");
+    assert_eq!(btn.recycling_fee_hale, 400);
+    let bc = db::lookup_barcode(&conn, "8590000000001").unwrap().unwrap();
+    assert_eq!(bc.recycling_fee_hale, 150);
+    let addon = db::get_addon(&conn, addon_id).unwrap().unwrap();
+
+    let with_addon = db::commit_sale(
+        &mut conn,
+        &SaleInput {
+            items: vec![
+                SaleItemInput {
+                    position: 1,
+                    label: "Pivo".into(),
+                    vat_rate: 21,
+                    qty: 1,
+                    line_hale: 9600,
+                    recycling_fee_hale: 0,
+                    ..Default::default()
+                },
+                SaleItemInput {
+                    position: 0,
+                    label: addon.name.clone(),
+                    vat_rate: 21,
+                    qty: 1,
+                    line_hale: 400,
+                    recycling_fee_hale: 0,
+                    is_addon: true,
+                    ..Default::default()
+                },
+            ],
+            payment_method: "cash".into(),
+            cash_given_hale: Some(10000),
+            checkout_id: Some("v26-sale-addon-1".into()),
+            ..Default::default()
+        },
+        &rates,
+    )
+    .unwrap();
+
+    // v0.5.2 reads after the rollback.
+    let legacy_fees: (i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT recycling_fee_hale FROM buttons WHERE position = 1), \
+             (SELECT recycling_fee_hale FROM barcodes WHERE code = '8590000000001')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(legacy_fees, (400, 150));
+    assert_eq!(v052_sale_lines(&conn, historical.id), vec![("Pivo".to_string(), 10000, 400)]);
+    assert_eq!(v052_sale_lines(&conn, with_addon.id).len(), 2);
+    let after = db::get_sale(&conn, with_addon.receipt_no).unwrap().unwrap();
+    assert!(receipt::render_receipt_copy(&cfg, &after).contains(&addon.name));
+    assert!(receipt::render_receipt_copy(&cfg, &before).contains("Pivo"));
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);
 }
