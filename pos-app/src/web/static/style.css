@@ -398,7 +398,10 @@ a.topbar-icon-btn { text-decoration: none; }
 .checkout-methods { grid-auto-flow: column; grid-template-columns: none; grid-auto-columns: 1fr; }
 .qr-pad { display: flex; gap: 20px; align-items: center; }
 .qr-pad img { width: 270px; height: 270px; flex: none; border: 1px solid #eceef2; }
+.qr-picture { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 270px; flex: none; }
 .qr-pad p { margin-bottom: 12px; line-height: 1.4; }
+.qr-pad .qr-status { margin: 0; font-weight: 700; color: #334155; text-align: center; }
+.qr-pad .qr-status.err { color: #b00020; }
 
 .received-bar {
   display: flex; align-items: center; justify-content: space-between;
@@ -735,8 +738,8 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 @media (max-height: 620px) {
   .pos-body { --head: 48px; --foot: 48px; }
   .pos-topbar { padding: 4px 10px; }
-  .gk-keypad { gap: 4px; padding: 6px 10px; }
-  .gk-keypad button { min-height: 38px; padding: 4px; font-size: 1.02rem; }
+  .gk-keypad { gap: 2px; padding: 4px 8px; }
+  .gk-keypad button { min-height: 44px; padding: 4px; font-size: 1.02rem; }
 }
 /* On a phone the page scrolls, so the groups stay above the goods. */
 @media (max-width: 700px) { .groups { order: -1; } }

@@ -399,7 +399,11 @@
       </div>
 
       <div id="qr-pad" class="qr-pad hidden">
-        <img id="qr-code" alt="QR kód pro platbu">
+        <div class="qr-picture">
+          <img id="qr-code" alt="QR kód pro platbu">
+          <p id="qr-status" class="qr-status hidden" role="status"></p>
+          <button type="button" id="qr-retry" class="rcv-tool hidden">Zkusit znovu</button>
+        </div>
         <div>
           <p>1. Zákazník kód naskenuje v bance v telefonu.</p>
           <p>2. Podívejte se do své banky, jestli peníze přišly.</p>
