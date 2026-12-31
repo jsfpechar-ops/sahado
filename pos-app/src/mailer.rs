@@ -764,6 +764,15 @@ pub struct PlannedReport {
 /// Builds the CSV packages of every missing closed reporting period (monthly or
 /// quarterly). Read-only, so it can run on a snapshot while checkout keeps selling.
 pub fn plan_missing_reports(conn: &Connection, today: Date, quarterly: bool) -> DbResult<Vec<PlannedReport>> {
+    plan_missing_reports_for(conn, today, quarterly, true)
+}
+
+pub fn plan_missing_reports_for(
+    conn: &Connection,
+    today: Date,
+    quarterly: bool,
+    is_vat_payer: bool,
+) -> DbResult<Vec<PlannedReport>> {
     let mut planned = Vec::new();
     // P2-12: if accountant mail was turned on at a known date, skip periods
     // strictly before activation so enabling mail after months of sales does not
@@ -787,29 +796,36 @@ pub fn plan_missing_reports(conn: &Connection, today: Date, quarterly: bool) -> 
         }
         let mut attachments = Vec::new();
         for &(py, pm) in &months {
-            let a = build_prehled_dph_csv(conn, py, pm)?;
-            let b = build_doklady_a4_csv(conn, py, pm)?;
             attachments.push(StoredAttachment {
                 name: format!("ucetni_doklady_{py:04}-{pm:02}.csv"),
                 content_utf8: build_ucetni_doklady_csv(conn, py, pm, false)?,
             });
-            attachments.push(StoredAttachment {
-                name: format!("prehled_DPH_{py:04}-{pm:02}.csv"),
-                content_utf8: a,
-            });
-            attachments.push(StoredAttachment {
-                name: format!("doklady_A4_nad_10000_{py:04}-{pm:02}.csv"),
-                content_utf8: b,
-            });
+            if is_vat_payer {
+                let a = build_prehled_dph_csv(conn, py, pm)?;
+                let b = build_doklady_a4_csv(conn, py, pm)?;
+                attachments.push(StoredAttachment {
+                    name: format!("prehled_DPH_{py:04}-{pm:02}.csv"),
+                    content_utf8: a,
+                });
+                attachments.push(StoredAttachment {
+                    name: format!("doklady_A4_nad_10000_{py:04}-{pm:02}.csv"),
+                    content_utf8: b,
+                });
+            }
         }
-        planned.push(PlannedReport {
-            report_key: period_key,
-            subject: format!("POS {cadence} balíček {period_label}"),
-            body: format!(
+        let body = if is_vat_payer {
+            format!(
                 "V příloze {cadence} DPH přehled a doklady A.4 nad 10 000 Kč za období {period_label}.\n\n\
                  Sloupec Zaokrouhleni_hotovosti obsahuje haléřové vyrovnání hotovostních plateb. \
                  Kontrola: Trzba_celkem_s_DPH + Zaokrouhleni_hotovosti = Skutecne_prijato_EET (součet v DIS+)."
-            ),
+            )
+        } else {
+            format!("V příloze {cadence} přehled dokladů za období {period_label}.")
+        };
+        planned.push(PlannedReport {
+            report_key: period_key,
+            subject: format!("POS {cadence} balíček {period_label}"),
+            body,
             attachments_json: serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into()),
         });
     }
@@ -1014,6 +1030,7 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
     }
     let today = crate::db::prague_now().date();
     let quarterly = cfg.mail.is_quarterly();
+    let is_vat_payer = !cfg.shop.dic.trim().is_empty();
 
     // 1. Scan past sales days + closed periods and persist any missing reports
     //    so powered-off days or multi-day SMTP outages never drop reports.
@@ -1021,7 +1038,9 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
     let planned = {
         let st = state.clone();
         tokio::task::spawn_blocking(move || {
-            crate::ops::with_live_snapshot(&st, |c| plan_missing_reports(c, today, quarterly).map_err(|e| e.to_string()))
+            crate::ops::with_live_snapshot(&st, |c| {
+                plan_missing_reports_for(c, today, quarterly, is_vat_payer).map_err(|e| e.to_string())
+            })
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()))
