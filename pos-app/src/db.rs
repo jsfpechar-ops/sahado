@@ -3159,11 +3159,13 @@ pub fn get_sale(conn: &Connection, receipt_no: i64) -> DbResult<Option<Sale>> {
     Ok(Some(sale_from_row(row, items)?))
 }
 
+/// Receipts of one Czech calendar month; `?1` is the month as "YYYY-MM".
+const IN_MONTH: &str = "substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31'";
+
 /// Every sale of one Czech calendar month ("YYYY-MM"), oldest receipt first, each
 /// with its items. Two queries for the whole month, where `get_sale` per receipt
 /// would cost two queries each.
 pub fn sales_in_month(conn: &Connection, ym: &str) -> DbResult<Vec<Sale>> {
-    const IN_MONTH: &str = "substr(ts,1,10) BETWEEN ?1 || '-01' AND ?1 || '-31'";
     let mut items: std::collections::HashMap<i64, Vec<SaleItemInput>> = std::collections::HashMap::new();
     {
         let mut stmt = conn.prepare(&format!(
@@ -3184,6 +3186,69 @@ pub fn sales_in_month(conn: &Connection, ym: &str) -> DbResult<Vec<Sale>> {
         out.push(sale_from_row(row, items.remove(&id).unwrap_or_default())?);
     }
     Ok(out)
+}
+
+/// Whether a seller snapshot (`sales.seller_json`) was a VAT-registered seller, i.e.
+/// had a DIČ. `None` when the snapshot cannot be read.
+pub fn seller_vat_registered(seller_json: &str) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct SellerDic {
+        #[serde(default)]
+        dic: String,
+    }
+    serde_json::from_str::<SellerDic>(seller_json)
+        .ok()
+        .map(|seller| !seller.dic.trim().is_empty())
+}
+
+/// The VAT status a receipt was booked with, from its own seller snapshot. A storno
+/// follows the receipt it reverses, so a refund is never split from the VAT of its
+/// original sale. `None` when no snapshot is known (receipts before schema v25).
+pub fn booked_vat_registered(
+    conn: &Connection,
+    seller_json: Option<&str>,
+    storno_of: Option<i64>,
+) -> DbResult<Option<bool>> {
+    use rusqlite::OptionalExtension;
+    if let Some(original) = storno_of {
+        let original_json: Option<Option<String>> = conn
+            .query_row(
+                "SELECT seller_json FROM sales WHERE receipt_no = ?1",
+                params![original],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(Some(json)) = original_json {
+            if let Some(vat) = seller_vat_registered(&json) {
+                return Ok(Some(vat));
+            }
+        }
+    }
+    Ok(seller_json.and_then(seller_vat_registered))
+}
+
+/// VAT status a reporting period was booked with. `Some(true)` when any receipt of
+/// the months was booked by a VAT-registered seller, `Some(false)` when the receipts
+/// have snapshots and none was. `None` when there is nothing to read (no receipts, or
+/// only pre-v25 rows), and the caller falls back to the current setting.
+pub fn period_vat_registered(conn: &Connection, months: &[(i32, u8)]) -> DbResult<Option<bool>> {
+    let mut seen_unregistered = false;
+    for &(year, month) in months {
+        let ym = format!("{year:04}-{month:02}");
+        let mut stmt = conn.prepare(&format!("SELECT seller_json, storno_of FROM sales WHERE {IN_MONTH}"))?;
+        let rows = stmt.query_map(params![ym], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?))
+        })?;
+        for row in rows {
+            let (seller_json, storno_of) = row?;
+            match booked_vat_registered(conn, seller_json.as_deref(), storno_of)? {
+                Some(true) => return Ok(Some(true)),
+                Some(false) => seen_unregistered = true,
+                None => {}
+            }
+        }
+    }
+    Ok(seen_unregistered.then_some(false))
 }
 
 pub fn get_sale_by_id(conn: &Connection, id: i64) -> DbResult<Option<Sale>> {
