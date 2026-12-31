@@ -740,6 +740,7 @@ fn verify_full_db_upgrade(label: &str, seed: impl FnOnce(&Connection), expected_
             orig_item_id: None,
             zaklad_hale: None,
             dph_hale: None,
+            is_addon: false,
         }],
         payment_method: "cash".into(),
         cash_given_hale: Some(10000),
@@ -806,6 +807,26 @@ fn upgrade_db_from_v0_4_1_schema_v19() {
 #[test]
 fn upgrade_db_from_v0_4_2_schema_v20() {
     verify_full_db_upgrade("v0_4_2", seed_v0_4_2_db, 2);
+
+    // Also verify that button 2's legacy recycling_fee_hale = 500 was cleanly
+    // migrated into a unified add-on with included_in_price = true while old
+    // sale_items.recycling_fee_hale remains intact.
+    let dir = unique_temp_dir("v0_4_2_addon_mig");
+    let conn = db::open(&dir.join("pos.db")).unwrap();
+    seed_v0_4_2_db(&conn);
+    db::migrate(&conn).unwrap();
+    let addons = db::list_addons(&conn).unwrap();
+    assert_eq!(addons.len(), 1);
+    assert_eq!(addons[0].name, "Recyklační příspěvek");
+    assert_eq!(addons[0].price_hale, 500);
+    assert!(addons[0].included_in_price);
+    let b2 = db::list_buttons(&conn).unwrap().into_iter().find(|b| b.position == 2).unwrap();
+    assert_eq!(b2.addon_id, Some(addons[0].id));
+    assert_eq!(b2.recycling_fee_hale, 0);
+    let old_sale = db::get_sale(&conn, 1).unwrap().unwrap();
+    assert_eq!(old_sale.items[0].recycling_fee_hale, 500);
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
