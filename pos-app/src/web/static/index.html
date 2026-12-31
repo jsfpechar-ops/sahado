@@ -54,13 +54,16 @@
   <div class="topbar-left">
     <img class="topbar-logo" src="/logo-mark.png" alt="">
     <h1 id="shop-name">POS</h1>
-  </div>
-  <div class="topbar-right">
-    <span class="lang-switch"></span>
     <button type="button" id="pos-signal" class="signal-pill ok">
       <span class="sig-dot"></span>
       <span id="pos-signal-text">…</span>
     </button>
+  </div>
+  <div class="topbar-right">
+    <span id="pos-clock" class="topbar-clock">--:--</span>
+    <span class="topbar-sep" aria-hidden="true"></span>
+    <span class="lang-switch"></span>
+    <span class="topbar-sep" aria-hidden="true"></span>
     <button id="btn-printer-toggle" class="topbar-icon-btn on" title="Automatický tisk účtenek: ZAPNUTO (kliknutím přepnete)" aria-label="Přepnout tisk účtenek">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <polyline points="6 9 6 2 18 2 18 9"/>
@@ -77,14 +80,18 @@
         <line class="pr-slash" x1="3" y1="3" x2="21" y2="21"/>
       </svg>
     </button>
+    <span class="topbar-sep" aria-hidden="true"></span>
+    <button id="btn-storno" class="topbar-btn">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+      <span>Storno</span>
+    </button>
     <a href="/admin" class="topbar-icon-btn" title="Nastavení" aria-label="Nastavení">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="3"/>
         <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-2.9-1.08l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.1 14H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.08-2.9l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 10 3.1V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.9 1.08l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.9 10H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
       </svg>
+      <span class="topbar-lbl">Nastavení</span>
     </a>
-    <button id="btn-storno" class="topbar-btn">Storno</button>
-    <span id="pos-clock" class="topbar-clock">--:--</span>
     <button id="btn-fullscreen" class="topbar-icon-btn" title="Celá obrazovka" aria-label="Celá obrazovka">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path class="fs-enter" d="M15 9l6-6m-5 0h5v5M9 9L3 3m0 5V3h5M15 15l6 6m0-5v5h-5M9 15l-6 6m5 0H3v-5"/>

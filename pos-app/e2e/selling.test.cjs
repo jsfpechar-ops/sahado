@@ -329,7 +329,7 @@ test("settings protect the shop from mistakes", async () => {
   await a.selectOption("#g-group", "+");
   await a.fill("#g-group-new", "Oblečení");
   await a.click("#g-save");
-  await a.waitForSelector("#goods-modal", { state: "hidden" });
+  await a.waitForSelector("#goods-modal .sheet", { state: "hidden" });
   assert.equal((await app.get("/api/buttons"))[0].label, "Trička");
   assert.equal((await app.get("/api/buttons"))[0].group, "Oblečení");
   await a.close();
@@ -616,16 +616,16 @@ test("goods buttons grow past 60 while keeping healthy caps of 8 groups and 15 i
   });
   assert.equal(bad16.status, 400);
 
-  // Adding a button beyond 60 in /admin#zbozi via "+ Přidat zboží" works and is sellable on the register.
+  // Adding a button beyond 60 in /admin#zbozi via "Přidat zboží" works and is sellable on the register.
   const a = await c.context.newPage();
   try {
     await a.goto(`${app.url}/admin#zbozi`);
-    await a.waitForSelector("#goods-list .add-goods");
-    await a.click("#goods-list .add-goods >> nth=0");
-    await a.waitForSelector("#goods-modal:not(.hidden)");
+    await a.waitForSelector("#goods-list button[data-pos]");
+    await a.click("#btn-goods-add");
+    await a.waitForSelector("#goods-modal .sheet");
     await a.fill("#g-label", "Extra 66");
     await a.click("#g-save");
-    await a.waitForSelector("#goods-modal", { state: "hidden" });
+    await a.waitForSelector("#goods-modal .sheet", { state: "hidden" });
     const all = (await app.get("/api/admin/buttons")).buttons;
     const extra = all.find((b) => b.label === "Extra 66");
     assert.ok(extra && extra.position >= 66, `expected new button at pos >= 66, got ${JSON.stringify(extra)}`);
@@ -674,12 +674,13 @@ test("default scanner_mode=none hides scanner prompts/controls while manual keyp
       await adminPage.goto(`${noScanApp.url}/admin#nastaveni`);
       await adminPage.waitForSelector("#set-list .set-row");
       const titles = await adminPage.$$eval("#set-list .set-title", (els) => els.map((e) => e.textContent));
+      assert.equal(titles.length, 6);
       assert.ok(!titles.includes("Čárové kódy"), `Expected Čárové kódy hidden when scanner_mode=none, got ${JSON.stringify(titles)}`);
 
       await adminPage.goto(`${noScanApp.url}/admin#tiskarna`);
-      await adminPage.waitForSelector("#hw-sc-mode");
+      await adminPage.waitForFunction(() => document.getElementById("hw-sc-mode")?.value === "none");
       assert.equal(await adminPage.inputValue("#hw-sc-mode"), "none");
-      const testWrapHidden = await adminPage.$eval("#hw-sc-test-wrap", (el) => el.classList.contains("hidden"));
+      const testWrapHidden = await adminPage.$eval("#hw-sc-test-wrap", (el) => el.hidden);
       assert.equal(testWrapHidden, true, "scanner test box must be hidden when scanner_mode=none");
     } finally {
       await adminPage.close();
@@ -789,9 +790,10 @@ test("an enabled customer display needs a port before it is saved or tested", as
     await a.waitForSelector("#hw-po-port", { state: "attached" });
     await a.waitForFunction((v) => document.getElementById("hw-po-port").value === v, saved.pole_port);
     await a.evaluate(() => { document.getElementById("hw-po-port").value = ""; });
+    await a.locator("#hw-wizard-root .it", { hasText: "Displej" }).getByRole("button", { name: "Nastavit" }).click();
 
     await a.click("#hw-btn-test-pole");
-    await a.waitForFunction(() => !document.getElementById("hw-po-pick-err").classList.contains("hidden"));
+    await a.waitForSelector("#hw-po-pick-err");
     assert.equal(await a.textContent("#hw-po-pick-err"), "Vyberte, kam je displej připojený.");
     assert.equal(await a.getAttribute("#hw-po-pick", "aria-invalid"), "true");
     assert.equal(await a.getAttribute("#hw-po-pick", "aria-describedby"), "hw-po-pick-err");
@@ -810,9 +812,9 @@ test("an enabled customer display needs a port before it is saved or tested", as
     assert.equal(probe.status, 400);
     assert.equal(probe.error, "Vyberte, kam je displej připojený.");
 
-    await a.click("#hw-btn-tech");
+    await a.click("#hw-panel-pole details > summary");
     await a.fill("#hw-po-port", "COM5");
-    await a.waitForFunction(() => document.getElementById("hw-po-pick-err").classList.contains("hidden"));
+    await a.waitForSelector("#hw-po-pick-err", { state: "detached" });
     assert.equal(await a.getAttribute("#hw-po-pick", "aria-invalid"), null);
     assert.equal(await a.getAttribute("#hw-po-pick", "aria-describedby"), null);
   } finally {
@@ -826,12 +828,12 @@ test("choosing Ne, nemáme saves with an empty display port", async () => {
   try {
     const a = await oc.context.newPage();
     await a.goto(`${other.url}/admin#tiskarna`);
-    await a.waitForSelector("#hw-po-transport");
-    await a.waitForFunction(() => document.getElementById("hw-po-port").value === "COM4");
+    await a.waitForFunction(() => document.getElementById("hw-po-port")?.value === "COM4");
     await a.evaluate(() => { document.getElementById("hw-po-port").value = ""; });
+    await a.locator("#hw-wizard-root .it", { hasText: "Displej" }).getByRole("button", { name: "Nastavit" }).click();
     await a.selectOption("#hw-po-transport", "none");
     await a.click("#hw-btn-save");
-    await a.waitForFunction(() => document.getElementById("hw-save-res").textContent.startsWith("✓"));
+    await a.waitForFunction(() => document.getElementById("hw-save-res").textContent.startsWith("Uloženo"));
     assert.equal((await other.get("/api/admin/hardware")).hardware.pole_transport, "none");
     assert.deepEqual(oc.errors, [], "JavaScript errors");
   } finally {
@@ -936,8 +938,9 @@ test("self-signed matching-CN certificate is rejected in setup and preserves the
   const path = require("node:path");
   const selfSignedP12 = path.resolve(__dirname, "..", "testdata", "modern-pbes2.p12");
   const setup = await c.context.newPage();
-  await setup.goto(app.url + "/setup");
+  await setup.goto(app.url + "/setup#eet");
   await setup.locator("#cert-file").setInputFiles(selfSignedP12);
+  await setup.locator("summary", { hasText: "EIČ" }).click();
   await setup.locator("#s-eic").fill("CZ00000019");
   await setup.locator("#cert-pw").fill("aaaa1111");
   const respPromise = setup.waitForResponse(
@@ -956,4 +959,146 @@ test("self-signed matching-CN certificate is rejected in setup and preserves the
   assert.equal((await app.post("/api/admin/modeset", { mode: "production", mock_hardware: false })).status, 400);
   await setup.close();
   assert.deepEqual(c.errors, [], "JavaScript errors");
+});
+
+test("eight goods groups all fit, each in its own colour", async () => {
+  const other = await startApp({ eetUrl: eet.url });
+  const oc = await openCashier(other, { viewport: { width: 1280, height: 800 } });
+  try {
+    const { page } = oc;
+    const groups = ["Oblečení", "Boty", "Doplňky", "Hračky", "Potraviny", "Nápoje", "Drogerie", "Ostatní zboží"];
+    const all = (await other.get("/api/admin/buttons")).buttons;
+    const saved = await other.post("/api/admin/buttons", { buttons: all.slice(0, 10).map((b, i) => ({
+      ...b, group: groups[Math.max(0, i - 2)], active: true })) });
+    assert.equal(saved.status, 200, saved.error);
+    await page.reload();
+    await page.waitForSelector("#groups button");
+    for (const [width, height] of [[1280, 800], [1366, 768], [1024, 768], [800, 600], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      const seen = await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll("#groups button")];
+        return {
+          colours: new Set(buttons.map((b) => getComputedStyle(b).backgroundColor)).size,
+          cut: buttons.filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.textContent),
+          small: buttons.filter((b) => b.offsetHeight < 44).length,
+        };
+      });
+      assert.deepEqual(seen, { colours: 8, cut: [], small: 0 }, `${width}x${height}`);
+    }
+    assert.deepEqual(oc.errors, [], "JavaScript errors");
+  } finally {
+    await oc.browser.close();
+    await other.stop();
+  }
+});
+
+test("tapping a goods group presses in, switches at once and never delays or loses a sale", async () => {
+  const other = await startApp({ eetUrl: eet.url });
+  const oc = await openCashier(other, { viewport: { width: 1280, height: 800 } });
+  try {
+    const { page } = oc;
+    const names = ["Oblečení", "Boty", "Hračky"];
+    const all = (await other.get("/api/admin/buttons")).buttons;
+    assert.equal((await other.post("/api/admin/buttons", { buttons: all.slice(0, 30).map((b, i) => ({ ...b, group: names[Math.floor(i / 10)], active: true })) })).status, 200);
+    await page.reload();
+    await page.waitForSelector("#groups button");
+    const tab = (n) => page.locator(`#groups button[data-group="${n}"]`);
+    const scale = () => tab("Boty").evaluate((e) => new DOMMatrix(getComputedStyle(e).transform).a);
+    const box = await tab("Boty").boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(120);
+    assert.ok((await scale()) < 0.97, "pressed in");
+    assert.equal(await page.textContent("#groups .on"), "Oblečení", "nothing changes until the finger is lifted");
+    await page.mouse.up();
+    assert.equal(await page.textContent("#groups .on"), "Boty");
+    assert.equal(await tab("Boty").getAttribute("aria-pressed"), "true");
+    await page.waitForTimeout(300);
+    assert.equal(await scale(), 1, "comes back");
+
+    // The goods of the new group work in the very same moment.
+    await page.keyboard.type("45", { delay: 110 });
+    await page.evaluate(() => {
+      document.querySelector('#groups button[data-group="Hračky"]').click();
+      document.querySelector('#grid button[data-pos="21"]').click();
+    });
+    assert.equal((await oc.cart()).length, 1);
+
+    // Very fast tapping ends on the last group, with its goods only and one of each.
+    await page.evaluate(() => { for (let i = 0; i < 60; i++) document.querySelectorAll("#groups button")[i % 3].click(); });
+    assert.equal(await page.textContent("#groups .on"), "Hračky");
+    assert.deepEqual(await page.$$eval("#grid button", (b) => b.map((x) => Number(x.dataset.pos))), [21, 22, 23, 24, 25, 26, 27, 28, 29, 30]);
+    assert.equal(await page.locator("#groups .on").count(), 1);
+
+    // What is seen can be touched: every visible product answers at its own middle, after every switch and sale.
+    const deaf = () => page.evaluate(() => {
+      const grid = document.getElementById("grid").getBoundingClientRect();
+      return [...document.querySelectorAll("#grid button")].filter((b) => {
+        const r = b.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
+        return y < grid.bottom && y > grid.top && document.elementFromPoint(x, y)?.closest("button") !== b;
+      }).length;
+    });
+    for (let i = 0; i < 90; i++) {
+      await page.mouse.click(...(await tab(names[i % 3]).evaluate((e) => { const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })));
+      if (i % 5 === 0) await page.waitForTimeout(170);
+      assert.equal(await deaf(), 0, `switch ${i}`);
+      if (i % 15 === 14) {
+        await page.click("#btn-pay");
+        await oc.pay("cash");
+        // Half a second after a sale taps are ignored on purpose, so a double tap on "Hotovo" sells nothing.
+        await page.waitForFunction(() => !document.querySelector(".no-tap"));
+        assert.equal(await deaf(), 0, `after sale ${i}`);
+        await page.reload();
+        await page.waitForSelector("#grid button");
+        assert.equal(await deaf(), 0, `after reload ${i}`);
+        await oc.add("45", 1);
+      }
+    }
+
+    // Enter after a group was tapped still pays; it does not press the group again.
+    await tab("Boty").click();
+    await page.keyboard.press("Enter");
+    await oc.shown("pay-modal");
+    await page.keyboard.press("Escape");
+
+    // The next group always starts at the top.
+    await page.setViewportSize({ width: 800, height: 480 });
+    await page.evaluate(() => { document.getElementById("grid").scrollTop = 9999; });
+    await tab("Oblečení").click();
+    assert.equal(await page.evaluate(() => document.getElementById("grid").scrollTop), 0);
+    assert.deepEqual(oc.errors, [], "JavaScript errors");
+  } finally {
+    await oc.browser.close();
+    await other.stop();
+  }
+});
+
+test("scanned goods waiting for a price are never dropped in silence, and × works from any keyboard", async () => {
+  const other = await startApp({ eetUrl: eet.url, scannerMode: "keyboard_wedge" });
+  const oc = await openCashier(other, { viewport: { width: 853, height: 533 } });
+  try {
+    const { page } = oc;
+    assert.equal((await other.post("/api/admin/barcodes", { code: "8594001234567", label: "Mýdlo", price_czk: null, button_position: 1, vat_rate: 21 })).status, 200);
+    await oc.scan("8594001234567");
+    await oc.type("30");
+    await page.click('#grid button[data-pos="2"]');
+    assert.equal((await oc.cart()).length, 1);
+    await page.waitForFunction(() => /NEBYLO přidáno: Mýdlo/.test(document.querySelector(".toast")?.textContent || ""));
+    // The scanned goods themselves take the price as before, without a warning.
+    await page.waitForTimeout(400);
+    await oc.scan("8594001234567");
+    await oc.type("30");
+    await page.click('#grid button[data-pos="1"]');
+    assert.deepEqual((await oc.cart()).at(-1), "Mýdlo");
+    // Czech keyboards write × with AltGr, which the browser reports as Ctrl+Alt.
+    await oc.type("2");
+    await page.evaluate(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "×", ctrlKey: true, altKey: true, bubbles: true, cancelable: true })));
+    await oc.type("25");
+    await page.click('#grid button[data-pos="3"]');
+    assert.equal(await page.evaluate(() => state.cart.at(-1).price_czk), "50,00");
+    assert.deepEqual(oc.errors, [], "JavaScript errors");
+  } finally {
+    await oc.browser.close();
+    await other.stop();
+  }
 });

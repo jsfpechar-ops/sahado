@@ -511,7 +511,7 @@ test("U05: setup and admin form fields have accessible names, and ARES fills the
     .filter((el) => !(el.labels && el.labels.length) && !el.hasAttribute("aria-label") && !el.hasAttribute("aria-labelledby"))
     .map((el) => el.id || el.name || el.outerHTML.slice(0, 80)));
 
-  const setup = await openPlain("/setup", { ares: true });
+  const setup = await openPlain("/setup#firma", { ares: true });
   try {
     await setup.page.waitForSelector("#sh-ico");
     await setup.page.waitForLoadState("networkidle");
@@ -520,7 +520,7 @@ test("U05: setup and admin form fields have accessible names, and ARES fills the
     await setup.page.click("#btn-shop-find");
     await setup.page.waitForFunction(() => document.getElementById("sh-name").value === "Alza.cz a.s.");
     assert.equal(await setup.page.inputValue("#sh-dic"), "CZ27082440");
-    assert.match(await setup.page.textContent("#shop-result"), /Zkontrolujte údaje/);
+    assert.match(await setup.page.textContent("#shop-result"), /Zkontrolujte/);
     assert.deepEqual(setup.errors, [], "no script errors on setup");
     await shot(setup.page, "setup-ares.png");
     report.u05 = { setupUnlabelled: [] };
@@ -587,7 +587,7 @@ test("U06: restore preview and hardware tests return to a usable state after fai
 
     await page.route("**/api/admin/hardware/test-printer", (route) => route.abort());
     await page.evaluate(() => document.getElementById("hw-btn-test-printer").click());
-    await page.waitForFunction(() => document.getElementById("hw-pr-res").className === "err");
+    await page.waitForFunction(() => document.getElementById("hw-pr-res").textContent.includes("neodpovídá"));
     assert.match(await page.textContent("#hw-pr-res"), /Zařízení neodpovídá/);
     assert.equal(await page.evaluate(() => document.getElementById("hw-btn-test-printer").disabled), false);
     await page.unroute("**/api/admin/hardware/test-printer");
@@ -726,6 +726,47 @@ test("audit guards: update bar blocks mid-sale restart, banner close buttons >=4
     assert.match(await c.finish(), /Kartou/);
     const after = (await app.get("/api/receipts?limit=5")).receipts.length;
     assert.ok(after >= before);
+    assert.deepEqual(c.errors, []);
+  } finally {
+    await c.browser.close();
+  }
+});
+
+test("every button answers a press at once and comes back, on the sales screen and in settings", { timeout: 60000 }, async () => {
+  const c = await openPlain("/");
+  try {
+    const { page } = c;
+    await page.waitForSelector("#grid button");
+    const silent = [];
+    const press = async (sel) => {
+      const el = page.locator(sel).first();
+      await el.scrollIntoViewIfNeeded();
+      const look = () => el.evaluate((e) => { const s = getComputedStyle(e); return s.transform === "none" ? 1 : new DOMMatrix(s.transform).a; });
+      const r = await el.boundingBox();
+      await page.mouse.move(r.x + r.width / 2, r.y + r.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(80);
+      const down = await look();
+      await page.mouse.move(1, 1); // lifted elsewhere: nothing is pressed
+      await page.mouse.up();
+      await page.waitForTimeout(220);
+      if (!(down < 1) || (await look()) !== 1) silent.push(`${sel}: ${down}`);
+    };
+    for (const sel of ["#grid button", '.gk-keypad [data-k="5"]', '.gk-keypad [data-k="clear"]', "#btn-drawer", "#btn-printer-toggle", "#btn-sound", 'a[href="/admin"]', "#btn-storno", "#btn-fullscreen", ".lang-switch button", "#btn-park"]) await press(sel);
+    await page.keyboard.type("50", { delay: 110 });
+    await page.click("#grid button >> nth=0");
+    for (const sel of ["#btn-pay", ".row-disc", ".row-del", "#btn-clear-cart"]) await press(sel);
+    assert.equal(await page.evaluate(() => state.cart.length), 1, "a press lifted elsewhere does nothing");
+    await page.click("#btn-pay");
+    await page.waitForSelector("#pay-modal:not(.hidden)");
+    for (const sel of ["#pm-card", ".czk-note", ".czk-coin", "#btn-exact", "#pay-confirm", "#pay-cancel"]) await press(sel);
+    for (const [hash, sels] of [["nastaveni", [".pill", ".nav:visible .nbtn"]], ["firma", ['[role="tab"]:visible', "#btn-shop-find", "summary.more:visible", "#btn-shop-save"]],
+      ["zbozi", ["#goods-list .g", "#btn-goods-add"]], ["ucetni", ["#mail-enabled"]], ["technik", ["summary.it:visible"]]]) {
+      await page.goto(`${app.url}/admin#${hash}`);
+      await page.waitForLoadState("networkidle").catch(() => {});
+      for (const sel of sels) await press(sel);
+    }
+    assert.deepEqual(silent, []);
     assert.deepEqual(c.errors, []);
   } finally {
     await c.browser.close();

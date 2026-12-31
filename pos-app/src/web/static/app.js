@@ -223,6 +223,7 @@ function isScannerEnabled() {
 async function loadConfig() {
   state.config = await (await fetch("/api/config")).json();
   $("shop-name").textContent = state.config.shop.name;
+  $("shop-name").title = state.config.shop.name; // a long name is cut in the ribbon
   if (state.config.playground) showBanner();
   if (state.config.settings_lost) {
     $("banner").textContent = "NEPRODÁVEJTE: nastavení pokladny je poškozené. Zavolejte technika.";
@@ -253,7 +254,7 @@ async function loadButtons() {
     tab.className = "drawer-icon-btn";
     tab.textContent = g || "Ostatní";
     tab.dataset.group = g;
-    tab.onclick = () => showGroup(g);
+    tab.onclick = () => openGroup(g);
     nav.appendChild(tab);
   }
   nav.classList.toggle("hidden", groups.length < 2);
@@ -271,9 +272,21 @@ async function loadButtons() {
   showFirstGroup();
 }
 
+// A tap on a group shows its goods from the top. The goods themselves are never animated:
+// a fade on the scrolling grid once left them visible but deaf to touch in Chromium.
+function openGroup(group) {
+  const changed = state.group !== group;
+  showGroup(group);
+  if (changed) $("grid").scrollTop = 0;
+}
+
 function showGroup(group) {
   state.group = group;
-  document.querySelectorAll("#groups button").forEach((t) => t.classList.toggle("on", t.dataset.group === group));
+  document.querySelectorAll("#groups button").forEach((t) => {
+    const on = t.dataset.group === group;
+    t.classList.toggle("on", on);
+    t.setAttribute("aria-pressed", String(on));
+  });
   const grid = $("grid");
   grid.innerHTML = "";
   for (const b of state.buttons.filter((x) => x.group === group)) {
@@ -376,23 +389,31 @@ function fmtItemCount(n) {
 
 // P2-1: persist the unpaid cart across page reload, browser crash, or accidental gear tap.
 const DRAFT_CART_KEY = "pos_draft_cart";
+let draftRead = false; // the empty cart drawn while the page loads must not erase the saved one
 function saveDraftCart() {
+  if (!draftRead) return;
   try {
     if (!state.cart.length) {
       localStorage.removeItem(DRAFT_CART_KEY);
       return;
     }
-    localStorage.setItem(DRAFT_CART_KEY, JSON.stringify({ cart: state.cart, buyer: getBuyer() }));
+    localStorage.setItem(DRAFT_CART_KEY, JSON.stringify({ cart: state.cart, buyer: getBuyer(), day: new Date().toDateString() }));
   } catch (e) {}
 }
 function restoreDraftCart() {
+  draftRead = true;
   if (state.cart.length) return;
   try {
     const raw = localStorage.getItem(DRAFT_CART_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed?.cart) && parsed.cart.length) {
+    // Not from another day, and not when a VAT rate has changed since: the server would refuse it every time.
+    const rates = new Set(state.buttons.map((b) => b.vat_rate));
+    const valid = (it) => (it.barcode ? rates.has(it.vat_rate) || it.vat_rate === 0
+      : state.buttons.some((b) => b.position === it.position && b.vat_rate === it.vat_rate));
+    if (Array.isArray(parsed?.cart) && parsed.cart.length && parsed.day === new Date().toDateString() && parsed.cart.every(valid)) {
       state.cart = parsed.cart;
+      toast("Nedokončený nákup je zpátky.");
       if (parsed.buyer) setBuyer(parsed.buyer);
     }
   } catch (e) {}
@@ -1042,6 +1063,8 @@ function addItemForButton(button) {
     return;
   }
   const maxHale = button.typical_max_czk * 100;
+  // Scanned goods were waiting for this price, but other goods were tapped: never drop them in silence.
+  const waiting = state.selected?.barcode && state.selected.barcode !== button.barcode ? state.selected.label : "";
   const commit = () => {
     const displayLabel = parsed.suffix
       ? `${button.label} (${parsed.suffix})`
@@ -1063,6 +1086,7 @@ function addItemForButton(button) {
     $("display-line1").textContent = `Přidáno: ${displayLabel} (${fmtCzk(parsed.hale)})`;
     renderCart();
     updatePoleDisplay(displayLabel, fmtCzk(cartTotalHale()));
+    if (waiting) toast(`Pípnuté zboží NEBYLO přidáno: ${waiting}. Pípněte ho znovu.`, true);
   };
   if (parsed.hale > maxHale) {
     ask(`Opravdu zadat částku ${fmtCzk(parsed.hale)}?`, "Ano, zadat", "Ne, opravit", commit);
@@ -2298,7 +2322,7 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "," || e.key === ".") {
     appendKeypadChar(",");
     e.preventDefault();
-  } else if (e.key === "*" || e.key === "x" || e.key === "X") {
+  } else if (e.key === "*" || e.key === "×" || e.key === "x" || e.key === "X") {
     appendKeypadChar("×");
     e.preventDefault();
   } else if (e.key === "Backspace") {
