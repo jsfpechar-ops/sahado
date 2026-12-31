@@ -468,6 +468,7 @@ function renderCart() {
       const scannerOn = isScannerEnabled();
       const rowQty = it.qty || 1;
       if (scannerOn && it.unit_price_hale > 0 && !it.discount) {
+        row.classList.add("has-qty");
         const stepper = document.createElement("div");
         stepper.className = "row-qty";
         const minus = document.createElement("button");
