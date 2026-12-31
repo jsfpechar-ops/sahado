@@ -2293,9 +2293,12 @@ async fn maybe_print_auto_z_report(state: &Arc<AppState>, now_unix: i64, last_at
         crate::receipt::render_z_report(&cfg, &report)
     };
     let hw = state.hardware.clone();
-    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
-        .await
-        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    let res = crate::hardware::worker::device_call(
+        crate::hardware::worker::Device::Printer,
+        crate::hardware::worker::PRINT_TIMEOUT,
+        move || hw.print_receipt(&text),
+    )
+    .await;
     match res {
         Ok(()) => {
             if let Ok(db) = state.lock_db() {
@@ -2513,9 +2516,12 @@ async fn maybe_print_auto_monthly_z_report(
         crate::receipt::render_monthly_report(&cfg, &report)
     };
     let hw = state.hardware.clone();
-    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
-        .await
-        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    let res = crate::hardware::worker::device_call(
+        crate::hardware::worker::Device::Printer,
+        crate::hardware::worker::PRINT_TIMEOUT,
+        move || hw.print_receipt(&text),
+    )
+    .await;
     match res {
         Ok(()) => {
             if let Ok(db) = state.lock_db() {

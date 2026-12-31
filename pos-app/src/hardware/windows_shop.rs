@@ -559,8 +559,10 @@ impl HardwareAdapter for WindowsShopHardware {
         if cfg.pole_transport == "none" {
             return None;
         }
-        // Already open by us: nothing else can be holding it.
-        let guard = self.pole.lock().ok()?;
+        // Already open by us, or a write of ours holds the lock: nothing else can be holding it.
+        let Ok(guard) = self.pole.try_lock() else {
+            return None;
+        };
         if guard.is_some() {
             return None;
         }
