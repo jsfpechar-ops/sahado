@@ -1502,9 +1502,8 @@ function routeScan(code) {
 // Counts every opened Pay screen and every emptied or replaced cart. A barcode answer that
 // started under an older number was looked up for a cart that is no longer on screen.
 let checkoutGen = 0;
-let payOpenedAtGen = -1;
-function dropLateScan(gen) {
-  const paying = !$("pay-modal").classList.contains("hidden") || payOpenedAtGen > gen;
+function dropLateScan() {
+  const paying = !$("pay-modal").classList.contains("hidden") && !paidSale;
   toast(paying
     ? "Platba probíhá — zboží naskenujte znovu po dokončení."
     : "Zboží NEBYLO přidáno. Naskenujte ho znovu.", true);
@@ -1518,7 +1517,7 @@ async function handleBarcodeScan(code) {
     const r = await fetch(`/api/barcode/${encodeURIComponent(clean)}`);
     const d = await r.json();
     if (gen !== checkoutGen || !$("pay-modal").classList.contains("hidden")) {
-      dropLateScan(gen);
+      dropLateScan();
       return;
     }
     if (d.found && d.item) {
@@ -1614,7 +1613,7 @@ $("bc-save-add").onclick = async () => {
     pendingScanQtyValue = 1;
     $("barcode-modal").classList.add("hidden");
     if (gen !== checkoutGen) {
-      dropLateScan(gen);
+      dropLateScan();
       return;
     }
     const btnForCode = state.buttons.find((x) => x.position === position);
@@ -1875,7 +1874,7 @@ function openPayModal(method) {
 function showPayModal(method) {
   const wanted = method || "cash";
   const chosen = wanted === "cash" && cartTotalHale() > CASH_LIMIT_HALE ? "card" : wanted;
-  payOpenedAtGen = ++checkoutGen;
+  checkoutGen++;
   // Default received = exact total so cashier can tap Confirm immediately for exact cash,
   // or tap any coin/banknote (first tap starts counting from 0).
   state.pendingPay = { method: chosen, received: payableHale(chosen), tapped: false };
