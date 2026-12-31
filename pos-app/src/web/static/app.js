@@ -223,6 +223,7 @@ function isScannerEnabled() {
 async function loadConfig() {
   state.config = await (await fetch("/api/config")).json();
   $("shop-name").textContent = state.config.shop.name;
+  $("shop-name").title = state.config.shop.name; // a long name is cut in the ribbon
   if (state.config.playground) showBanner();
   if (state.config.settings_lost) {
     $("banner").textContent = "NEPRODÁVEJTE: nastavení pokladny je poškozené. Zavolejte technika.";
@@ -388,23 +389,31 @@ function fmtItemCount(n) {
 
 // P2-1: persist the unpaid cart across page reload, browser crash, or accidental gear tap.
 const DRAFT_CART_KEY = "pos_draft_cart";
+let draftRead = false; // the empty cart drawn while the page loads must not erase the saved one
 function saveDraftCart() {
+  if (!draftRead) return;
   try {
     if (!state.cart.length) {
       localStorage.removeItem(DRAFT_CART_KEY);
       return;
     }
-    localStorage.setItem(DRAFT_CART_KEY, JSON.stringify({ cart: state.cart, buyer: getBuyer() }));
+    localStorage.setItem(DRAFT_CART_KEY, JSON.stringify({ cart: state.cart, buyer: getBuyer(), day: new Date().toDateString() }));
   } catch (e) {}
 }
 function restoreDraftCart() {
+  draftRead = true;
   if (state.cart.length) return;
   try {
     const raw = localStorage.getItem(DRAFT_CART_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed?.cart) && parsed.cart.length) {
+    // Not from another day, and not when a VAT rate has changed since: the server would refuse it every time.
+    const rates = new Set(state.buttons.map((b) => b.vat_rate));
+    const valid = (it) => (it.barcode ? rates.has(it.vat_rate) || it.vat_rate === 0
+      : state.buttons.some((b) => b.position === it.position && b.vat_rate === it.vat_rate));
+    if (Array.isArray(parsed?.cart) && parsed.cart.length && parsed.day === new Date().toDateString() && parsed.cart.every(valid)) {
       state.cart = parsed.cart;
+      toast("Nedokončený nákup je zpátky.");
       if (parsed.buyer) setBuyer(parsed.buyer);
     }
   } catch (e) {}

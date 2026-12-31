@@ -1270,7 +1270,7 @@ $("btn-upload-cert").onclick = async () => {
         : "Tohle je jen zkušební certifikát. Pro ostrý prodej nahrajte ostrý." };
     }
     const why = data.error || "zkontrolujte soubor a heslo.";
-    return { ok: false, password: /heslo/i.test(why), message: `Certifikát nejde použít: ${why}` };
+    return { ok: false, password: /heslo/i.test(why), message: /ASN\.1|DER|PKCS|tag/.test(why) ? "Tohle není soubor certifikátu. Vyberte soubor, který končí na .p12." : `Certifikát nejde použít: ${why}` };
   });
   if (!out) return;
   if (out.password) {
@@ -1396,6 +1396,7 @@ function openBarcode(it) {
   bcEditing = it;
   $("bc-title").textContent = it ? "Změnit zboží" : "Přidat zboží";
   $("adm-bc-code").value = it ? it.code : "";
+  $("adm-bc-code").readOnly = !!it; // another code is another product
   $("adm-bc-label").value = it ? it.label : "";
   $("adm-bc-price").value = it && it.price_hale ? fmtHale(it.price_hale).replace(" Kč", "") : "";
   $("adm-bc-rp").value = it && it.recycling_fee_hale ? fmtHale(it.recycling_fee_hale).replace(" Kč", "") : "";
@@ -1404,7 +1405,7 @@ function openBarcode(it) {
   setSay("adm-bc-res", null, "");
   $("bc-modal").classList.remove("hidden");
   bcRelease = holdFocus($("bc-modal").querySelector(".sheet"), closeBarcode);
-  $("adm-bc-code").focus();
+  $(it ? "adm-bc-label" : "adm-bc-code").focus();
 }
 function closeBarcode() {
   $("bc-modal").classList.add("hidden");
@@ -1429,6 +1430,24 @@ $("btn-bc-save").onclick = async () => {
   if (!$("adm-bc-btn").value) {
     setSay("adm-bc-res", false, "Vyberte druh zboží. Podle něj se počítá DPH.");
     return;
+  }
+  // A new product must not quietly replace the one that already has this code.
+  const typedCode = $("adm-bc-code").value.trim();
+  if (!bcEditing && typedCode) {
+    let same;
+    try {
+      const { ok: found, data } = await posJson(`/api/admin/barcodes?${new URLSearchParams({ q: typedCode, limit: 50, offset: 0 })}`);
+      if (!found) throw new Error();
+      same = (data.items || []).find((x) => x.code === typedCode);
+    } catch (_) {
+      setSay("adm-bc-res", false, "Pokladna neodpovídá. Zkuste to znovu.");
+      return;
+    }
+    if (same && !(await posConfirm({
+      title: "Tento kód už máte", body: "Uložením se staré zboží nahradí novým.",
+      rows: [["Teď", same.label], ["Nově", $("adm-bc-label").value.trim() || "—"]],
+      ok: "Nahradit", cancel: "Ne, nechat staré", danger: true,
+    }))) return;
   }
   const [posStr, vatStr] = $("adm-bc-btn").value.split(":");
   const out = await posAction($("btn-bc-save"), { busy: "Ukládám…", fallback: "Pokladna neodpovídá." }, async (signal) => {
@@ -1479,6 +1498,7 @@ $("btn-bc-import").onclick = async () => {
     setSay("adm-bc-csv-res", false, "Nejdřív vyberte soubor.");
     return;
   }
+  setSay("adm-bc-msg", null, "");
   setSay("adm-bc-csv-res", null, "nahrávám…");
   const out = await posAction($("btn-bc-import"), { busy: "Nahrávám…", fallback: "Pokladna neodpovídá nebo je soubor příliš velký." }, async (signal) => {
     // P2-6: detect Windows-1250 CSV exported by Czech Excel when bytes are not valid UTF-8.
@@ -1945,7 +1965,11 @@ $("btn-go-demo").onclick = async () => {
 };
 
 $("btn-vat-save").onclick = async () => {
+  for (const id of ["vat-basic", "vat-reduced"]) {
+    if (!/^[1-9]\d?$/.test($(id).value.trim())) { setFieldError(id, "Napište celé číslo od 1 do 99."); return; }
+  }
   const basic = Number($("vat-basic").value), reduced = Number($("vat-reduced").value);
+  if (basic === reduced) { setFieldError("vat-reduced", "Obě sazby nemůžou být stejné."); return; }
   const rowB = basic === vatOld.basic ? `${basic} %` : `${vatOld.basic} % → ${basic} %`;
   const rowR = reduced === vatOld.reduced ? `${reduced} %` : `${vatOld.reduced} % → ${reduced} %`;
   const ok = await posConfirm({

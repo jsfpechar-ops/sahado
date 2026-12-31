@@ -16,7 +16,7 @@ pub enum DbError {
     Sql(#[from] rusqlite::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    #[error("invalid input: {0}")]
+    #[error("{0}")]
     Invalid(String),
     #[error("conflict: {0}")]
     Conflict(String),

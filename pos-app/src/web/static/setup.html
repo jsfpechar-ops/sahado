@@ -307,7 +307,7 @@ $("btn-upload-cert").onclick = async () => {
     const { ok, data } = await posJson("/api/admin/cert", { method: "POST", headers: {"X-Requested-With":"pos-ui"}, body: fd }, signal);
     if (!ok) {
       const reason = data.error || "zkontrolujte soubor a heslo.";
-      return { ok: false, passwordBad: /heslo|password/i.test(reason), message: `Certifikát nejde použít: ${reason}` };
+      return { ok: false, passwordBad: /heslo|password/i.test(reason), message: /ASN\.1|DER|PKCS|tag/.test(reason) ? "Tohle není soubor certifikátu. Vyberte soubor, který končí na .p12." : `Certifikát nejde použít: ${reason}` };
     }
     if (data.trust === "production") {
       return { ok: true, production: true, message: `Certifikát je místně ověřený (CA EET, platí do ${data.not_after}). Přijetí úřadem se ověří při odeslání účtenky.` };

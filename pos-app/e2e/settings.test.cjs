@@ -2,7 +2,7 @@
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
-const { startApp } = require("./helpers.cjs");
+const { startApp, openCashier } = require("./helpers.cjs");
 
 let app, browser;
 before(async () => {
@@ -341,3 +341,109 @@ test("first-time setup goes step by step and never calls a test certificate done
   assert.deepEqual(s.errors, []);
   await s.close();
 });
+
+test("an unfinished order survives a reload and a trip to settings, and is never charged twice", async () => {
+  const c = await openCashier(app);
+  try {
+    const { page } = c;
+    await c.add("35", 1);
+    await c.add("50", 2);
+    await page.reload();
+    await page.waitForFunction(() => state.cart.length === 2);
+    await page.click('a[href="/admin"]');
+    await page.waitForSelector("#z-card");
+    await page.goBack();
+    await page.waitForFunction(() => state.cart.length === 2);
+
+    // The sale is saved, but the answer is lost and the page is reloaded: one receipt, empty order.
+    const before = (await app.receipts()).length;
+    await page.route("**/api/sale", async (r) => { await r.fetch(); await r.abort(); });
+    await page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await page.click("#pm-card");
+    await page.click("#pay-confirm");
+    await page.waitForTimeout(300);
+    await page.unroute("**/api/sale");
+    await page.reload();
+    await c.shown("sale-done");
+    await page.click("#done-ok");
+    await page.waitForSelector("#pay-modal", { state: "hidden" });
+    assert.equal((await app.receipts()).length, before + 1);
+    await page.reload();
+    await page.waitForSelector("#grid button");
+    await page.waitForTimeout(600);
+    assert.deepEqual(await c.cart(), [], "a paid order never comes back");
+
+    // An order from another day, or with a VAT rate that no longer exists, stays away.
+    await c.add("20", 1);
+    for (const change of [(d) => { d.day = "Thu Jan 01 2026"; }, (d) => { d.cart[0].vat_rate = 15; }]) {
+      const draft = await page.evaluate(() => localStorage.getItem("pos_draft_cart"));
+      const d = JSON.parse(draft);
+      change(d);
+      await page.addInitScript((v) => { if (!sessionStorage.getItem("once" + v)) { sessionStorage.setItem("once" + v, "1"); localStorage.setItem("pos_draft_cart", v); } }, JSON.stringify(d));
+      await page.reload();
+      await page.waitForSelector("#grid button");
+      await page.waitForTimeout(600);
+      assert.deepEqual(await c.cart(), []);
+      await c.add("20", 1);
+    }
+    assert.deepEqual(c.errors, []);
+  } finally {
+    await c.browser.close();
+  }
+});
+
+test("a code that already exists is replaced only after a yes", async () => {
+  const code = "8594001234567";
+  await app.post("/api/admin/barcodes", { code, label: "Mýdlo", price_czk: "35,50", button_position: 1, vat_rate: 21 });
+  const s = await open("/admin#carove");
+  const { page } = s;
+  const stored = async () => (await app.get(`/api/admin/barcodes?q=${code}`)).items.map((x) => x.label);
+  await page.click("#btn-bc-add");
+  await page.fill("#adm-bc-code", code);
+  await page.fill("#adm-bc-label", "Šampon");
+  await page.selectOption("#adm-bc-btn", { index: 1 });
+  await page.click("#btn-bc-save");
+  const sheet = page.locator('.sheet:has([data-act="ok"])');
+  await sheet.waitFor();
+  assert.match(await sheet.textContent(), /Mýdlo[\s\S]*Šampon/);
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await stored(), ["Mýdlo"]);
+  assert.equal(await page.inputValue("#adm-bc-label"), "Šampon", "Esc closes only the question");
+  await page.click("#btn-bc-save");
+  await sheet.locator('[data-act="ok"]').click();
+  await page.waitForFunction(() => /Uloženo/.test(document.getElementById("adm-bc-msg").textContent));
+  assert.deepEqual(await stored(), ["Šampon"]);
+  // Changing a product never asks, and its code is fixed.
+  await page.locator("#adm-bc-list .it", { hasText: "Šampon" }).getByRole("button").click();
+  assert.equal(await page.evaluate(() => document.getElementById("adm-bc-code").readOnly), true);
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("nonsense in VAT and a wrong certificate file get a plain answer", async () => {
+  const s = await open("/admin#dph");
+  const { page } = s;
+  for (const bad of ["", "abc", "21,5", "0", "-3", "120"]) {
+    await page.fill("#vat-basic", bad);
+    await page.click("#btn-vat-save");
+    assert.equal(await page.locator('.sheet[role="dialog"]:visible').count(), 0, bad);
+    assert.match(await page.textContent("#vat-basic-err"), /celé číslo/);
+    assert.equal(await page.inputValue("#vat-basic"), bad);
+  }
+  await page.fill("#vat-basic", await page.inputValue("#vat-reduced"));
+  await page.click("#btn-vat-save");
+  assert.match(await page.textContent("#vat-reduced-err"), /stejné/);
+  for (const url of ["/admin#eet", "/setup#eet"]) {
+    await page.goto(app.url + url);
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await page.setInputFiles("#cert-file", { name: "fotka.p12", mimeType: "application/x-pkcs12", buffer: Buffer.from("tohle není certifikát") });
+    await page.fill("#cert-pw", "abc");
+    await page.click("#btn-upload-cert");
+    await page.waitForFunction(() => /není soubor certifikátu|nejde použít/.test(document.getElementById("cert-result").textContent));
+    assert.doesNotMatch(await page.textContent("#cert-result"), /ASN|DER|tag|expected/i, url);
+  }
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
