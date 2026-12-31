@@ -1309,6 +1309,7 @@ window.POS_VI = {
 "Zahrnuto v ceně zboží": "Đã gồm trong giá hàng",
 "Zapněte pro recyklační příspěvek elektro (odečte se z ceny zboží). Pro zálohu na obal nechte vypnuté (přičte se navíc).": "Bật cho phí tái chế đồ điện (trừ từ giá hàng). Tắt cho tiền cọc vỏ chai (cộng thêm vào giá).",
 "např. Záloha láhev nebo Recyklační příspěvek": "vd. Cọc vỏ chai hoặc Phí tái chế",
+"např. 3,00": "vd. 3,00",
 "Cena v Kč": "Giá (Kč)",
 "Žádný": "Không có",
 "Podle druhu zboží (žádný)": "Theo loại hàng (không có)",
