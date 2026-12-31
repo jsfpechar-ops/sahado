@@ -823,6 +823,7 @@ $("qty-plus").onclick = () => { stepModalQty(1); $("qty-value").focus(); };
 $("qty-value").addEventListener("input", () => { qtyReplaceOnDigit = false; updateQtyPreview(); });
 $("qty-value").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !$("qty-apply").disabled) {
+    if (isScannerEnabled() && isScanBurst(5)) return;
     e.preventDefault();
     $("qty-apply").click();
   }
@@ -1370,7 +1371,15 @@ async function handleBarcodeScan(code) {
         const b = state.buttons.find((x) => x.position === it.button_position) || state.buttons[0];
         if (b) {
           // Keep the barcode: the server takes the label and VAT rate from it.
-          selectButton({ ...b, label: it.label, vat_rate: it.vat_rate, barcode: it.code });
+          const scannedBtn = { ...b, label: it.label, vat_rate: it.vat_rate, barcode: it.code };
+          if (state.price && parsePriceInput(state.price).ok) {
+            selectButton(scannedBtn);
+            return;
+          }
+          state.selected = scannedBtn;
+          const shown = state.buttons.find((x) => x.position === scannedBtn.position);
+          showGroup(shown ? shown.group : state.group);
+          syncPriceInput();
         }
         toast(`Naskenováno: ${it.label}. Teď napište cenu.`);
       }
@@ -2437,6 +2446,15 @@ let scanFirstTs = 0;
 let scanLastTs = 0;
 let priceBeforeScan = "";
 let payMethodBeforeScan = null;
+let qtyValueBeforeScan = "";
+let qtyReplaceBeforeScan = false;
+
+function isScanBurst(minLen) {
+  if (scanBuf.length < minLen) return false;
+  const duration = performance.now() - scanFirstTs;
+  const avgGap = scanBuf.length > 1 ? duration / (scanBuf.length - 1) : 999;
+  return duration < 1000 && avgGap < 70;
+}
 
 document.addEventListener("keydown", (e) => {
   const ae = document.activeElement;
@@ -2468,6 +2486,33 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       const back = [...document.querySelectorAll("[data-back]")].find((b) => b.offsetParent);
       if (back) { back.click(); e.preventDefault(); }
+    }
+    const now = performance.now();
+    if (isScannerEnabled() && topDialog?.id === "qty-modal") {
+      if ((e.key === "Enter" || e.key === "Tab") && isScanBurst(inField ? 5 : 3)) {
+        const code = scanBuf;
+        scanBuf = "";
+        e.preventDefault();
+        if (inField) {
+          $("qty-value").value = qtyValueBeforeScan;
+          qtyReplaceOnDigit = qtyReplaceBeforeScan;
+          updateQtyPreview();
+        }
+        routeScan(code);
+        return;
+      }
+      if (e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (now - scanLastTs > 85) {
+          scanBuf = e.key;
+          scanFirstTs = now;
+          qtyValueBeforeScan = $("qty-value").value;
+          qtyReplaceBeforeScan = qtyReplaceOnDigit;
+        } else {
+          scanBuf += e.key;
+        }
+        scanLastTs = now;
+        return;
+      }
     }
     // A scanner's Enter, or Enter on the question window, must not press a focused button.
     if (e.key === "Enter" && (topDialog?.id === "modal" || (isScannerEnabled() && !inField && msSincePrintable < 150))) {
