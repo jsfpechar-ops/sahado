@@ -2041,9 +2041,12 @@ $("pm-qr").onclick = () => {
 // What the cashier saw on the Pay screen must be what gets booked: a cart changed behind it blocks the sale.
 function paySnapshotMatches(p) {
   const total = payableHale(p.method);
+  const img = $("qr-code");
+  const qrLoaded = img.dataset.qrToken === `${total}|${p.qrNo}` && !!img.dataset.qrSrc
+    && img.dataset.qrReady === img.dataset.qrSrc && img.complete && img.naturalWidth > 0;
   return p.shownCartHale === cartTotalHale() && p.shownTotalHale === total
     && (p.method !== "cash" || p.received >= total)
-    && (p.method !== "qr" || (!!p.qrNo && p.qrAmountHale === total));
+    && (p.method !== "qr" || (!!p.qrNo && p.qrAmountHale === total && qrLoaded));
 }
 // A paper code for the customer, so nobody has to turn the screen around.
 $("qr-print").onclick = async () => {
