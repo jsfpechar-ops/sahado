@@ -21,6 +21,7 @@ pub mod static_assets {
 
 use crate::db::{self, SaleInput, SaleItemInput};
 use crate::eet::worker as eet_worker;
+use crate::hardware::worker::{device_call, Device, DRAWER_TIMEOUT, PRINT_TIMEOUT, POLE_TIMEOUT};
 use crate::receipt::render_receipt;
 use crate::vat::parse_czk;
 use crate::AppState;
@@ -665,16 +666,12 @@ async fn api_qr_print(State(s): State<Arc<AppState>>, Json(q): Json<QrQuery>) ->
         (crate::receipt::render_payment_slip(&cfg, q.amount_hale, q.vs), crate::qrpay::payment_text(&iban, q.amount_hale, q.vs, &cfg.shop.name))
     };
     let hw = s.hardware.clone();
-    let res = tokio::task::spawn_blocking(move || hw.print_payment_slip(&text, &code)).await;
+    let res = device_call(Device::Printer, PRINT_TIMEOUT, move || hw.print_payment_slip(&text, &code)).await;
     match res {
-        Ok(Ok(())) => Json(json!({"ok": true})).into_response(),
-        Ok(Err(e)) => {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => {
             tracing::warn!("api_qr_print failed: {e}");
             (StatusCode::BAD_GATEWAY, Json(json!({"error": "QR kód se nepodařilo vytisknout. Ukažte zákazníkovi obrazovku."}))).into_response()
-        }
-        Err(e) => {
-            tracing::error!("api_qr_print join error: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Interní chyba tisku."}))).into_response()
         }
     }
 }
@@ -2611,37 +2608,26 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
         Ok(c) => c.clone(),
         Err(e) => return lock_err_response(e),
     };
-    let is_vat_payer = !cfg.shop.dic.trim().is_empty();
+    let fallback_vat_payer = !cfg.shop.dic.trim().is_empty();
     let (archive_dir, mode) = archive_place(&s);
     let st = s.clone();
-    let ym_task = ym.clone();
     let built = tokio::task::spawn_blocking(move || {
         crate::ops::with_live_snapshot(&st, |db| {
             crate::archive::with_month(db, &archive_dir, mode, y, m, |c| {
-                let mut files = vec![(
-                    format!("ucetni_doklady_{ym_task}.csv"),
-                    crate::mailer::build_ucetni_doklady_csv(c, y, m, false)?.into_bytes(),
-                )];
-                if is_vat_payer {
-                    files.push((
-                        format!("prehled_DPH_{ym_task}.csv"),
-                        crate::mailer::build_prehled_dph_csv(c, y, m)?.into_bytes(),
-                    ));
-                    files.push((
-                        format!("doklady_A4_nad_10000_{ym_task}.csv"),
-                        crate::mailer::build_doklady_a4_csv(c, y, m)?.into_bytes(),
-                    ));
-                }
-                Ok(files)
+                crate::mailer::period_csv_files(c, &[(y, m)], fallback_vat_payer)
             })
         })
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
-    let files = match built {
-        Ok(files) => files,
+    let (is_vat_payer, csv_files) = match built {
+        Ok(built) => built,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     };
+    let files: Vec<(String, Vec<u8>)> = csv_files
+        .into_iter()
+        .map(|(name, content)| (name, content.into_bytes()))
+        .collect();
     let body = if is_vat_payer {
         "V příloze měsíční DPH přehled a doklady A.4."
     } else {
@@ -3348,9 +3334,9 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
     };
 
     let hw = s.hardware.clone();
-    let print_res = tokio::task::spawn_blocking(move || hw.print_receipt_with_job_id(&receipt)).await;
+    let print_res = device_call(Device::Printer, PRINT_TIMEOUT, move || hw.print_receipt_with_job_id(&receipt)).await;
     match print_res {
-        Ok(Ok(spool_job_id)) => {
+        Ok(spool_job_id) => {
             let state_c = s.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 if let Ok(db) = state_c.lock_db() {
@@ -3361,7 +3347,7 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
             .await;
             Json(json!({"ok": true, "receipt_no": no, "spool_job_id": spool_job_id})).into_response()
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             let err_str = e.to_string();
             crate::ops::set_status(
                 &s,
@@ -3373,10 +3359,6 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
             let shown = crate::cloud::operator_message(&err_str, "Účtenku se nepodařilo vytisknout. Zkontrolujte tiskárnu a zkuste to znovu.");
             (StatusCode::BAD_GATEWAY, Json(json!({"error": shown}))).into_response()
         }
-        Err(e) => {
-            tracing::error!("api_print_receipt hardware join error: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "Interní chyba tisku."}))).into_response()
-        }
     }
 }
 
@@ -3385,9 +3367,7 @@ async fn api_print_receipt(State(s): State<Arc<AppState>>, Path(no): Path<i64>) 
 /// POST /api/drawer/open — manual cash-drawer kick from the cashier UI (e.g. making change).
 async fn api_drawer_open(State(s): State<Arc<AppState>>) -> Response {
     let hw = s.hardware.clone();
-    let res = tokio::task::spawn_blocking(move || hw.kick_drawer())
-        .await
-        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    let res = device_call(Device::Drawer, DRAWER_TIMEOUT, move || hw.kick_drawer()).await;
     match res {
         Ok(()) => {
             crate::ops::set_status(&s, "hw_drawer", "ok", None, "zásuvka OK");
@@ -4028,9 +4008,7 @@ async fn api_daily_report_print(
         Err(e) => return lock_err_response(e),
     };
     let hw = s.hardware.clone();
-    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
-        .await
-        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    let res = device_call(Device::Printer, PRINT_TIMEOUT, move || hw.print_receipt(&text)).await;
     match res {
         Ok(()) => Json(json!({ "ok": true, "date": ymd, "msg": format!("Denní uzávěrka za {ymd} odeslána na tiskárnu.") })).into_response(),
         Err(e) => {
@@ -4104,9 +4082,7 @@ async fn api_monthly_report_print(
         Err(e) => return lock_err_response(e),
     };
     let hw = s.hardware.clone();
-    let res = tokio::task::spawn_blocking(move || hw.print_receipt(&text))
-        .await
-        .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    let res = device_call(Device::Printer, PRINT_TIMEOUT, move || hw.print_receipt(&text)).await;
     match res {
         Ok(()) => Json(json!({ "ok": true, "ym": report.date, "msg": format!("Měsíční uzávěrka za {} odeslána na tiskárnu.", report.date) })).into_response(),
         Err(e) => {
@@ -4361,11 +4337,10 @@ async fn api_hw_test_printer(
     if let Err(e) = candidate.validate() {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
-    let res = tokio::task::spawn_blocking(move || {
+    let res = device_call(Device::Printer, PRINT_TIMEOUT, move || {
         crate::hardware::windows_shop::test_printer(&candidate, &shop_name)
     })
-    .await
-    .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    .await;
     match res {
         Ok(()) => Json(json!({"ok": true, "msg": "Zkušební účtenka odeslána na tiskárnu."})).into_response(),
         Err(e) => {
@@ -4392,11 +4367,10 @@ async fn api_hw_test_drawer(
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
     let pin = candidate.drawer_pin;
-    let res = tokio::task::spawn_blocking(move || {
+    let res = device_call(Device::Drawer, DRAWER_TIMEOUT, move || {
         crate::hardware::windows_shop::test_drawer(&candidate)
     })
-    .await
-    .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Printer(e.to_string())));
+    .await;
     match res {
         Ok(()) => Json(json!({
             "ok": true,
@@ -4439,11 +4413,10 @@ async fn api_hw_test_pole(
     let l2 = req.line2.unwrap_or_else(|| "Celkem: 123,45 Kč".into());
     let proto = candidate.pole_protocol.clone();
     let cp = candidate.effective_pole_codepage().to_string();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = device_call(Device::Pole, POLE_TIMEOUT, move || {
         crate::hardware::windows_shop::test_pole(&candidate, &l1, &l2)
     })
-    .await
-    .unwrap_or_else(|e| Err(crate::hardware::HardwareError::Serial(e.to_string())));
+    .await;
     match res {
         Ok(port) => Json(json!({
             "ok": true,
