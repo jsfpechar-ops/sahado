@@ -807,3 +807,49 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   #grid { gap: 10px; padding: 10px; }
 }
 @media (max-height: 560px) { .strip-hint { font-size: 1rem; } }
+
+/* Goods groups: separate buttons, one colour each (all eight differ), the chosen one framed in white and black. */
+.pos-body { --foot: 84px; }
+.groups { gap: 12px; padding: 12px 16px; background: #c3ccd8; border-top: 3px solid #334155; }
+#groups button { border-radius: 12px; border: 3px solid transparent; min-width: 0; padding: 0 6px; font-size: 1.2rem; line-height: 1.15; }
+#groups button:nth-child(7) { background: #475569; }
+#groups button:nth-child(8) { background: #a21caf; }
+#groups button.on { border-color: #fff; box-shadow: 0 0 0 4px #0f172a; }
+#groups button.on::before { display: none; }
+/* More than five groups: two rows, so every name fits. */
+#groups:has(button:nth-child(6)) { display: grid; grid-template-columns: repeat(4, 1fr); height: 131px; overflow: visible; }
+#groups:has(button:nth-child(6)) button { height: auto; min-height: 44px; }
+@media (max-width: 1100px) {
+  .groups { padding: 12px 14px; }
+  #groups button { font-size: 1.1rem; }
+}
+@media (max-height: 700px) {
+  .pos-body { --foot: 64px; }
+  .groups { padding: 8px 10px; gap: 10px; }
+  #groups button { font-size: 1rem; }
+  #groups:has(button:nth-child(6)) { height: 117px; }
+}
+@media (max-height: 560px) {
+  /* No room for two rows here: one row that slides sideways. */
+  .pos-body { --foot: 60px; }
+  #groups:has(button:nth-child(6)) { display: flex; height: var(--foot); overflow-x: auto; }
+  #groups:has(button:nth-child(6)) button { flex: 1 0 auto; min-width: 96px; padding: 0 10px; }
+}
+@media (max-width: 700px) and (min-height: 561px) {
+  #groups:has(button:nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; height: auto; }
+  #groups:has(button:nth-child(4)) button { height: 48px; }
+}
+/* Order lines: name | VAT | price in straight columns, whatever the length of the name.
+   A discount goes under the name, so it never pushes the VAT out of its column. */
+.row-left { flex: 1 1 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
+.row-vat { min-width: 44px; text-align: center; }
+.row-disc-tag { grid-column: 1; justify-self: start; }
+.row-right .row-price { min-width: 108px; text-align: right; }
+@media (max-width: 1100px) {
+  /* Narrow order: the VAT sits under the name, so the name keeps the whole width. */
+  .row-left { grid-template-columns: auto minmax(0, 1fr); gap: 2px 6px; }
+  .row-left .row-label { grid-column: 1 / -1; }
+  .row-vat { min-width: 40px; padding: 1px 4px; }
+  .row-disc-tag { grid-column: 2; }
+  .row-right .row-price { min-width: 88px; margin-right: 6px; }
+}

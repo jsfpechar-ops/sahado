@@ -960,3 +960,42 @@ test("self-signed matching-CN certificate is rejected in setup and preserves the
   await setup.close();
   assert.deepEqual(c.errors, [], "JavaScript errors");
 });
+
+test("order lines keep the VAT and prices in straight columns, and eight groups all fit in their own colour", async () => {
+  const other = await startApp({ eetUrl: eet.url });
+  const oc = await openCashier(other, { viewport: { width: 1280, height: 800 } });
+  try {
+    const { page } = oc;
+    const groups = ["Oblečení", "Boty", "Doplňky", "Hračky", "Potraviny", "Nápoje", "Drogerie", "Ostatní zboží"];
+    const labels = ["Trička", "Spodní prádlo pánské", "Boty"];
+    const all = (await other.get("/api/admin/buttons")).buttons;
+    const saved = await other.post("/api/admin/buttons", { buttons: all.slice(0, 10).map((b, i) => ({
+      ...b, label: labels[i] || b.label, group: groups[Math.max(0, i - 2)], vat_rate: [21, 12, 0][i % 3], active: true })) });
+    assert.equal(saved.status, 200, saved.error);
+    await page.reload();
+    await page.waitForSelector("#groups button");
+    for (const [price, pos] of [["250", 1], ["2990", 2], ["35", 3]]) await oc.add(price, pos);
+    await page.click(".cart .row:nth-child(1) .row-disc");
+    await page.click('.disc-preset[data-pct="20"]');
+    await page.click("#disc-apply");
+    await page.waitForSelector(".row-disc-tag");
+    for (const [width, height] of [[1280, 800], [1366, 768], [1024, 768], [800, 600], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      const seen = await page.evaluate(() => {
+        const edges = (sel, side) => new Set([...document.querySelectorAll(sel)].map((e) => Math.round(e.getBoundingClientRect()[side]))).size;
+        const buttons = [...document.querySelectorAll("#groups button")];
+        return {
+          vat: edges(".cart .row-vat", "left"), price: edges(".cart .row-price", "right"),
+          colours: new Set(buttons.map((b) => getComputedStyle(b).backgroundColor)).size,
+          cut: buttons.filter((b) => b.scrollWidth > b.clientWidth + 1).map((b) => b.textContent),
+          small: buttons.filter((b) => b.offsetHeight < 44).length,
+        };
+      });
+      assert.deepEqual(seen, { vat: 1, price: 1, colours: 8, cut: [], small: 0 }, `${width}x${height}`);
+    }
+    assert.deepEqual(oc.errors, [], "JavaScript errors");
+  } finally {
+    await oc.browser.close();
+    await other.stop();
+  }
+});
