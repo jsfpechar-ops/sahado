@@ -1759,7 +1759,6 @@ function nextNewGoods(groupName) {
     group: groupName,
     vat_rate: vatRates[0] ?? 21,
     typical_max_czk: 5000,
-    recycling_fee_hale: 0,
     active: true,
     image: "",
   };
@@ -1939,7 +1938,6 @@ $("g-save").onclick = async () => {
       group,
       vat_rate: Number(document.querySelector("#g-vat .on").dataset.rate),
       typical_max_czk: parseInt($("g-max").value.replace(/\s/g, ""), 10) || editedGoods.typical_max_czk,
-      recycling_fee_hale: 0,
       addon_id: addonId,
       active: $("g-active").checked,
       image: picture,
