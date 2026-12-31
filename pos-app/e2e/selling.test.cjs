@@ -1003,7 +1003,7 @@ test("tapping a goods group presses in, switches at once and never delays or los
     await page.reload();
     await page.waitForSelector("#groups button");
     const tab = (n) => page.locator(`#groups button[data-group="${n}"]`);
-    const scale = () => tab("Boty").evaluate((e) => new DOMMatrix(getComputedStyle(e).transform).a);
+    const scale = () => tab("Boty").evaluate((e) => Number(getComputedStyle(e).scale) || 1);
     const box = await tab("Boty").boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();
@@ -1013,7 +1013,7 @@ test("tapping a goods group presses in, switches at once and never delays or los
     await page.mouse.up();
     assert.equal(await page.textContent("#groups .on"), "Boty");
     assert.equal(await tab("Boty").getAttribute("aria-pressed"), "true");
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(500);
     assert.equal(await scale(), 1, "comes back");
 
     // The goods of the new group work in the very same moment.

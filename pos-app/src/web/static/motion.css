@@ -1,0 +1,68 @@
+/* How every button answers the finger, on all screens: in at once, back with a small spring.
+   Zero specificity (:where), so any screen can still set its own --press. "scale" is used
+   instead of "transform", so nothing here can move a button from its place.
+   motion.js adds data-pressed, so even the shortest tap is seen. */
+:root { --back: .42s cubic-bezier(.2, .9, .3, 1.2); }
+@supports (transition-timing-function: linear(0, 1)) {
+  :root { --back: .42s linear(0, 0.049, 0.168, 0.326, 0.494, 0.655, 0.795, 0.909, 0.995, 1.054, 1.089, 1.105, 1.106, 1.097, 1.082, 1.064, 1.047, 1.03, 1.016, 1.005, 0.997, 0.992, 1); }
+}
+:where(button, summary, a[href], input[type="checkbox"], input[type="radio"], input[type="file"], select) {
+  --press: .95;
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  transition: scale var(--back), filter .2s ease-out, background-color .16s ease-out, border-color .16s ease-out, color .16s ease-out;
+}
+:where(button, summary, a[href], input[type="checkbox"], input[type="radio"], input[type="file"], select):where(:active, [data-pressed]):where(:not(:disabled)) {
+  scale: var(--press); filter: brightness(.9); transition: scale .06s ease-out; /* the shade changes in the very first picture */
+}
+/* Wide things move less, so the edge travels about as far as on a small button. */
+:where(.pill, .g, .sku-tile, .gk-keypad button, .czk-note, #groups button, .checkout-methods button, .modal-actions button) { --press: .96; }
+:where(.gk-pay-bar, .checkout-confirm, #btn-drawer, .more, summary) { --press: .98; }
+:where(.czk-coin, .topbar-icon-btn, .lang-switch button, .hw-alert-close, .row-del, .chk input) { --press: .9; }
+/* A list that opens under the finger must not move, and a link inside a sentence cannot: they only darken. */
+:where(select) { --press: 1; }
+/* Darkening is not seen on the dark ribbon: it lights up there. */
+:where(.pos-topbar) :where(button, a[href]):where(:active, [data-pressed]):where(:not(:disabled)) { filter: brightness(1.35); }
+/* The whole line of a switch can be tapped: its switch answers. */
+:where(label.switch:active, label.chk:active) :where(input) { scale: .95; transition-duration: .06s; }
+
+/* Switch: the knob slides, and grows a little under the finger. */
+.sui input.sw::before { transition: translate var(--back), width .16s ease-out, background-color .16s ease-out; }
+.sui input.sw:checked::before { translate: 32px 0; }
+.sui .switch:active input.sw::before, .sui input.sw[data-pressed]::before { width: 38px; }
+.sui .switch:active input.sw:checked::before, .sui input.sw[data-pressed]:checked::before { translate: 26px 0; }
+/* The arrow of an opened line turns. */
+.sui summary > .ic:last-child { transition: transform .3s cubic-bezier(.2, .8, .2, 1); }
+
+/* The highlight that slides from the old choice to the new one (motion.js). It exists only while
+   it moves; at rest the chosen button is drawn by its own style, exactly as without it. */
+.seg, #groups, .checkout-methods, .disc-mode, .lang-switch { position: relative; isolation: isolate; }
+.slide-hl, .slide-plate { position: absolute; left: 0; top: 0; margin: 0; box-sizing: border-box; pointer-events: none; }
+.slide-hl { z-index: -1; }
+.slide-plate { z-index: -1; min-width: 0; min-height: 0; }
+/* The glass edge, seen only on the way. */
+.slide-hl::after {
+  content: ""; position: absolute; inset: -2px; border-radius: inherit; opacity: 0;
+  box-shadow: 0 6px 16px rgba(15,23,42,.22), inset 0 0 0 1px rgba(255,255,255,.35);
+}
+/* The moving highlight passes over the edge of the bar. */
+.sui .seg.glass::before, .sui .seg.glass::after { z-index: -2; }
+.seg .slide-hl { background: var(--surface); border: 2px solid var(--accent); border-radius: 24px; }
+.sui .seg:has(> .slide-hl) .on { background: none; border-color: transparent; }
+.pm-pill.slide-hl::before { content: none; }
+:is(.checkout-methods, .disc-mode):has(> .slide-hl) > .pm-pill[data-slide] { background: none; border-color: transparent; box-shadow: none; transition: scale var(--back), color .1s ease-out; }
+/* Groups and flags keep their own colour, only the frame travels: above them. */
+#groups .slide-hl, .lang-switch .slide-hl { z-index: 1; }
+#groups .slide-hl { border: 3px solid #fff; border-radius: 12px; box-shadow: 0 0 0 4px #0f172a; }
+#groups:has(> .slide-hl) button.on { border-color: transparent; box-shadow: none; }
+.lang-switch .slide-hl { border: 2px solid #37bbf5; border-radius: 5px; }
+.pos-topbar .lang-switch .slide-hl { border-color: #7dd3fc; border-radius: 10px; }
+.lang-switch:has(> .slide-hl) button.on { border-color: transparent; }
+#groups .slide-hl::after, .lang-switch .slide-hl::after { content: none; }
+/* The frame is handed over in one step, or it would blink. */
+#groups button, .lang-switch button, .pm-pill, .seg button { transition: scale var(--back), filter .2s ease-out, color .1s ease-out, opacity .16s ease-out; }
+:is(#groups button, .lang-switch button, .pm-pill, .seg button):is(:active, [data-pressed]):not(:disabled) { transition: scale .06s ease-out; }
+
+/* Movement switched off in Windows: buttons only change their shade. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scale: none !important; transition-duration: 0s !important; }
+}

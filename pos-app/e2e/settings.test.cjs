@@ -514,3 +514,108 @@ test("a discount and company details survive a trip to settings, and the full sh
     await c.browser.close();
   }
 });
+
+test("renaming a group keeps the other changes in the goods window", async () => {
+  const other = await startApp({ scannerMode: "keyboard_wedge" });
+  try {
+    const s = await open("/admin#zbozi", { on: other });
+    const { page } = s;
+    const at = (list, position) => list.find((b) => b.position === position);
+    const { buttons } = await other.get("/api/admin/buttons");
+    const goods = buttons.filter((b) => b.active)[0];
+    assert.equal((await other.post("/api/admin/buttons", { buttons: [{ ...goods, group: "Pečivo" }] })).status, 200);
+    await page.reload();
+    await page.click(`#goods-list button[data-pos="${goods.position}"]`);
+    await page.fill("#g-label", "Chleb");
+    await page.click('#g-vat button[data-rate="12"]');
+    await page.click("#goods-modal summary.more");
+    await page.click("#g-rename-open");
+    await page.fill("#g-rename-input", "Pekárna");
+    await page.click("#g-rename-save");
+    await page.waitForFunction(() => /přejmenovaná/.test(document.getElementById("g-rename-say").textContent));
+    assert.equal(at((await other.get("/api/admin/buttons")).buttons, goods.position).group, "Pekárna");
+    assert.equal(await page.inputValue("#g-label"), "Chleb", "nothing typed is lost");
+    assert.equal(await page.inputValue("#g-group"), "Pekárna");
+    await page.click("#g-save");
+    await page.waitForSelector("#goods-modal", { state: "hidden" });
+    const saved = at((await other.get("/api/admin/buttons")).buttons, goods.position);
+    assert.deepEqual([saved.label, saved.vat_rate, saved.group], ["Chleb", 12, "Pekárna"]);
+
+    // Back in the browser closes the window together with its page.
+    await page.evaluate(() => { location.hash = "nastaveni"; });
+    await page.evaluate(() => { location.hash = "zbozi"; });
+    await page.click(`#goods-list button[data-pos="${goods.position}"]`);
+    await page.goBack();
+    await page.waitForSelector("#goods-modal", { state: "hidden" });
+    assert.deepEqual(s.errors, []);
+    await s.close();
+  } finally { await other.stop(); }
+});
+
+test("devices: a search changes nothing by itself and a good test does not hide that a device is not saved", async () => {
+  const other = await startApp({ scannerMode: "none" });
+  try {
+    const { presets } = await other.get("/api/admin/hardware");
+    const usb = { serial_number: null, usb_vid: 1659, usb_pid: 8963, usb_location: "1-2" };
+    const scan = { platform: "windows", presets, windows_printers: [], serial_ports: [
+      { ...usb, port_name: "COM4", display_label: "COM4 displej", suggested_role: "pole" },
+      { ...usb, usb_vid: 1, port_name: "COM7", display_label: "COM7 čtečka", suggested_role: "scanner" }] };
+    const s = await open("/admin#tiskarna", { on: other });
+    const { page } = s;
+    await page.route("**/api/admin/hardware/scan", (r) => r.fulfill({ json: scan }));
+    await page.route("**/api/admin/hardware/test-printer", (r) => r.fulfill({ json: { ok: true } }));
+    const states = () => page.locator('[id^="hw-state-"]').allTextContents();
+    await page.reload();
+    await page.waitForTimeout(700);
+    await page.click("#hw-row-open-drawer");
+    await page.click("#hw-back");
+    assert.ok(!(await states()).join().includes("není uložená"), `nobody changed anything: ${await states()}`);
+
+    scan.serial_ports = [];
+    scan.windows_printers = [{ name: "EPSON TM-T20III", likely_pos: true, is_offline: false }];
+    await page.click("#hw-btn-scan");
+    await page.click("#hw-btn-test-printer");
+    await page.waitForTimeout(300);
+    await page.click("#hw-back");
+    const printer = await page.locator("#hw-state-printer").textContent();
+    assert.match(printer, /Vyjel papír\?/);
+    assert.match(printer, /Změna není uložená/);
+    assert.deepEqual(s.errors, []);
+    await s.close();
+  } finally { await other.stop(); }
+});
+
+test("a display without a port does not block saving another device", async () => {
+  const other = await startApp({ scannerMode: "none", polePort: "" });
+  try {
+    const { hardware } = await other.get("/api/admin/hardware");
+    assert.deepEqual([hardware.pole_transport, hardware.pole_port], ["serial", ""]);
+    const saved = await other.post("/api/admin/hardware", { scanner_mode: "keyboard_wedge" });
+    assert.equal(saved.status, 200, JSON.stringify(saved));
+    assert.equal((await other.post("/api/admin/hardware", { pole_transport: "serial", pole_port: "" })).status, 400, "the display itself needs one");
+  } finally { await other.stop(); }
+});
+
+test("an unfinished order with scanned goods comes back, and one that cannot says so", async () => {
+  const c = await openCashier(app);
+  try {
+    const { page } = c;
+    assert.deepEqual((await app.get("/api/config")).vat_rates, [21, 12, 0]);
+    const reload = async (vat) => {
+      await c.add("50");
+      await page.evaluate((v) => {
+        const d = JSON.parse(localStorage.getItem("pos_draft_cart"));
+        d.cart = [{ ...d.cart[0], barcode: "8590000000017", vat_rate: v }];
+        const text = JSON.stringify(d);
+        addEventListener("pagehide", () => localStorage.setItem("pos_draft_cart", text));
+      }, vat);
+      await page.reload();
+      await page.waitForSelector("#grid button");
+      await page.waitForTimeout(300);
+      return { cart: (await c.cart()).length, toast: await page.textContent("#toast") };
+    };
+    assert.deepEqual(await reload(12), { cart: 1, toast: "Nedokončený nákup je zpátky." });
+    assert.deepEqual(await reload(17), { cart: 0, toast: "Nedokončený nákup nejde obnovit. Zadejte ho znovu." });
+    assert.deepEqual(c.errors, []);
+  } finally { await c.browser.close(); }
+});

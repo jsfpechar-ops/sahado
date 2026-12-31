@@ -422,6 +422,7 @@ test("U03: selected, inactive and warning colours meet WCAG AA, and the selected
     }));
     assert.deepEqual(afterClick, { cash: "false", card: "true" });
     await page.click("#pm-cash");
+    await page.waitForFunction(() => !document.querySelector(".slide-hl, [data-pressed]")); // the colours at rest
 
     await page.addScriptTag({ content: `window.__colour = ${COLOUR_PROBE.toString()};` });
     const probeNew = (tag, cls, parentId) => page.evaluate(([t, k, p]) => {
@@ -643,6 +644,7 @@ test("daily receipts align every column across normal, storno and stornováno ro
     const lastNo = (await app.get("/api/receipts?limit=5")).receipts.find((r) => !r.is_storno && r.payment_method === "cash").receipt_no;
     await c.pickStorno(lastNo);
     // Check storno modal primary button meets 44px touch height.
+    await page.waitForTimeout(500); // it was just tapped: measure it at rest, not pressed in
     const showBox = await page.locator("#storno-show").boundingBox();
     assert.ok(showBox.height >= 43.5, `#storno-show height ${showBox.height}px < 44px`);
     await c.confirmStorno();
@@ -741,7 +743,7 @@ test("every button answers a press at once and comes back, on the sales screen a
     const press = async (sel) => {
       const el = page.locator(sel).first();
       await el.scrollIntoViewIfNeeded();
-      const look = () => el.evaluate((e) => { const s = getComputedStyle(e); return s.transform === "none" ? 1 : new DOMMatrix(s.transform).a; });
+      const look = () => el.evaluate((e) => { const s = getComputedStyle(e); return s.scale === "none" ? 1 : Number(s.scale); });
       const r = await el.boundingBox();
       await page.mouse.move(r.x + r.width / 2, r.y + r.height / 2);
       await page.mouse.down();
@@ -749,7 +751,7 @@ test("every button answers a press at once and comes back, on the sales screen a
       const down = await look();
       await page.mouse.move(1, 1); // lifted elsewhere: nothing is pressed
       await page.mouse.up();
-      await page.waitForTimeout(220);
+      await page.waitForTimeout(500);
       if (!(down < 1) || (await look()) !== 1) silent.push(`${sel}: ${down}`);
     };
     for (const sel of ["#grid button", '.gk-keypad [data-k="5"]', '.gk-keypad [data-k="clear"]', "#btn-drawer", "#btn-printer-toggle", "#btn-sound", 'a[href="/admin"]', "#btn-storno", "#btn-fullscreen", ".lang-switch button", "#btn-park"]) await press(sel);

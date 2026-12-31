@@ -116,10 +116,9 @@ a.topbar-icon-btn { text-decoration: none; }
   background: #fff; border: 2px solid #94a3b8; border-radius: 8px;
   box-shadow: 0 2px 4px rgba(15,23,42,.10);
   cursor: pointer; overflow: hidden; text-align: left;
-  transition: transform .05s, border-color .1s, box-shadow .1s;
 }
 .sku-tile:hover { border-color: #1d4ed8; box-shadow: 0 3px 8px rgba(15,23,42,.18); }
-.sku-tile:active { transform: scale(.98); background: #f1f5f9; }
+.sku-tile:active { background: #f1f5f9; }
 .sku-vat { align-self: flex-end; font-size: .78rem; font-weight: 700; color: #1e293b; background: #e2e8f0; border: 1px solid #cbd5e1; padding: 2px 7px; border-radius: 5px; }
 .sku-lbl {
   margin: 6px -8px 0; padding: 6px 8px; font-size: .95rem; font-weight: 700; line-height: 1.2;
@@ -225,6 +224,7 @@ a.topbar-icon-btn { text-decoration: none; }
 .gk-keypad button.gk-op:hover { background: #cbd5e1; }
 .gk-keypad button.gk-clr { background: #fee2e2; color: #b91c1c; font-size: 1.6rem; font-weight: 800; }
 .gk-keypad button.gk-clr:hover { background: #fecaca; }
+.gk-keypad button.gk-clr:active { background: #fca5a5; }
 .gk-keypad button.gk-zero { grid-column: span 2; }
 
 .gk-pay-bar {
@@ -310,9 +310,7 @@ a.topbar-icon-btn { text-decoration: none; }
   width: 58px; height: 58px; border-radius: 50%; cursor: pointer;
   font-size: 1.15rem; font-weight: 700; display: flex; align-items: center; justify-content: center;
   box-shadow: 0 2px 5px rgba(0,0,0,.18), inset 0 1px 2px rgba(255,255,255,.7);
-  transition: transform .06s;
 }
-.czk-coin:active { transform: scale(.93); }
 .coin-steel { background: radial-gradient(circle at 35% 30%, #f5f7fa, #b8c0ca); border: 2px solid #96a0ac; color: #2d343d; }
 .coin-copper { background: radial-gradient(circle at 35% 30%, #f0bfa0, #b86f42); border: 2px solid #94522b; color: #3a1c0a; }
 .coin-brass { background: radial-gradient(circle at 35% 30%, #f9e39d, #c89f38); border: 2px solid #a47e1f; color: #3c2c05; }
@@ -323,9 +321,7 @@ a.topbar-icon-btn { text-decoration: none; }
   height: 62px; border-radius: 5px; border: 1px solid rgba(0,0,0,.14); cursor: pointer;
   display: flex; align-items: baseline; justify-content: center; gap: 4px;
   box-shadow: 0 2px 5px rgba(0,0,0,.12), inset 0 0 0 3px rgba(255,255,255,.35);
-  transition: transform .06s;
 }
-.czk-note:active { transform: scale(.97); }
 .note-val { font-size: 1.45rem; font-weight: 800; }
 .note-cur { font-size: .8rem; font-weight: 600; opacity: .8; }
 .note-100 { background: linear-gradient(135deg, #c7e6dd, #8bc4b3); color: #164438; }
@@ -816,13 +812,6 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 #groups button:nth-child(8) { background: #a21caf; }
 #groups button.on { border-color: #fff; box-shadow: 0 0 0 4px #0f172a; }
 #groups button.on::before { display: none; }
-/* Pressing: the button goes in under the finger at once and comes back softly. */
-#groups button { transition: transform .14s ease-out, border-color .14s ease-out, box-shadow .14s ease-out; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
-#groups button:active { transform: scale(.94); transition-duration: .04s; }
-@media (prefers-reduced-motion: reduce) {
-  #groups button { transition: none; }
-  #groups button:active { transform: none; }
-}
 /* More than five groups: two rows, so every name fits. */
 #groups:has(button:nth-child(6)) { display: grid; grid-template-columns: repeat(4, 1fr); height: 131px; overflow: visible; }
 #groups:has(button:nth-child(6)) button { height: auto; min-height: 44px; }
@@ -845,23 +834,4 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 @media (max-width: 700px) and (min-height: 561px) {
   #groups:has(button:nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; height: auto; }
   #groups:has(button:nth-child(4)) button { height: 48px; }
-}
-
-/* Every button answers the finger the same way: in at once, back softly. Only the pressed button moves. */
-.pos-topbar button, .pos-topbar a, .gk-pay-bar, .checkout-confirm, .cart-clear-btn, .row-disc, .row-del, .rcv-tool, .pm-pill,
-.checkout-close, #btn-drawer, .modal-box button, .modal-box a.primary, .gk-keypad button {
-  transition: transform .14s ease-out, background-color .14s ease-out, border-color .14s ease-out; touch-action: manipulation;
-}
-.pos-topbar button:active:not(:disabled), .pos-topbar a:active, .cart-clear-btn:active:not(:disabled), .row-disc:active, .row-del:active,
-.rcv-tool:active, .pm-pill:active, .checkout-close:active, .modal-box button:active:not(:disabled), .modal-box a.primary:active {
-  transform: scale(.94); transition-duration: .04s;
-}
-/* The big ones move less, so they feel the same under the finger. */
-.gk-pay-bar:active:not(:disabled), .checkout-confirm:active:not(:disabled), #btn-drawer:active:not(:disabled) { transform: scale(.98); transition-duration: .04s; }
-#btn-pay:active:not(:disabled), .checkout-confirm:active:not(:disabled) { background: #14532d; }
-#grid .sku-tile:active { transform: scale(.96); }
-.gk-keypad button:active { transform: scale(.96); transition-duration: .04s; }
-.gk-keypad button.gk-clr:active { background: #fca5a5; }
-@media (prefers-reduced-motion: reduce) {
-  .pos-body button:active, .pos-body a:active, #grid .sku-tile:active { transform: none !important; }
 }
