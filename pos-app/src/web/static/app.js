@@ -1908,9 +1908,13 @@ function updatePayModal() {
   slideChoice(document.querySelector(".checkout-methods"));
   $("qr-pad").classList.toggle("hidden", p.method !== "qr");
   if (p.method === "qr" && p.qrAmountHale !== total) reserveQr(p);
+  const qrWaiting = p.method === "qr" && !p.qrNo;
+  const qrReserveFailed = qrWaiting && p.qrReserveFailed === total;
   const qrReady = syncQrPicture(
     p.method === "qr" && p.qrNo ? `${total}|${p.qrNo}` : "",
-    `/api/qr-payment?amount_hale=${total}&vs=${p.qrNo}`
+    `/api/qr-payment?amount_hale=${total}&vs=${p.qrNo}`,
+    qrWaiting && !qrReserveFailed,
+    qrReserveFailed
   );
   $("pay-confirm").textContent = p.method === "qr" ? "PENÍZE PŘIŠLY, POTVRDIT" : "POTVRDIT PLATBU";
   $("received").textContent = fmtPriceInput(p.received);
@@ -1943,7 +1947,7 @@ $("pm-card").onclick = () => {
 // that request has loaded the confirm button stays off; a failed picture offers a retry.
 // Every new request, and every return to QR, asks the server again under a new address.
 let qrPictureSeq = 0;
-function syncQrPicture(token, url) {
+function syncQrPicture(token, url, reserving, reserveFailed) {
   const img = $("qr-code");
   if (img.dataset.qrToken !== token) {
     img.dataset.qrToken = token;
@@ -1955,10 +1959,14 @@ function syncQrPicture(token, url) {
   const ready = !!token && img.dataset.qrReady === img.dataset.qrSrc && img.complete && img.naturalWidth > 0;
   const failed = !!token && img.dataset.qrFailed === img.dataset.qrSrc;
   img.style.visibility = ready ? "visible" : "hidden";
-  $("qr-status").textContent = failed ? "QR kód se nepodařilo načíst" : "Načítám QR kód…";
-  $("qr-status").classList.toggle("err", failed);
-  $("qr-status").classList.toggle("hidden", !token || ready);
-  $("qr-retry").classList.toggle("hidden", !failed);
+  const status = failed ? "QR kód se nepodařilo načíst"
+    : reserveFailed ? "QR kód se nepodařilo vytvořit."
+    : (token || reserving) ? "Načítám QR kód…" : "";
+  const bad = failed || reserveFailed;
+  $("qr-status").textContent = status;
+  $("qr-status").classList.toggle("err", bad);
+  $("qr-status").classList.toggle("hidden", !status || ready);
+  $("qr-retry").classList.toggle("hidden", !bad);
   return ready;
 }
 // Only the address the picture was asked for under counts: an older request finishing late changes nothing.
@@ -1975,6 +1983,11 @@ $("qr-code").addEventListener("error", () => {
   if (state.pendingPay) updatePayModal();
 });
 $("qr-retry").onclick = () => {
+  const p = state.pendingPay;
+  if (p && !p.qrNo) {
+    reserveQr(p);
+    return;
+  }
   $("qr-code").dataset.qrToken = "";
   updatePayModal();
 };
@@ -1986,6 +1999,12 @@ async function reserveQr(p) {
   p.qrNo = null;
   p.qrAmountHale = amountHale;
   p.qrPending = amountHale;
+  p.qrReserveFailed = null;
+  const failed = () => {
+    if (state.pendingPay !== p || p.qrAmountHale !== amountHale) return;
+    p.qrReserveFailed = amountHale;
+    updatePayModal();
+  };
   updatePayModal();
   try {
     // Atomically reserve a unique bank variable symbol bound to this exact amount.
@@ -1997,6 +2016,7 @@ async function reserveQr(p) {
     const d = await r.json();
     if (!r.ok) {
       toast(d.error || "Nepodařilo se připravit QR kód.", true);
+      failed();
       return;
     }
     if (state.pendingPay === p && p.qrAmountHale === amountHale) {
@@ -2005,6 +2025,7 @@ async function reserveQr(p) {
     }
   } catch (e) {
     toast("Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
+    failed();
   } finally {
     if (p.qrPending === amountHale) p.qrPending = null;
   }
