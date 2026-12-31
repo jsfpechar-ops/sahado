@@ -124,7 +124,7 @@
 
   <aside id="panel" class="pos-right">
     <div class="cart-header">
-      <div class="cart-header-total">Celkem: <b id="display-line2">0,00 Kč</b><span id="item-count" class="cart-count">0 položek</span></div>
+      <div class="cart-header-total">Celkem: <b id="display-line2">0,00 Kč</b><span id="item-count" class="cart-count">0 kusů</span></div>
       <div class="cart-header-right">
         <button id="btn-park" class="cart-clear-btn" title="Odložit nákup / ukázat odložené nákupy" aria-label="Odložit nákup nebo ukázat odložené nákupy">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -310,6 +310,45 @@
       <button type="button" id="disc-clear" class="ghost hidden">Zrušit slevu</button>
       <button type="button" id="disc-cancel" class="ghost" data-back>Zpět</button>
       <button type="button" id="disc-apply" class="primary" disabled>Použít slevu</button>
+    </div>
+  </div>
+</div>
+
+<div id="qty-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="qty-title" data-initial="qty-value">
+  <div class="modal-box disc-modal-box qty-sheet">
+    <div class="disc-head">
+      <h2 id="qty-title">Počet kusů</h2>
+      <div id="qty-item" class="disc-item"></div>
+    </div>
+    <div class="qty-input-row">
+      <button type="button" id="qty-minus" class="ghost qty-step-btn" aria-label="Odebrat 1 kus">
+        <svg class="qty-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/></svg>
+      </button>
+      <input id="qty-value" inputmode="numeric" placeholder="1" aria-label="Počet kusů">
+      <button type="button" id="qty-plus" class="ghost qty-step-btn" aria-label="Přidat 1 kus">
+        <svg class="qty-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+      </button>
+    </div>
+    <div id="qty-preview" class="disc-preview"></div>
+    <div class="disc-keypad" id="qty-keypad">
+      <button type="button" data-qk="7">7</button>
+      <button type="button" data-qk="8">8</button>
+      <button type="button" data-qk="9">9</button>
+      <button type="button" data-qk="4">4</button>
+      <button type="button" data-qk="5">5</button>
+      <button type="button" data-qk="6">6</button>
+      <button type="button" data-qk="1">1</button>
+      <button type="button" data-qk="2">2</button>
+      <button type="button" data-qk="3">3</button>
+      <button type="button" data-qk="clear" class="disc-key-op">C</button>
+      <button type="button" data-qk="0">0</button>
+      <button type="button" data-qk="back" class="disc-key-op" aria-label="Smazat znak">
+        <svg class="qty-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"/><path d="m12 9 6 6"/><path d="m18 9-6 6"/></svg>
+      </button>
+    </div>
+    <div class="modal-actions">
+      <button type="button" id="qty-cancel" class="ghost" data-back>Zpět</button>
+      <button type="button" id="qty-apply" class="primary">Potvrdit</button>
     </div>
   </div>
 </div>
