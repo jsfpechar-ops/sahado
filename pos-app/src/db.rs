@@ -1514,6 +1514,14 @@ enum AddonCsvColumn {
     Id(usize),
 }
 
+impl AddonCsvColumn {
+    fn index(self) -> usize {
+        match self {
+            Self::Name(col) | Self::Id(col) => col,
+        }
+    }
+}
+
 /// Ids of the add-ons with exactly this name. Names are stored trimmed and compared exactly.
 fn addon_ids_named(conn: &Connection, name: &str) -> DbResult<Vec<i64>> {
     let mut stmt = conn.prepare("SELECT id FROM addons WHERE name = ?1 ORDER BY id LIMIT 2")?;
@@ -1528,7 +1536,11 @@ fn addon_ids_named(conn: &Connection, name: &str) -> DbResult<Vec<i64>> {
 /// UTF-8 BOM, optional header row, Czech decimal commas, and optional price/position).
 /// An `addon_name` column (found by the header) links the add-on with that exact name on this
 /// register, and an empty cell clears it. A name shared by several add-ons is refused. A legacy
-/// `addon_id` column is still read. Without either column the barcode keeps its current add-on.
+/// `addon_id` column is still read, but only when the header has no `addon_name` column: if both
+/// are present, `addon_name` takes precedence and `addon_id` is ignored. A row shorter than the
+/// add-on column is skipped with an error rather than read as a blank cell. Without either column
+/// the barcode keeps its current add-on. The header is the first non-empty line that is not a
+/// `#` comment, so blank or comment lines above it are allowed.
 /// An empty fee cell keeps the saved fee while the add-on stays linked, so the legacy fee
 /// survives for rollback.
 pub fn import_barcodes_csv(
@@ -1537,8 +1549,12 @@ pub fn import_barcodes_csv(
     rates: &VatRates,
 ) -> DbResult<BarcodeCsvImportResult> {
     let text = csv_text.strip_prefix('\u{FEFF}').unwrap_or(csv_text);
-    let first_non_empty = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let delim = if first_non_empty.contains(';') { ';' } else { ',' };
+    let first_content = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap_or("");
+    let delim = if first_content.contains(';') { ';' } else { ',' };
 
     let mut imported = 0usize;
     let mut skipped = 0usize;
@@ -1546,6 +1562,7 @@ pub fn import_barcodes_csv(
     // Add-on column from the header. Without one, an import keeps the add-on each
     // barcode already has, so files from older exports stay safe.
     let mut addon_col: Option<AddonCsvColumn> = None;
+    let mut header_checked = false;
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (idx, raw_line) in text.lines().enumerate() {
@@ -1558,7 +1575,9 @@ pub fn import_barcodes_csv(
         let code = cols.first().map(|s| s.trim()).unwrap_or("");
         // Skip header row automatically.
         let lower0 = code.to_ascii_lowercase();
-        if idx == 0
+        let is_first_content_line = !header_checked;
+        header_checked = true;
+        if is_first_content_line
             && matches!(
                 lower0.as_str(),
                 "code" | "ean" | "kod" | "kód" | "barcode" | "carovy_kod" | "čárový kód"
@@ -1641,6 +1660,13 @@ pub fn import_barcodes_csv(
                 }
             }
         };
+        if addon_col.is_some_and(|c| c.index() >= cols.len()) {
+            skipped += 1;
+            if errors.len() < 20 {
+                errors.push(format!("řádek {line_no}: chybí sloupec příplatku"));
+            }
+            continue;
+        }
         let addon_id = match addon_col {
             None => lookup_barcode(&tx, code)?.and_then(|saved| saved.addon_id),
             Some(AddonCsvColumn::Name(col)) => {
@@ -1717,6 +1743,12 @@ pub fn import_barcodes_csv(
 fn csv_escape_semi(s: &str) -> String {
     // P2-7: drop leading spreadsheet formula characters, matching mailer::csv_text.
     let s = s.trim_start_matches(['=', '+', '-', '@', '\t', '\r']);
+    csv_quote_semi(s)
+}
+
+/// RFC-4180 quoting for `;` CSV cells without touching the text. Used for lookup keys such as
+/// add-on names, which must round-trip exactly.
+fn csv_quote_semi(s: &str) -> String {
     if s.contains(';') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -1742,7 +1774,7 @@ pub fn export_barcodes_csv(conn: &Connection) -> DbResult<String> {
         let addon = it
             .addon_id
             .and_then(|id| addon_names.get(&id))
-            .map(|name| csv_escape_semi(name))
+            .map(|name| csv_quote_semi(name))
             .unwrap_or_default();
         out.push_str(&format!(
             "{};{};{};{};{};{};{}\r\n",
@@ -5400,6 +5432,68 @@ mod tests {
         assert_eq!((res.imported, res.skipped), (0, 2));
         assert_eq!(res.errors.len(), 2);
         assert_eq!(addon_of(&conn), Some(rp.id), "rejected rows leave the saved link alone");
+    }
+
+    #[test]
+    fn barcode_csv_addon_names_with_leading_formula_chars_round_trip_exactly() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let plain = upsert_addon(&conn, None, "Záloha", 300, 0, false, &rates).unwrap();
+        let minus = upsert_addon(&conn, None, "-Záloha", 300, 0, false, &rates).unwrap();
+        let plus = upsert_addon(&conn, None, "+ Sklenice", 200, 0, false, &rates).unwrap();
+        let equals = upsert_addon(&conn, None, "=Kaucia", 500, 0, false, &rates).unwrap();
+        upsert_barcode(&conn, &sample_barcode("8594000000001", Some(plain.id)), &rates).unwrap();
+        upsert_barcode(&conn, &sample_barcode("8594000000002", Some(minus.id)), &rates).unwrap();
+        upsert_barcode(&conn, &sample_barcode("8594000000003", Some(plus.id)), &rates).unwrap();
+        upsert_barcode(&conn, &sample_barcode("8594000000004", Some(equals.id)), &rates).unwrap();
+
+        let exported = export_barcodes_csv(&conn).unwrap();
+        assert!(exported.contains(";-Záloha\r\n"));
+        assert!(exported.contains(";+ Sklenice\r\n"));
+        assert!(exported.contains(";=Kaucia\r\n"));
+
+        let res = import_barcodes_csv(&mut conn, &exported, &rates).unwrap();
+        assert_eq!((res.imported, res.skipped), (4, 0), "{:?}", res.errors);
+        let addon_of = |code: &str| lookup_barcode(&conn, code).unwrap().unwrap().addon_id;
+        assert_eq!(addon_of("8594000000001"), Some(plain.id));
+        assert_eq!(addon_of("8594000000002"), Some(minus.id));
+        assert_eq!(addon_of("8594000000003"), Some(plus.id));
+        assert_eq!(addon_of("8594000000004"), Some(equals.id));
+    }
+
+    #[test]
+    fn barcode_csv_short_addon_row_is_skipped_and_keeps_link() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let dep = upsert_addon(&conn, None, "Záloha láhev", 300, 0, false, &rates).unwrap();
+        upsert_barcode(&conn, &sample_barcode("8594001234567", Some(dep.id)), &rates).unwrap();
+        let addon_of = |conn: &Connection| lookup_barcode(conn, "8594001234567").unwrap().unwrap().addon_id;
+
+        for header_col in ["addon_name", "addon_id"] {
+            let csv = format!(
+                "code;label;vat_rate;price_czk;button_position;recycling_fee_czk;{header_col}\r\n\
+                 8594001234567;Cola;21;35,50;1;\r\n"
+            );
+            let res = import_barcodes_csv(&mut conn, &csv, &rates).unwrap();
+            assert_eq!((res.imported, res.skipped), (0, 1), "{header_col}");
+            assert_eq!(res.errors, vec!["řádek 2: chybí sloupec příplatku".to_string()], "{header_col}");
+            assert_eq!(addon_of(&conn), Some(dep.id), "short {header_col} row must not clear the link");
+        }
+    }
+
+    #[test]
+    fn barcode_csv_addon_name_found_after_comment_and_blank_lines() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let dep = upsert_addon(&conn, None, "Záloha láhev", 300, 0, false, &rates).unwrap();
+
+        let csv = "# Export z pokladny, 2026\r\n\
+                   \r\n\
+                   code;label;vat_rate;price_czk;button_position;recycling_fee_czk;addon_name\r\n\
+                   8594001234567;Cola;21;35,50;1;;Záloha láhev\r\n";
+        let res = import_barcodes_csv(&mut conn, csv, &rates).unwrap();
+        assert_eq!((res.imported, res.skipped), (1, 0), "{:?}", res.errors);
+        assert_eq!(lookup_barcode(&conn, "8594001234567").unwrap().unwrap().addon_id, Some(dep.id));
     }
 
     #[test]

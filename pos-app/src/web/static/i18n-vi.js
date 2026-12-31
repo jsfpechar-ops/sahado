@@ -1338,6 +1338,7 @@ window.POS_VI = {
 "řádek {line_no}: neplatný příplatek '{addon_raw}'": "dòng {0}: phụ phí '{1}' không hợp lệ",
 "řádek {line_no}: neznámý příplatek '{addon_name}'": "dòng {0}: không tìm thấy phụ phí '{1}'",
 "řádek {line_no}: více příplatků má stejný název '{addon_name}'": "dòng {0}: có nhiều phụ phí cùng tên '{1}'",
+"řádek {line_no}: chybí sloupec příplatku": "dòng {0}: thiếu cột phụ phí",
 "neznámý příplatek {aid}": "không rõ phụ phí {0}",
 "Cena příplatku „{name}“ neodpovídá ceníku (očekáváno {price} Kč). Obnovte stránku a zkuste nákup znovu.": "Giá phụ phí „{0}“ không khớp bảng giá (cần {1} Kč). Tải lại trang và nhập lại đơn.",
 "Na příplatek nelze poskytnout slevu.": "Không thể giảm giá cho phụ phí.",
