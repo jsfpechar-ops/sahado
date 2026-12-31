@@ -29,22 +29,27 @@ test("restore a local backup, then undo it", async (t) => {
   await page.click("#backup-tech > summary");
   await page.click("#local-restore > summary");
   await page.click(".local-pick >> nth=0");
-  await page.waitForSelector("#local-box:not(.hidden)");
-  assert.match(await page.textContent("#local-text"), /Zmizí účtenek: 1/);
+  const sheet = page.locator('.sheet[role="dialog"]:visible'), ok = sheet.locator('[data-act="ok"]');
+  await sheet.waitFor();
+  assert.match(await sheet.textContent(), /Obnovit zálohu .*\d{4}.*\d{1,2}:\d{2}/, "the date of the backup");
+  assert.match(await sheet.textContent(), /Účtenek zmizí\s*1/);
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT, fullPage: true });
 
-  // Nothing happens without the tick.
-  await page.click("#btn-local-restore");
+  // Nothing happens without the tick, or when the answer is no.
+  assert.strictEqual(await ok.isDisabled(), true);
+  await sheet.locator('[data-act="cancel"]').click();
   assert.strictEqual((await app.receipts()).length, 2);
+  await page.click(".local-pick >> nth=0");
   await page.check("#local-allow-loss");
-  await page.click("#btn-local-restore");
+  await ok.click();
   await page.waitForSelector("#local-result:has-text('Hotovo')");
   assert.strictEqual((await app.receipts()).length, 1);
 
   // The state from before is in the list and can be brought back.
   await page.click(".local-pick:has-text('před posledním')");
-  await page.waitForSelector("#local-box:not(.hidden)");
-  await page.click("#btn-local-restore");
+  await sheet.waitFor();
+  assert.strictEqual(await page.locator("#local-allow-loss").count(), 0, "no loss, no tick");
+  await ok.click();
   await page.waitForSelector("#local-result:has-text('Hotovo')");
   assert.strictEqual((await app.receipts()).length, 2);
 
@@ -76,15 +81,15 @@ test("cloud backup list and restore preview show server values as text, and rest
   await page.waitForSelector("#backups-list:has-text('pos_playground_2026-12-23')");
   await page.click("text=Nový počítač: obnovit data z internetu");
   await page.click("#btn-restore-preview");
-  await page.waitForSelector("#restore-preview-box:not(.hidden)");
+  const sheet = page.locator('.sheet[role="dialog"]:visible');
+  await sheet.waitFor();
 
-  assert.strictEqual(await page.evaluate(() => document.querySelectorAll("#backups-list img, #restore-preview-text img").length), 0);
+  assert.strictEqual(await page.evaluate(() => document.querySelectorAll("#backups-list img, .sheet[aria-labelledby^=pos-confirm] img").length), 0);
   assert.strictEqual(await page.evaluate(() => window.__hit), undefined);
-  assert.ok((await page.textContent("#restore-preview-text")).includes('<img src="x"'));
   assert.ok((await page.textContent("#backups-list")).includes('<img src="x"'));
   assert.strictEqual(
-    await page.evaluate(() => getComputedStyle(document.getElementById("btn-restore")).backgroundColor),
-    "rgb(185, 28, 28)",
+    await page.evaluate(() => getComputedStyle(document.querySelector('.sheet [data-act="ok"]')).backgroundColor),
+    "rgb(161, 18, 32)",
   );
   assert.deepStrictEqual(c.errors, []);
 });

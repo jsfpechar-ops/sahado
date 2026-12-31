@@ -511,7 +511,7 @@ test("U05: setup and admin form fields have accessible names, and ARES fills the
     .filter((el) => !(el.labels && el.labels.length) && !el.hasAttribute("aria-label") && !el.hasAttribute("aria-labelledby"))
     .map((el) => el.id || el.name || el.outerHTML.slice(0, 80)));
 
-  const setup = await openPlain("/setup", { ares: true });
+  const setup = await openPlain("/setup#firma", { ares: true });
   try {
     await setup.page.waitForSelector("#sh-ico");
     await setup.page.waitForLoadState("networkidle");
@@ -520,7 +520,7 @@ test("U05: setup and admin form fields have accessible names, and ARES fills the
     await setup.page.click("#btn-shop-find");
     await setup.page.waitForFunction(() => document.getElementById("sh-name").value === "Alza.cz a.s.");
     assert.equal(await setup.page.inputValue("#sh-dic"), "CZ27082440");
-    assert.match(await setup.page.textContent("#shop-result"), /Zkontrolujte údaje/);
+    assert.match(await setup.page.textContent("#shop-result"), /Zkontrolujte/);
     assert.deepEqual(setup.errors, [], "no script errors on setup");
     await shot(setup.page, "setup-ares.png");
     report.u05 = { setupUnlabelled: [] };
@@ -587,7 +587,7 @@ test("U06: restore preview and hardware tests return to a usable state after fai
 
     await page.route("**/api/admin/hardware/test-printer", (route) => route.abort());
     await page.evaluate(() => document.getElementById("hw-btn-test-printer").click());
-    await page.waitForFunction(() => document.getElementById("hw-pr-res").className === "err");
+    await page.waitForFunction(() => document.getElementById("hw-pr-res").textContent.includes("neodpovídá"));
     assert.match(await page.textContent("#hw-pr-res"), /Zařízení neodpovídá/);
     assert.equal(await page.evaluate(() => document.getElementById("hw-btn-test-printer").disabled), false);
     await page.unroute("**/api/admin/hardware/test-printer");

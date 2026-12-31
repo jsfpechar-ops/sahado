@@ -39,7 +39,7 @@
 .sui .pill .c { display:block; }
 .sui .warn { color:var(--danger); font-weight:600; }
 .sui .tech { display:flex; justify-content:center; margin-top:24px; }
-.sui .tech a { height:48px; display:inline-flex; align-items:center; gap:8px; color:var(--text-secondary); padding:0 16px; }
+.sui .tech a, .sui .tech button { height:48px; display:inline-flex; align-items:center; gap:8px; color:var(--text-secondary); padding:0 16px; }
 .sui .seg { border-radius:32px; padding:6px; display:flex; gap:8px; margin:24px 0; }
 .sui .seg button { flex:1; height:56px; border:2px solid transparent; border-radius:24px; background:none; font-weight:600; font-size:22px; line-height:32px; color:var(--text-secondary); display:flex; align-items:center; justify-content:center; gap:8px; white-space:nowrap; }
 .sui .seg .on { background:var(--surface); border-color:var(--accent); color:var(--accent); }
@@ -117,8 +117,10 @@
 }
 
 /* --- Real controls and states behind the drawings above --- */
+body { margin: 0; }
 .sui.screen { min-height: 100vh; }
 .sui.layer { background: none; }
+.sui a { color: inherit; text-decoration: none; }
 .sui [hidden], .sui .hidden { display: none !important; }
 .sui button, .sui summary, .sui label.chk, .sui select { cursor: pointer; }
 .sui button:disabled { cursor: default; }
@@ -155,3 +157,28 @@
 .sui a.pill:hover, .sui .g:hover, .sui .btn:hover:not(.cta):not(.del):not(:disabled) { border-color: var(--accent); }
 .sui pre { font-family: Consolas, "DejaVu Sans Mono", monospace; font-size: 18px; line-height: 24px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; }
 @media (prefers-reduced-transparency: reduce) { .sui .glass::before { background: var(--surface); backdrop-filter: none; -webkit-backdrop-filter: none; } }
+.sui .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.sui .glass.dock > [data-dock] { display: contents; }
+.sui .tech button { font: inherit; border: 0; background: none; text-align: left; }
+.sui #cert-card > #cert-form { margin-top: 24px; }
+.sui .g { position: relative; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.sui .g .sb, .sui .g .cap { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sui .g .gpic { position: absolute; right: 14px; top: 22px; width: 48px; height: 48px; border-radius: 8px; object-fit: cover; }
+.sui .g:has(.gpic) { padding-right: 70px; }
+.sui button.more { width: 100%; font: inherit; font-weight: 600; border: 0; background: none; text-align: left; }
+.sui .list > details + details > .it { border-top: 2px solid var(--surface-page); }
+.sui .list > details > .it { min-height: 64px; padding: 0; flex-wrap: nowrap; }
+.sui .list > details { padding-bottom: 0; }
+.sui .list > details[open] { padding-bottom: 24px; }
+.sui .list > details > :not(summary) { margin-top: 8px; }
+.sui .local-pick { display: flex; width: 100%; justify-content: space-between; margin-top: 8px; }
+.sui details details { margin-top: 8px; }
+.sui .ops-row { display: flex; flex-wrap: wrap; gap: 0 16px; padding: 8px 0; font-size: 18px; line-height: 24px; }
+.sui .ops-key { flex: 1 1 100%; font-weight: 600; }
+@media (min-width: 701px) and (max-width: 1000px) {
+  .sui .pills { grid-template-columns: 1fr 1fr; }
+  .sui .next { grid-template-columns: 1fr; }
+}
+/* The step names are links as tall as a finger; the line itself keeps its height. */
+.sui .steps .head .lnk { display: inline-flex; align-items: center; min-height: 48px; margin: -4px 0; }
+body.settings-on { background: #eceff3; }

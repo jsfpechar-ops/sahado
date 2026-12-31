@@ -616,13 +616,13 @@ test("goods buttons grow past 60 while keeping healthy caps of 8 groups and 15 i
   });
   assert.equal(bad16.status, 400);
 
-  // Adding a button beyond 60 in /admin#zbozi via "+ Přidat zboží" works and is sellable on the register.
+  // Adding a button beyond 60 in /admin#zbozi via "Přidat zboží" works and is sellable on the register.
   const a = await c.context.newPage();
   try {
     await a.goto(`${app.url}/admin#zbozi`);
-    await a.waitForSelector("#goods-list .add-goods");
-    await a.click("#goods-list .add-goods >> nth=0");
-    await a.waitForSelector("#goods-modal:not(.hidden)");
+    await a.waitForSelector("#goods-list button[data-pos]");
+    await a.click("#btn-goods-add");
+    await a.waitForSelector("#goods-modal .sheet");
     await a.fill("#g-label", "Extra 66");
     await a.click("#g-save");
     await a.waitForSelector("#goods-modal", { state: "hidden" });
@@ -674,12 +674,13 @@ test("default scanner_mode=none hides scanner prompts/controls while manual keyp
       await adminPage.goto(`${noScanApp.url}/admin#nastaveni`);
       await adminPage.waitForSelector("#set-list .set-row");
       const titles = await adminPage.$$eval("#set-list .set-title", (els) => els.map((e) => e.textContent));
+      assert.equal(titles.length, 6);
       assert.ok(!titles.includes("Čárové kódy"), `Expected Čárové kódy hidden when scanner_mode=none, got ${JSON.stringify(titles)}`);
 
       await adminPage.goto(`${noScanApp.url}/admin#tiskarna`);
-      await adminPage.waitForSelector("#hw-sc-mode");
+      await adminPage.waitForFunction(() => document.getElementById("hw-sc-mode")?.value === "none");
       assert.equal(await adminPage.inputValue("#hw-sc-mode"), "none");
-      const testWrapHidden = await adminPage.$eval("#hw-sc-test-wrap", (el) => el.classList.contains("hidden"));
+      const testWrapHidden = await adminPage.$eval("#hw-sc-test-wrap", (el) => el.hidden);
       assert.equal(testWrapHidden, true, "scanner test box must be hidden when scanner_mode=none");
     } finally {
       await adminPage.close();
@@ -789,9 +790,10 @@ test("an enabled customer display needs a port before it is saved or tested", as
     await a.waitForSelector("#hw-po-port", { state: "attached" });
     await a.waitForFunction((v) => document.getElementById("hw-po-port").value === v, saved.pole_port);
     await a.evaluate(() => { document.getElementById("hw-po-port").value = ""; });
+    await a.locator("#hw-wizard-root .it", { hasText: "Displej" }).getByRole("button", { name: "Nastavit" }).click();
 
     await a.click("#hw-btn-test-pole");
-    await a.waitForFunction(() => !document.getElementById("hw-po-pick-err").classList.contains("hidden"));
+    await a.waitForSelector("#hw-po-pick-err");
     assert.equal(await a.textContent("#hw-po-pick-err"), "Vyberte, kam je displej připojený.");
     assert.equal(await a.getAttribute("#hw-po-pick", "aria-invalid"), "true");
     assert.equal(await a.getAttribute("#hw-po-pick", "aria-describedby"), "hw-po-pick-err");
@@ -810,9 +812,9 @@ test("an enabled customer display needs a port before it is saved or tested", as
     assert.equal(probe.status, 400);
     assert.equal(probe.error, "Vyberte, kam je displej připojený.");
 
-    await a.click("#hw-btn-tech");
+    await a.click("#hw-panel-pole details > summary");
     await a.fill("#hw-po-port", "COM5");
-    await a.waitForFunction(() => document.getElementById("hw-po-pick-err").classList.contains("hidden"));
+    await a.waitForSelector("#hw-po-pick-err", { state: "detached" });
     assert.equal(await a.getAttribute("#hw-po-pick", "aria-invalid"), null);
     assert.equal(await a.getAttribute("#hw-po-pick", "aria-describedby"), null);
   } finally {
@@ -826,12 +828,12 @@ test("choosing Ne, nemáme saves with an empty display port", async () => {
   try {
     const a = await oc.context.newPage();
     await a.goto(`${other.url}/admin#tiskarna`);
-    await a.waitForSelector("#hw-po-transport");
-    await a.waitForFunction(() => document.getElementById("hw-po-port").value === "COM4");
+    await a.waitForFunction(() => document.getElementById("hw-po-port")?.value === "COM4");
     await a.evaluate(() => { document.getElementById("hw-po-port").value = ""; });
+    await a.locator("#hw-wizard-root .it", { hasText: "Displej" }).getByRole("button", { name: "Nastavit" }).click();
     await a.selectOption("#hw-po-transport", "none");
     await a.click("#hw-btn-save");
-    await a.waitForFunction(() => document.getElementById("hw-save-res").textContent.startsWith("✓"));
+    await a.waitForFunction(() => document.getElementById("hw-save-res").textContent.startsWith("Uloženo"));
     assert.equal((await other.get("/api/admin/hardware")).hardware.pole_transport, "none");
     assert.deepEqual(oc.errors, [], "JavaScript errors");
   } finally {
@@ -936,8 +938,9 @@ test("self-signed matching-CN certificate is rejected in setup and preserves the
   const path = require("node:path");
   const selfSignedP12 = path.resolve(__dirname, "..", "testdata", "modern-pbes2.p12");
   const setup = await c.context.newPage();
-  await setup.goto(app.url + "/setup");
+  await setup.goto(app.url + "/setup#eet");
   await setup.locator("#cert-file").setInputFiles(selfSignedP12);
+  await setup.locator("summary", { hasText: "EIČ" }).click();
   await setup.locator("#s-eic").fill("CZ00000019");
   await setup.locator("#cert-pw").fill("aaaa1111");
   const respPromise = setup.waitForResponse(

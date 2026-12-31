@@ -4341,10 +4341,10 @@ mod tests {
     #[test]
     fn newest_backup_ts_compares_times_not_text() {
         use super::newest_backup_ts;
-        // Same instant written with different offsets: the later instant wins, whatever the text order.
+        // 10:00 in Prague is 08:00 UTC, so 09:30 UTC is newer although its text sorts first.
         assert_eq!(
             newest_backup_ts(Some("2026-05-01T10:00:00+02:00"), Some("2026-05-01T09:30:00Z")).as_deref(),
-            Some("2026-05-01T10:00:00+02:00")
+            Some("2026-05-01T09:30:00Z")
         );
         assert_eq!(
             newest_backup_ts(Some("2026-05-01T08:00:00Z"), Some("2026-05-01T09:00:00Z")).as_deref(),

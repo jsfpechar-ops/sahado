@@ -1,0 +1,343 @@
+// Settings and first-time setup: easy to find, change and check, in Vietnamese and Czech.
+const { test, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { chromium } = require("playwright");
+const { startApp } = require("./helpers.cjs");
+
+let app, browser;
+before(async () => {
+  app = await startApp({ scannerMode: "keyboard_wedge" });
+  browser = await chromium.launch();
+});
+after(async () => {
+  await browser?.close();
+  await app?.stop();
+});
+
+// `answers`: path -> JSON that replaces the server's answer (GET only).
+async function open(path, { lang = "cs", viewport = { width: 1280, height: 800 }, answers = {}, on = app } = {}) {
+  const context = await browser.newContext({ viewport });
+  if (lang) await context.addInitScript((l) => localStorage.getItem("pos_lang") || localStorage.setItem("pos_lang", l), lang);
+  const errors = [], posts = [];
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("dialog", (d) => { errors.push(`browser window: ${d.message()}`); d.dismiss(); });
+  page.on("request", (r) => { if (r.method() !== "GET") posts.push({ path: new URL(r.url()).pathname, body: r.postData() }); });
+  for (const [p, json] of Object.entries(answers)) {
+    await page.route((u) => u.pathname === p, (r) => (r.request().method() === "GET" ? r.fulfill({ json }) : r.fallback()));
+  }
+  await page.goto(on.url + path);
+  await page.waitForLoadState("networkidle").catch(() => {});
+  return { page, context, errors, posts, close: () => context.close() };
+}
+const heading = (page) => page.locator("h1:visible").allTextContents();
+const READY = { complete: true, mode: "playground", real_company: true, real_cert: true, real_printer: true, cert_trust: "production", qr_ok: true, mail_ok: true, cloud_ok: true, production_blockers: [] };
+const PAGES = ["nastaveni", "firma", "eet", "dph", "zbozi", "carove", "tiskarna", "qr", "ucetni", "zalohy", "technik"].map((h) => `/admin#${h}`)
+  .concat(["/setup", "/setup#firma", "/setup#eet", "/setup#tiskarna"]);
+const openAllFolds = (page) => page.evaluate(() => document.querySelectorAll(".sui details").forEach((d) => (d.open = true)));
+
+test("a new register starts in Vietnamese and one tap switches to Czech", async () => {
+  const s = await open("/admin#nastaveni", { lang: null });
+  assert.deepEqual(await heading(s.page), ["Cài đặt"]);
+  assert.deepEqual(await s.page.locator("#set-list .set-title").allTextContents(),
+    ["Công ty và EET", "Hàng hóa", "Thiết bị", "Thanh toán QR", "Email kế toán", "Sao lưu"]);
+  await s.page.click("[data-lang-toggle]:visible");
+  assert.deepEqual(await heading(s.page), ["Nastavení"]);
+  assert.deepEqual(await s.page.locator("#set-list .set-title").allTextContents(),
+    ["Firma a EET", "Zboží", "Zařízení", "QR platba", "E-mail účetní", "Zálohy"]);
+  await s.page.reload();
+  assert.deepEqual(await heading(s.page), ["Nastavení"], "the choice is remembered");
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("the overview has six pills, says what is missing and leads there", async () => {
+  const s = await open("/admin#nastaveni", { answers: { "/api/setup/status": { ...READY, real_cert: false, cert_trust: "none", production_blockers: ["nahrajte EET certifikát"] } } });
+  assert.equal(await s.page.locator("#set-list > a.pill").count(), 6);
+  assert.match(await s.page.locator('#set-list a[href="#firma"]').textContent(), /Chybí certifikát/);
+  assert.equal(await s.page.isDisabled("#btn-go-live"), true);
+  assert.equal(await s.page.locator(".btn.cta:visible").count(), 1, "one main button");
+  await s.page.click(".next .btn.cta");
+  await s.page.waitForSelector("#btn-upload-cert:visible");
+  assert.equal(await s.page.evaluate(() => location.hash), "#eet");
+  await s.close();
+
+  const broken = await open("/admin#nastaveni", { answers: { "/api/setup/status": { error: "x" }, "/api/admin/ops": {} } });
+  assert.equal(await broken.page.locator("#set-list > a.pill").count(), 6, "pills stay when the state is unknown");
+  assert.deepEqual(broken.errors, []);
+  await broken.close();
+});
+
+test("a scanner-less shop sees no barcodes", async () => {
+  const other = await startApp({ scannerMode: "none" });
+  try {
+    const s = await open("/admin#carove", { on: other });
+    await s.page.waitForSelector("#goods-list button[data-pos]");
+    assert.equal(await s.page.locator("#adm-bc-search").isVisible(), false);
+    assert.equal(await s.page.getByRole("tab", { name: "Čárové kódy" }).isVisible(), false);
+    assert.deepEqual(s.errors, []);
+    await s.close();
+  } finally {
+    await other.stop();
+  }
+});
+
+test("old bookmarks open the right place, with one heading and a way back", async () => {
+  const want = {
+    firma: ["Firma a EET", "#sh-ico"], eet: ["Firma a EET", "#cert-pw"], dph: ["Firma a EET", "#vat-basic"],
+    zbozi: ["Zboží", '#goods-list button[data-pos="1"]'], carove: ["Zboží", "#adm-bc-search"], tiskarna: ["Zařízení", "#hw-btn-scan"],
+    qr: ["QR platba", "#qr-account"], ucetni: ["E-mail účetní", "#mail-accountant"], zalohy: ["Zálohy", "#btn-backup"], technik: ["Pro technika", "#btn-self-check"],
+  };
+  const s = await open("/admin#nastaveni");
+  for (const [hash, [title, control]] of Object.entries(want)) {
+    await s.page.goto(`${app.url}/admin#${hash}`);
+    await s.page.waitForSelector(`${control}:visible`);
+    assert.deepEqual(await heading(s.page), [title], hash);
+    assert.ok((await s.page.locator(".btn.cta:visible").count()) <= 1, `${hash}: one main button`);
+    await s.page.locator(".nav:visible .nbtn").first().click();
+    assert.equal(await s.page.evaluate(() => location.hash), "#nastaveni", `${hash}: back`);
+  }
+  await s.page.goto(app.url + "/admin");
+  await s.page.waitForSelector("#z-card");
+  assert.equal(await s.page.isVisible("#z-card"), true, "the daily page is still the start of /admin");
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("everything works with the keyboard alone", async () => {
+  const s = await open("/admin#nastaveni");
+  const { page } = s;
+  await page.focus('#set-list a[href="#qr"]');
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  const ring = await page.evaluate(() => { const c = getComputedStyle(document.activeElement); return [document.activeElement.getAttribute("href"), c.outlineStyle, parseFloat(c.outlineWidth)]; });
+  assert.deepEqual(ring, ["#qr", "solid", 4]);
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#qr-account:visible");
+  await page.goto(app.url + "/admin#firma");
+  await page.getByRole("tab", { name: "Údaje o firmě" }).focus();
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await page.getByRole("tab", { name: "EET" }).getAttribute("aria-selected"), "true");
+  assert.equal(await page.locator("#cert-pw").isVisible(), true);
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("a wrong account number stays in the field with the reason under it, a right one is saved", async () => {
+  const s = await open("/admin#qr");
+  const { page } = s;
+  await page.fill("#qr-account", "19-2000145399");
+  await page.click("#btn-qr-save");
+  await page.waitForSelector('#qr-account[aria-invalid="true"]');
+  assert.equal(await page.inputValue("#qr-account"), "19-2000145399");
+  const why = await page.getAttribute("#qr-account", "aria-describedby");
+  assert.match(await page.textContent(`#${why}`), /lomítko/);
+  assert.match(await page.textContent("#qr-result"), /Neuloženo/);
+  await page.fill("#qr-account", "19-2000145399/0800");
+  assert.equal(await page.getAttribute("#qr-account", "aria-invalid"), null, "typing clears the mistake");
+  await page.click("#btn-qr-save");
+  await page.waitForSelector("#qr-try:visible");
+  assert.match(await page.textContent("#qr-result"), /Uloženo/);
+  assert.equal((await app.get("/api/admin/shop")).bank_account, "19-2000145399/0800");
+  await app.post("/api/admin/shop", { bank_account: "" });
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("a failed save keeps everything that was typed", async () => {
+  const s = await open("/admin#firma");
+  const { page } = s;
+  await page.route("**/api/admin/shop", (r) => (r.request().method() === "POST" ? r.fulfill({ status: 500, json: { error: "Uložení se nepovedlo." } }) : r.fallback()));
+  await page.fill("#sh-name", "Moje nová firma");
+  await page.fill("#sh-addr", "Nová 1, Praha");
+  await page.click("#btn-shop-save");
+  await page.waitForFunction(() => /nepovedlo|Neuloženo/i.test(document.getElementById("shop-result").textContent));
+  assert.equal(await page.inputValue("#sh-name"), "Moje nová firma");
+  assert.equal(await page.inputValue("#sh-addr"), "Nová 1, Praha");
+
+  await page.goto(app.url + "/admin#ucetni");
+  await page.route("**/api/admin/mailset", (r) => (r.request().method() === "POST" ? r.abort() : r.fallback()));
+  await page.fill("#mail-accountant", "nova@example.cz");
+  await page.click("#btn-mail-save");
+  await page.waitForFunction(() => document.getElementById("mail-result").textContent.length > 0);
+  assert.equal(await page.inputValue("#mail-accountant"), "nova@example.cz");
+  assert.equal(await page.isEnabled("#btn-mail-save"), true);
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("VAT, live sales and restore ask first, and saying no changes nothing", async () => {
+  const s = await open("/admin#dph", { answers: { "/api/setup/status": READY } });
+  const { page } = s;
+  for (const p of ["vat", "modeset", "restart"]) await page.route(`**/api/admin/${p}`, (r) => (r.request().method() === "POST" ? r.fulfill({ status: 400, json: { error: "Zkouška." } }) : r.fallback()));
+  const sent = (p) => s.posts.filter((x) => x.path === p).length;
+  const sheet = page.locator('.sheet[role="dialog"]:visible');
+
+  await page.fill("#vat-basic", "22");
+  await page.click("#btn-vat-save");
+  assert.match(await sheet.textContent(), /21 % → 22 %/);
+  assert.match(await sheet.textContent(), /restart/i);
+  assert.equal(await page.evaluate(() => document.activeElement.dataset.act), "cancel", "the safe answer is chosen");
+  for (let i = 0; i < 3; i++) await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => !!document.activeElement.closest(".sheet")), true, "Tab stays in the window");
+  await page.keyboard.press("Escape");
+  assert.equal(await sheet.count(), 0);
+  assert.equal(await page.evaluate(() => document.activeElement.id), "btn-vat-save", "focus goes back");
+  assert.equal(sent("/api/admin/vat"), 0);
+  await page.click("#btn-vat-save");
+  await sheet.locator('[data-act="ok"]').click();
+  await page.waitForFunction(() => document.getElementById("vat-result").textContent.includes("Zkouška"));
+  assert.equal(sent("/api/admin/vat"), 1);
+  assert.equal(await page.inputValue("#vat-basic"), "22");
+
+  await page.goto(app.url + "/admin#nastaveni");
+  await page.waitForSelector("#btn-go-live:visible");
+  await page.click("#btn-go-live");
+  await sheet.locator('[data-act="cancel"]').click();
+  assert.equal(sent("/api/admin/modeset"), 0);
+  await page.click("#btn-go-live");
+  await sheet.locator('[data-act="ok"]').click();
+  await page.waitForFunction(() => document.getElementById("live-result").textContent.includes("Zkouška"));
+  assert.deepEqual(JSON.parse(s.posts.find((x) => x.path === "/api/admin/modeset").body), { mode: "production" });
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("saving one device sends only that device", async () => {
+  const s = await open("/admin#tiskarna");
+  const { page } = s;
+  let body = null;
+  await page.route("**/api/admin/hardware", (r) => {
+    if (r.request().method() !== "POST") return r.fallback();
+    body = r.request().postDataJSON();
+    return r.fulfill({ json: { ok: true, hardware: {}, restart_required: false, note: "Uloženo." } });
+  });
+  await page.locator("#hw-wizard-root .it", { hasText: "Čtečka" }).getByRole("button", { name: "Nastavit" }).click();
+  assert.deepEqual(await heading(page), ["Čtečka kódů"]);
+  await page.selectOption("#hw-sc-mode", "keyboard_wedge");
+  await page.fill("#hw-sc-test", "8594001234567");
+  await page.press("#hw-sc-test", "Enter");
+  assert.match(await page.textContent("#hw-sc-res"), /8594001234567/);
+  await page.click("#hw-btn-save");
+  await page.waitForFunction(() => document.getElementById("hw-save-res").textContent.includes("Uloženo"));
+  assert.ok(Object.keys(body).length > 0 && Object.keys(body).every((k) => k.startsWith("scanner_")), JSON.stringify(Object.keys(body)));
+  await page.locator(".nav:visible .nbtn").first().click();
+  assert.deepEqual(await heading(page), ["Zařízení"]);
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("the accountant can get reports each quarter", async () => {
+  const s = await open("/admin#ucetni");
+  await openAllFolds(s.page);
+  await s.page.selectOption("#mail-period", "quarterly");
+  await s.page.click("#btn-mail-save");
+  await s.page.waitForFunction(() => document.getElementById("mail-result").textContent.includes("Uloženo"));
+  assert.equal((await app.get("/api/admin/mailset")).report_period, "quarterly");
+  await app.post("/api/admin/mailset", { report_period: "monthly" });
+  await s.close();
+});
+
+test("the backup page tells when the last good backup finished", async () => {
+  await app.post("/api/admin/backup-now");
+  assert.ok(!Number.isNaN(Date.parse((await app.get("/api/admin/cloud")).last_ok_backup)));
+  const s = await open("/admin#zalohy");
+  await s.page.waitForSelector("text=/^Dnes ve \\d{1,2}:\\d{2}$/");
+  await s.close();
+  const none = await open("/admin#zalohy", { answers: { "/api/admin/cloud": { enabled: false, version: "x", status: {}, last_ok_backup: null } } });
+  await none.page.waitForSelector("text=Zatím žádná záloha");
+  assert.deepEqual(none.errors, []);
+  await none.close();
+});
+
+test("every page fits every screen, with big targets and nothing hidden behind the bottom bar", { timeout: 180000 }, async () => {
+  const bad = [];
+  await Promise.all([[1366, 768], [1280, 720], [1024, 768], [800, 600], [533, 400], [390, 844]].map(async ([width, height], i) => {
+    const s = await open("/admin#nastaveni", { lang: i % 2 ? "cs" : "vi", viewport: { width, height } });
+    for (const path of PAGES) {
+      await s.page.goto(app.url + path);
+      await s.page.waitForTimeout(250);
+      for (const folds of [false, true]) {
+        if (folds) await openAllFolds(s.page);
+        await s.page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+        await s.page.waitForTimeout(60);
+        const found = await s.page.evaluate(() => {
+          const out = [];
+          const over = document.documentElement.scrollWidth - innerWidth;
+          if (over > 0) out.push(`wider than the screen by ${over}`);
+          const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 1 && r.height > 1 && getComputedStyle(e).visibility !== "hidden"; };
+          for (const e of document.querySelectorAll(".sui button, .sui a, .sui summary, .sui select, .sui input:not([type=file])")) {
+            if (!seen(e)) continue;
+            const box = (e.type === "checkbox" && e.closest("label") ? e.closest("label") : e).getBoundingClientRect();
+            if (box.height < 44 || box.width < 44) out.push(`small ${e.id || e.textContent.trim().slice(0, 30)} ${Math.round(box.width)}x${Math.round(box.height)}`);
+          }
+          const dock = [...document.querySelectorAll(".dock")].find(seen), main = [...document.querySelectorAll("main")].find(seen);
+          if (dock && main) {
+            const last = Math.max(...[...main.children].filter(seen).map((e) => e.getBoundingClientRect().bottom));
+            if (last > dock.getBoundingClientRect().top + 1) out.push(`bottom bar covers ${Math.round(last - dock.getBoundingClientRect().top)} px`);
+          }
+          return out;
+        });
+        for (const f of new Set(found)) bad.push(`${width}x${height} ${path}${folds ? " (open)" : ""}: ${f}`);
+      }
+    }
+    for (const e of s.errors) bad.push(`${width}x${height}: ${e}`);
+    await s.close();
+  }));
+  assert.deepEqual(bad, []);
+});
+
+test("Vietnamese pages have no Czech left, and no page uses emoji", { timeout: 60000 }, async () => {
+  const s = await open("/admin#nastaveni", { lang: "vi" });
+  const left = new Set();
+  for (const path of PAGES) {
+    await s.page.goto(app.url + path);
+    await s.page.waitForTimeout(350);
+    await openAllFolds(s.page);
+    await s.page.waitForTimeout(150);
+    for (const t of await s.page.evaluate(() => {
+      const out = [];
+      // Technician log lines come from the server in Czech, as before.
+      const own = "[data-noi18n],pre,script,style,option,#ops-statuses";
+      const clean = (t) => t.replace(/MOJE daně|Čeština|IČO|DIČ|EIČ|Kč|Zapsán v živnostenském rejstříku/g, "");
+      const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      for (let n; (n = walk.nextNode()); ) {
+        const e = n.parentElement;
+        if (!e.closest(".sui") || !n.data.trim()) continue;
+        if (/[\p{Extended_Pictographic}✓▼▲★]/u.test(n.data)) out.push("emoji: " + n.data.trim());
+        if (e.closest(own)) continue;
+        if (/[ěščřžůňďťĚŠČŘŽŮ]/.test(clean(n.data))) out.push(n.data.trim());
+      }
+      for (const e of document.querySelectorAll(".sui [placeholder], .sui [aria-label]")) {
+        const v = `${e.placeholder || ""} ${e.getAttribute("aria-label") || ""}`;
+        if (/[ěščřžůňďťĚŠČŘŽŮ]/.test(clean(v)) && !e.closest("[data-noi18n]")) out.push(v.trim());
+      }
+      return out;
+    })) left.add(`${path}: ${t}`);
+  }
+  assert.deepEqual([...left], []);
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("first-time setup goes step by step and never calls a test certificate done", async () => {
+  const s = await open("/setup", { answers: { "/api/setup/status": { ...READY, complete: false, real_company: false, real_cert: false, real_printer: false, cert_trust: "playground", production_blockers: ["x"] } } });
+  const { page } = s;
+  assert.deepEqual(await heading(page), ["První nastavení"]);
+  assert.equal(await page.locator(".btn.cta:visible").count(), 1);
+  assert.match(await page.textContent("body"), /Krok 1 ze 3/);
+  await page.locator(".btn.cta:visible").click();
+  await page.waitForSelector("#sh-ico:visible");
+  await page.locator(".nav:visible .nbtn").first().click();
+  await page.waitForSelector(".steps:visible");
+  await page.goto(app.url + "/setup#eet");
+  await page.setInputFiles("#cert-file", { name: "spatny.p12", mimeType: "application/x-pkcs12", buffer: Buffer.from("nic") });
+  await page.fill("#cert-pw", "abc");
+  await page.click("#btn-upload-cert");
+  await page.waitForFunction(() => document.getElementById("cert-result").textContent.length > 0);
+  assert.equal(await page.inputValue("#cert-pw"), "abc");
+  assert.match(await page.locator("body").innerText(), /spatny\.p12/);
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});

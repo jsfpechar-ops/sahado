@@ -89,7 +89,8 @@
 
   function visit(node) {
     if (node.nodeType === 3) {
-      if (node.parentElement && !node.parentElement.closest(SKIP) && !node.parentElement.hasAttribute("data-vi")) {
+      if (node.parentElement?.hasAttribute("data-vi") && node.parentElement.childNodes.length === 1) { viText(node.parentElement); return; }
+      if (node.parentElement && !node.parentElement.closest(SKIP)) {
         swap(node, "text", node.data, (v) => (node.data = v));
       }
       return;
