@@ -1614,6 +1614,10 @@ $("bc-save-add").onclick = async () => {
     pendingScanQtyValue = 1;
     $("barcode-modal").classList.add("hidden");
     if (gen !== checkoutGen) {
+      if (addQty > 1 && !state.price) {
+        state.price = `${addQty}×`;
+        syncPriceInput();
+      }
       dropLateScan();
       return;
     }
