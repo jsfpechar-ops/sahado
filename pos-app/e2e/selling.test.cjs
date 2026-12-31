@@ -703,6 +703,7 @@ test("default scanner_mode=none hides scanner prompts/controls while manual keyp
     const emptyText = await nc.page.textContent(".cart-empty");
     assert.equal(emptyText, "Napište cenu a klikněte na zboží");
     assert.doesNotMatch(emptyText, /čtečkou/i);
+    assert.equal(await nc.page.textContent("#item-count"), "0 položek");
 
     const adminPage = await nc.context.newPage();
     try {
@@ -724,6 +725,8 @@ test("default scanner_mode=none hides scanner prompts/controls while manual keyp
     await nc.page.keyboard.type("45", { delay: 10 });
     await nc.page.click('#grid .sku-tile[data-pos="1"]');
     assert.deepEqual(await nc.cart(), ["Položka 01"]);
+    assert.equal(await nc.page.textContent("#item-count"), "1 položka");
+    assert.equal(await nc.page.locator(".row-qty").count(), 0);
     await nc.page.keyboard.press("Enter");
     await nc.shown("pay-modal");
     await nc.page.keyboard.press("k");
@@ -1134,6 +1137,55 @@ test("scanned goods waiting for a price are never dropped in silence, and × wor
     await oc.type("25");
     await page.click('#grid button[data-pos="3"]');
     assert.equal(await page.evaluate(() => state.cart.at(-1).price_czk), "50,00");
+    assert.deepEqual(oc.errors, [], "JavaScript errors");
+  } finally {
+    await oc.browser.close();
+    await other.stop();
+  }
+});
+
+test("scanner_mode enables počet kusů, scan merge, N×+scan, and row stepper", async () => {
+  const other = await startApp({ eetUrl: eet.url, scannerMode: "keyboard_wedge" });
+  const oc = await openCashier(other);
+  try {
+    const { page } = oc;
+    assert.equal((await other.post("/api/admin/barcodes", {
+      code: "8594009990001",
+      label: "Pilsner 0,5l",
+      price_czk: "35,00",
+      button_position: 1,
+      vat_rate: 21,
+    })).status, 200);
+    assert.equal(await page.textContent("#item-count"), "0 kusů");
+
+    // Repeated scans of the same fixed-price SKU merge onto one row and count pieces.
+    await oc.scan("8594009990001");
+    await oc.scan("8594009990001");
+    assert.deepEqual(await oc.cart(), ["Pilsner 0,5l"]);
+    assert.equal(await page.textContent(".row-qty-val"), "2 ks");
+    assert.equal(await page.textContent("#item-count"), "2 kusy");
+    assert.equal(await page.textContent("#display-line2"), "70,00 Kč");
+
+    // Typing N× then scanning adds N pieces at once.
+    await oc.type("3*");
+    await oc.scan("8594009990001");
+    assert.deepEqual(await oc.cart(), ["Pilsner 0,5l"]);
+    assert.equal(await page.textContent(".row-qty-val"), "5 ks");
+    assert.equal(await page.textContent("#item-count"), "5 kusů");
+    assert.equal(await page.textContent("#display-line2"), "175,00 Kč");
+
+    // Stepper + and − adjust quantity; checkout prints "4 ks x 35,00".
+    await page.click('.row-qty-btn[aria-label="Odebrat 1 kus"]');
+    assert.equal(await page.textContent(".row-qty-val"), "4 ks");
+    assert.equal(await page.textContent("#item-count"), "4 kusy");
+    assert.equal(await page.textContent("#display-line2"), "140,00 Kč");
+
+    await page.click("#btn-pay");
+    await oc.shown("pay-modal");
+    await page.click("#pay-confirm");
+    await oc.finish();
+    const receipt = await other.lastText();
+    assert.match(receipt, /4 ks\s+21 %.*140,00/);
     assert.deepEqual(oc.errors, [], "JavaScript errors");
   } finally {
     await oc.browser.close();

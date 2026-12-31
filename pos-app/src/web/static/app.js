@@ -388,6 +388,16 @@ function fmtItemCount(n) {
   return `${n} položek`;
 }
 
+function fmtPieceCount(n) {
+  if (n === 1) return "1 kus";
+  if (n >= 2 && n <= 4) return `${n} kusy`;
+  return `${n} kusů`;
+}
+
+function cartPieceCount() {
+  return state.cart.reduce((sum, it) => sum + (it.qty || 1), 0);
+}
+
 // P2-1: persist the unpaid cart across page reload, browser crash, or accidental gear tap.
 const DRAFT_CART_KEY = "pos_draft_cart";
 let draftRead = false; // the empty cart drawn while the page loads must not erase the saved one
@@ -461,6 +471,34 @@ function renderCart() {
 
       const right = document.createElement("div");
       right.className = "row-right";
+      const scannerOn = isScannerEnabled();
+      const rowQty = it.qty || 1;
+      if (scannerOn && it.unit_price_hale > 0 && !it.discount) {
+        const stepper = document.createElement("div");
+        stepper.className = "row-qty";
+        const minus = document.createElement("button");
+        minus.type = "button";
+        minus.className = "row-qty-btn";
+        minus.textContent = "−";
+        minus.setAttribute("aria-label", "Odebrat 1 kus");
+        minus.onclick = () => adjustCartItemQty(i, -1);
+        const qtySpan = document.createElement("span");
+        qtySpan.className = "row-qty-val";
+        qtySpan.textContent = `${rowQty} ks`;
+        const plus = document.createElement("button");
+        plus.type = "button";
+        plus.className = "row-qty-btn";
+        plus.textContent = "+";
+        plus.setAttribute("aria-label", "Přidat 1 kus");
+        plus.onclick = () => adjustCartItemQty(i, 1);
+        stepper.append(minus, qtySpan, plus);
+        right.appendChild(stepper);
+      } else if (scannerOn && rowQty > 1) {
+        const qtyBadge = document.createElement("span");
+        qtyBadge.className = "row-qty-badge";
+        qtyBadge.textContent = `${rowQty} ks`;
+        right.appendChild(qtyBadge);
+      }
       const price = document.createElement("span");
       price.className = "row-price" + (it.discount ? " discounted" : "");
       if (it.discount && it.orig_price_czk) {
@@ -509,7 +547,9 @@ function renderCart() {
   const formatted = fmtCzk(total);
   $("display-line2").textContent = formatted;
   $("pay-bar-total").textContent = formatted;
-  $("item-count").textContent = fmtItemCount(state.cart.length);
+  $("item-count").textContent = isScannerEnabled()
+    ? fmtPieceCount(cartPieceCount())
+    : fmtItemCount(state.cart.length);
   $("item-count").classList.toggle("hidden", total >= 1000000); // keep a long total on one line
   $("btn-pay").disabled = state.cart.length === 0;
   if (total <= FULL_DOCUMENT_LIMIT_HALE) setBuyer(null);
@@ -1103,10 +1143,90 @@ function addItemForButton(button) {
 
 /* --- Laser barcode scanner handling (USB HID keyboard wedge + optional serial COM) --- */
 let pendingUnknownCode = null;
+let pendingScanQtyValue = 1;
+
+function consumePendingScanQty() {
+  const m = /^(\d{1,4})×$/.exec(String(state.price || "").trim().replace(/\s+/g, ""));
+  if (!m) return 1;
+  const n = Math.min(9999, Math.max(1, parseInt(m[1], 10) || 1));
+  state.price = "";
+  syncPriceInput();
+  return n;
+}
+
+function adjustCartItemQty(index, delta) {
+  if (!isScannerEnabled()) return;
+  const it = state.cart[index];
+  if (!it || !(it.unit_price_hale > 0) || it.discount) return;
+  const curQty = it.qty || 1;
+  const nextQty = curQty + delta;
+  if (nextQty <= 0) {
+    const [removed] = state.cart.splice(index, 1);
+    forgetPendingCart();
+    showUndo(removed, index);
+    renderCart();
+    if (state.cart.length) updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
+    else showPoleIdle();
+    return;
+  }
+  if (nextQty > 9999) return;
+  const nextHale = it.unit_price_hale * nextQty;
+  const curHale = czkToHale(it.price_czk) ?? 0;
+  if (cartTotalHale() - curHale + nextHale > MAX_AMOUNT_HALE) {
+    toast("Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat.", true);
+    playSound("error");
+    return;
+  }
+  it.qty = nextQty;
+  it.price_czk = fmtPriceInput(nextHale);
+  forgetPendingCart();
+  renderCart();
+  updatePoleDisplay(it.label, fmtCzk(cartTotalHale()));
+}
+
+function addScannedItemToCart(position, label, vatRate, unitHale, qty, code) {
+  const addQty = Math.min(9999, Math.max(1, qty || 1));
+  const addHale = unitHale * addQty;
+  if (cartTotalHale() + addHale > MAX_AMOUNT_HALE) {
+    toast("Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat.", true);
+    playSound("error");
+    return false;
+  }
+  const existing = state.cart.find(
+    (row) => row.barcode === code && !row.discount && row.unit_price_hale === unitHale
+  );
+  if (existing && (existing.qty || 1) + addQty <= 9999) {
+    existing.qty = (existing.qty || 1) + addQty;
+    existing.price_czk = fmtPriceInput(unitHale * existing.qty);
+    playSound("item");
+    $("display-line1").textContent = `Naskenováno: ${label}`;
+    renderCart();
+    updatePoleDisplay(label, fmtCzk(cartTotalHale()));
+    toast(`Naskenováno: ${label} (${existing.qty} ks — ${existing.price_czk} Kč)`);
+    return true;
+  }
+  const priceStr = fmtPriceInput(addHale);
+  playSound("item");
+  state.cart.push({
+    position,
+    label,
+    vat_rate: vatRate,
+    qty: addQty,
+    unit_price_hale: unitHale,
+    price_czk: priceStr,
+    barcode: code,
+  });
+  $("display-line1").textContent = `Naskenováno: ${label}`;
+  renderCart();
+  updatePoleDisplay(label, fmtCzk(cartTotalHale()));
+  toast(addQty > 1 ? `Naskenováno: ${label} (${addQty} ks — ${priceStr} Kč)` : `Naskenováno: ${label} (${priceStr} Kč)`);
+  return true;
+}
 
 // Single entry point for EVERY scan (USB keyboard scanner and serial scanner).
 // A scan must never confirm a payment and must never disappear silently.
 function routeScan(code) {
+  if (!isScannerEnabled()) return;
   if (saleInFlight) {
     toast("Počkejte, ukládám prodej — zboží naskenujte znovu.", true);
     return;
@@ -1132,19 +1252,8 @@ async function handleBarcodeScan(code) {
     if (d.found && d.item) {
       const it = d.item;
       if (it.price_hale && it.price_hale > 0) {
-        const priceStr = fmtPriceInput(it.price_hale);
-        playSound("item");
-        state.cart.push({
-          position: it.button_position,
-          label: it.label,
-          vat_rate: it.vat_rate,
-          price_czk: priceStr,
-          barcode: it.code,
-        });
-        $("display-line1").textContent = `Naskenováno: ${it.label}`;
-        renderCart();
-        updatePoleDisplay(it.label, fmtCzk(cartTotalHale()));
-        toast(`Naskenováno: ${it.label} (${priceStr} Kč)`);
+        const qty = consumePendingScanQty();
+        addScannedItemToCart(it.button_position, it.label, it.vat_rate, it.price_hale, qty, it.code);
       } else {
         const b = state.buttons.find((x) => x.position === it.button_position) || state.buttons[0];
         if (b) {
@@ -1156,6 +1265,7 @@ async function handleBarcodeScan(code) {
       return;
     }
     pendingUnknownCode = clean;
+    pendingScanQtyValue = consumePendingScanQty();
     $("bc-code").textContent = clean;
     $("bc-label").value = "";
     $("bc-price").value = "";
@@ -1170,6 +1280,7 @@ async function handleBarcodeScan(code) {
 $("bc-cancel").onclick = () => {
   $("barcode-modal").classList.add("hidden");
   pendingUnknownCode = null;
+  pendingScanQtyValue = 1;
 };
 
 let bcSaveInFlight = false;
@@ -1217,15 +1328,14 @@ $("bc-save-add").onclick = async () => {
       toast(d.error || "Zboží se neuložilo. Zkuste to znovu.", true);
       return;
     }
+    const addQty = pendingScanQtyValue || 1;
     pendingUnknownCode = null;
+    pendingScanQtyValue = 1;
     $("barcode-modal").classList.add("hidden");
-    const priceStr = fmtPriceInput(hale);
-    playSound("item");
-    state.cart.push({ position, label, vat_rate, price_czk: priceStr, barcode: code });
-    $("display-line1").textContent = `Naskenováno: ${label}`;
-    renderCart();
-    updatePoleDisplay(label, fmtCzk(cartTotalHale()));
-    toast(`Uloženo a přidáno: ${label} (${priceStr} Kč)`);
+    if (addScannedItemToCart(position, label, vat_rate, hale, addQty, code)) {
+      const priceStr = fmtPriceInput(hale * addQty);
+      toast(addQty > 1 ? `Uloženo a přidáno: ${label} (${addQty} ks — ${priceStr} Kč)` : `Uloženo a přidáno: ${label} (${priceStr} Kč)`);
+    }
   } catch (e) {
     toast("Pokladna neodpovídá. Zboží se neuložilo, zkuste to znovu.", true);
   } finally {
