@@ -61,3 +61,9 @@ Apply the **proximity principle**: tighter spacing (`8px`) inside a group, wider
   - **No drop shadows** on Liquid Glass layers.
   - **Concentric corner radii**: outer sheet `40px` / `24px` → inner buttons/inputs `16px` (never sharper outer than inner).
   - **Solid primary CTA**: primary CTA buttons inside floating layers remain solid (`background: var(--accent); color: #fff;`) for maximum contrast and clarity.
+
+## 7. Press Feedback & Motion (`motion.css`, `motion.js`)
+- **Immediate tactile response**: Every interactive `button`, `summary`, `a[href]`, `checkbox`, `radio`, and `file` input uses `:where(...):where(:active, [data-pressed]):where(:not(:disabled))` with `scale: var(--press)` (`0.95` default, `0.96` on wide keys/modal actions, `0.98` on full-width bars, `0.90` on small icon buttons) and `filter: brightness(0.9)` (`1.35` on dark topbar buttons).
+- **Short-tap hold & spring return**: `motion.js` holds `data-pressed` for `110 ms` so quick finger taps always register visibly, prevents edge-tap drops when a button scales slightly smaller under the finger, and springs back via `--back` (`0.42s`) using CSS `scale` (so layout never shifts).
+- **Reduced motion**: `@media (prefers-reduced-motion: reduce)` disables `scale` and transitions while preserving shade feedback.
+
