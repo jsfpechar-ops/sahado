@@ -2583,38 +2583,51 @@ async fn api_resend_month(State(s): State<Arc<AppState>>, Path(ym): Path<String>
     let Some((y, m)) = parse_year_month(&ym) else {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": "Vyberte měsíc."}))).into_response();
     };
+    let cfg = match s.read_cfg() {
+        Ok(c) => c.clone(),
+        Err(e) => return lock_err_response(e),
+    };
+    let is_vat_payer = !cfg.shop.dic.trim().is_empty();
     let (archive_dir, mode) = archive_place(&s);
     let st = s.clone();
+    let ym_task = ym.clone();
     let built = tokio::task::spawn_blocking(move || {
         crate::ops::with_live_snapshot(&st, |db| {
             crate::archive::with_month(db, &archive_dir, mode, y, m, |c| {
-                Ok((
-                    crate::mailer::build_prehled_dph_csv(c, y, m)?,
-                    crate::mailer::build_doklady_a4_csv(c, y, m)?,
-                    crate::mailer::build_ucetni_doklady_csv(c, y, m, false)?,
-                ))
+                let mut files = vec![(
+                    format!("ucetni_doklady_{ym_task}.csv"),
+                    crate::mailer::build_ucetni_doklady_csv(c, y, m, false)?.into_bytes(),
+                )];
+                if is_vat_payer {
+                    files.push((
+                        format!("prehled_DPH_{ym_task}.csv"),
+                        crate::mailer::build_prehled_dph_csv(c, y, m)?.into_bytes(),
+                    ));
+                    files.push((
+                        format!("doklady_A4_nad_10000_{ym_task}.csv"),
+                        crate::mailer::build_doklady_a4_csv(c, y, m)?.into_bytes(),
+                    ));
+                }
+                Ok(files)
             })
         })
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
-    let (csv1, csv2, csv3) = match built {
-        Ok(csvs) => csvs,
+    let files = match built {
+        Ok(files) => files,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     };
-    let cfg = match s.read_cfg() {
-        Ok(c) => c.clone(),
-        Err(e) => return lock_err_response(e),
+    let body = if is_vat_payer {
+        "V příloze měsíční DPH přehled a doklady A.4."
+    } else {
+        "V příloze měsíční přehled dokladů."
     };
     match crate::mailer::send_report(
         &cfg,
         &format!("POS měsíční balíček {ym} (ruční odeslání)"),
-        "V příloze měsíční DPH přehled a doklady A.4.",
-        vec![
-            (format!("prehled_DPH_{ym}.csv"), csv1.into_bytes()),
-            (format!("doklady_A4_nad_10000_{ym}.csv"), csv2.into_bytes()),
-            (format!("ucetni_doklady_{ym}.csv"), csv3.into_bytes()),
-        ],
+        body,
+        files,
     )
     .await
     {
