@@ -619,3 +619,30 @@ test("an unfinished order with scanned goods comes back, and one that cannot say
     assert.deepEqual(c.errors, []);
   } finally { await c.browser.close(); }
 });
+
+test("a mistyped e-mail address is refused, shown at its field, and nothing is saved", async () => {
+  const s = await open("/admin#ucetni");
+  const { page } = s;
+  await page.waitForLoadState("networkidle");
+  const before = await app.get("/api/admin/mailset");
+  for (const [id, wrong] of [["mail-accountant", "ahoj-neni-email"], ["mail-owner", "majitel@seznam"], ["mail-user", "jana seznam.cz"]]) {
+    await openAllFolds(page);
+    const good = await page.inputValue("#" + id);
+    await page.fill("#" + id, wrong);
+    await page.evaluate(() => document.querySelectorAll(".sui details").forEach((d) => (d.open = false)));
+    await page.click("#btn-mail-save");
+    await page.waitForSelector(`#${id}-err:visible`);
+    assert.match(await page.textContent("#mail-result"), /Neuloženo/);
+    assert.equal(await page.evaluate(() => document.activeElement.id), id);
+    assert.deepEqual(await app.get("/api/admin/mailset"), before, wrong);
+    await page.fill("#" + id, good);
+  }
+  await page.fill("#mail-accountant", "ucetni@example.cz");
+  await page.click("#btn-mail-save");
+  await page.waitForFunction(() => /^Uloženo/.test(document.getElementById("mail-result").textContent));
+  assert.equal(await page.locator('[id$="-err"]:visible').count(), 0);
+  assert.equal((await app.get("/api/admin/mailset")).accountant_email, "ucetni@example.cz");
+  await app.post("/api/admin/mailset", { accountant_email: before.accountant_email });
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
