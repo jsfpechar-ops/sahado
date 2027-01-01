@@ -1521,6 +1521,20 @@ async fn api_storno_preview(State(s): State<Arc<AppState>>, Json(req): Json<Stor
     }
 }
 
+/// The seller printed on a storno: today's shop, but with the VAT status (DIČ) of the receipt it
+/// corrects. A sale made by a VAT payer is corrected by a tax document with VAT even after the
+/// registration ended, and a sale made by a non-payer never gets VAT later (§ 42, § 42a ZDPH).
+/// Receipts without a snapshot (before schema v25) follow today's setting.
+fn storno_seller_json(shop: &crate::config::ShopCfg, original: Option<&str>) -> Option<String> {
+    let mut seller = shop.clone();
+    if let Some(booked) = original.and_then(|j| serde_json::from_str::<crate::config::ShopCfg>(j).ok()) {
+        if booked.dic.trim().is_empty() != seller.dic.trim().is_empty() {
+            seller.dic = booked.dic;
+        }
+    }
+    serde_json::to_string(&seller).ok()
+}
+
 async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoRequest>) -> Response {
     if let Some(resp) = settings_lost_response(&s) {
         return resp;
@@ -1648,7 +1662,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
             checkout_id: Some(checkout_id),
             request_fingerprint: Some(fingerprint),
             qr_vs: None,
-            seller_json: serde_json::to_string(&cfg.shop).ok(),
+            seller_json: storno_seller_json(&cfg.shop, original.seller_json.as_deref()),
         };
         let print_spec = db::PrintJobSpec {
             should_print: cfg.server.printer_enabled,

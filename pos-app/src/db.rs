@@ -3411,8 +3411,8 @@ pub fn period_vat_registered(conn: &Connection, months: &[(i32, u8)]) -> DbResul
     Ok(seen_unregistered.then_some(false))
 }
 
-/// Seller snapshot of a reporting period: the `seller_json` of its latest booked receipt
-/// that has one, `None` when no receipt of the months has a snapshot.
+/// Seller snapshot of a reporting period: the `seller_json` of its latest booked sale
+/// that has one (a storno only when there is no sale: it keeps the VAT status of the receipt it corrects), `None` when no receipt of the months has a snapshot.
 pub fn period_seller_json(conn: &Connection, months: &[(i32, u8)]) -> DbResult<Option<String>> {
     use rusqlite::OptionalExtension;
     let mut latest = None;
@@ -3422,7 +3422,7 @@ pub fn period_seller_json(conn: &Connection, months: &[(i32, u8)]) -> DbResult<O
             .query_row(
                 &format!(
                     "SELECT seller_json FROM sales WHERE {IN_MONTH} AND seller_json IS NOT NULL \
-                     ORDER BY receipt_no DESC LIMIT 1"
+                     ORDER BY is_storno, receipt_no DESC LIMIT 1"
                 ),
                 params![ym],
                 |r| r.get::<_, String>(0),

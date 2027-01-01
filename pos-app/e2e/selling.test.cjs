@@ -1810,3 +1810,28 @@ test("an add-on changed in the settings during an order: the message says what t
     await own.stop();
   }
 });
+
+test("a storno keeps the VAT status of the receipt it corrects, whatever the shop is today", async () => {
+  const own = await startApp({ scannerMode: "none" });
+  const d = await openCashier(own);
+  try {
+    const shop = async (dic) => assert.equal((await own.post("/api/admin/shop", { name: "Obchod", address: "Hlavní 1, 110 00 Praha", ico: "12345679", dic })).status, 200);
+    const sell = async () => { await d.add("121"); await d.page.click("#btn-pay"); await d.pay("cash"); return (await own.receipts())[0].receipt_no; };
+    const storno = async (no) => { await d.pickStorno(no); await d.confirmStorno(); return own.lastText(); };
+    await shop("CZ12345679");
+    const asPayer = await sell();
+    await shop("");
+    const asNonPayer = await sell();
+    const late = await storno(asPayer);
+    assert.match(late, /OPRAVNÝ DAŇOVÝ DOKLAD/);
+    assert.match(late, /DIČ: CZ12345679/);
+    assert.match(late, /REKAPITULACE DPH/);
+    await shop("CZ12345679");
+    const early = await storno(asNonPayer);
+    assert.match(early, /STORNO DOKLADU O PRODEJI/);
+    assert.match(early, /Neplátce DPH/);
+    assert.doesNotMatch(early, /DAŇOVÝ|REKAPITULACE/);
+    assert.match(await own.get(`/api/receipts/${asPayer}`).then((r) => r.text), /DAŇOVÝ DOKLAD/);
+    assert.deepEqual(d.errors, []);
+  } finally { await d.browser.close(); await own.stop(); }
+});
