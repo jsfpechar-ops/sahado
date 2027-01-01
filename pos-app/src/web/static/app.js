@@ -2927,18 +2927,35 @@ let stornoReceipt = null;
 let stornoCheckoutId = null;
 
 // The on-screen keypad of the storno window writes into the field that was tapped.
+// On a wide screen it is always there, beside the receipt; on a narrow one it opens under the field.
+const stornoWide = window.matchMedia("(min-width: 720px)");
 let stornoPadInput = null;
 let stornoPadReplace = false; // the first key after a tap replaces what was there
+let stornoPadLocked = false;
+
+// Which field the keys go to; with none they are greyed out.
+function targetStornoKeypad(input) {
+  stornoPadInput?.classList.remove("pad-target");
+  stornoPadInput = input;
+  stornoPadReplace = !!input && input.value !== "";
+  input?.classList.add("pad-target");
+  $("storno-keypad").classList.toggle("whole", input === $("storno-input"));
+  syncStornoKeypad();
+}
+
+function syncStornoKeypad() {
+  for (const b of document.querySelectorAll("#storno-keypad button")) b.disabled = stornoPadLocked || !stornoPadInput;
+}
 
 function showStornoKeypad(input) {
   const pad = $("storno-keypad");
   const number = input.id === "storno-input";
-  const appears = pad.classList.contains("hidden") || (stornoPadInput === $("storno-input")) !== number;
-  stornoPadInput = input;
-  stornoPadReplace = input.value !== "";
+  const appears = !stornoWide.matches
+    && (pad.classList.contains("hidden") || (stornoPadInput === $("storno-input")) !== number);
+  targetStornoKeypad(input);
   if (stornoPadReplace) input.select(); // shows that the next key replaces it
+  if (stornoWide.matches) return;
   (number ? input : $("storno-items")).after(pad);
-  pad.classList.toggle("whole", number);
   pad.classList.remove("hidden");
   if (appears) {
     blockTaps(pad, 300); // a double tap on the field must not type
@@ -2948,9 +2965,22 @@ function showStornoKeypad(input) {
 }
 
 function hideStornoKeypad() {
-  stornoPadInput = null;
-  $("storno-keypad").classList.add("hidden");
+  targetStornoKeypad(null);
+  if (!stornoWide.matches) $("storno-keypad").classList.add("hidden");
 }
+
+// Puts the keypad where this screen size wants it, ready for the receipt number.
+function placeStornoKeypad() {
+  const pad = $("storno-keypad");
+  if (stornoWide.matches) {
+    document.querySelector(".storno-side").append(pad);
+    pad.classList.remove("hidden");
+    targetStornoKeypad(stornoReceipt ? null : $("storno-input"));
+  } else {
+    hideStornoKeypad();
+  }
+}
+stornoWide.addEventListener("change", placeStornoKeypad);
 
 function pressStornoKey(k) {
   const input = stornoPadInput;
@@ -2973,9 +3003,12 @@ $("storno-modal").addEventListener("click", (e) => {
   const input = e.target.closest("#storno-input, #storno-items input");
   if (input && !input.disabled) showStornoKeypad(input);
 });
-// Moving between two amounts with the Tab key takes the keypad along.
-$("storno-items").addEventListener("focusin", (e) => {
-  if (stornoPadInput && stornoPadInput !== $("storno-input") && e.target.matches("input")) showStornoKeypad(e.target);
+// Moving between fields with the Tab key takes the keypad along.
+$("storno-modal").addEventListener("focusin", (e) => {
+  const input = e.target.closest("#storno-input, #storno-items input");
+  if (input && (stornoWide.matches || (stornoPadInput && stornoPadInput !== $("storno-input") && input.id !== "storno-input"))) {
+    showStornoKeypad(input);
+  }
 });
 $("storno-modal").addEventListener("keydown", () => { stornoPadReplace = false; });
 
@@ -3101,9 +3134,11 @@ function savePendingStorno(obj) {
 }
 
 function setStornoInputsLocked(locked) {
-  for (const el of document.querySelectorAll("#storno-items input, #storno-items button, #storno-keypad button")) {
+  for (const el of document.querySelectorAll("#storno-items input, #storno-items button")) {
     el.disabled = !!locked;
   }
+  stornoPadLocked = !!locked;
+  syncStornoKeypad();
   $("storno-reason").disabled = !!locked;
   $("storno-account").disabled = !!locked;
   $("storno-input").disabled = !!locked;
@@ -3176,7 +3211,11 @@ function resetStornoPreview() {
   stornoPreviewSeq++;
   stornoPreview = null;
   setStornoInputsLocked(false);
-  if (stornoPadInput !== $("storno-input")) hideStornoKeypad(); // its amount field goes away
+  // The amount fields go away; on a wide screen the keypad goes back to the receipt number.
+  if (stornoPadInput !== $("storno-input")) {
+    if (stornoWide.matches) targetStornoKeypad($("storno-input"));
+    else hideStornoKeypad();
+  }
   $("storno-items").innerHTML = "";
   $("storno-part").classList.add("hidden");
   $("storno-bank").classList.add("hidden");
@@ -3189,7 +3228,6 @@ function resetStornoPreview() {
 }
 
 async function showStornoPreview(no) {
-  hideStornoKeypad();
   resetStornoPreview();
   if (!no) return;
   const loadSeq = ++stornoLoadSeq;
@@ -3208,6 +3246,7 @@ async function showStornoPreview(no) {
     stornoReceiptNo = d.receipt_no;
     stornoCheckoutId = makeCheckoutId();
     renderStornoItems(d.items);
+    hideStornoKeypad(); // nothing to type until only a part is returned
     updateStornoButton();
   } catch (e) {
     if (loadSeq !== stornoLoadSeq) return;
@@ -3215,7 +3254,11 @@ async function showStornoPreview(no) {
   }
 }
 $("storno-part").ontoggle = () => {
-  if (!$("storno-part").open && stornoPadInput !== $("storno-input")) hideStornoKeypad();
+  if (!$("storno-part").open) {
+    if (stornoPadInput !== $("storno-input")) hideStornoKeypad();
+  } else if (stornoWide.matches && !stornoSubmittedPayload) {
+    $("storno-items").querySelector("input")?.focus(); // the keypad is beside it, ready
+  }
   if (!stornoSubmittedPayload) updateStornoButton();
 };
 $("storno-input").oninput = () => { if (!stornoSubmittedPayload) resetStornoPreview(); };
@@ -3224,8 +3267,9 @@ $("storno-show").onclick = () => { if (!stornoSubmittedPayload) showStornoPrevie
 $("btn-storno").onclick = async () => {
   $("storno-input").value = "";
   $("storno-reason").selectedIndex = 0;
-  hideStornoKeypad();
   resetStornoPreview();
+  placeStornoKeypad();
+  blockTaps($("storno-keypad"), 500); // a double tap on "Storno" must not type
   $("storno-modal").classList.remove("hidden");
   loadStornoDays();
 };

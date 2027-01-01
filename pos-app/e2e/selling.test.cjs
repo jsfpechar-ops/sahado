@@ -675,31 +675,43 @@ test("a refund can be typed entirely on the screen keypad: receipt number and am
   const receiptNo = (await app.receipts())[0].receipt_no;
   const pad = c.page.locator("#storno-keypad");
   const press = async (keys) => { for (const k of keys) await pad.locator(`[data-sk="${k}"]`).click(); };
+  const size = c.page.viewportSize();
 
   await c.page.click("#btn-storno");
   await c.shown("storno-modal");
-  assert.equal(await pad.isVisible(), false, "the list of receipts has the room until a number is wanted");
+  assert.equal(await pad.isVisible(), true, "on a wide screen the keypad is there from the start");
+  const inColumn = () => c.page.evaluate(() => {
+    const p = document.getElementById("storno-keypad").getBoundingClientRect();
+    const main = document.querySelector(".storno-main").getBoundingClientRect();
+    return p.left >= main.right;
+  });
+  assert.equal(await inColumn(), true, "beside the receipts, not under them");
   await c.page.click("#storno-input");
+  await c.page.setViewportSize({ width: 800, height: 600 });
+  assert.equal(await c.page.evaluate(() => {
+    const show = document.getElementById("storno-show").getBoundingClientRect();
+    return show.bottom <= document.querySelector("#storno-modal .modal-actions").getBoundingClientRect().top;
+  }), true, "a long list of receipts leaves the next button in view on a small screen");
   assert.equal(await pad.locator('[data-sk=","]').isVisible(), false, "a receipt number has no comma");
   await press(String(receiptNo));
   assert.equal(await c.page.inputValue("#storno-input"), String(receiptNo));
-  const size = c.page.viewportSize();
-  await c.page.setViewportSize({ width: 800, height: 600 });
-  await c.page.click("#storno-cancel");
-  await c.page.click("#btn-storno");
-  await c.page.click("#storno-input");
-  await press(String(receiptNo));
-  const uncovered = await c.page.evaluate(() => {
-    const show = document.getElementById("storno-show").getBoundingClientRect();
-    return show.bottom <= document.querySelector("#storno-modal .modal-actions").getBoundingClientRect().top;
-  });
-  assert.equal(uncovered, true, "the next button is not left under the bottom buttons on a small screen");
   await c.page.click("#storno-show");
   await c.shown("storno-preview");
-  assert.equal(await pad.isVisible(), false);
+  assert.equal(await pad.locator('[data-sk="1"]').isDisabled(), true, "nothing to type for a whole refund");
+  assert.equal(await c.page.evaluate(() => {
+    const why = document.getElementById("storno-reason").getBoundingClientRect();
+    return why.bottom <= document.querySelector("#storno-modal .modal-actions").getBoundingClientRect().top;
+  }), true, "the reason stays in view under the paper");
 
   await c.page.click("#storno-part summary");
-  await c.page.click("#storno-items input");
+  await c.page.waitForFunction(() => document.activeElement === document.querySelector("#storno-items input"));
+  assert.equal(await inColumn(), true);
+  assert.equal(await c.page.evaluate(() => {
+    const row = document.querySelector("#storno-items .refund-row");
+    const unit = document.createRange();
+    unit.selectNodeContents(row.lastChild); // the "Kč" after the field
+    return unit.getBoundingClientRect().top < row.querySelector("input").getBoundingClientRect().bottom;
+  }), true, "Kč stays beside its field");
   await press(["4", "0", ",", "5", "5", "9", "back"]); // the third decimal is not taken
   assert.equal(await c.page.inputValue("#storno-items input"), "40,5");
   await c.page.waitForFunction(() => stornoPreview && stornoPreview.received_hale === -4100);
@@ -707,7 +719,16 @@ test("a refund can be typed entirely on the screen keypad: receipt number and am
   await press(["7"]); // the first key replaces it
   assert.equal(await c.page.inputValue("#storno-items input"), "7");
   await c.page.click("#storno-part summary");
+  await c.page.waitForFunction(() => document.querySelector('#storno-keypad [data-sk="1"]').disabled);
+  await c.page.click("#storno-cancel");
+
+  // A narrow screen has one column: the keypad opens under the field that was tapped.
+  await c.page.setViewportSize({ width: 390, height: 800 });
+  await c.page.click("#btn-storno");
   assert.equal(await pad.isVisible(), false);
+  await c.page.click("#storno-input");
+  await press(String(receiptNo));
+  assert.equal(await c.page.inputValue("#storno-input"), String(receiptNo));
   await c.page.click("#storno-cancel");
   await c.page.setViewportSize(size);
 });
