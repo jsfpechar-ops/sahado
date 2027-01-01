@@ -951,10 +951,10 @@ pub fn replace_goods(conn: &Connection, source: &Path) -> DbResult<()> {
              DELETE FROM main.barcodes;
              INSERT INTO main.barcodes (code, label, vat_rate, price_hale, button_position, recycling_fee_hale, addon_id)
                  SELECT code, label, vat_rate, price_hale, button_position, {bc_rp_expr}, {bc_addon_expr} FROM source_db.barcodes;
-             DELETE FROM main.app_meta WHERE key = 'button_groups' OR key LIKE 'button_image_%';
+             DELETE FROM main.app_meta WHERE key IN ('button_groups', 'button_order') OR key LIKE 'button_image_%';
              INSERT OR REPLACE INTO main.app_meta (key, value)
                  SELECT key, value FROM source_db.app_meta
-                 WHERE key IN ('button_groups', 'vat_basic_rate', 'vat_reduced_rate', 'basic_rate_placeholders')
+                 WHERE key IN ('button_groups', 'button_order', 'vat_basic_rate', 'vat_reduced_rate', 'basic_rate_placeholders')
                     OR key LIKE 'button_image_%';"
         ))?;
         tx.commit()?;
@@ -1091,6 +1091,53 @@ pub fn delete_addon(conn: &mut Connection, id: i64) -> DbResult<bool> {
     Ok(n > 0)
 }
 
+/// The order the goods stand in on screen, as button positions. A position is the
+/// identity of a button (barcodes and receipts point at it), so moving goods never
+/// renumbers them. Kept in app_meta like the groups, for the same reason.
+fn sort_by_order<T>(conn: &Connection, items: &mut [T], position: impl Fn(&T) -> i64) -> DbResult<()> {
+    let saved = get_meta(conn, "button_order")?.unwrap_or_default();
+    let order: Vec<i64> = serde_json::from_str(&saved).unwrap_or_default();
+    let place: BTreeMap<i64, usize> = order.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+    // Goods added since the last move stand at the end.
+    items.sort_by_key(|b| (place.get(&position(b)).copied().unwrap_or(usize::MAX), position(b)));
+    Ok(())
+}
+
+/// Save the order the shop arranged by hand. `moved` is the one button that went
+/// into another group on the way ("" = without a group).
+pub fn arrange_buttons(conn: &mut Connection, order: &[i64], moved: Option<(i64, &str)>) -> DbResult<()> {
+    let buttons = list_all_buttons(conn)?;
+    let known: std::collections::BTreeSet<i64> = buttons.iter().map(|b| b.position).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    if order.is_empty() || !order.iter().all(|p| known.contains(p) && seen.insert(*p)) {
+        return Err(DbError::Invalid("Pořadí se nepodařilo uložit. Otevřete Zboží znovu a zkuste to ještě jednou.".into()));
+    }
+    let mut groups = button_groups(conn)?;
+    if let Some((position, group)) = moved {
+        let button = buttons.iter().find(|b| b.position == position);
+        let exists = group.is_empty() || groups.values().any(|g| g == group);
+        let Some(button) = button.filter(|_| exists) else {
+            return Err(DbError::Invalid("Pořadí se nepodařilo uložit. Otevřete Zboží znovu a zkuste to ještě jednou.".into()));
+        };
+        let there = buttons
+            .iter()
+            .filter(|b| b.active && b.position != position && b.group.as_deref() == Some(group))
+            .count();
+        if button.active && !group.is_empty() && button.group.as_deref() != Some(group) && there >= MAX_PER_GROUP {
+            return Err(DbError::Invalid(format!("Ve skupině „{group}“ může být nejvýš {MAX_PER_GROUP} druhů zboží.")));
+        }
+        groups.remove(&position);
+        if !group.is_empty() {
+            groups.insert(position, group.to_string());
+        }
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    set_meta(&tx, "button_groups", &serde_json::to_string(&groups).unwrap_or_default())?;
+    set_meta(&tx, "button_order", &serde_json::to_string(order).unwrap_or_default())?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Button {
     pub position: i64,
@@ -1122,7 +1169,9 @@ pub fn list_buttons(conn: &Connection) -> DbResult<Vec<Button>> {
             addon_id: r.get(5)?,
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut buttons: Vec<_> = rows.collect::<Result<_, _>>()?;
+    sort_by_order(conn, &mut buttons, |b| b.position)?;
+    Ok(buttons)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1166,7 +1215,9 @@ pub fn list_all_buttons(conn: &Connection) -> DbResult<Vec<AdminButton>> {
             addon_id: Some(r.get(6)?),
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut buttons: Vec<_> = rows.collect::<Result<_, _>>()?;
+    sort_by_order(conn, &mut buttons, |b| b.position)?;
+    Ok(buttons)
 }
 
 /// Saved groups + the edited ones (at most `MAX_GROUPS` distinct named groups).
@@ -4509,6 +4560,41 @@ mod tests {
         assert_eq!((fixed[25].vat_rate, fixed[26].vat_rate), (21, 0));
         drop((test, real));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arranged_goods_keep_their_numbers_and_respect_group_limits() {
+        let mut conn = test_conn();
+        seed_buttons(&conn, &VatRates::default(), "Položka", 5000).unwrap();
+        let positions = |conn: &Connection| list_buttons(conn).unwrap().iter().map(|b| b.position).collect::<Vec<_>>();
+
+        arrange_buttons(&mut conn, &[3, 1, 2], None).unwrap();
+        // Arranged ones first, the rest (added or never moved) after them.
+        assert_eq!(positions(&conn)[..5], [3, 1, 2, 4, 5]);
+        assert_eq!(list_all_buttons(&conn).unwrap()[0].label, "Položka 03");
+        assert!(arrange_buttons(&mut conn, &[1, 1], None).is_err());
+        assert!(arrange_buttons(&mut conn, &[999], None).is_err());
+
+        let mut groups: BTreeMap<i64, String> = (1..=15).map(|p| (p, "Plná".to_string())).collect();
+        groups.insert(16, "Jiná".into());
+        set_meta(&conn, "button_groups", &serde_json::to_string(&groups).unwrap()).unwrap();
+        let order = positions(&conn);
+        assert!(arrange_buttons(&mut conn, &order, Some((16, "Plná"))).is_err(), "a full group takes no more");
+        assert!(arrange_buttons(&mut conn, &order, Some((16, "Neznámá"))).is_err());
+        assert_eq!(button_groups(&conn).unwrap()[&16], "Jiná");
+        arrange_buttons(&mut conn, &order, Some((1, "Jiná"))).unwrap();
+        assert_eq!(button_groups(&conn).unwrap()[&1], "Jiná");
+
+        // Practice mode gets the goods in the same order as the real register.
+        let dir = std::env::temp_dir().join(format!("pos-arrange-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("real.db");
+        let _ = std::fs::remove_file(&path);
+        conn.execute("VACUUM INTO ?1", params![path.to_string_lossy()]).unwrap();
+        let practice = test_conn();
+        replace_goods(&practice, &path).unwrap();
+        assert_eq!(positions(&practice), positions(&conn));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

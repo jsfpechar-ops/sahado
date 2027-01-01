@@ -1545,7 +1545,7 @@ async function handleBarcodeScan(code) {
       if (it.price_hale && it.price_hale > 0) {
         addScannedItemToCart(it.button_position, it.label, it.vat_rate, it.price_hale, qty, it.code, it.addon || null);
       } else {
-        const b = state.buttons.find((x) => x.position === it.button_position) || state.buttons[0];
+        const b = state.buttons.find((x) => x.position === it.button_position) || [...state.buttons].sort((x, y) => x.position - y.position)[0];
         if (b) {
           // Keep the barcode: the server takes the label and VAT rate from it.
           const scannedBtn = { ...b, label: it.label, vat_rate: it.vat_rate, barcode: it.code, addon: it.addon || b.addon || null };
@@ -3180,7 +3180,13 @@ $("btn-storno").onclick = async () => {
       const time = (r.ts || "").slice(11, 16);
       const pay = METHOD_NAMES[r.payment_method];
       const items = (r.item_summary || "").slice(0, 32);
-      btn.textContent = `č. ${r.receipt_no} · ${time} · ${fmtCzk(r.total_hale)} · ${pay}` + (items ? ` (${items})` : "");
+      btn.textContent = `č. ${r.receipt_no} · ${time} · ${fmtCzk(r.total_hale)} · ${pay}`;
+      if (items) { // goods names are the shop's own words; apart, the words before them can be translated
+        const goods = document.createElement("span");
+        goods.dataset.noi18n = "";
+        goods.textContent = ` (${items})`;
+        btn.append(goods);
+      }
       btn.onclick = () => {
         $("storno-input").value = String(r.receipt_no);
         showStornoPreview(r.receipt_no);

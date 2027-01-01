@@ -165,6 +165,17 @@ body { margin: 0; }
 .sui .g .sb, .sui .g .cap { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sui .g .gpic { position: absolute; right: 14px; top: 22px; width: 48px; height: 48px; border-radius: 8px; object-fit: cover; }
 .sui .g:has(.gpic) { padding-right: 70px; }
+/* Arranging by hand (reorder.js): the held box floats, its place stays free, the others tremble as on an iPad. */
+.sui .g { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.sui .goods { position: relative; }
+.sui .arranging .goods { min-height: 96px; }
+.sui .g.lifted { visibility: hidden; }
+.sui .arranging .g { animation: arranging .28s ease-in-out infinite alternate; }
+.sui .arranging .g:nth-child(2n) { animation-delay: -.14s; animation-direction: alternate-reverse; }
+@keyframes arranging { from { rotate: -.6deg; } to { rotate: .6deg; } }
+.sui .g.ghost { position: fixed; z-index: 8; margin: 0; pointer-events: none; transition: scale .18s ease-out, box-shadow .18s ease-out; }
+.sui .g.ghost.up { scale: 1.08; border-color: var(--accent); box-shadow: 0 16px 32px rgba(15,23,42,.28); }
+@media (prefers-reduced-motion: reduce) { .sui .arranging .g { animation: none; } }
 .sui button.more { width: 100%; font: inherit; font-weight: 600; border: 0; background: none; text-align: left; }
 .sui .list > details + details > .it { border-top: 2px solid var(--surface-page); }
 .sui .list > details > .it { min-height: 64px; padding: 0; flex-wrap: nowrap; }

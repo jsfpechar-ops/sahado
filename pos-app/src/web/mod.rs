@@ -8,6 +8,7 @@ pub mod static_assets {
     pub const APP_JS: &str = include_str!("static/app.js");
     pub const HW_WIZARD_JS: &str = include_str!("static/hw-wizard.js");
     pub const UI_ASYNC_JS: &str = include_str!("static/ui-async.js");
+    pub const REORDER_JS: &str = include_str!("static/reorder.js");
     pub const STYLE_CSS: &str = include_str!("static/style.css");
     pub const SETTINGS_CSS: &str = include_str!("static/settings.css");
     pub const MOTION_CSS: &str = include_str!("static/motion.css");
@@ -46,6 +47,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/i18n-vi.js", get(i18n_vi_js))
         .route("/hw-wizard.js", get(hw_wizard_js))
         .route("/ui-async.js", get(ui_async_js))
+        .route("/reorder.js", get(reorder_js))
         .route("/style.css", get(style_css))
         .route("/settings.css", get(settings_css))
         .route("/motion.css", get(motion_css))
@@ -113,6 +115,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/hardware/probe-pole", post(api_hw_probe_pole))
         .route("/api/admin/hardware/setup-usb-printer", post(api_hw_setup_usb_printer))
         .route("/api/admin/buttons", get(api_admin_buttons_get).post(api_admin_buttons_post))
+        .route("/api/admin/buttons/order", post(api_admin_buttons_order))
         .route("/api/admin/addons", get(api_admin_addons_list).post(api_admin_addons_upsert))
         .route("/api/admin/addons/{id}", delete(api_admin_addons_delete))
         .route("/api/admin/barcodes", get(api_barcodes_list).post(api_barcodes_upsert))
@@ -444,6 +447,16 @@ async fn app_js() -> Response {
             (header::CACHE_CONTROL, "no-store"),
         ],
         static_assets::APP_JS,
+    )
+        .into_response()
+}
+async fn reorder_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        static_assets::REORDER_JS,
     )
         .into_response()
 }
@@ -3880,6 +3893,32 @@ async fn api_admin_buttons_post(
         Err(db::DbError::Invalid(msg)) => {
             (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
         }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ButtonsOrderReq {
+    order: Vec<i64>,
+    moved: Option<ButtonMoved>,
+}
+
+#[derive(Deserialize)]
+struct ButtonMoved {
+    position: i64,
+    group: String,
+}
+
+/// POST /api/admin/buttons/order — goods arranged by hand in the settings.
+async fn api_admin_buttons_order(State(s): State<Arc<AppState>>, Json(req): Json<ButtonsOrderReq>) -> Response {
+    let mut db = match s.lock_db() {
+        Ok(db) => db,
+        Err(e) => return lock_err_response(e),
+    };
+    let moved = req.moved.as_ref().map(|m| (m.position, m.group.as_str()));
+    match db::arrange_buttons(&mut db, &req.order, moved) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(db::DbError::Invalid(msg)) => (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }

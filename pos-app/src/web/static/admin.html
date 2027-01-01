@@ -261,7 +261,7 @@
     </nav>
     <div class="dock glass" id="zbozi-dock">
       <div data-dock="goods">
-        <div class="say cap" id="goods-result" role="status" style="color:var(--text-primary)"><i data-ic="pencil"></i><span>Zboží změníte klepnutím</span></div>
+        <div class="say cap" id="goods-result" role="status" style="color:var(--text-primary)"><i data-ic="pencil"></i><span>Klepnutím změníte, podržením přesunete</span></div>
         <button id="btn-goods-add" class="btn cta"><i data-ic="plus"></i>Přidat zboží</button>
       </div>
       <div data-dock="addons" hidden>
@@ -549,6 +549,7 @@
   </div>
 </div>
 <script src="/ui-async.js"></script>
+<script src="/reorder.js"></script>
 <script src="/settings-ui.js"></script>
 <script src="/hw-wizard.js"></script>
 <script>
@@ -1782,6 +1783,7 @@ async function loadGoods() {
   goods = all.filter((b) => !isLegacySpare(b));
   vatRates = d.vat_rates || vatRates;
   const box = $("goods-list");
+  arranging.cancel(); // the boxes are drawn anew: a held one goes back first
   box.replaceChildren();
   const names = [...new Set(goods.map((b) => b.group))].sort((a, b) => !a - !b);
   for (const name of names) {
@@ -1794,6 +1796,7 @@ async function loadGoods() {
     title.append(h);
     const grid = document.createElement("div");
     grid.className = "goods";
+    grid.dataset.group = name;
     for (const b of goods.filter((x) => x.group === name)) {
       const tile = document.createElement("button");
       tile.type = "button";
@@ -1821,6 +1824,42 @@ async function loadGoods() {
     }
     box.append(title, grid);
   }
+}
+
+/* Goods are arranged by hand, and every move is saved at once. */
+let savingOrder = false;
+const goodsAt = (tile) => goods.find((b) => b.position === Number(tile.dataset.pos));
+const arranging = arrangeByHand($("goods-list"), {
+  item: ".g",
+  list: ".goods",
+  locked: () => savingOrder,
+  refused: (tile, grid) => {
+    const name = grid.dataset.group, b = goodsAt(tile);
+    const full = !!name && name !== b.group && b.active && groupFull(name);
+    if (full) setSay("goods-result", false, `Ve skupině „${name}“ může být nejvýš 15 druhů zboží.`);
+    return full;
+  },
+  dropped: saveOrder,
+});
+async function saveOrder(tile, undo) {
+  const b = goodsAt(tile), group = tile.parentElement.dataset.group;
+  const body = { order: [...$("goods-list").querySelectorAll(".g")].map((t) => Number(t.dataset.pos)) };
+  if (group !== b.group) body.moved = { position: b.position, group };
+  savingOrder = true;
+  setSay("goods-result", null, "Ukládám…");
+  const out = await posAction(null, { fallback: "Pokladna neodpovídá." }, async (signal) => {
+    const { ok, data } = await posJson("/api/admin/buttons/order", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+      body: JSON.stringify(body) }, signal);
+    return { ok, message: ok ? "Uloženo." : (data.error || "Neuloženo. Zkuste to znovu.") };
+  });
+  if (out.ok) {
+    await loadGoods().catch(() => {});
+    adminButtons = [];
+    loadBarcodesAdmin();
+  } else undo();
+  savingOrder = false;
+  setSay("goods-result", out.ok, out.message);
 }
 
 function chooseVat(rate) {
@@ -2092,6 +2131,7 @@ addEventListener("hashchange", () => {
   closeGoods();
   closeBarcode();
   closeAddon();
+  arranging.cancel();
   showView();
 });
 
