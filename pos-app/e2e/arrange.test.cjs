@@ -58,6 +58,23 @@ async function open() {
   return { page, context, errors, posts, touch, centre, drag, saidSaved, editing: window_, close: () => context.close() };
 }
 
+test("the next box can be picked up at once, even while the register is still saving", async () => {
+  const s = await open();
+  let release;
+  const slow = new Promise((r) => (release = r));
+  await s.page.route("**/api/admin/buttons/order", async (route) => { await slow; await route.continue(); });
+  await s.drag(1, 3);
+  await s.drag(5, 2); // no pause: the first box is still landing and its save is still on the way
+  assert.deepEqual((await shown(s.page)).slice(0, 6), [5, 2, 3, 1, 4, 6]);
+  await s.page.waitForFunction(() => !document.querySelector(".g.ghost")); // landed, its save waits in line
+  release();
+  await s.saidSaved();
+  assert.deepEqual((await order()).slice(0, 6), [5, 2, 3, 1, 4, 6]);
+  assert.equal(await s.page.locator(".g.ghost, .g.lifted").count(), 0);
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
 test("a held box moves, the others make room, and the register shows the new order", async () => {
   const s = await open();
   await s.drag(1, 3, { release: false });

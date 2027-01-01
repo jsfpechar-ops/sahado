@@ -9,9 +9,9 @@
   const still = matchMedia("(prefers-reduced-motion: reduce)");
 
   // box holds the lists; item and list are selectors inside it.
-  // locked() -> true while nothing may be moved. refused(item, list) -> true when the item may not
-  // go there. dropped(item, undo) is called after an item has landed somewhere new.
-  window.arrangeByHand = function (box, { item, list, locked, refused, dropped }) {
+  // refused(item, list) -> true when the item may not go there. dropped(item, undo) is called after
+  // an item has landed somewhere new. The next box can be picked up at once.
+  window.arrangeByHand = function (box, { item, list, refused, dropped }) {
     let d = null;        // the finger that holds, or is about to hold, a box
     let quietUntil = 0;  // the click that ends a drag must not open anything
 
@@ -40,7 +40,7 @@
     function lift() {
       const el = d.item;
       clearTimeout(d.timer);
-      if (!el.isConnected || locked()) return forget();
+      if (!el.isConnected) return forget();
       const r = el.getBoundingClientRect(), w = el.offsetWidth, h = el.offsetHeight;
       const ghost = el.cloneNode(true);
       ghost.removeAttribute("data-pos");
@@ -106,9 +106,10 @@
 
     function drop(cancelled, atOnce) {
       if (!d) return;
+      if (d.land) return d.land();
       if (!d.lifted) return forget();
       const held = d;
-      d = { settling: true }; // nothing else may be picked up while this one lands
+      d = { settling: true };
       cancelAnimationFrame(held.raf);
       const el = held.item;
       if (cancelled) glide(() => held.home.insertBefore(el, held.next));
@@ -124,6 +125,7 @@
         d = null;
         if (changed) dropped(el, () => glide(() => held.home.insertBefore(el, held.next)));
       };
+      d.land = finish;
       el._glide?.cancel();
       if (atOnce || still.matches || !el.isConnected) return finish();
       const r = el.getBoundingClientRect(), g = held.ghost;
@@ -136,7 +138,8 @@
     }
 
     box.addEventListener("pointerdown", (e) => {
-      if (d || !e.isPrimary || e.button !== 0 || locked()) return;
+      d?.land?.(); // a box still on its way down lands now, so the next one can be picked up
+      if (d || !e.isPrimary || e.button !== 0) return;
       const el = e.target.closest(item);
       if (!el) return;
       d = { item: el, id: e.pointerId, mouse: e.pointerType === "mouse", x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY };
@@ -173,6 +176,7 @@
     box.addEventListener("contextmenu", (e) => e.preventDefault());
     box.addEventListener("dragstart", (e) => e.preventDefault());
 
-    return { cancel: () => drop(true, true) };
+    // busy(): a finger is on a box, so the boxes must not be drawn anew.
+    return { cancel: () => drop(true, true), busy: () => !!d };
   };
 })();

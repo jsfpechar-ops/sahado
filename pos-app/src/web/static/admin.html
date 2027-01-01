@@ -1772,11 +1772,12 @@ function nextNewGoods(groupName) {
 // A group with 15 active goods is full: new goods are not offered there.
 const groupFull = (name) => goods.filter((x) => x.group === name && x.active).length >= 15;
 
-async function loadGoods() {
+async function loadGoods(opts) {
   const [d] = await Promise.all([
     fetch("/api/admin/buttons").then((r) => r.json()),
     loadAddons(),
   ]);
+  if (opts?.unlessHeld && arranging.busy()) return; // redrawing would tear the box from the finger
   const addonById = new Map(adminAddons.map((a) => [a.id, a]));
   const all = d.buttons || [];
   maxButtonPos = all.reduce((m, b) => Math.max(m, b.position), 0);
@@ -1827,13 +1828,14 @@ async function loadGoods() {
   }
 }
 
-/* Goods are arranged by hand, and every move is saved at once. */
-let savingOrder = false;
+/* Goods are arranged by hand, and every move is saved at once. A save never holds up the next
+   move: saves go to the register one after another, in the order of the drops. */
+let orderQueue = Promise.resolve();
+let unsaved = []; // moves the register has not confirmed yet, oldest first
 const goodsAt = (tile) => goods.find((b) => b.position === Number(tile.dataset.pos));
 const arranging = arrangeByHand($("goods-list"), {
   item: ".g",
   list: ".goods",
-  locked: () => savingOrder,
   refused: (tile, grid) => {
     const name = grid.dataset.group, b = goodsAt(tile);
     const full = !!name && name !== b.group && b.active && groupFull(name);
@@ -1842,24 +1844,34 @@ const arranging = arrangeByHand($("goods-list"), {
   },
   dropped: saveOrder,
 });
-async function saveOrder(tile, undo) {
-  const b = goodsAt(tile), group = tile.parentElement.dataset.group;
+function saveOrder(tile, undo) {
+  const b = goodsAt(tile), group = tile.parentElement.dataset.group, was = b.group;
   const body = { order: [...$("goods-list").querySelectorAll(".g")].map((t) => Number(t.dataset.pos)) };
-  if (group !== b.group) body.moved = { position: b.position, group };
-  savingOrder = true;
+  if (group !== was) body.moved = { position: b.position, group };
+  b.group = group; // the next move starts from what is on the screen
+  const move = { body, undo: () => { undo(); b.group = was; } };
+  unsaved.push(move);
   setSay("goods-result", null, "Ukládám…");
+  orderQueue = orderQueue.then(() => sendOrder(move)).catch(() => {});
+}
+async function sendOrder(move) {
+  if (!unsaved.includes(move)) return; // taken back together with an earlier one that failed
   const out = await posAction(null, { fallback: "Pokladna neodpovídá." }, async (signal) => {
     const { ok, data } = await posJson("/api/admin/buttons/order", {
       method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
-      body: JSON.stringify(body) }, signal);
+      body: JSON.stringify(move.body) }, signal);
     return { ok, message: ok ? "Uloženo." : (data.error || "Neuloženo. Zkuste to znovu.") };
   });
   if (out.ok) {
-    await loadGoods().catch(() => {});
-    adminButtons = [];
-    loadBarcodesAdmin();
-  } else undo();
-  savingOrder = false;
+    unsaved.shift();
+    if (unsaved.length) return; // the last one redraws and says it is saved
+  } else {
+    arranging.cancel();
+    unsaved.splice(0).reverse().forEach((m) => m.undo());
+  }
+  await loadGoods({ unlessHeld: true }).catch(() => {});
+  adminButtons = [];
+  loadBarcodesAdmin();
   setSay("goods-result", out.ok, out.message);
 }
 
