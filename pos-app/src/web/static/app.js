@@ -1939,7 +1939,7 @@ function renderPaperPreview() {
     const rate = it.vat_rate || 0;
 
     const row = document.createElement("div");
-    row.className = "pr-item" + (it.is_addon ? " is-addon" : "");
+    row.className = "pr-item" + (it.is_addon ? " is-addon" : "") + (hale < 0 ? " is-return" : "");
     const top = document.createElement("div");
     top.className = "pr-item-name";
     const baseName = discHale > 0 ? (it.orig_label ?? it.label) : it.label;
