@@ -578,7 +578,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   color: #475569; padding: 6px 8px; border: 1.5px solid #94a3b8; border-radius: 6px; background: #f1f5f9;
 }
 .z-storno-spacer { width: 100%; }
-@media (max-width: 740px) {
+@media (max-width: 900px) {
   .z-receipt-card { flex-direction: column; align-items: stretch; gap: 8px; }
   .z-rcpt-meta { display: flex; flex-wrap: wrap; gap: 6px 8px; }
   .z-badge { width: auto; padding: 2px 8px; }
@@ -954,4 +954,23 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   #grid .sku-tile:has(.sku-addon) .sku-addon { left: 3px; }
   #grid .sku-tile:has(.sku-addon) .sku-vat { right: 3px; }
   #grid .sku-tile:has(.sku-addon) .sku-lbl { padding: 26px 3px 0; font-size: .95rem; overflow-wrap: anywhere; }
+}
+
+.btn-ic { width: 20px; height: 20px; margin-right: 8px; vertical-align: -4px; flex: none; }
+#firm-ask p { margin-bottom: 16px; }
+/* Flags and the month on the daily report: as tall as a finger. */
+.admin .lang-switch button { width: 48px; height: 44px; padding: 8px 6px; }
+.admin #resend-ym { min-height: 44px; }
+/* Payment on a phone: everything stays inside the screen. */
+@media (max-width: 700px) {
+  .checkout-body { padding-left: 12px; padding-right: 12px; }
+  .checkout-right, .checkout-step { min-width: 0; width: 100%; }
+  .checkout-methods { grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); gap: 8px; }
+  .pm-pill { padding: 10px 6px; min-width: 0; }
+  .czk-coins { gap: 6px; }
+  .czk-coin { width: 48px; height: 48px; font-size: 1rem; }
+  .czk-notes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .checkout-total-lbl { font-size: 1.4rem; }
+  .checkout-total-val { font-size: 1.8rem; }
+  #qr-pad { flex-wrap: wrap; }
 }

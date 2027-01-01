@@ -1785,6 +1785,8 @@ function renderPaperPreview() {
   const total = quote ? quote.total_hale : cart.reduce((s, it) => s + cartLineHale(it), 0);
   const itemsBox = $("pay-receipt-items");
   itemsBox.innerHTML = "";
+  // Like the printed receipt: a shop without DIČ is not a VAT payer and shows no VAT.
+  const vatPayer = !!String(state.config?.shop?.dic ?? "").trim();
 
   let totalDiscount = 0;
   for (const [idx, it] of cart.entries()) {
@@ -1803,7 +1805,7 @@ function renderPaperPreview() {
     const sub = document.createElement("div");
     sub.className = "pr-item-sub";
     const left = document.createElement("span");
-    left.textContent = `${rate} % DPH`;
+    left.textContent = vatPayer ? `${rate} % DPH` : "";
     const right = document.createElement("span");
     right.textContent = `${fmtPriceInput(origHale)} Kč`;
     sub.appendChild(left);
@@ -1852,6 +1854,7 @@ function renderPaperPreview() {
   addLine("Platba:", METHOD_NAMES[method], false);
   if (buyer.buyer_name) addLine("Na firmu:", buyer.buyer_name, false);
 
+  if (!vatPayer) return;
   const hdr = document.createElement("div");
   hdr.className = "pr-vat-title";
   hdr.textContent = "Přehled DPH";
@@ -1900,6 +1903,7 @@ function showPayModal(method) {
   state.pendingPay = { method: chosen, received: payableHale(chosen), tapped: false };
   $("pay-title").textContent = "Platba";
   $("pay-modal").classList.remove("hidden");
+  if (!$("toast").classList.contains("err")) $("toast").classList.add("hidden"); // an old note must not cover the amount
   // On a small screen "Confirm" appears right under "Pay": a double tap must not pay by itself.
   blockTaps($("pay-confirm"), 500);
   updatePayModal();
