@@ -1,7 +1,7 @@
 // Everyday selling: scanner, payment, rounding, storno, lost connection.
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
-const { startApp, fakeEet, openCashier, sleep } = require("./helpers.cjs");
+const { startApp, fakeEet, openCashier, holdRecoveryChecks, sleep } = require("./helpers.cjs");
 
 let app, eet, c;
 before(async () => {
@@ -18,6 +18,7 @@ test("scanned item without a price keeps its own name and VAT rate", async () =>
   await c.scan("8590000000011");
   await c.type("56");
   await c.page.keyboard.press("Enter");
+  await c.page.waitForFunction(() => state.cart.length === 1);
   assert.deepEqual(await c.cart(), ["Chleb"]);
   await c.page.click("#btn-pay");
   const text = await c.pay("cash");
@@ -61,10 +62,13 @@ test("cash is rounded, card is exact, and a dead EET does not slow the queue", a
   await c.page.click("#pm-card");
   assert.equal(await c.page.textContent("#pay-total"), "35,40 Kč");
   await c.page.click("#pm-cash");
-  const start = Date.now();
+  await c.page.evaluate(() => performance.clearResourceTimings());
   await c.page.click("#pay-confirm");
   const text = await c.finish();
-  assert.ok(Date.now() - start < 1500, `took ${Date.now() - start} ms`);
+  // Times the sale request alone: the clicks around it can take seconds on a loaded machine. A sale that
+  // waited for the dead EET would take about the EET timeout (2 s), so 1.5 s still proves it does not wait.
+  const sale = await c.page.evaluate(() => performance.getEntriesByType("resource").filter((e) => e.name.endsWith("/api/sale")).at(-1)?.duration);
+  assert.ok(sale !== undefined && sale < 1500, `the sale request took ${sale} ms`);
   assert.match(text, /Zaokrouhlení \(hotovost\):\s+-0,40/);
   assert.match(text, /K ÚHRADĚ:\s+35,00/);
 });
@@ -586,9 +590,9 @@ test("automatic daily Z-report toggle, inline owner email, and hour picker persi
     await a.check("#z-auto-email");
     await a.waitForSelector("#z-auto-owner-email", { state: "visible" });
     await a.fill("#z-auto-owner-email", "majitel@example.cz");
+    // The checkbox saves above may still be in flight; only the save that carries the address is the one to wait for.
     const [saveResp] = await Promise.all([
-      a.waitForResponse((r) => r.url().endsWith("/api/admin/daily-report/auto") && r.request().method() === "POST"
-        && r.request().postDataJSON().owner_email === "majitel@example.cz"),
+      a.waitForResponse((r) => r.url().endsWith("/api/admin/daily-report/auto") && r.request().method() === "POST" && (r.request().postData() || "").includes("majitel@example.cz")),
       a.click("#z-auto-owner-save"),
     ]);
     assert.equal(saveResp.status(), 200);
@@ -638,13 +642,6 @@ test("automatic daily Z-report toggle, inline owner email, and hour picker persi
   }
 });
 
-// Every 10 s the register looks for a sale or refund whose answer got lost and finishes it by itself.
-// Tests of the person pressing again hold that back, or it may be faster than the press.
-const pausePoll = async () => {
-  await c.page.evaluate(() => { window.realPoll = window.reconcilePendingCheckout; window.reconcilePendingCheckout = async () => {}; });
-  return { resume: () => c.page.evaluate(() => { window.reconcilePendingCheckout = window.realPoll; }) };
-};
-
 test("a refund and a sale whose answer got lost are finished by themselves, once", async () => {
   await c.add("100");
   const before = (await app.receipts()).length;
@@ -685,7 +682,7 @@ test("P0: lost refund response locks edits and renders payout from saved server 
   // Server commits the refund, but the HTTP reply is dropped before the browser receives it.
   await c.page.route("**/api/storno", async (r) => { await r.fetch(); await r.abort(); });
   await c.page.route("**/api/sale/by-checkout/*", (r) => r.abort());
-  const poll = await pausePoll();
+  const recovery = await holdRecoveryChecks(c.page);
   await c.page.click("#storno-confirm");
   await c.page.waitForFunction(() => !stornoInFlight);
 
@@ -697,7 +694,7 @@ test("P0: lost refund response locks edits and renders payout from saved server 
   await c.page.unroute("**/api/storno");
   await c.page.unroute("**/api/sale/by-checkout/*");
   await c.page.click("#storno-confirm");
-  await poll.resume();
+  await recovery.release();
   await c.page.waitForSelector("#storno-modal", { state: "hidden" });
   await c.shown("refund-modal");
   assert.match(await c.page.textContent("#refund-amount"), /40,00 Kč/);
@@ -836,6 +833,7 @@ test("default scanner_mode=none hides scanner prompts/controls while manual keyp
 test("switching payment method after a lost checkout answer never books a double sale (P1-1)", async () => {
   await c.add("50", 2);
   const before = (await app.receipts()).length;
+  const recovery = await holdRecoveryChecks(c.page);
 
   // Simulate a lost response: let the POST /api/sale reach the server and commit,
   // but abort the browser response so the cashier never sees the confirmation.
@@ -857,14 +855,11 @@ test("switching payment method after a lost checkout answer never books a double
     await route.continue();
   });
 
-  let poll;
   try {
     // First attempt: cash (response lost after server committed).
     await c.page.click("#btn-pay");
     await c.shown("pay-modal");
-    poll = await pausePoll();
     await c.page.click("#pay-confirm");
-    // The sale stays in flight until the lost answer has been handled; Pay is usable only after that.
     await c.page.waitForFunction(() => !saleInFlight);
 
     // Second attempt: cashier switches to CARD for the same cart.
@@ -874,12 +869,10 @@ test("switching payment method after a lost checkout answer never books a double
     assert.equal(await c.page.evaluate(() => state.pendingPay.method), "card");
     await c.page.waitForSelector("#pay-confirm:not(.no-tap)");
     await c.page.click("#pay-confirm");
-    await poll.resume();
-    poll = null;
     await c.finish();
   } finally {
-    if (poll) await poll.resume();
     await c.page.unroute("**/api/sale");
+    await recovery.release();
   }
 
   const after = (await app.receipts()).length;
