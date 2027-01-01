@@ -636,7 +636,6 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .vat-choice { display: flex; gap: 8px; }
 .vat-choice .ghost { flex: 1; }
 .vat-choice .on { background: #4a6b82; border-color: #4a6b82; color: #fff; }
-#goods-modal input[type="checkbox"] { width: auto; }
 #hw-wizard-root:not(.show-tech) .hw-tech { display: none; }
 
 /* --- Fits any shop screen, mouse or finger (incl. Windows zoom 125-150 %) --- */
