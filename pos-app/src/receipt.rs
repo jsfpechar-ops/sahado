@@ -94,8 +94,11 @@ fn render_receipt_inner(cfg: &Config, sale: &Sale, is_copy: bool) -> String {
     }
 
     // --- Title and number ---
+    let is_unlinked_return = sale.is_storno && sale.storno_of.is_none();
     lines.push(eq.clone());
-    centered(&mut lines, if !is_vat_payer {
+    centered(&mut lines, if is_unlinked_return {
+        "POTVRZENÍ O VRÁCENÍ ZBOŽÍ"
+    } else if !is_vat_payer {
         if sale.is_storno { "STORNO DOKLADU O PRODEJI" } else { "DOKLAD O PRODEJI" }
     } else {
         match (sale.is_storno, kind) {
@@ -107,7 +110,7 @@ fn render_receipt_inner(cfg: &Config, sale: &Sale, is_copy: bool) -> String {
             (true, DocKind::Full) => "OPRAVNÝ DAŇOVÝ DOKLAD",
         }
     });
-    if is_vat_payer && kind == DocKind::SaleReceipt {
+    if is_vat_payer && !is_unlinked_return && kind == DocKind::SaleReceipt {
         centered(&mut lines, "(Neslouží jako daňový doklad)");
     }
     centered(&mut lines, &format!("Číslo: {}", sale.receipt_no));
@@ -116,6 +119,9 @@ fn render_receipt_inner(cfg: &Config, sale: &Sale, is_copy: bool) -> String {
     }
     if let Some(orig) = sale.storno_of.filter(|_| sale.is_storno) {
         centered(&mut lines, &format!("K dokladu č.: {orig}"));
+        let reason = sale.storno_reason.as_deref().unwrap_or(crate::db::STORNO_REASONS[0]);
+        centered(&mut lines, &format!("Důvod: {reason}"));
+    } else if is_unlinked_return {
         let reason = sale.storno_reason.as_deref().unwrap_or(crate::db::STORNO_REASONS[0]);
         centered(&mut lines, &format!("Důvod: {reason}"));
     }
@@ -143,14 +149,15 @@ fn render_receipt_inner(cfg: &Config, sale: &Sale, is_copy: bool) -> String {
     // --- Dates (at the counter issue date = taxable supply date) ---
     let ts = pretty_ts(&sale.ts);
     let day = ts.split(' ').next().unwrap_or(&ts).to_string();
-    match (sale.is_storno, kind) {
-        (true, _) => pair(&mut lines, "Datum opravy:", &ts),
-        (false, DocKind::SaleReceipt) => pair(&mut lines, "Datum prodeje:", &ts),
-        (false, DocKind::Simplified) => {
+    match (is_unlinked_return, sale.is_storno, kind) {
+        (true, _, _) => pair(&mut lines, "Datum vrácení:", &ts),
+        (false, true, _) => pair(&mut lines, "Datum opravy:", &ts),
+        (false, false, DocKind::SaleReceipt) => pair(&mut lines, "Datum prodeje:", &ts),
+        (false, false, DocKind::Simplified) => {
             pair(&mut lines, "Vystaveno:", &ts);
             pair(&mut lines, "DUZP:", &day);
         }
-        (false, DocKind::Full) => {
+        (false, false, DocKind::Full) => {
             pair(&mut lines, "Datum vystavení:", &ts);
             pair(&mut lines, "Datum uskut. plnění:", &day);
         }
@@ -391,6 +398,13 @@ fn render_period_report(
         "Prodeje: {}  |  Storna: {}\n",
         report.sale_count, report.storno_count
     ));
+    if report.unlinked_return_count > 0 {
+        out.push_str(&format!(
+            "  bez účtenky: {} ({} Kč)\n",
+            report.unlinked_return_count,
+            fmt_czk_comma(report.unlinked_return_hale)
+        ));
+    }
     out.push_str(&line);
     out.push('\n');
 
@@ -843,6 +857,8 @@ mod tests {
             date: "2026-12-22".into(),
             sale_count: 10,
             storno_count: 1,
+            unlinked_return_count: 0,
+            unlinked_return_hale: 0,
             first_receipt_no: Some(1),
             last_receipt_no: Some(11),
             cash_sales_hale: 150_000,
@@ -981,6 +997,8 @@ mod tests {
             date: "2026-12".into(),
             sale_count: 120,
             storno_count: 2,
+            unlinked_return_count: 0,
+            unlinked_return_hale: 0,
             first_receipt_no: Some(1),
             last_receipt_no: Some(122),
             cash_sales_hale: 8_000_000,
@@ -1095,6 +1113,8 @@ mod tests {
             date: "2026-01-15".into(),
             sale_count: 1,
             storno_count: 0,
+            unlinked_return_count: 0,
+            unlinked_return_hale: 0,
             first_receipt_no: Some(1),
             last_receipt_no: Some(1),
             cash_sales_hale: 12_100,
@@ -1139,5 +1159,70 @@ mod tests {
         assert!(!txt.contains("DAŇOVÝ DOKLAD"), "{txt}");
         assert!(!txt.contains("REKAPITULACE DPH"), "{txt}");
         assert!(!txt.contains("21 %"), "{txt}");
+    }
+
+    #[test]
+    fn unlinked_return_prints_potvrzeni_never_opravny_danovy_doklad() {
+        let cfg = test_cfg();
+        let mut sale = test_sale(-10_000);
+        sale.is_storno = true;
+        sale.storno_of = None;
+        sale.storno_reason = Some("Vrácení zboží".into());
+        let txt = render_receipt(&cfg, &sale);
+        assert!(txt.contains("POTVRZENÍ O VRÁCENÍ ZBOŽÍ"), "{txt}");
+        assert!(!txt.contains("OPRAVNÝ DAŇOVÝ DOKLAD"), "{txt}");
+        assert!(!txt.contains("K dokladu č."), "{txt}");
+        assert!(txt.contains("Datum vrácení:"), "{txt}");
+        assert!(txt.contains("Důvod: Vrácení zboží"), "{txt}");
+        assert!(txt.contains("VRÁCENO:"), "{txt}");
+        assert!(txt.contains("-100,00 Kč"), "{txt}");
+        assert!(txt.contains("REKAPITULACE DPH:"), "{txt}");
+        for w in [32usize, 42, 48] {
+            let mut c = cfg.clone();
+            c.hardware.printer_cols = w;
+            let rendered = render_receipt(&c, &sale);
+            for line in rendered.lines() {
+                assert!(line.chars().count() <= w, "width {w}: line too wide: {line:?}");
+            }
+        }
+        // Non-VAT payer also gets POTVRZENÍ O VRÁCENÍ ZBOŽÍ without VAT recap.
+        let mut non_vat = cfg.clone();
+        non_vat.shop.dic.clear();
+        let nv_txt = render_receipt(&non_vat, &sale);
+        assert!(nv_txt.contains("POTVRZENÍ O VRÁCENÍ ZBOŽÍ"), "{nv_txt}");
+        assert!(!nv_txt.contains("REKAPITULACE DPH"), "{nv_txt}");
+    }
+
+    #[test]
+    fn z_report_shows_unlinked_return_breakout_within_32_cols() {
+        let mut cfg = test_cfg();
+        cfg.hardware.printer_cols = 32;
+        let rep = crate::db::DailyReport {
+            date: "2027-01-15".into(),
+            sale_count: 5,
+            storno_count: 2,
+            unlinked_return_count: 1,
+            unlinked_return_hale: -10_000,
+            first_receipt_no: Some(1),
+            last_receipt_no: Some(7),
+            cash_sales_hale: 50_000,
+            cash_storno_hale: -20_000,
+            cash_net_hale: 30_000,
+            cash_rounding_hale: 0,
+            card_sales_hale: 0,
+            card_storno_hale: 0,
+            card_net_hale: 0,
+            qr_net_hale: 0,
+            total_net_hale: 30_000,
+            vat: Default::default(),
+            vat_by_rate: Vec::new(),
+            eet_sent_count: 7,
+            eet_pending_count: 0,
+        };
+        let txt = render_z_report(&cfg, &rep);
+        assert!(txt.contains("bez účtenky: 1 (-100,00 Kč)"), "{txt}");
+        for line in txt.lines() {
+            assert!(line.chars().count() <= 32, "line too wide for 32 cols: {line:?}");
+        }
     }
 }

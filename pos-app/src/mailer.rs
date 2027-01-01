@@ -285,7 +285,13 @@ pub fn build_doklady_a4_csv_in(conn: &Connection, year: i32, month: u8, format: 
             continue;
         }
         let pay_cz = match s.payment_method.as_str() { "card" => "karta", "qr" => "QR", _ => "hotovost" };
-        let typ = if s.is_storno { "STORNO" } else { "PRODEJ" };
+        let typ = if s.is_storno && s.storno_of.is_none() {
+            "VRACENI_BEZ_UCTENKY"
+        } else if s.is_storno {
+            "STORNO"
+        } else {
+            "PRODEJ"
+        };
         let mut cells = vec![
             s.receipt_no.to_string(),
             s.ts.clone(),
@@ -373,13 +379,17 @@ pub fn build_ucetni_doklady_csv_in(
             }
             continue;
         }
-        let kind = match (s.is_storno, doc_kind(s)) {
-            (false, DocKind::Simplified) => "Zjednoduseny danovy doklad",
-            (false, DocKind::SaleReceipt) => "Doklad o prodeji",
-            (false, DocKind::Full) => "Danovy doklad",
-            (true, DocKind::Simplified) => "STORNO - Opravny danovy doklad",
-            (true, DocKind::SaleReceipt) => "STORNO dokladu o prodeji",
-            (true, DocKind::Full) => "Opravny danovy doklad",
+        let kind = if s.is_storno && s.storno_of.is_none() {
+            "Potvrzeni o vraceni zbozi"
+        } else {
+            match (s.is_storno, doc_kind(s)) {
+                (false, DocKind::Simplified) => "Zjednoduseny danovy doklad",
+                (false, DocKind::SaleReceipt) => "Doklad o prodeji",
+                (false, DocKind::Full) => "Danovy doklad",
+                (true, DocKind::Simplified) => "STORNO - Opravny danovy doklad",
+                (true, DocKind::SaleReceipt) => "STORNO dokladu o prodeji",
+                (true, DocKind::Full) => "Opravny danovy doklad",
+            }
         };
         let number = s.receipt_no.to_string();
         let text = |v: &Option<String>| v.clone().unwrap_or_default();
@@ -2390,5 +2400,44 @@ mod tests {
         srv.abort();
         assert!(err.contains("odmítla přihlášení"), "{err}");
         assert!(!err.contains("401") && !err.contains("brevo") && !err.contains("Key not found"), "{err}");
+    }
+
+    #[test]
+    fn unlinked_return_tagged_in_csv_exports_without_opravny_danovy_doklad() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::migrate(&conn).unwrap();
+        let rates = crate::config::VatRates::default();
+        let ret = crate::db::SaleInput {
+            items: vec![crate::db::SaleItemInput {
+                position: 1,
+                label: "Textil".into(),
+                vat_rate: 21,
+                qty: 1,
+                line_hale: -10_000,
+                ..Default::default()
+            }],
+            payment_method: "cash".into(),
+            storno_reason: Some("Vrácení zboží".into()),
+            is_storno: true,
+            storno_of: None,
+            unlinked_return: true,
+            checkout_id: Some("mail-unlinked-1".into()),
+            ..Default::default()
+        };
+        let (sale, _, _) = crate::db::commit_sale_with_print_job(
+            &mut conn,
+            &ret,
+            &rates,
+            None,
+            crate::db::PrintJobSpec::default(),
+        )
+        .unwrap();
+        let year: i32 = sale.ts[0..4].parse().unwrap();
+        let month: u8 = sale.ts[5..7].parse().unwrap();
+        let prehled = build_prehled_dph_csv_in(&conn, year, month, AccountingFormat::Current).unwrap();
+        assert!(prehled.contains("-100,00"), "{prehled}");
+        let detail = build_ucetni_doklady_csv_in(&conn, year, month, true, AccountingFormat::Current).unwrap();
+        assert!(detail.contains("Potvrzeni o vraceni zbozi"), "{detail}");
+        assert!(!detail.contains("Opravny danovy doklad"), "{detail}");
     }
 }

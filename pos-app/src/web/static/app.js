@@ -20,8 +20,9 @@ function fmtCzk(hale) {
 }
 
 function fmtPriceInput(hale) {
+  const sign = hale < 0 ? "-" : "";
   const a = Math.abs(hale);
-  return Math.floor(a / 100) + "," + String(a % 100).padStart(2, "0");
+  return sign + Math.floor(a / 100) + "," + String(a % 100).padStart(2, "0");
 }
 
 /* --- Sounds: short tones made here, no files. Off/on is remembered. --- */
@@ -385,19 +386,40 @@ function czkToHale(raw) {
   return Number.isSafeInteger(hale) ? hale : null;
 }
 
+function signedCzkToHale(raw) {
+  const s = String(raw || "").trim();
+  const neg = s.startsWith("-");
+  const h = czkToHale(neg ? s.slice(1) : s);
+  if (h === null) return null;
+  return neg ? -h : h;
+}
+
 function cartLineHale(it) {
-  return czkToHale(it.price_czk) || 0;
+  return signedCzkToHale(it.price_czk) || 0;
+}
+
+function cartNegativeAbsHale(cart = state.cart) {
+  return cart.reduce((s, it) => {
+    const h = cartLineHale(it);
+    return h < 0 ? s + Math.abs(h) : s;
+  }, 0);
+}
+
+function cartHasNegative(cart = state.cart) {
+  return cart.some((it) => cartLineHale(it) < 0);
 }
 
 function cartTotalHale() {
   return state.cart.reduce((s, it) => s + cartLineHale(it), 0);
 }
 
-// Amount the customer really pays: cash is rounded half-up to whole koruna, card is
-// exact. Must match cash_rounding_hale() in src/vat.rs.
+// Amount the customer really pays or receives back: cash is rounded half-up away from
+// zero to whole koruna, card is exact. Must match cash_rounding_hale() in src/vat.rs.
 function payableHale(method) {
   const total = cartTotalHale();
-  return method === "cash" ? Math.floor((total + 50) / 100) * 100 : total;
+  if (method !== "cash") return total;
+  const sign = total < 0 ? -1 : 1;
+  return sign * Math.floor((Math.abs(total) + 50) / 100) * 100;
 }
 
 function fmtPieceCount(n) {
@@ -507,8 +529,9 @@ function renderCart() {
     c.appendChild(empty);
   } else {
     for (const [i, it] of state.cart.entries()) {
+      const lineNeg = cartLineHale(it) < 0;
       const row = document.createElement("div");
-      row.className = "row" + (it.is_addon ? " is-addon" : "");
+      row.className = "row" + (it.is_addon ? " is-addon" : "") + (lineNeg ? " is-return" : "");
       const left = document.createElement("div");
       left.className = "row-left";
       const label = document.createElement("span");
@@ -584,12 +607,12 @@ function renderCart() {
       } else {
         price.textContent = `${it.price_czk} Kč`;
       }
-      if (!it.is_addon) {
+      if (!it.is_addon && !lineNeg) {
         price.title = "Sleva na položku";
         price.onclick = () => openDiscountModal(i);
       }
       right.appendChild(price);
-      if (!it.is_addon) {
+      if (!it.is_addon && !lineNeg) {
         const disc = document.createElement("button");
         disc.type = "button";
         disc.className = "row-disc" + (it.discount ? " discounted" : "");
@@ -598,6 +621,11 @@ function renderCart() {
         disc.setAttribute("aria-label", "Sleva na položku");
         disc.onclick = () => openDiscountModal(i);
         right.appendChild(disc);
+      } else if (!it.is_addon && lineNeg) {
+        const slot = document.createElement("span");
+        slot.className = "row-disc-slot";
+        slot.setAttribute("aria-hidden", "true");
+        right.appendChild(slot);
       }
       const del = document.createElement("button");
       del.type = "button";
@@ -628,11 +656,12 @@ function renderCart() {
   const total = cartTotalHale();
   const formatted = fmtCzk(total);
   $("display-line2").textContent = formatted;
+  $("display-line2").classList.toggle("is-return", total < 0);
   $("pay-bar-total").textContent = formatted;
   $("item-count").textContent = fmtPieceCount(cartPieceCount());
-  $("item-count").classList.toggle("hidden", total >= 1000000); // keep a long total on one line
+  $("item-count").classList.toggle("hidden", Math.abs(total) >= 1000000); // keep a long total on one line
   $("btn-pay").disabled = state.cart.length === 0;
-  if (total <= FULL_DOCUMENT_LIMIT_HALE) setBuyer(null);
+  if (total <= FULL_DOCUMENT_LIMIT_HALE || cartHasNegative()) setBuyer(null);
 }
 
 // One accidental ✕ can be taken back for a few seconds.
@@ -1189,17 +1218,80 @@ function decimalToScaled(raw, maxDecimals) {
   return { ok: true, value: val };
 }
 
-/* Parse either a plain amount ("85" / "125,50") or a multiplier expression
+/* Parse either a plain amount ("85" / "125,50"), an optional leading minus
+ * ("-100" / "-2×50") for a walk-in no-receipt return, or a multiplier expression
  * ("1,5×99" / "0,125×200") for measured items (fabric meters, weight, multi-packs).
  * Returns { ok: true, hale, price_czk, suffix } or { ok: false, error, incomplete? }. */
 function parsePriceInput(raw) {
   const s = String(raw || "").trim().replace(/\s+/g, "");
   if (!s) return { ok: false, empty: true, error: null };
-  if (s.includes("-") || s.includes("+")) {
+  if (s.includes("+")) {
     return { ok: false, error: "U ceny znaménko nepište. Zadejte kladnou částku." };
   }
-  if (s.includes("×")) {
-    const parts = s.split("×");
+  const neg = s.startsWith("-");
+  const body = neg ? s.slice(1) : s;
+  if (!body) {
+    return { ok: false, incomplete: true, isReturn: true, error: "Vrácení: napište částku a klikněte na zboží" };
+  }
+  if (neg && body.includes("-")) {
+    return { ok: false, error: "Tahle cena nejde použít. Napište třeba 85, nebo 1,5 × 99." };
+  }
+  if (!neg && body.includes("-")) {
+    if (body.includes("×")) {
+      return { ok: false, error: "Tahle cena nejde použít. Napište třeba 85, nebo 1,5 × 99." };
+    }
+    const parts = body.split("-");
+    if (parts.length !== 2 || !parts[0]) {
+      return { ok: false, error: "Tahle cena nejde použít. Napište třeba 85, nebo 1,5 × 99." };
+    }
+    if (!parts[1]) {
+      return { ok: false, incomplete: true, error: "Napište slevu v Kč" };
+    }
+    const origRes = decimalToScaled(parts[0], 2);
+    if (!origRes.ok) {
+      const msg = origRes.reason === "decimals"
+        ? "Cena má nejvýše dvě desetinná místa (haléře)."
+        : "Tahle cena nejde použít. Napište třeba 85, nebo 1,5 × 99.";
+      return { ok: false, error: msg };
+    }
+    const discRes = decimalToScaled(parts[1], 2);
+    if (!discRes.ok) {
+      const msg = discRes.reason === "decimals"
+        ? "Cena má nejvýše dvě desetinná místa (haléře)."
+        : "Tahle cena nejde použít. Napište třeba 85, nebo 1,5 × 99.";
+      return { ok: false, error: msg };
+    }
+    if (origRes.value <= 0n || discRes.value <= 0n) {
+      return { ok: false, error: "Sleva musí být menší než cena položky." };
+    }
+    if (origRes.value > BigInt(MAX_AMOUNT_HALE)) {
+      return { ok: false, error: "Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat." };
+    }
+    if (discRes.value >= origRes.value) {
+      return { ok: false, error: "Sleva musí být menší než cena položky." };
+    }
+    const origHale = Number(origRes.value);
+    const discHale = Number(discRes.value);
+    const finalHale = origHale - discHale;
+    return {
+      ok: true,
+      hale: finalHale,
+      origHale,
+      inlineDiscount: true,
+      discount: {
+        mode: "czk",
+        raw: parts[1].replace(".", ","),
+        discHale,
+        label: "",
+        cartTag: `-${fmtShortCzk(discHale)} Kč`,
+      },
+      price_czk: fmtPriceInput(finalHale),
+      suffix: null,
+    };
+  }
+  const sign = neg ? -1 : 1;
+  if (body.includes("×")) {
+    const parts = body.split("×");
     if (parts.length !== 2 || !parts[0]) {
       return { ok: false, error: "Tahle cena nejde použít. Napište třeba 85, nebo 1,5 × 99." };
     }
@@ -1227,13 +1319,13 @@ function parsePriceInput(raw) {
     if (haleBig > BigInt(MAX_AMOUNT_HALE)) {
       return { ok: false, error: "Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat." };
     }
-    const hale = Number(haleBig);
+    const hale = sign * Number(haleBig);
     const qtyDisp = parts[0].replace(".", ",");
     const unitDisp = parts[1].replace(".", ",");
     const wholeQty = qtyRes.value % 1000n === 0n ? Math.min(9999, Number(qtyRes.value / 1000n)) : 1;
     return { ok: true, hale, qty: wholeQty, price_czk: fmtPriceInput(hale), suffix: `${qtyDisp} × ${unitDisp} Kč` };
   }
-  const plain = decimalToScaled(s, 2);
+  const plain = decimalToScaled(body, 2);
   if (!plain.ok) {
     const msg = plain.reason === "decimals"
       ? "Cena má nejvýše dvě desetinná místa (haléře)."
@@ -1246,7 +1338,7 @@ function parsePriceInput(raw) {
   if (plain.value > BigInt(MAX_AMOUNT_HALE)) {
     return { ok: false, error: "Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat." };
   }
-  const hale = Number(plain.value);
+  const hale = sign * Number(plain.value);
   return { ok: true, hale, price_czk: fmtPriceInput(hale), suffix: null };
 }
 
@@ -1257,18 +1349,27 @@ function parsePriceExpr(raw) {
 
 function syncPriceInput() {
   const res = parsePriceInput(state.price);
+  const neg = state.price.startsWith("-");
   if (!state.price) {
     $("price-display").textContent = "0,00";
-  } else if (res.ok && res.suffix) {
+  } else if (res.ok && (res.suffix || res.inlineDiscount)) {
     $("price-display").textContent = `${state.price} = ${fmtPriceInput(res.hale)}`;
   } else {
     $("price-display").textContent = state.price;
+  }
+  $("price-display").classList.toggle("is-return", neg);
+  const minusKey = document.querySelector('.gk-keypad button[data-k="-"]');
+  if (minusKey) {
+    minusKey.classList.toggle("on", neg);
+    minusKey.setAttribute("aria-pressed", String(neg));
   }
 
   const hint = $("display-line1");
   const what = state.selected ? state.selected.label : "zboží";
   hint.classList.toggle("price-error", Boolean(state.price && !res.ok && !res.incomplete));
-  if (res.ok) hint.textContent = `Teď klikněte na ${what}`;
+  if (res.ok && res.hale < 0) hint.textContent = `Vrácení ${fmtCzk(res.hale)} — klikněte na ${what}`;
+  else if (res.ok && res.inlineDiscount) hint.textContent = `Sleva ${fmtCzk(res.discount.discHale)} — klikněte na ${what}`;
+  else if (res.ok) hint.textContent = `Teď klikněte na ${what}`;
   else if (state.price && res.error) hint.textContent = res.error;
   else if (state.selected) hint.textContent = `${what}: napište cenu`;
   else hint.textContent = "Napište cenu a klikněte na zboží";
@@ -1281,11 +1382,17 @@ function appendKeypadChar(k) {
     showGroup(state.group);
   } else if (k === "back") {
     state.price = state.price.slice(0, -1);
+  } else if (k === "-") {
+    if (!state.price) state.price = "-";
+    else if (state.price === "-") state.price = "";
+    else if (!state.price.startsWith("-") && !state.price.includes("-") && !state.price.includes("×")) state.price += "-";
   } else if (k === ",") {
-    const curSeg = state.price.split("×").pop() || "";
+    const body = state.price.startsWith("-") ? state.price.slice(1) : state.price;
+    const curSeg = body.split(/[×-]/).pop() || "";
     if (!curSeg.includes(",")) state.price += curSeg ? "," : "0,";
   } else if (k === "×") {
-    if (state.price && !state.price.includes("×")) state.price += "×";
+    const body = state.price.startsWith("-") ? state.price.slice(1) : state.price;
+    if (body && !body.includes("×") && !body.includes("-")) state.price += "×";
   } else {
     state.price += k;
   }
@@ -1295,6 +1402,9 @@ function appendKeypadChar(k) {
 document.querySelectorAll(".gk-keypad button").forEach((b) => {
   b.onclick = () => appendKeypadChar(b.dataset.k);
 });
+
+const RETURN_LIMIT_MSG = "Vrácení bez účtenky jde jen do 10 000 Kč. Nad 10 000 Kč použijte Storno účtenky.";
+const ZERO_TOTAL_MSG = "Celkem je 0,00 Kč. Výměnu za stejnou cenu zadejte zvlášť, nebo použijte Storno.";
 
 function addItemForButton(button) {
   if (!button || !state.price) return;
@@ -1308,7 +1418,14 @@ function addItemForButton(button) {
     playSound("error");
     return;
   }
-  if (cartTotalHale() + parsed.hale > MAX_AMOUNT_HALE) {
+  const isReturn = parsed.hale < 0;
+  if (isReturn) {
+    if (cartNegativeAbsHale() + Math.abs(parsed.hale) > FULL_DOCUMENT_LIMIT_HALE) {
+      toast(RETURN_LIMIT_MSG, true);
+      playSound("error");
+      return;
+    }
+  } else if (cartTotalHale() + parsed.hale > MAX_AMOUNT_HALE) {
     toast("Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat.", true);
     playSound("error");
     return;
@@ -1318,9 +1435,10 @@ function addItemForButton(button) {
   const waiting = state.selected?.barcode && state.selected.barcode !== button.barcode ? state.selected.label : "";
   const commit = () => {
     const qty = parsed.qty || 1;
-    const addon = button.addon || null;
+    const addon = isReturn ? null : (button.addon || null);
     const addonLineHale = addon ? addon.price_hale * qty : 0;
     let mainHale = parsed.hale;
+    let mainOrigHale = parsed.inlineDiscount ? parsed.origHale : parsed.hale;
     if (addon && addon.included_in_price) {
       if (parsed.hale <= addonLineHale) {
         toast(`Cena musí být vyšší než příplatek „${addon.name}“ (${fmtCzk(addonLineHale)}).`, true);
@@ -1328,6 +1446,7 @@ function addItemForButton(button) {
         return;
       }
       mainHale = parsed.hale - addonLineHale;
+      mainOrigHale = mainOrigHale - addonLineHale;
     } else if (addon) {
       if (cartTotalHale() + parsed.hale + addonLineHale > MAX_AMOUNT_HALE) {
         toast("Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat.", true);
@@ -1340,7 +1459,7 @@ function addItemForButton(button) {
       : button.label;
     playSound("item");
     const uid = addon ? nextCartUid() : null;
-    state.cart.push({
+    const rowItem = {
       uid,
       position: button.position,
       label: displayLabel,
@@ -1349,7 +1468,14 @@ function addItemForButton(button) {
       price_czk: fmtPriceInput(mainHale),
       label_suffix: parsed.suffix,
       barcode: button.barcode || null,
-    });
+    };
+    if (parsed.inlineDiscount && parsed.discount) {
+      rowItem.orig_price_czk = fmtPriceInput(mainOrigHale);
+      rowItem.orig_label = displayLabel;
+      rowItem.orig_suffix = parsed.suffix || null;
+      rowItem.discount = parsed.discount;
+    }
+    state.cart.push(rowItem);
     if (addon) {
       state.cart.push(makeAddonCartItem(addon, qty, uid));
     }
@@ -1363,7 +1489,7 @@ function addItemForButton(button) {
     updatePoleDisplay(displayLabel, fmtCzk(cartTotalHale()));
     if (waiting) toast(`Pípnuté zboží NEBYLO přidáno: ${waiting}. Pípněte ho znovu.`, true);
   };
-  if (parsed.hale > maxHale) {
+  if (Math.abs(parsed.origHale || parsed.hale) > maxHale) {
     ask(`Opravdu zadat částku ${fmtCzk(parsed.hale)}?`, "Ano, zadat", "Ne, opravit", commit);
   } else {
     commit();
@@ -1435,27 +1561,35 @@ function adjustCartItemQty(index, delta) {
 }
 
 function addScannedItemToCart(position, label, vatRate, unitHale, qty, code, addon = null) {
+  const isReturn = unitHale < 0;
   const addQty = Math.min(9999, Math.max(1, qty || 1));
+  const effAddon = isReturn ? null : addon;
   let mainUnitHale = unitHale;
-  if (addon && addon.included_in_price) {
-    if (unitHale <= addon.price_hale) {
-      toast(`Cena musí být vyšší než příplatek „${addon.name}“ (${fmtCzk(addon.price_hale)}).`, true);
+  if (effAddon && effAddon.included_in_price) {
+    if (unitHale <= effAddon.price_hale) {
+      toast(`Cena musí být vyšší než příplatek „${effAddon.name}“ (${fmtCzk(effAddon.price_hale)}).`, true);
       playSound("error");
       return false;
     }
-    mainUnitHale = unitHale - addon.price_hale;
+    mainUnitHale = unitHale - effAddon.price_hale;
   }
-  const addonUnitHale = addon ? addon.price_hale : 0;
+  const addonUnitHale = effAddon ? effAddon.price_hale : 0;
   const addMainHale = mainUnitHale * addQty;
   const addAddonHale = addonUnitHale * addQty;
-  if (cartTotalHale() + addMainHale + addAddonHale > MAX_AMOUNT_HALE) {
+  if (isReturn) {
+    if (cartNegativeAbsHale() + Math.abs(addMainHale) > FULL_DOCUMENT_LIMIT_HALE) {
+      toast(RETURN_LIMIT_MSG, true);
+      playSound("error");
+      return false;
+    }
+  } else if (cartTotalHale() + addMainHale + addAddonHale > MAX_AMOUNT_HALE) {
     toast("Tahle částka je nad limit pokladny (99 999 999,99 Kč). Položku nelze přidat.", true);
     playSound("error");
     return false;
   }
   const existing = state.cart.find(
     (row) => !row.is_addon && row.barcode === code && !row.discount && row.unit_price_hale === mainUnitHale
-      && (addon ? linkedAddonRow(row)?.addon_id === addon.id : !linkedAddonRow(row))
+      && (effAddon ? linkedAddonRow(row)?.addon_id === effAddon.id : !linkedAddonRow(row))
   );
   if (existing && (existing.qty || 1) + addQty <= 9999) {
     existing.qty = (existing.qty || 1) + addQty;
@@ -1475,7 +1609,7 @@ function addScannedItemToCart(position, label, vatRate, unitHale, qty, code, add
   const priceStr = fmtPriceInput(addMainHale);
   const shownPriceStr = fmtPriceInput(addMainHale + addAddonHale);
   playSound("item");
-  const uid = addon ? nextCartUid() : null;
+  const uid = effAddon ? nextCartUid() : null;
   state.cart.push({
     uid,
     position,
@@ -1486,8 +1620,8 @@ function addScannedItemToCart(position, label, vatRate, unitHale, qty, code, add
     price_czk: priceStr,
     barcode: code,
   });
-  if (addon) {
-    state.cart.push(makeAddonCartItem(addon, addQty, uid));
+  if (effAddon) {
+    state.cart.push(makeAddonCartItem(effAddon, addQty, uid));
   }
   $("display-line1").textContent = `Naskenováno: ${label}`;
   renderCart();
@@ -1543,7 +1677,20 @@ async function handleBarcodeScan(code) {
     if (d.found && d.item) {
       const it = d.item;
       if (it.price_hale && it.price_hale > 0) {
-        addScannedItemToCart(it.button_position, it.label, it.vat_rate, it.price_hale, qty, it.code, it.addon || null);
+        const returnScan = state.price === "-";
+        if (returnScan) {
+          state.price = "";
+          syncPriceInput();
+        }
+        addScannedItemToCart(
+          it.button_position,
+          it.label,
+          it.vat_rate,
+          returnScan ? -it.price_hale : it.price_hale,
+          qty,
+          it.code,
+          returnScan ? null : (it.addon || null)
+        );
       } else {
         const b = state.buttons.find((x) => x.position === it.button_position) || [...state.buttons].sort((x, y) => x.position - y.position)[0];
         if (b) {
@@ -1797,7 +1944,7 @@ function renderPaperPreview() {
     const rate = it.vat_rate || 0;
 
     const row = document.createElement("div");
-    row.className = "pr-item" + (it.is_addon ? " is-addon" : "");
+    row.className = "pr-item" + (it.is_addon ? " is-addon" : "") + (hale < 0 ? " is-return" : "");
     const top = document.createElement("div");
     top.className = "pr-item-name";
     const baseName = discHale > 0 ? (it.orig_label ?? it.label) : it.label;
@@ -1839,20 +1986,24 @@ function renderPaperPreview() {
     d.appendChild(sr);
     foot.appendChild(d);
   };
+  const isPayout = total < 0;
   addLine("Počet položek:", String(cart.length), false);
   if (totalDiscount > 0) addLine("Celkem sleva:", fmtCzk(-totalDiscount), false);
   addLine("Celkem:", fmtCzk(total), true);
   if (p && p.method === "cash") {
-    const payable = quote ? quote.payable_hale : Math.floor((total + 50) / 100) * 100;
+    const sign = total < 0 ? -1 : 1;
+    const payable = quote ? quote.payable_hale : sign * Math.floor((Math.abs(total) + 50) / 100) * 100;
     if (payable !== total) {
       addLine("Zaokrouhlení:", fmtCzk(payable - total), false);
-      addLine("K úhradě:", fmtCzk(payable), true);
+      addLine(isPayout ? "Vráceno:" : "K úhradě:", fmtCzk(payable), true);
     }
-    addLine("Přijato:", fmtCzk(p.received), false);
-    if (p.received > payable) addLine("Vrátit:", fmtCzk(p.received - payable), false);
+    if (!isPayout) {
+      addLine("Přijato:", fmtCzk(p.received), false);
+      if (p.received > payable) addLine("Vrátit:", fmtCzk(p.received - payable), false);
+    }
   }
   addLine("Platba:", METHOD_NAMES[method], false);
-  if (buyer.buyer_name) addLine("Na firmu:", buyer.buyer_name, false);
+  if (!isPayout && buyer.buyer_name) addLine("Na firmu:", buyer.buyer_name, false);
 
   if (!vatPayer) return;
   const hdr = document.createElement("div");
@@ -1890,18 +2041,31 @@ const METHOD_NAMES = { cash: "Hotově", card: "Karta", qr: "QR kód" };
 function openPayModal(method) {
   if (!state.cart.length || priceIsWaiting()) return;
   if (!cartPairsOk()) { toast(PAIR_BROKEN_MSG, true); return; }
-  if (cartTotalHale() > FULL_DOCUMENT_LIMIT_HALE) { askDocumentType(); return; }
+  const total = cartTotalHale();
+  if (total === 0) {
+    toast(ZERO_TOTAL_MSG, true);
+    playSound("error");
+    return;
+  }
+  if (cartNegativeAbsHale() > FULL_DOCUMENT_LIMIT_HALE) {
+    toast(RETURN_LIMIT_MSG, true);
+    playSound("error");
+    return;
+  }
+  if (total > FULL_DOCUMENT_LIMIT_HALE && !cartHasNegative()) { askDocumentType(); return; }
   showPayModal(method);
 }
 
 function showPayModal(method) {
+  const isPayout = cartTotalHale() < 0;
   const wanted = method || "cash";
-  const chosen = wanted === "cash" && cartTotalHale() > CASH_LIMIT_HALE ? "card" : wanted;
+  const chosen = isPayout ? (wanted === "card" ? "card" : "cash") : (wanted === "cash" && cartTotalHale() > CASH_LIMIT_HALE ? "card" : wanted);
   checkoutGen++;
   // Default received = exact total so cashier can tap Confirm immediately for exact cash,
   // or tap any coin/banknote (first tap starts counting from 0).
   state.pendingPay = { method: chosen, received: payableHale(chosen), tapped: false };
   $("pay-title").textContent = "Platba";
+  $("pay-total").classList.toggle("is-return", isPayout);
   $("pay-modal").classList.remove("hidden");
   if (!$("toast").classList.contains("err")) $("toast").classList.add("hidden"); // an old note must not cover the amount
   // On a small screen "Confirm" appears right under "Pay": a double tap must not pay by itself.
@@ -1912,29 +2076,33 @@ function showPayModal(method) {
 function updatePayModal() {
   const p = state.pendingPay;
   if (!p) return;
-  const cashBlocked = cartTotalHale() > CASH_LIMIT_HALE;
+  const isPayout = cartTotalHale() < 0;
+  const cashBlocked = !isPayout && cartTotalHale() > CASH_LIMIT_HALE;
   if (cashBlocked && p.method === "cash") p.method = "card";
+  if (isPayout && p.method === "qr") p.method = "cash";
   $("pm-cash").disabled = cashBlocked;
   $("pm-cash-limit").classList.toggle("hidden", !cashBlocked);
+  $("pm-qr").classList.toggle("hidden", isPayout || !state.config?.qr_enabled);
   const total = payableHale(p.method);
   // Until the cashier taps a coin or note, "received" follows the exact amount.
   if (!p.tapped) p.received = total;
   p.shownCartHale = cartTotalHale();
   p.shownTotalHale = total;
   $("pay-total").textContent = fmtCzk(total);
-  $("cash-pad").classList.toggle("hidden", p.method !== "cash");
+  $("pay-total").classList.toggle("is-return", total < 0);
+  $("cash-pad").classList.toggle("hidden", isPayout || p.method !== "cash");
   for (const m of ["cash", "card", "qr"]) {
     const pill = $("pm-" + m);
     pill.classList.toggle("selected", p.method === m);
     pill.setAttribute("aria-pressed", String(p.method === m));
   }
   slideChoice(document.querySelector(".checkout-methods"));
-  $("qr-pad").classList.toggle("hidden", p.method !== "qr");
-  if (p.method === "qr" && p.qrAmountHale !== total) reserveQr(p);
-  const qrWaiting = p.method === "qr" && !p.qrNo;
+  $("qr-pad").classList.toggle("hidden", isPayout || p.method !== "qr");
+  if (!isPayout && p.method === "qr" && p.qrAmountHale !== total) reserveQr(p);
+  const qrWaiting = !isPayout && p.method === "qr" && !p.qrNo;
   const qrReserveFailed = qrWaiting && p.qrReserveFailed === total;
   const qrReady = syncQrPicture(
-    p.method === "qr" && p.qrNo ? `${total}|${p.qrNo}` : "",
+    !isPayout && p.method === "qr" && p.qrNo ? `${total}|${p.qrNo}` : "",
     `/api/qr-payment?amount_hale=${total}&vs=${p.qrNo}`,
     qrWaiting && !qrReserveFailed,
     qrReserveFailed
@@ -1945,10 +2113,10 @@ function updatePayModal() {
   $("change-lbl").textContent = ch < 0 ? "JEŠTĚ CHYBÍ" : "VRÁTIT";
   $("change").textContent = fmtCzk(Math.abs(ch));
   $("change").className = "change-val" + (ch < 0 ? " err" : "");
-  const ok = p.method === "card" || (p.method === "qr" ? qrReady : p.received >= total);
+  const ok = isPayout ? (p.method === "cash" || p.method === "card") : (p.method === "card" || (p.method === "qr" ? qrReady : p.received >= total));
   $("pay-confirm").disabled = !ok;
   renderPaperPreview();
-  if (p.method === "cash" && ch > 0) {
+  if (!isPayout && p.method === "cash" && ch > 0) {
     updatePoleDisplay(`Celkem: ${fmtCzk(total)}`, `Vrátit: ${fmtCzk(ch)}`);
   } else {
     updatePoleDisplay("Celkem:", fmtCzk(total));
@@ -2100,6 +2268,8 @@ $("btn-rcv-clear").onclick = () => {
 function closePay() {
   $("pay-modal").classList.add("hidden");
   state.pendingPay = null;
+  $("pay-total").classList.remove("is-return");
+  $("done-total").classList.remove("is-return");
   if (!paidSale) {
     if (state.cart.length) updatePoleDisplay("Celkem", fmtCzk(cartTotalHale()));
     else showPoleIdle();
@@ -2336,6 +2506,7 @@ function watchCheckoutStatus(checkoutId, receiptNo) {
 // The payment screen stays open and shows what to give back, like GoKasa.
 function showPaidScreen(data, pending) {
   state.pendingPay = null;
+  const isPayout = data.received_hale < 0 || Boolean(data.is_storno && !data.storno_of);
   paidSale = {
     cart: pending?.cart || [],
     pay: { method: data.payment_method, received: pending?.cash_given_hale || data.received_hale },
@@ -2344,8 +2515,9 @@ function showPaidScreen(data, pending) {
   document.querySelector(".checkout-left").style.visibility = paidSale.cart.length ? "" : "hidden";
   renderPaperPreview();
   $("done-total").textContent = fmtCzk(data.received_hale);
+  $("done-total").classList.toggle("is-return", isPayout);
   $("done-change-val").textContent = fmtCzk(pending?.change_hale || 0);
-  $("done-change").classList.toggle("hidden", data.payment_method !== "cash");
+  $("done-change").classList.toggle("hidden", isPayout || data.payment_method !== "cash");
   $("done-print").dataset.receiptNo = String(data.receipt_no);
   $("pay-form").classList.add("hidden");
   $("sale-done").classList.remove("hidden");
@@ -2479,9 +2651,10 @@ async function commitSale() {
   $("btn-pay").disabled = true;
   blockTaps($("pay-modal"), 0); // nothing about the payment may change while it is being saved
 
-  const buyer = getBuyer();
-  const qrVs = p.method === "qr" ? p.qrNo : null;
-  const cashGivenHale = p.method === "cash" && p.tapped ? p.received : null;
+  const isPayout = cartTotalHale() < 0;
+  const buyer = (isPayout || cartHasNegative()) ? {} : getBuyer();
+  const qrVs = !isPayout && p.method === "qr" ? p.qrNo : null;
+  const cashGivenHale = !isPayout && p.method === "cash" && p.tapped ? p.received : null;
   const goods_sig = goodsSignature(state.cart, buyer);
   const sig = cartSignature(state.cart, buyer, p.method, qrVs, cashGivenHale);
   const pendingList = loadPendingCheckouts();
@@ -2532,7 +2705,7 @@ async function commitSale() {
     payment_method: p.method,
     qr_no: qrVs,
     cash_given_hale: cashGivenHale,
-    change_hale: p.method === "cash" && p.tapped ? p.received - payableHale("cash") : 0,
+    change_hale: !isPayout && p.method === "cash" && p.tapped ? p.received - payableHale("cash") : 0,
     ...buyer,
     ts: Date.now(),
   };
@@ -3016,7 +3189,7 @@ $("storno-modal").addEventListener("keydown", () => { stornoPadReplace = false; 
 function stornoParts() {
   // Closed "part" section = everything that is still left on the receipt.
   if (stornoReceipt && !$("storno-part").open) {
-    return stornoReceipt.items.filter((i) => i.remaining_hale > 0)
+    return stornoReceipt.items.filter((i) => i.remaining_hale !== 0)
       .map((i) => ({ item_id: i.item_id, amount_hale: i.remaining_hale }));
   }
   const parts = [];

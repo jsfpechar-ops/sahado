@@ -2353,8 +2353,17 @@ pub fn format_daily_owner_summary(shop_name: &str, report: &crate::db::DailyRepo
     if report.qr_net_hale != 0 {
         body.push_str(&format!("- QR platby: {}\n", fmt(report.qr_net_hale)));
     }
+    let unlinked = if report.unlinked_return_count > 0 {
+        format!(
+            " (z toho bez účtenky: {}, {})",
+            report.unlinked_return_count,
+            fmt(report.unlinked_return_hale)
+        )
+    } else {
+        String::new()
+    };
     body.push_str(&format!(
-        "\nÚčtenek: {} prodejů, {} storn\nEET 2.0: odesláno {}, ve frontě {}\n",
+        "\nÚčtenek: {} prodejů, {} storn{unlinked}\nEET 2.0: odesláno {}, ve frontě {}\n",
         report.sale_count, report.storno_count, report.eet_sent_count, report.eet_pending_count
     ));
     body
@@ -3501,6 +3510,8 @@ mod tests {
             date: "2026-12-27".into(),
             sale_count: 12,
             storno_count: 1,
+            unlinked_return_count: 0,
+            unlinked_return_hale: 0,
             first_receipt_no: Some(1),
             last_receipt_no: Some(13),
             cash_sales_hale: 100_000,

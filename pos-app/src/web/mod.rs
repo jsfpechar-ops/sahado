@@ -849,6 +849,24 @@ fn fingerprint_matches(stored: &str, fingerprint: &str, legacy_fingerprint: &str
     stored == fingerprint || stored == legacy_fingerprint
 }
 
+/// Parse a signed non-zero Kč amount (e.g. "100,00" or "-100,50") into haléře.
+fn parse_signed_czk(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('-') {
+        let pos = parse_czk(rest.trim())?;
+        if pos <= 0 {
+            return None;
+        }
+        pos.checked_neg()
+    } else {
+        let pos = parse_czk(s)?;
+        if pos <= 0 {
+            return None;
+        }
+        Some(pos)
+    }
+}
+
 fn sale_fingerprint_body(
     req: &SaleRequest,
     buyer_ico: &Option<String>,
@@ -861,7 +879,7 @@ fn sale_fingerprint_body(
         .items
         .iter()
         .map(|it| {
-            let price = parse_czk(&it.price_czk)
+            let price = parse_signed_czk(&it.price_czk)
                 .map(|h| json!(h))
                 .unwrap_or_else(|| json!(it.price_czk.trim()));
             let mut row = vec![
@@ -1028,7 +1046,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         .await;
         match existing {
             Ok(Ok(Some((sale, stored_fp, job)))) => {
-                if sale.is_storno
+                if (sale.is_storno && sale.storno_of.is_some())
                     || stored_fp.as_deref().is_some_and(|stored| {
                         !fingerprint_matches(stored, &fingerprint, &legacy_fingerprint)
                     })
@@ -1075,17 +1093,19 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
 
         let mut items = Vec::with_capacity(req.items.len());
         let mut total: i64 = 0;
+        let mut neg_abs_total: i64 = 0;
         // Per add-on id: quantity the goods lines need, and quantity the add-on lines bring.
         let mut required_addons: BTreeMap<i64, i64> = BTreeMap::new();
         let mut supplied_addons: BTreeMap<i64, i64> = BTreeMap::new();
         for it in &req.items {
-            let Some(hale) = parse_czk(&it.price_czk) else {
+            let Some(hale) = parse_signed_czk(&it.price_czk) else {
                 return Err((StatusCode::BAD_REQUEST, format!("neplatná částka: {}", it.price_czk)));
             };
-            if hale <= 0 {
-                return Err((StatusCode::BAD_REQUEST, "částka musí být kladná".into()));
-            }
             let qty = it.qty.unwrap_or(1).clamp(1, 9999);
+            let is_neg = hale < 0;
+            if is_neg && it.addon_id.is_some() {
+                return Err((StatusCode::BAD_REQUEST, "Na příplatek nelze zadat zápornou částku.".into()));
+            }
             let (position, label, vat_rate, unit_rp_hale, is_addon) = if let Some(aid) = it.addon_id {
                 let Some(a) = db::get_addon(&db, aid).ok().flatten() else {
                     return Err((StatusCode::BAD_REQUEST, format!("Příplatek už neexistuje (č. {aid}). Odeberte zboží křížkem a přidejte ho znovu.")));
@@ -1105,11 +1125,13 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
                 (0i64, a.name, a.vat_rate as i64, 0i64, true)
             } else {
                 let goods = resolve_checkout_product(&db, it)?;
-                if let Some(aid) = goods.addon_id {
-                    *required_addons.entry(aid).or_insert(0) += qty;
+                if !is_neg {
+                    if let Some(aid) = goods.addon_id {
+                        *required_addons.entry(aid).or_insert(0) += qty;
+                    }
                 }
                 // A linked add-on line already carries the fee, so the goods line must not repeat it.
-                let unit_rp = if goods.addon_id.is_some() { 0 } else { goods.legacy_fee_hale };
+                let unit_rp = if is_neg || goods.addon_id.is_some() { 0 } else { goods.legacy_fee_hale };
                 (goods.position, goods.label, goods.vat_rate, unit_rp, false)
             };
             if let Some(shown) = it.vat_rate {
@@ -1141,11 +1163,23 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
                 None => label,
             };
             let discount_hale = it.discount_hale.unwrap_or(0);
-            if discount_hale < 0 || hale.checked_add(discount_hale).map_or(true, |v| v > crate::vat::MAX_AMOUNT_HALE) {
-                return Err((StatusCode::BAD_REQUEST, "neplatná výše slevy u položky".into()));
-            }
-            if is_addon && discount_hale > 0 {
-                return Err((StatusCode::BAD_REQUEST, "Na příplatek nelze poskytnout slevu.".into()));
+            if is_neg {
+                if discount_hale != 0 {
+                    return Err((StatusCode::BAD_REQUEST, "Na zápornou položku nelze zadat slevu.".into()));
+                }
+                let abs_hale = hale
+                    .checked_neg()
+                    .ok_or_else(|| (StatusCode::BAD_REQUEST, "částka přesahuje povolený limit".into()))?;
+                neg_abs_total = neg_abs_total
+                    .checked_add(abs_hale)
+                    .ok_or_else(|| (StatusCode::BAD_REQUEST, "částka přesahuje povolený limit".into()))?;
+            } else {
+                if discount_hale < 0 || hale.checked_add(discount_hale).map_or(true, |v| v > crate::vat::MAX_AMOUNT_HALE) {
+                    return Err((StatusCode::BAD_REQUEST, "neplatná výše slevy u položky".into()));
+                }
+                if is_addon && discount_hale > 0 {
+                    return Err((StatusCode::BAD_REQUEST, "Na příplatek nelze poskytnout slevu.".into()));
+                }
             }
             let discount_label = if discount_hale > 0 {
                 it.discount_label
@@ -1159,10 +1193,10 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             } else {
                 String::new()
             };
-            let line_rp = unit_rp_hale.max(0).saturating_mul(qty).min(hale);
+            let line_rp = if is_neg { 0 } else { unit_rp_hale.max(0).saturating_mul(qty).min(hale) };
             total = total
                 .checked_add(hale)
-                .filter(|&t| t <= crate::vat::MAX_AMOUNT_HALE)
+                .filter(|&t| t.unsigned_abs() <= crate::vat::MAX_AMOUNT_HALE as u64)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "částka přesahuje povolený limit".into()))?;
             items.push(SaleItemInput {
                 position,
@@ -1181,6 +1215,18 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         }
         if items.is_empty() {
             return Err((StatusCode::BAD_REQUEST, "prázdný nákup".into()));
+        }
+        if neg_abs_total > db::FULL_DOCUMENT_LIMIT_HALE {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Vrácení bez účtenky jde jen do 10 000 Kč. Nad 10 000 Kč použijte Storno účtenky.".into(),
+            ));
+        }
+        if total == 0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Celkem je 0,00 Kč. Výměnu za stejnou cenu zadejte zvlášť, nebo použijte Storno.".into(),
+            ));
         }
         let addon_ids: BTreeSet<i64> = required_addons.keys().chain(supplied_addons.keys()).copied().collect();
         for aid in addon_ids {
@@ -1201,7 +1247,28 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             return Err((StatusCode::BAD_REQUEST, msg));
         }
 
+        let is_unlinked_return = total < 0;
         let any_buyer = buyer_ico.is_some() || buyer_dic.is_some() || buyer_name.is_some() || buyer_address.is_some();
+        if neg_abs_total > 0 && any_buyer {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Vrácení pro firmu vyžaduje Storno původní účtenky.".into(),
+            ));
+        }
+        if is_unlinked_return {
+            if req.payment_method == "qr" {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Vrácení bez účtenky lze vyplatit jen hotově nebo kartou.".into(),
+                ));
+            }
+            if total.unsigned_abs() > db::FULL_DOCUMENT_LIMIT_HALE as u64 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Vrácení bez účtenky jde jen do 10 000 Kč. Nad 10 000 Kč použijte Storno účtenky.".into(),
+                ));
+            }
+        }
         if total > db::FULL_DOCUMENT_LIMIT_HALE && any_buyer && (buyer_name.is_none() || buyer_address.is_none()) {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -1216,6 +1283,7 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             ));
         }
 
+        let received = total.saturating_add(crate::vat::cash_rounding_hale(total, &req.payment_method));
         let input = SaleInput {
             items,
             payment_method: req.payment_method.clone(),
@@ -1223,19 +1291,24 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             buyer_dic,
             buyer_name,
             buyer_address,
-            storno_reason: None,
+            storno_reason: is_unlinked_return.then(|| db::STORNO_REASONS[0].to_string()),
             refund_account: None,
-            cash_given_hale: req.cash_given_hale.filter(|g| cash && *g >= total && *g <= crate::vat::MAX_AMOUNT_HALE),
-            is_storno: false,
+            cash_given_hale: if is_unlinked_return {
+                None
+            } else {
+                req.cash_given_hale.filter(|g| cash && *g >= total && *g <= crate::vat::MAX_AMOUNT_HALE)
+            },
+            is_storno: is_unlinked_return,
             storno_of: None,
+            unlinked_return: is_unlinked_return,
             checkout_id: Some(checkout_id),
             request_fingerprint: Some(fingerprint),
-            qr_vs: req.qr_vs,
+            qr_vs: if is_unlinked_return { None } else { req.qr_vs },
             seller_json: serde_json::to_string(&cfg.shop).ok(),
         };
         let print_spec = db::PrintJobSpec {
             should_print: cfg.server.printer_enabled,
-            should_kick_drawer: cash,
+            should_kick_drawer: cash && received != 0,
         };
         match db::commit_sale_with_print_job(&mut db, &input, &rates, Some(&eet_id), print_spec) {
             Ok((sale, dup, job)) => Ok((sale, dup, job, cfg)),
@@ -1265,8 +1338,13 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
         // Wake background workers (hints only — SQLite holds durable EET & print jobs).
         s.wake_eet();
         s.wake_printer();
+        let pole_title = if sale.is_storno {
+            format!("Vrácení {}", sale.receipt_no)
+        } else {
+            format!("Účtenka {}", sale.receipt_no)
+        };
         s.queue_pole_display(
-            format!("Účtenka {}", sale.receipt_no),
+            pole_title,
             format!("{} Kč", crate::vat::fmt_czk_comma(sale.received_hale())),
         );
     }
@@ -1342,9 +1420,16 @@ async fn api_sale_preview(
     let mut has_exempt = false;
     let mut has_reduced = false;
     let mut has_basic = false;
+    let mut neg_abs_total: i64 = 0;
     for it in &req.items {
-        if it.line_hale <= 0 {
+        if it.line_hale == 0 {
             return (StatusCode::BAD_REQUEST, Json(json!({"error": "neplatná částka položky"}))).into_response();
+        }
+        if it.line_hale < 0 {
+            let Some(abs_hale) = it.line_hale.checked_neg() else {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": "neplatná částka položky"}))).into_response();
+            };
+            neg_abs_total = neg_abs_total.saturating_add(abs_hale);
         }
         if it.vat_rate == rates.basic {
             has_basic = true;
@@ -1354,6 +1439,16 @@ async fn api_sale_preview(
             has_exempt = true;
         }
         lines.push((it.line_hale, it.vat_rate));
+    }
+    if lines.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "prázdný nákup"}))).into_response();
+    }
+    if neg_abs_total > db::FULL_DOCUMENT_LIMIT_HALE {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "Vrácení bez účtenky jde jen do 10 000 Kč. Nad 10 000 Kč použijte Storno účtenky."})),
+        )
+            .into_response();
     }
     let summary = match crate::vat::VatSummary::from_lines(&lines, &rates) {
         Ok(v) => v,
@@ -1673,6 +1768,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
             cash_given_hale: None,
             is_storno: true,
             storno_of: Some(original.receipt_no),
+            unlinked_return: false,
             checkout_id: Some(checkout_id),
             request_fingerprint: Some(fingerprint),
             qr_vs: None,
@@ -5592,5 +5688,184 @@ mod tests {
         assert_eq!(st2, axum::http::StatusCode::OK);
         assert_eq!(b2["duplicate"], true);
         assert_eq!(b2["receipt_no"], b1["receipt_no"]);
+    }
+
+    #[test]
+    fn unified_sale_endpoint_handles_returns_mixed_carts_and_legal_guardrails() {
+        let s = test_state();
+        {
+            let db = s.db.lock().unwrap();
+            crate::db::seed_buttons(&db, &crate::config::VatRates::default(), "Položka", 5000).unwrap();
+        }
+        let mk_sale = |cid: &str, items: serde_json::Value, method: &str, buyer: Option<&str>| -> super::SaleRequest {
+            serde_json::from_value(serde_json::json!({
+                "checkout_id": cid,
+                "payment_method": method,
+                "buyer_ico": buyer,
+                "items": items,
+            }))
+            .unwrap()
+        };
+
+        // 1. Standalone negative return via POST /api/sale -> books unlinked return with rounding (-100,49 -> -100,00)
+        let (st, b1) = run(async {
+            reply(super::api_sale(
+                axum::extract::State(s.clone()),
+                axum::Json(mk_sale("ret-1", serde_json::json!([{ "position": 1, "price_czk": "-100,49", "qty": 1, "vat_rate": 21 }]), "cash", None)),
+            ).await).await
+        });
+        assert_eq!(st, axum::http::StatusCode::OK, "{b1}");
+        assert_eq!(b1["is_storno"], true);
+        assert!(b1["storno_of"].is_null());
+        assert_eq!(b1["received_hale"], -10_000);
+        assert_eq!(b1["duplicate"], false);
+
+        // 2. Exact idempotent replay of the unlinked return returns same receipt_no
+        let (st2, b2) = run(async {
+            reply(super::api_sale(
+                axum::extract::State(s.clone()),
+                axum::Json(mk_sale("ret-1", serde_json::json!([{ "position": 1, "price_czk": "-100,49", "qty": 1, "vat_rate": 21 }]), "cash", None)),
+            ).await).await
+        });
+        assert_eq!(st2, axum::http::StatusCode::OK, "{b2}");
+        assert_eq!(b2["duplicate"], true);
+        assert_eq!(b2["receipt_no"], b1["receipt_no"]);
+
+        // 3. Different payload under same checkout_id returns 409 Conflict
+        let (st3, _) = run(async {
+            reply(super::api_sale(
+                axum::extract::State(s.clone()),
+                axum::Json(mk_sale("ret-1", serde_json::json!([{ "position": 1, "price_czk": "-200,00", "qty": 1, "vat_rate": 21 }]), "cash", None)),
+            ).await).await
+        });
+        assert_eq!(st3, axum::http::StatusCode::CONFLICT);
+
+        // 4. Mixed net-positive receipt (+300 and -100 = +200) commits as normal sale and can be fully storno'd
+        let (st_mix_pos, b_mix_pos) = run(async {
+            reply(super::api_sale(
+                axum::extract::State(s.clone()),
+                axum::Json(mk_sale(
+                    "mix-pos",
+                    serde_json::json!([
+                        { "position": 1, "price_czk": "300,00", "qty": 1, "vat_rate": 21 },
+                        { "position": 1, "price_czk": "-100,00", "qty": 1, "vat_rate": 21 }
+                    ]),
+                    "cash",
+                    None,
+                )),
+            ).await).await
+        });
+        assert_eq!(st_mix_pos, axum::http::StatusCode::OK, "{b_mix_pos}");
+        assert_eq!(b_mix_pos["is_storno"], false);
+        assert_eq!(b_mix_pos["total_hale"], 20_000);
+        let mix_rno = b_mix_pos["receipt_no"].as_i64().unwrap();
+        {
+            let db = s.db.lock().unwrap();
+            let q = crate::db::quote_refund(&db, mix_rno, &crate::db::RefundSelection::All, &crate::config::VatRates::default()).unwrap();
+            assert_eq!(q.total_hale, -20_000);
+            assert_eq!(q.received_hale, -20_000);
+            assert_eq!(q.items.len(), 2);
+            let orig = crate::db::get_sale(&db, mix_rno).unwrap().unwrap();
+            assert_eq!(q.vat, orig.vat.negated());
+        }
+
+        // 5. Mixed net-negative receipt (+50 and -100 = -50) auto-books as unlinked return
+        let (st_mix_neg, b_mix_neg) = run(async {
+            reply(super::api_sale(
+                axum::extract::State(s.clone()),
+                axum::Json(mk_sale(
+                    "mix-neg",
+                    serde_json::json!([
+                        { "position": 1, "price_czk": "50,00", "qty": 1, "vat_rate": 21 },
+                        { "position": 1, "price_czk": "-100,00", "qty": 1, "vat_rate": 21 }
+                    ]),
+                    "card",
+                    None,
+                )),
+            ).await).await
+        });
+        assert_eq!(st_mix_neg, axum::http::StatusCode::OK, "{b_mix_neg}");
+        assert_eq!(b_mix_neg["is_storno"], true);
+        assert!(b_mix_neg["storno_of"].is_null());
+        assert_eq!(b_mix_neg["total_hale"], -5_000);
+
+        // 6. Exact 0,00 Kč swap (+100 and -100 = 0) is rejected (400)
+        let (st_zero, b_zero) = run(async {
+            reply(super::api_sale(
+                axum::extract::State(s.clone()),
+                axum::Json(mk_sale(
+                    "mix-zero",
+                    serde_json::json!([
+                        { "position": 1, "price_czk": "100,00", "qty": 1, "vat_rate": 21 },
+                        { "position": 1, "price_czk": "-100,00", "qty": 1, "vat_rate": 21 }
+                    ]),
+                    "cash",
+                    None,
+                )),
+            ).await).await
+        });
+        assert_eq!(st_zero, axum::http::StatusCode::BAD_REQUEST, "{b_zero}");
+
+        // 7. Over 10 000 Kč negative lines is rejected (400)
+        let (st_over, b_over) = run(async {
+            reply(super::api_sale(
+                axum::extract::State(s.clone()),
+                axum::Json(mk_sale("ret-over", serde_json::json!([{ "position": 1, "price_czk": "-10000,01", "qty": 1, "vat_rate": 21 }]), "card", None)),
+            ).await).await
+        });
+        assert_eq!(st_over, axum::http::StatusCode::BAD_REQUEST, "{b_over}");
+        assert!(b_over["error"].as_str().unwrap_or("").contains("10 000"), "{b_over}");
+
+        // 8. Negative line with B2B buyer IČO is rejected (400)
+        let (st_b2b, _) = run(async {
+            reply(super::api_sale(
+                axum::extract::State(s.clone()),
+                axum::Json(mk_sale(
+                    "mix-b2b",
+                    serde_json::json!([
+                        { "position": 1, "price_czk": "300,00", "qty": 1, "vat_rate": 21 },
+                        { "position": 1, "price_czk": "-100,00", "qty": 1, "vat_rate": 21 }
+                    ]),
+                    "cash",
+                    Some("12345678"),
+                )),
+            ).await).await
+        });
+        assert_eq!(st_b2b, axum::http::StatusCode::BAD_REQUEST);
+
+        // 9. QR payment on net-negative total is rejected (400)
+        let (st_qr, _) = run(async {
+            reply(super::api_sale(
+                axum::extract::State(s.clone()),
+                axum::Json(mk_sale("ret-qr", serde_json::json!([{ "position": 1, "price_czk": "-100,00", "qty": 1, "vat_rate": 21 }]), "qr", None)),
+            ).await).await
+        });
+        assert_eq!(st_qr, axum::http::StatusCode::BAD_REQUEST);
+
+        // 10. Preview accepts negative lines AND mixed-sign lines, rejects >10 000 Kč negative total
+        let (stp, bp) = run(async {
+            let req: super::SalePreviewReq = serde_json::from_value(serde_json::json!({
+                "payment_method": "cash",
+                "items": [{ "line_hale": -10_049, "vat_rate": 21 }],
+            }))
+            .unwrap();
+            reply(super::api_sale_preview(axum::extract::State(s.clone()), axum::Json(req)).await).await
+        });
+        assert_eq!(stp, axum::http::StatusCode::OK, "{bp}");
+        assert_eq!(bp["total_hale"], -10_049);
+        assert_eq!(bp["payable_hale"], -10_000);
+        assert_eq!(bp["rounding_hale"], 49);
+
+        let (stm, bm) = run(async {
+            let req: super::SalePreviewReq = serde_json::from_value(serde_json::json!({
+                "payment_method": "cash",
+                "items": [{ "line_hale": 30_000, "vat_rate": 21 }, { "line_hale": -10_000, "vat_rate": 21 }],
+            }))
+            .unwrap();
+            reply(super::api_sale_preview(axum::extract::State(s.clone()), axum::Json(req)).await).await
+        });
+        assert_eq!(stm, axum::http::StatusCode::OK, "{bm}");
+        assert_eq!(bm["total_hale"], 20_000);
+        assert_eq!(bm["payable_hale"], 20_000);
     }
 }

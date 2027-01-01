@@ -47,6 +47,16 @@ const GOODS = [["Tričko bavlněné", 21, "Oblečení"], ["Kalhoty pracovní", 2
         await shot("payment");
         await page.click("#pay-cancel");
         if (!reference) {
+          await page.click("#btn-clear-cart");
+          await page.click("#modal-yes");
+          await page.click('.gk-keypad button[data-k="-"]');
+          for (const k of ["1", "0", "0"]) await page.click(`.gk-keypad button[data-k="${k}"]`);
+          await page.click('#grid button[data-pos="1"]');
+          await page.evaluate(() => document.getElementById("toast").classList.add("hidden"));
+          await shot("return-cart");
+          await page.click("#btn-pay");
+          await shot("return-payment");
+          await page.click("#pay-cancel");
           await app.post("/api/sale", { checkout_id: `shot-${width}-${lang}`, items: [{ position: 1, price_czk: "45", vat_rate: 21 }, { position: 2, price_czk: "45", vat_rate: 21 }], payment_method: "card" });
           await page.click("#btn-storno");
           await page.waitForSelector("#storno-recent button");
