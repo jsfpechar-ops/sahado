@@ -132,6 +132,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/monthly-report/{ym}/print", post(api_monthly_report_print))
         .route("/api/ares/{ico}", get(api_ares))
         .route("/api/receipts", get(api_receipts_list))
+        .route("/api/receipts/days", get(api_receipt_days))
         .route("/api/receipts/{receipt_no}", get(api_receipt_detail))
         .route("/api/barcode/{code}", get(api_barcode_lookup))
         .route("/api/scanner/poll", get(api_scanner_poll))
@@ -4284,6 +4285,18 @@ async fn api_receipts_list(
         Err(db::DbError::Invalid(msg)) => {
             (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
         }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+/// GET /api/receipts/days — the days the storno window can offer.
+async fn api_receipt_days(State(s): State<Arc<AppState>>) -> Response {
+    let db = match s.lock_db() {
+        Ok(db) => db,
+        Err(e) => return lock_err_response(e),
+    };
+    match db::refundable_days(&db) {
+        Ok(days) => Json(json!({ "days": days })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }

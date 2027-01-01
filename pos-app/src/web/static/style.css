@@ -442,7 +442,13 @@ button.danger { background: #b91c1c; border: 2px solid #991b1b; color: #fff; bor
 #storno-preview { max-height: 30vh; flex: none; }
 .refund-row { display: flex; align-items: center; gap: 8px; }
 .refund-row span { flex: 1; }
-.refund-row summary, #storno-part summary { cursor: pointer; min-height: 36px; display: flex; align-items: center; }
+.refund-row summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }
+#storno-part summary { cursor: pointer; display: flex; align-items: center; justify-content: center; gap: var(--s1); min-height: 48px; padding: 0 12px; border: 2px solid var(--accent); border-radius: 12px; background: var(--accent-tint); color: var(--accent); font-weight: 800; list-style: none; }
+#storno-part summary::-webkit-details-marker { display: none; }
+#storno-part summary svg { width: 24px; height: 24px; flex: none; }
+#storno-part[open] summary svg { transform: rotate(180deg); }
+#storno-items { display: flex; flex-direction: column; gap: var(--s1); margin-top: var(--s1); }
+#storno-part[open] ~ #storno-preview { display: none; } /* picking goods: the list says what was bought */
 input[type="checkbox"] { width: 24px; height: 24px; cursor: pointer; vertical-align: middle; }
 .admin-body input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), .admin-body select { min-height: 44px; }
 .refund-row input { width: 90px; text-align: right; }
@@ -591,9 +597,19 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .parked-list { max-height: 50vh; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 .parked-row { display: flex; align-items: center; gap: 6px; }
 .parked-row .storno-row { flex: 1; min-width: 0; }
-.storno-recent { max-height: 150px; flex: none; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
-.storno-row { text-align: left; padding: 8px 10px; min-height: 44px; border: 1px solid #c9ced6; border-radius: 8px; background: #fafafa; cursor: pointer; font-size: .9rem; }
-.storno-row:hover { background: #eef3ff; border-color: #4a7dff; }
+#storno-why { flex: none; display: flex; flex-direction: column; gap: 12px; }
+#storno-recent { max-height: max(180px, calc(96vh - 390px)); }
+/* Always drawn: it says there is more below, and a finger can drag it. */
+#storno-recent::-webkit-scrollbar { width: 16px; }
+#storno-recent::-webkit-scrollbar-track { background: var(--surface-muted); border-radius: 8px; }
+#storno-recent::-webkit-scrollbar-thumb { background: var(--border); border-radius: 8px; }
+#storno-pick { flex: none; display: flex; flex-direction: column; gap: var(--s1); }
+.storno-day { display: flex; align-items: center; gap: var(--s2); font-weight: 800; }
+.modal-box .storno-day select { flex: 1; min-width: 0; min-height: 56px; border: 2px solid var(--border); border-radius: 12px; background-color: var(--surface); font-size: 1.125rem; font-weight: 800; }
+.storno-recent { max-height: 40vh; flex: none; overflow-y: auto; display: flex; flex-direction: column; gap: var(--s1); }
+.storno-row { flex: none; text-align: left; padding: 8px 12px; min-height: 56px; border: 2px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text-primary); cursor: pointer; font-size: 1rem; font-weight: 700; }
+.storno-row:hover { background: var(--accent-tint); border-color: var(--accent); }
+.storno-goods { display: block; font-weight: 600; color: var(--text-secondary); }
 
 /* Settings: a plain list of parts, then one part at a time */
 .set-row { display: flex; align-items: center; gap: 12px; padding: 14px 6px; border-top: 1px solid #eee; color: inherit; text-decoration: none; }

@@ -3674,6 +3674,19 @@ fn period_report(conn: &Connection, prefix_len: usize, period: &str) -> DbResult
     Ok(report)
 }
 
+/// Calendar days (newest first) that still have a receipt to give money back for.
+pub fn refundable_days(conn: &Connection) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        r#"SELECT DISTINCT substr(s.ts, 1, 10)
+           FROM sales s
+           WHERE s.is_storno = 0
+             AND s.total_hale + COALESCE((SELECT SUM(s2.total_hale) FROM sales s2 WHERE s2.storno_of = s.receipt_no), 0) > 0
+           ORDER BY 1 DESC"#,
+    )?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Recent receipts list (newest first), optionally filtered to one Prague
 /// calendar date (`"YYYY-MM-DD"`). Includes `already_stornoed` so UIs disable
 /// double-storno cleanly and `item_summary` for instant human recognition.
@@ -4337,6 +4350,24 @@ mod tests {
             .unwrap();
         assert_eq!(stored, None);
         assert_eq!(get_sale(&conn, 1).unwrap().unwrap().received_hale(), 10_000);
+    }
+
+    #[test]
+    fn a_day_is_offered_for_refunds_until_everything_from_it_is_returned() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        commit_sale(&mut conn, &sale_input(10_000), &rates).unwrap();
+        let item = refundable_items(&conn, 1).unwrap()[0].item_id;
+        let mut back = |hale: i64| {
+            let mut st = sale_input(-hale);
+            st.items[0].orig_item_id = Some(item);
+            st.is_storno = true;
+            st.storno_of = Some(1);
+            commit_sale(&mut conn, &st, &rates).unwrap();
+            refundable_days(&conn).unwrap()
+        };
+        assert_eq!(back(4_000), vec![prague_today_ymd()], "part of it is still there to return");
+        assert!(back(6_000).is_empty());
     }
 
     #[test]

@@ -2589,7 +2589,7 @@ async function printReceipt(receiptNo) {
   const target = receiptNo || lastReceiptNo;
   if (!target || printInFlight) return false;
   printInFlight = true;
-  const buttons = [$("print-fail-retry"), $("done-print")];
+  const buttons = [$("print-fail-retry"), $("done-print"), $("refund-print")];
   for (const b of buttons) b.disabled = true;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 20000);
@@ -2995,6 +2995,7 @@ function renderStornoItems(items) {
     const row = document.createElement("div");
     row.className = "refund-row";
     const name = document.createElement("span");
+    name.dataset.noi18n = "";
     name.textContent = it.label;
     const inp = document.createElement("input");
     inp.inputMode = "decimal";
@@ -3081,12 +3082,14 @@ function applyCompletedStorno(data, fallbackAccount, checkoutId) {
   if (isQr) {
     $("refund-to").textContent = fallbackAccount || "zjistěte v bance u platby zákazníka";
     $("refund-vs").textContent = String(data.receipt_no);
-    $("refund-note").textContent = "Pokladna peníze sama neposílá. Údaje jsou i na vytištěném dokladu.";
+    $("refund-note").textContent = "Pokladna peníze sama neposílá." + (state.config?.printer_enabled === false ? "" : " Údaje jsou i na vytištěném dokladu.");
   } else {
     $("refund-note").textContent = formatPayoutSentence(data);
     toast(`Hotovo, účtenka č. ${data.storno_of} je stornovaná. ${formatPayoutSentence(data)}`);
   }
+  $("refund-print").dataset.receiptNo = String(data.receipt_no);
   $("refund-modal").classList.remove("hidden");
+  blockTaps($("refund-modal"), 500); // a double tap must not close or print it unread
   playSound("sold");
   schedulePoleIdle(20000);
   setLastReceiptNo(data.receipt_no);
@@ -3123,7 +3126,8 @@ function resetStornoPreview() {
   $("storno-items").innerHTML = "";
   $("storno-part").classList.add("hidden");
   $("storno-bank").classList.add("hidden");
-  $("storno-recent").classList.remove("hidden");
+  $("storno-pick").classList.remove("hidden");
+  $("storno-why").classList.add("hidden");
   $("storno-preview").textContent = "";
   $("storno-preview").classList.add("hidden");
   $("storno-confirm").disabled = true;
@@ -3143,7 +3147,8 @@ async function showStornoPreview(no) {
     if (!(d.items || []).some((i) => i.remaining_hale > 0)) { toast("Tato účtenka už je celá vrácená.", true); return; }
     $("storno-preview").textContent = d.text || "";
     $("storno-preview").classList.remove("hidden");
-    $("storno-recent").classList.add("hidden");
+    $("storno-pick").classList.add("hidden");
+    $("storno-why").classList.remove("hidden");
     stornoReceipt = d;
     stornoReceiptNo = d.receipt_no;
     stornoCheckoutId = makeCheckoutId();
@@ -3163,41 +3168,90 @@ $("btn-storno").onclick = async () => {
   $("storno-reason").selectedIndex = 0;
   resetStornoPreview();
   $("storno-modal").classList.remove("hidden");
+  loadStornoDays();
+};
+
+// The day pull-down and the receipts of the chosen day.
+const WEEKDAYS = ["neděle", "pondělí", "úterý", "středa", "čtvrtek", "pátek", "sobota"];
+let stornoListSeq = 0;
+
+function stornoDayName(day) {
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Prague" }).format(new Date());
+  const back = (Date.parse(today) - Date.parse(day)) / 86400000;
+  const name = back === 0 ? "Dnes" : back === 1 ? "Včera" : WEEKDAYS[new Date(day).getUTCDay()];
+  return `${name} · ${day.split("-").reverse().join(".")}`;
+}
+
+async function loadStornoDays() {
+  const seq = ++stornoListSeq;
   const box = $("storno-recent");
-  box.textContent = "načítám poslední účtenky…";
+  $("storno-day-row").classList.add("hidden");
+  box.textContent = "načítám účtenky…";
   try {
-    const d = await (await fetch("/api/receipts?limit=12")).json();
-    const eligible = (d.receipts || []).filter((r) => !r.is_storno && !r.already_stornoed);
-    if (!eligible.length) {
-      box.textContent = "Žádné nedávné účtenky ke stornu.";
+    const r = await fetch("/api/receipts/days");
+    if (!r.ok) throw new Error();
+    const days = (await r.json()).days;
+    if (seq !== stornoListSeq) return;
+    if (!days.length) {
+      box.textContent = "Žádné účtenky ke stornu.";
       return;
     }
-    box.innerHTML = "";
-    for (const r of eligible) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "storno-row";
-      const time = (r.ts || "").slice(11, 16);
-      const pay = METHOD_NAMES[r.payment_method];
-      const items = (r.item_summary || "").slice(0, 32);
-      btn.textContent = `č. ${r.receipt_no} · ${time} · ${fmtCzk(r.total_hale)} · ${pay}`;
-      if (items) { // goods names are the shop's own words; apart, the words before them can be translated
-        const goods = document.createElement("span");
-        goods.dataset.noi18n = "";
-        goods.textContent = ` (${items})`;
-        btn.append(goods);
-      }
-      btn.onclick = () => {
-        $("storno-input").value = String(r.receipt_no);
-        showStornoPreview(r.receipt_no);
-      };
-      box.appendChild(btn);
-    }
+    $("storno-day").replaceChildren(...days.map((day) => new Option(stornoDayName(day), day)));
+    $("storno-day-row").classList.remove("hidden");
+    loadStornoDay(days[0]);
   } catch (e) {
-    box.textContent = "Seznam se nenačetl. Napište číslo účtenky.";
+    if (seq === stornoListSeq) box.textContent = "Seznam se nenačetl. Napište číslo účtenky.";
   }
-};
+}
+
+async function loadStornoDay(day) {
+  const seq = ++stornoListSeq;
+  const box = $("storno-recent");
+  box.textContent = "načítám účtenky…";
+  try {
+    const r = await fetch(`/api/receipts?date=${day}&limit=10000`);
+    if (!r.ok) throw new Error();
+    const d = await r.json();
+    if (seq !== stornoListSeq) return;
+    const eligible = (d.receipts || []).filter((x) => !x.is_storno && !x.already_stornoed);
+    if (!eligible.length) {
+      box.textContent = "Na tento den není žádná účtenka ke stornu.";
+      return;
+    }
+    box.replaceChildren(...eligible.map(stornoRow));
+    box.scrollTop = 0;
+  } catch (e) {
+    if (seq === stornoListSeq) box.textContent = "Seznam se nenačetl. Napište číslo účtenky.";
+  }
+}
+$("storno-day").onchange = () => loadStornoDay($("storno-day").value);
+
+function stornoRow(r) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "storno-row";
+  const time = (r.ts || "").slice(11, 16);
+  const pay = METHOD_NAMES[r.payment_method];
+  const items = (r.item_summary || "").slice(0, 32);
+  btn.textContent = `č. ${r.receipt_no} · ${time} · ${fmtCzk(r.total_hale)} · ${pay}`;
+  if (items) { // goods names are the shop's own words; apart, the words before them can be translated
+    const goods = document.createElement("span");
+    goods.dataset.noi18n = "";
+    goods.className = "storno-goods";
+    goods.textContent = items;
+    btn.append(goods);
+  }
+  btn.onclick = () => {
+    $("storno-input").value = String(r.receipt_no);
+    showStornoPreview(r.receipt_no);
+  };
+  return btn;
+}
 $("refund-ok").onclick = () => $("refund-modal").classList.add("hidden");
+$("refund-print").onclick = () => {
+  $("refund-ok").focus(); // so that the next Enter finishes instead of printing again
+  printReceipt(Number($("refund-print").dataset.receiptNo));
+};
 $("storno-cancel").onclick = () => {
   setStornoInputsLocked(false);
   $("storno-modal").classList.add("hidden");
