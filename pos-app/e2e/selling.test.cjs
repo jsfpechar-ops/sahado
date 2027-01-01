@@ -587,8 +587,9 @@ test("automatic daily Z-report toggle, inline owner email, and hour picker persi
     await a.check("#z-auto-email");
     await a.waitForSelector("#z-auto-owner-email", { state: "visible" });
     await a.fill("#z-auto-owner-email", "majitel@example.cz");
+    // The checkbox saves above may still be in flight; only the save that carries the address is the one to wait for.
     const [saveResp] = await Promise.all([
-      a.waitForResponse((r) => r.url().endsWith("/api/admin/daily-report/auto") && r.request().method() === "POST"),
+      a.waitForResponse((r) => r.url().endsWith("/api/admin/daily-report/auto") && r.request().method() === "POST" && (r.request().postData() || "").includes("majitel@example.cz")),
       a.click("#z-auto-owner-save"),
     ]);
     assert.equal(saveResp.status(), 200);
