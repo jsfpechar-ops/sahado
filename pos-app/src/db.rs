@@ -1878,6 +1878,10 @@ pub struct SaleInput {
     pub cash_given_hale: Option<i64>,
     pub is_storno: bool,
     pub storno_of: Option<i64>, // receipt_no of the original sale (stornos only)
+    /// Explicit opt-in for an anonymous walk-in no-receipt return (§ 42(4)(b) ZDPH,
+    /// `is_storno = true`, `storno_of = None`, up to 10 000 Kč incl. VAT). Kept off
+    /// by default so a receipt-linked storno missing `storno_of` is still rejected.
+    pub unlinked_return: bool,
     /// Client-generated idempotency key; prevents duplicate sales when
     /// a response is lost and the browser retries the same checkout.
     pub checkout_id: Option<String>,
@@ -2564,10 +2568,46 @@ fn load_orig_line_ledgers(conn: &Connection, receipt_no: i64) -> DbResult<Vec<Or
 }
 
 fn allocate_one_refund_line(orig: &OrigLineLedger, requested_gross: i64) -> DbResult<SaleItemInput> {
+    if orig.orig_gross < 0 {
+        // Mixed-line sales can include negative credit lines (e.g. same-visit
+        // exchange). A full Storno of that receipt reverses the credit line in
+        // full by emitting its exact positive mirror so net refund & VAT match.
+        if orig.orig_gross.unsigned_abs() > crate::vat::MAX_AMOUNT_HALE as u64 {
+            return Err(DbError::Conflict(
+                "Původní položka má neplatnou částku. Vrácení je zablokováno — vyřešte s účetní.".into(),
+            ));
+        }
+        if requested_gross != orig.orig_gross {
+            return Err(DbError::Invalid("zápornou položku lze stornovat jen při celém stornu účtenky".into()));
+        }
+        if orig.prior_gross != 0 || orig.prior_dph != 0 || orig.prior_fee != 0 {
+            return Err(DbError::Conflict(
+                "U této účtenky došlo v historii k nesouladu při vrácení. Vrácení je zablokováno — vyřešte s účetní.".into(),
+            ));
+        }
+        let orig_zaklad = orig
+            .orig_gross
+            .checked_sub(orig.orig_dph)
+            .ok_or_else(|| DbError::Invalid("interní chyba výpočtu DPH".into()))?;
+        return Ok(SaleItemInput {
+            position: orig.position,
+            label: orig.label.clone(),
+            vat_rate: orig.vat_rate,
+            qty: orig.qty.max(1),
+            line_hale: -orig.orig_gross,
+            recycling_fee_hale: 0,
+            discount_hale: 0,
+            discount_label: String::new(),
+            orig_item_id: Some(orig.item_id),
+            zaklad_hale: Some(-orig_zaklad),
+            dph_hale: Some(-orig.orig_dph),
+            is_addon: orig.is_addon,
+        });
+    }
     if requested_gross <= 0 || requested_gross > crate::vat::MAX_AMOUNT_HALE {
         return Err(DbError::Invalid("neplatná částka k vrácení".into()));
     }
-    if orig.orig_gross <= 0 {
+    if orig.orig_gross == 0 {
         return Err(DbError::Conflict(
             "Původní položka má neplatnou částku. Vrácení je zablokováno — vyřešte s účetní.".into(),
         ));
@@ -2685,7 +2725,7 @@ pub fn quote_refund(
                         "U této účtenky došlo v historii k přečerpání vrácené částky.".into(),
                     )
                 })?;
-                if rem > 0 {
+                if rem != 0 {
                     items.push(allocate_one_refund_line(l, rem)?);
                 }
             }
@@ -2912,7 +2952,65 @@ pub fn commit_sale_with_print_job(
     let mut original: Option<Sale> = None;
     let committed_items: Vec<SaleItemInput>;
     let vat: VatSummary;
-    if input.is_storno {
+    if input.is_storno && input.unlinked_return {
+        if input.storno_of.is_some() {
+            return Err(DbError::Invalid("vrácení bez účtenky nesmí odkazovat na původní účtenku".into()));
+        }
+        if !matches!(input.payment_method.as_str(), "cash" | "card") {
+            return Err(DbError::Invalid("vrácení bez účtenky lze vyplatit jen hotově nebo na kartu".into()));
+        }
+        let filled = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if filled(&input.buyer_ico)
+            || filled(&input.buyer_dic)
+            || filled(&input.buyer_name)
+            || filled(&input.buyer_address)
+        {
+            return Err(DbError::Invalid(
+                "vrácení pro firmu vyžaduje Storno původní účtenky".into(),
+            ));
+        }
+        let mut items_with_vat = Vec::with_capacity(input.items.len());
+        let mut splits = Vec::with_capacity(input.items.len());
+        let mut neg_abs_total: i64 = 0;
+        for item in &input.items {
+            if item.orig_item_id.is_some() {
+                return Err(DbError::Invalid("vrácení bez účtenky nesmí odkazovat na položku účtenky".into()));
+            }
+            if item.line_hale == 0 || item.line_hale.unsigned_abs() > crate::vat::MAX_AMOUNT_HALE as u64 {
+                return Err(DbError::Invalid("neplatná částka položky".into()));
+            }
+            if item.line_hale < 0 {
+                if item.is_addon || item.discount_hale != 0 || item.recycling_fee_hale != 0 {
+                    return Err(DbError::Invalid("neplatná položka vrácení bez účtenky".into()));
+                }
+                let abs_hale = item
+                    .line_hale
+                    .checked_neg()
+                    .ok_or_else(|| DbError::Invalid("částka přesahuje povolený limit".into()))?;
+                neg_abs_total = neg_abs_total
+                    .checked_add(abs_hale)
+                    .ok_or_else(|| DbError::Invalid("částka přesahuje povolený limit".into()))?;
+            }
+            let (z, d) = crate::vat::split_vat_inclusive(item.line_hale, item.vat_rate);
+            let mut cloned = item.clone();
+            cloned.zaklad_hale = Some(z);
+            cloned.dph_hale = Some(d);
+            splits.push((item.line_hale, z, d, item.vat_rate));
+            items_with_vat.push(cloned);
+        }
+        if neg_abs_total > FULL_DOCUMENT_LIMIT_HALE {
+            return Err(DbError::Invalid(
+                "Vrácení bez účtenky jde jen do 10 000 Kč. Nad 10 000 Kč použijte Storno účtenky.".into(),
+            ));
+        }
+        if items_total >= 0 || items_total.unsigned_abs() > FULL_DOCUMENT_LIMIT_HALE as u64 {
+            return Err(DbError::Invalid(
+                "Vrácení bez účtenky jde jen do 10 000 Kč. Nad 10 000 Kč použijte Storno účtenky.".into(),
+            ));
+        }
+        vat = VatSummary::from_line_splits(&splits, rates).map_err(DbError::Invalid)?;
+        committed_items = items_with_vat;
+    } else if input.is_storno {
         let orig_no = input
             .storno_of
             .ok_or_else(|| DbError::Invalid("chybí číslo stornované účtenky".into()))?;
@@ -2956,8 +3054,8 @@ pub fn commit_sale_with_print_job(
                 let Some(orig_line) = ledgers.iter().find(|l| l.item_id == id) else {
                     return Err(DbError::Invalid("neplatná položka ke stornu".into()));
                 };
-                if item.line_hale >= 0 {
-                    return Err(DbError::Invalid("vrácená částka musí být záporná".into()));
+                if item.line_hale == 0 {
+                    return Err(DbError::Invalid("neplatná částka k vrácení".into()));
                 }
                 let requested_gross = item
                     .line_hale
@@ -3009,9 +3107,22 @@ pub fn commit_sale_with_print_job(
     } else {
         let mut items_with_vat = Vec::with_capacity(input.items.len());
         let mut splits = Vec::with_capacity(input.items.len());
+        let mut neg_abs_total: i64 = 0;
         for item in &input.items {
-            if item.line_hale <= 0 || item.line_hale > crate::vat::MAX_AMOUNT_HALE {
-                return Err(DbError::Invalid("částka musí být kladná".into()));
+            if item.line_hale == 0 || item.line_hale.unsigned_abs() > crate::vat::MAX_AMOUNT_HALE as u64 {
+                return Err(DbError::Invalid("částka musí být nenulová".into()));
+            }
+            if item.line_hale < 0 {
+                if item.is_addon || item.discount_hale != 0 || item.recycling_fee_hale != 0 {
+                    return Err(DbError::Invalid("neplatná záporná položka".into()));
+                }
+                let abs_hale = item
+                    .line_hale
+                    .checked_neg()
+                    .ok_or_else(|| DbError::Invalid("částka přesahuje povolený limit".into()))?;
+                neg_abs_total = neg_abs_total
+                    .checked_add(abs_hale)
+                    .ok_or_else(|| DbError::Invalid("částka přesahuje povolený limit".into()))?;
             }
             let (z, d) = crate::vat::split_vat_inclusive(item.line_hale, item.vat_rate);
             let mut cloned = item.clone();
@@ -3019,6 +3130,26 @@ pub fn commit_sale_with_print_job(
             cloned.dph_hale = Some(d);
             splits.push((item.line_hale, z, d, item.vat_rate));
             items_with_vat.push(cloned);
+        }
+        if neg_abs_total > FULL_DOCUMENT_LIMIT_HALE {
+            return Err(DbError::Invalid(
+                "Vrácení bez účtenky jde jen do 10 000 Kč. Nad 10 000 Kč použijte Storno účtenky.".into(),
+            ));
+        }
+        if neg_abs_total > 0 {
+            let filled = |o: &Option<String>| o.as_deref().is_some_and(|s| !s.trim().is_empty());
+            if filled(&input.buyer_ico)
+                || filled(&input.buyer_dic)
+                || filled(&input.buyer_name)
+                || filled(&input.buyer_address)
+            {
+                return Err(DbError::Invalid(
+                    "vrácení pro firmu vyžaduje Storno původní účtenky".into(),
+                ));
+            }
+        }
+        if items_total <= 0 || items_total > crate::vat::MAX_AMOUNT_HALE {
+            return Err(DbError::Invalid("celková částka prodeje musí být kladná".into()));
         }
         vat = VatSummary::from_line_splits(&splits, rates).map_err(DbError::Invalid)?;
         committed_items = items_with_vat;
@@ -3508,6 +3639,9 @@ pub struct DailyReport {
     pub date: String,
     pub sale_count: i64,
     pub storno_count: i64,
+    /// Subset of `storno_count`: anonymous walk-in returns without an original receipt (§ 42(4)(b) ZDPH).
+    pub unlinked_return_count: i64,
+    pub unlinked_return_hale: i64,
     pub first_receipt_no: Option<i64>,
     pub last_receipt_no: Option<i64>,
     pub cash_sales_hale: i64,
@@ -3603,7 +3737,9 @@ fn period_report(conn: &Connection, prefix_len: usize, period: &str) -> DbResult
             COALESCE(SUM(CASE WHEN pok_code IS NOT NULL AND pok_code != '' THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN pok_code IS NULL OR pok_code = '' THEN 1 ELSE 0 END), 0),
             COALESCE(SUM({CASH_ROUNDING_SQL}), 0),
-            COALESCE(SUM(CASE WHEN is_qr = 1 THEN total_hale ELSE 0 END), 0)
+            COALESCE(SUM(CASE WHEN is_qr = 1 THEN total_hale ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN is_storno = 1 AND storno_of IS NULL AND storno_of_archived IS NULL THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN is_storno = 1 AND storno_of IS NULL AND storno_of_archived IS NULL THEN total_hale ELSE 0 END), 0)
            FROM sales
            WHERE substr(ts, 1, {prefix_len}) = ?1"#),
         params![period],
@@ -3617,6 +3753,8 @@ fn period_report(conn: &Connection, prefix_len: usize, period: &str) -> DbResult
                 date: period.to_string(),
                 sale_count: r.get(0)?,
                 storno_count: r.get(1)?,
+                unlinked_return_count: r.get(18)?,
+                unlinked_return_hale: r.get(19)?,
                 first_receipt_no: r.get(2)?,
                 last_receipt_no: r.get(3)?,
                 cash_sales_hale: cash_sales,
@@ -5662,5 +5800,191 @@ mod tests {
         assert_eq!(barcode_fee_for_save(&conn, "8594001234567", Some(120), Some(rp.id)).unwrap(), 120);
         assert_eq!(barcode_fee_for_save(&conn, "8594001234567", None, None).unwrap(), 0);
         assert_eq!(barcode_fee_for_save(&conn, "8594009999999", None, None).unwrap(), 0);
+    }
+
+    #[test]
+    fn unlinked_return_commits_negative_vat_eet_and_daily_report_breakout() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let eet = EetIdentity { eic: "CZ00000019".into(), evidencni_jednotka: "1".into(), pokladni_zarizeni: "1".into() };
+        let mut ret = SaleInput {
+            items: vec![SaleItemInput {
+                position: 1,
+                label: "Zboží 21%".into(),
+                vat_rate: 21,
+                qty: 1,
+                line_hale: -10_049,
+                ..Default::default()
+            }],
+            payment_method: "cash".into(),
+            storno_reason: Some("Vrácení zboží".into()),
+            is_storno: true,
+            storno_of: None,
+            unlinked_return: true,
+            checkout_id: Some("ret-unit-1".into()),
+            ..Default::default()
+        };
+        let (sale, dup, job) = commit_sale_with_print_job(
+            &mut conn,
+            &ret,
+            &rates,
+            Some(&eet),
+            PrintJobSpec { should_print: true, should_kick_drawer: true },
+        )
+        .unwrap();
+        assert!(!dup);
+        assert!(sale.is_storno);
+        assert_eq!(sale.storno_of, None);
+        assert_eq!(sale.total_hale, -10_049);
+        assert_eq!(sale.received_hale(), -10_000);
+        assert_eq!(sale.rounding_hale(), 49);
+        assert_eq!(sale.kh_section, "A.5");
+        assert!(sale.vat.zaklad_basic < 0 && sale.vat.dph_basic < 0);
+        assert_eq!(sale.vat.zaklad_basic + sale.vat.dph_basic, -10_049);
+        assert!(job.is_some());
+
+        let rep = daily_report(&conn, &sale.ts[..10]).unwrap();
+        assert_eq!(rep.sale_count, 0);
+        assert_eq!(rep.storno_count, 1);
+        assert_eq!(rep.unlinked_return_count, 1);
+        assert_eq!(rep.unlinked_return_hale, -10_049);
+        assert_eq!(rep.cash_storno_hale, -10_049);
+        assert_eq!(rep.cash_rounding_hale, 49);
+
+        // Over 10 000 Kč must be refused.
+        ret.checkout_id = Some("ret-unit-over".into());
+        ret.items[0].line_hale = -1_000_001;
+        let err = commit_sale_with_print_job(&mut conn, &ret, &rates, None, PrintJobSpec::default()).unwrap_err();
+        assert!(err.to_string().contains("10 000"), "{err}");
+
+        // B2B buyer must be refused.
+        ret.checkout_id = Some("ret-unit-b2b".into());
+        ret.items[0].line_hale = -10_000;
+        ret.buyer_ico = Some("12345678".into());
+        let err = commit_sale_with_print_job(&mut conn, &ret, &rates, None, PrintJobSpec::default()).unwrap_err();
+        assert!(err.to_string().contains("Storno"), "{err}");
+
+        // Positive-only unlinked return must be refused (net total must be negative).
+        ret.buyer_ico = None;
+        ret.items[0].line_hale = 10_000;
+        assert!(commit_sale_with_print_job(&mut conn, &ret, &rates, None, PrintJobSpec::default()).is_err());
+
+        // QR payout must be refused.
+        ret.items[0].line_hale = -10_000;
+        ret.payment_method = "qr".into();
+        assert!(commit_sale_with_print_job(&mut conn, &ret, &rates, None, PrintJobSpec::default()).is_err());
+    }
+
+    #[test]
+    fn mixed_positive_sale_and_subsequent_full_and_partial_storno() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        // Same-visit exchange: +300 Kč (21%) and -100 Kč (21%) -> net +200 Kč
+        let mixed = SaleInput {
+            items: vec![
+                SaleItemInput {
+                    position: 1,
+                    label: "Nové zboží".into(),
+                    vat_rate: 21,
+                    qty: 1,
+                    line_hale: 30_000,
+                    ..Default::default()
+                },
+                SaleItemInput {
+                    position: 2,
+                    label: "Vrácené zboží".into(),
+                    vat_rate: 21,
+                    qty: 1,
+                    line_hale: -10_000,
+                    ..Default::default()
+                },
+            ],
+            payment_method: "cash".into(),
+            checkout_id: Some("mixed-pos-1".into()),
+            ..Default::default()
+        };
+        let (sale, _, _) = commit_sale_with_print_job(&mut conn, &mixed, &rates, None, PrintJobSpec::default()).unwrap();
+        assert!(!sale.is_storno);
+        assert_eq!(sale.total_hale, 20_000);
+        assert_eq!(sale.received_hale(), 20_000);
+        assert!(sale.vat.is_consistent());
+
+        // Partial storno of 80 Kč on the positive line, followed by full storno of the remaining 120 Kč.
+        let ritems = refundable_items(&conn, sale.receipt_no).unwrap();
+        assert_eq!(ritems.len(), 2);
+        assert_eq!(ritems[0].remaining_hale, 30_000);
+        assert_eq!(ritems[1].remaining_hale, -10_000);
+
+        let q1 = quote_refund(
+            &conn,
+            sale.receipt_no,
+            &RefundSelection::Parts(vec![RefundPartInput { item_id: ritems[0].item_id, amount_hale: 8_000 }]),
+            &rates,
+        )
+        .unwrap();
+        assert_eq!(q1.total_hale, -8_000);
+        let storno1 = SaleInput {
+            items: q1.items,
+            payment_method: "cash".into(),
+            is_storno: true,
+            storno_of: Some(sale.receipt_no),
+            storno_reason: Some("Vrácení zboží".into()),
+            checkout_id: Some("mixed-storno-1".into()),
+            ..Default::default()
+        };
+        let (s1, _, _) = commit_sale_with_print_job(&mut conn, &storno1, &rates, None, PrintJobSpec::default()).unwrap();
+        assert_eq!(s1.total_hale, -8_000);
+
+        // Full storno of the rest reverses remaining +220 and -100 -> net -120, exact remaining VAT!
+        let q2 = quote_refund(&conn, sale.receipt_no, &RefundSelection::All, &rates).unwrap();
+        assert_eq!(q2.total_hale, -12_000);
+        assert_eq!(q2.received_hale, -12_000);
+        let storno2 = SaleInput {
+            items: q2.items,
+            payment_method: "cash".into(),
+            is_storno: true,
+            storno_of: Some(sale.receipt_no),
+            storno_reason: Some("Vrácení zboží".into()),
+            checkout_id: Some("mixed-storno-2".into()),
+            ..Default::default()
+        };
+        let (s2, _, _) = commit_sale_with_print_job(&mut conn, &storno2, &rates, None, PrintJobSpec::default()).unwrap();
+        assert_eq!(s2.total_hale, -12_000);
+        assert_eq!(s1.vat.zaklad_basic + s2.vat.zaklad_basic, -sale.vat.zaklad_basic);
+        assert_eq!(s1.vat.dph_basic + s2.vat.dph_basic, -sale.vat.dph_basic);
+        assert_eq!(s1.total_hale + s2.total_hale, -sale.total_hale);
+
+        // Nothing left to refund.
+        assert!(quote_refund(&conn, sale.receipt_no, &RefundSelection::All, &rates).is_err());
+
+        // Exact 0 Kč normal sale is refused.
+        let zero = SaleInput {
+            items: vec![
+                SaleItemInput { position: 1, label: "A".into(), vat_rate: 21, qty: 1, line_hale: 10_000, ..Default::default() },
+                SaleItemInput { position: 1, label: "B".into(), vat_rate: 21, qty: 1, line_hale: -10_000, ..Default::default() },
+            ],
+            payment_method: "cash".into(),
+            checkout_id: Some("mixed-zero".into()),
+            ..Default::default()
+        };
+        assert!(commit_sale_with_print_job(&mut conn, &zero, &rates, None, PrintJobSpec::default()).is_err());
+
+        // Mixed net-negative (+50 and -100 = -50) commits cleanly as unlinked return.
+        let mix_neg = SaleInput {
+            items: vec![
+                SaleItemInput { position: 1, label: "Nové".into(), vat_rate: 21, qty: 1, line_hale: 5_000, ..Default::default() },
+                SaleItemInput { position: 2, label: "Vrácené".into(), vat_rate: 21, qty: 1, line_hale: -10_000, ..Default::default() },
+            ],
+            payment_method: "cash".into(),
+            storno_reason: Some("Vrácení zboží".into()),
+            is_storno: true,
+            storno_of: None,
+            unlinked_return: true,
+            checkout_id: Some("mixed-neg-1".into()),
+            ..Default::default()
+        };
+        let (mn, _, _) = commit_sale_with_print_job(&mut conn, &mix_neg, &rates, None, PrintJobSpec::default()).unwrap();
+        assert!(mn.is_storno && mn.storno_of.is_none());
+        assert_eq!(mn.total_hale, -5_000);
     }
 }

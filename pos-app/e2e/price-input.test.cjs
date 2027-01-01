@@ -13,13 +13,13 @@ before(async () => {
 });
 after(async () => { await c?.browser.close(); await app?.stop(); await eet?.stop(); });
 
-test("F17: minus sign and third decimal visibly fail and never add a cart line", async () => {
-  await c.page.keyboard.type("-12,50", { delay: 110 });
-  assert.equal(await c.page.textContent("#price-display"), "-12,50");
+test("F17: invalid sign placement and third decimal visibly fail and never add a cart line", async () => {
+  await c.page.keyboard.type("+12,50", { delay: 110 });
+  assert.equal(await c.page.textContent("#price-display"), "+12,50");
   assert.match(await c.page.textContent("#display-line1"), /znaménko/);
   await c.page.click('#grid button[data-pos="1"]');
   assert.match(await c.page.textContent("#toast"), /znaménko/);
-  assert.deepEqual(await c.cart(), [], "negative price must not become a positive line");
+  assert.deepEqual(await c.cart(), [], "plus sign must not add a cart line");
   await c.page.keyboard.press("Escape");
 
   await c.page.keyboard.type("1.005", { delay: 110 });
@@ -110,4 +110,140 @@ test("F01: 100.49 Kč cash sale split refund returns 51 Kč + 49 Kč across UI, 
     await sleep(50);
   }
   assert.deepEqual(eet.messages.map((m) => m.amount), ["100.00", "-51.00", "-49.00"]);
+});
+
+test("Unified minus key: inline Kč discount (200-100), mixed exchange (+300 -100) + Storno, zero-total block, and standalone no-receipt return (-100)", async () => {
+  // 1. Inline Kč discount: 200 - 100 -> real discount on cart & receipt (booked as normal sale, NOT return)
+  for (const k of ["2", "0", "0", "-"]) await c.page.click(`.gk-keypad button[data-k="${k}"]`);
+  assert.equal(await c.page.textContent("#price-display"), "200-");
+  assert.match(await c.page.textContent("#display-line1"), /slevu v Kč/);
+  for (const k of ["2", "0", "0"]) await c.page.click(`.gk-keypad button[data-k="${k}"]`);
+  await c.page.click('#grid button[data-pos="1"]');
+  assert.match(await c.page.textContent("#toast"), /menší než cena/);
+  assert.deepEqual(await c.cart(), []);
+  await c.page.click('.gk-keypad button[data-k="clear"]');
+
+  for (const k of ["2", "0", "0", "-", "1", "0", "0"]) await c.page.click(`.gk-keypad button[data-k="${k}"]`);
+  assert.equal(await c.page.textContent("#price-display"), "200-100 = 100,00");
+  assert.match(await c.page.textContent("#display-line1"), /Sleva 100,00 Kč/);
+  await c.page.click('#grid button[data-pos="1"]');
+  const discCart = await c.page.evaluate(() => state.cart.map((x) => ({ price: x.price_czk, orig: x.orig_price_czk, disc: x.discount?.discHale })));
+  assert.deepEqual(discCart, [{ price: "100,00", orig: "200,00", disc: 10000 }]);
+  await c.page.click("#btn-pay");
+  await c.shown("pay-modal");
+  await c.page.waitForSelector("#pay-confirm:not(.no-tap)");
+  await c.page.click("#pay-confirm");
+  await c.shown("sale-done");
+  await c.page.waitForSelector("#pay-modal:not(.no-tap)");
+  await c.page.click("#done-ok");
+  const discSlip = await app.lastText();
+  assert.match(discSlip, /Sleva\s+-100,00 Kč/);
+  assert.match(discSlip, /Celkem sleva:\s+-100,00 Kč/);
+  assert.match(discSlip, /K ÚHRADĚ:\s+100,00 Kč/);
+  assert.doesNotMatch(discSlip, /POTVRZENÍ O VRÁCENÍ/);
+
+  // 2. Zero-total swap (+100 and -100 = 0,00 Kč) is refused cleanly at checkout
+  await c.add("100");
+  await c.page.click('.gk-keypad button[data-k="-"]');
+  for (const k of ["1", "0", "0"]) await c.page.click(`.gk-keypad button[data-k="${k}"]`);
+  await c.page.click('#grid button[data-pos="1"]');
+  assert.equal(await c.page.textContent("#display-line2"), "0,00 Kč");
+  await c.page.click("#btn-pay");
+  assert.match(await c.page.textContent("#toast"), /0,00 Kč/);
+  assert.equal(await c.visible("pay-modal"), false);
+
+  // 3. Mixed net-positive cart (+300 and -100 = +200) sells normally and can later be fully storno'd
+  await c.page.click("#btn-clear-cart");
+  await c.page.click("#modal-yes");
+  await c.add("300");
+  await c.page.click('.gk-keypad button[data-k="-"]');
+  for (const k of ["1", "0", "0"]) await c.page.click(`.gk-keypad button[data-k="${k}"]`);
+  await c.page.click('#grid button[data-pos="1"]');
+  assert.deepEqual(await c.page.evaluate(() => state.cart.map((x) => x.price_czk)), ["300,00", "-100,00"]);
+  assert.equal(await c.page.textContent("#display-line2"), "200,00 Kč");
+  await c.page.click("#btn-pay");
+  await c.shown("pay-modal");
+  await c.page.waitForSelector("#pay-confirm:not(.no-tap)");
+  await c.page.click("#pay-confirm");
+  await c.shown("sale-done");
+  await c.page.waitForSelector("#pay-modal:not(.no-tap)");
+  await c.page.click("#done-ok");
+  const mixedReceiptNo = (await app.receipts())[0].receipt_no;
+
+  // Full Storno of the mixed +200 Kč receipt reverses both lines cleanly (-200,00 Kč)
+  await c.page.click("#btn-storno");
+  await c.shown("storno-modal");
+  await c.page.fill("#storno-input", String(mixedReceiptNo));
+  await c.page.click("#storno-show");
+  await c.shown("storno-preview");
+  await c.page.waitForFunction(() => !document.getElementById("storno-confirm").disabled);
+  assert.match(await c.page.textContent("#storno-confirm"), /200,00 Kč/);
+  await c.page.click("#storno-confirm");
+  await c.shown("refund-modal");
+  await c.page.click("#refund-ok");
+
+  // 4. Standalone walk-in no-receipt return (-100) through normal checkout
+  await c.page.click('.gk-keypad button[data-k="-"]');
+  assert.equal(await c.page.textContent("#price-display"), "-");
+  assert.match(await c.page.textContent("#display-line1"), /Vrácení/);
+  for (const k of ["1", "0", "0"]) await c.page.click(`.gk-keypad button[data-k="${k}"]`);
+  assert.equal(await c.page.textContent("#price-display"), "-100");
+  await c.page.click('#grid button[data-pos="1"]');
+  assert.deepEqual(await c.page.evaluate(() => state.cart.map((x) => x.price_czk)), ["-100,00"]);
+
+  // Exceeding 10 000 Kč without receipt is blocked and points to Storno účtenky
+  await c.page.keyboard.type("-10000", { delay: 40 });
+  await c.page.click('#grid button[data-pos="1"]');
+  assert.match(await c.page.textContent("#toast"), /10 000 Kč.*Storno/);
+  assert.equal((await c.page.evaluate(() => state.cart.length)), 1);
+  await c.page.keyboard.press("Escape");
+
+  // Checkout uses standard #pay-modal with QR & cash tender pad hidden
+  await c.page.click("#btn-pay");
+  await c.shown("pay-modal");
+  assert.equal(await c.visible("cash-pad"), false);
+  assert.equal(await c.visible("pm-qr"), false);
+  assert.equal(await c.page.textContent("#pay-total"), "-100,00 Kč");
+  await c.page.waitForSelector("#pay-confirm:not(.no-tap)");
+  await c.page.click("#pay-confirm");
+  await c.shown("sale-done");
+  assert.equal(await c.page.textContent("#done-total"), "-100,00 Kč");
+  assert.equal(await c.visible("done-change"), false);
+  await c.page.waitForSelector("#pay-modal:not(.no-tap)");
+  await c.page.click("#done-ok");
+
+  // 5. Printed slip is POTVRZENÍ O VRÁCENÍ ZBOŽÍ (never § 45 OPRAVNÝ DAŇOVÝ DOKLAD)
+  const slip = await app.lastText();
+  assert.match(slip, /POTVRZENÍ O VRÁCENÍ ZBOŽÍ/);
+  assert.doesNotMatch(slip, /OPRAVNÝ DAŇOVÝ DOKLAD/);
+  assert.doesNotMatch(slip, /K dokladu č\./);
+  assert.match(slip, /Datum vrácení:/);
+  assert.match(slip, /Důvod: Vrácení zboží/);
+  assert.match(slip, /VRÁCENO:\s+-100,00 Kč/);
+  assert.match(slip, /REKAPITULACE DPH:/);
+
+  // 6. EET received negative sale (-100.00) and Z-report breaks out ONLY the standalone return (not the discount!)
+  for (let i = 0; i < 40 && eet.messages.length < 7; i++) await sleep(50);
+  assert.equal(eet.messages[6].amount, "-100.00");
+  const z = await app.get("/api/admin/daily-report");
+  assert.equal(z.report.unlinked_return_count, 1);
+  assert.equal(z.report.unlinked_return_hale, -10000);
+  assert.match(z.text, /bez účtenky: 1 \(-100,00 Kč\)/);
+
+  // 7. /admin#dnes shows TRẢ HÀNG (...) in Vietnamese and VRÁCENÍ (...) in Czech (never STORNO č. ?)
+  const admPage = await c.browser.newPage();
+  try {
+    await admPage.goto(app.url + "/admin#dnes");
+    await admPage.waitForSelector(".z-receipt-card");
+    const viText = await admPage.textContent(".z-receipt-list");
+    assert.match(viText, /TRẢ HÀNG \(/);
+    assert.doesNotMatch(viText, /\?/);
+    await admPage.click('.lang-switch button[data-lang="cs"]');
+    await admPage.waitForTimeout(200);
+    const csText = await admPage.textContent(".z-receipt-list");
+    assert.match(csText, /VRÁCENÍ \(/);
+    assert.doesNotMatch(csText, /STORNO č\. \?/);
+  } finally {
+    await admPage.close();
+  }
 });

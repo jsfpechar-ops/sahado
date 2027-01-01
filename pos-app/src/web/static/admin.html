@@ -2318,7 +2318,9 @@ async function openReceiptPreview(no) {
   }
   $("adm-rcpt-result").textContent = "";
   previewReceiptNo = no;
-  $("adm-rcpt-title").textContent = `Účtenka č. ${no}` + (d.is_storno ? " (STORNO)" : "");
+  $("adm-rcpt-title").textContent = d.is_storno && !d.storno_of
+    ? `Vrácení č. ${no}`
+    : `Účtenka č. ${no}` + (d.is_storno ? " (STORNO)" : "");
   $("adm-rcpt-text").textContent = d.text || "";
   $("adm-receipt-modal").classList.remove("hidden");
 }
@@ -2377,7 +2379,7 @@ async function loadDailyReport() {
     const time = (it.ts || "").slice(11, 19);
     const pay = { cash: "Hotově", card: "Karta", qr: "QR kód" }[it.payment_method] || it.payment_method || "";
     const label = it.is_storno
-      ? `STORNO č. ${it.storno_of ?? "?"} (${it.item_summary})`
+      ? (it.storno_of ? `STORNO č. ${it.storno_of} (${it.item_summary})` : `VRÁCENÍ (${it.item_summary})`)
       : it.item_summary;
     const eetOk = Boolean(it.pok_code);
 
