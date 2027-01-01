@@ -83,6 +83,24 @@ test("a scanner-less shop sees no barcodes", async () => {
   }
 });
 
+test("the test receipt button shows only in test mode; real selling says how to check instead", async () => {
+  const s = await open("/admin#technik");
+  await openAllFolds(s.page);
+  assert.equal(await s.page.locator("#btn-test").isVisible(), true);
+  assert.equal(await s.page.locator("#test-live").isVisible(), false);
+  await s.page.route((u) => u.pathname === "/api/config", async (r) => {
+    const res = await r.fetch();
+    await r.fulfill({ response: res, json: { ...(await res.json()), playground: false } });
+  });
+  await s.page.reload();
+  await openAllFolds(s.page);
+  await s.page.waitForSelector("#test-live:visible");
+  assert.equal(await s.page.locator("#btn-test").isVisible(), false, "no button that does nothing");
+  assert.match(await s.page.textContent("#test-live"), /čeká na odeslání: 0/);
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
 test("old bookmarks open the right place, with one heading and a way back", async () => {
   const want = {
     firma: ["Firma a EET", "#sh-ico"], eet: ["Firma a EET", "#cert-pw"], dph: ["Firma a EET", "#vat-basic"],

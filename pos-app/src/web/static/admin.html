@@ -400,7 +400,8 @@
             <b class="warn">Účtenky, které úřad odmítl (zavolejte technika):</b>
             <div id="outbox-failed-list"></div>
           </div>
-          <div class="acts"><button id="btn-test" class="btn" type="button">Odeslat zkušební účtenku</button></div>
+          <div class="acts" id="test-acts"><button id="btn-test" class="btn" type="button">Odeslat zkušební účtenku</button></div>
+          <p class="cap hidden" id="test-live">V ostrém provozu se zkušební účtenka neposílá. Všechno je odesláno, když je nahoře „čeká na odeslání: 0“ a „úřad odmítl: 0“.</p>
           <div class="say cap sb" id="test-result" role="status"></div>
         </details>
         <details class="techrow">
@@ -774,8 +775,8 @@ async function loadForms() {
   if (cfg.playground) $("banner").classList.remove("hidden");
   // H-10: test-sale is refused by the server outside playground — don't offer it.
   if (!cfg.playground) {
-    $("btn-test").disabled = true;
-    $("btn-test").title = "Jen ve zkušebním režimu";
+    $("test-acts").classList.add("hidden");
+    $("test-live").classList.remove("hidden");
   }
   const s = await (await fetch("/api/admin/settings")).json();
   if (s) {
