@@ -62,10 +62,13 @@ test("cash is rounded, card is exact, and a dead EET does not slow the queue", a
   await c.page.click("#pm-card");
   assert.equal(await c.page.textContent("#pay-total"), "35,40 Kč");
   await c.page.click("#pm-cash");
-  const start = Date.now();
+  await c.page.evaluate(() => performance.clearResourceTimings());
   await c.page.click("#pay-confirm");
   const text = await c.finish();
-  assert.ok(Date.now() - start < 1500, `took ${Date.now() - start} ms`);
+  // Times the sale request alone: the clicks around it can take seconds on a loaded machine. A sale that
+  // waited for the dead EET would take about the EET timeout (2 s), so 1.5 s still proves it does not wait.
+  const sale = await c.page.evaluate(() => performance.getEntriesByType("resource").filter((e) => e.name.endsWith("/api/sale")).at(-1)?.duration);
+  assert.ok(sale !== undefined && sale < 1500, `the sale request took ${sale} ms`);
   assert.match(text, /Zaokrouhlení \(hotovost\):\s+-0,40/);
   assert.match(text, /K ÚHRADĚ:\s+35,00/);
 });
@@ -587,8 +590,9 @@ test("automatic daily Z-report toggle, inline owner email, and hour picker persi
     await a.check("#z-auto-email");
     await a.waitForSelector("#z-auto-owner-email", { state: "visible" });
     await a.fill("#z-auto-owner-email", "majitel@example.cz");
+    // The checkbox saves above may still be in flight; only the save that carries the address is the one to wait for.
     const [saveResp] = await Promise.all([
-      a.waitForResponse((r) => r.url().endsWith("/api/admin/daily-report/auto") && r.request().method() === "POST"),
+      a.waitForResponse((r) => r.url().endsWith("/api/admin/daily-report/auto") && r.request().method() === "POST" && (r.request().postData() || "").includes("majitel@example.cz")),
       a.click("#z-auto-owner-save"),
     ]);
     assert.equal(saveResp.status(), 200);

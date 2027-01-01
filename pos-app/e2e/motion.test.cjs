@@ -24,6 +24,9 @@ after(async () => {
 });
 
 const SETTLED = 750;
+const HOLD = 110; // motion.js: the pressed look stays at least this long after the finger goes down
+const settled = (page) =>
+  page.waitForFunction(() => !document.querySelector(".slide-hl, .slide-plate, [data-slide], [data-pressed]")).then(() => true, () => false);
 const rest = (page) => page.locator(".slide-hl, .slide-plate, [data-slide], [data-pressed]").count();
 
 test("every button, link and switch on every screen changes when it is pressed", async () => {
@@ -74,43 +77,73 @@ test("even the shortest tap is seen, and scrolling is not a press", async () => 
   const { page } = c;
   const tile = page.locator("#grid button").first();
   const box = await tile.boundingBox();
-  await page.evaluate(() => addEventListener("pointerup", () => { window.afterTap = document.querySelectorAll("[data-pressed]").length; }));
   await page.mouse.move(box.x + 20, box.y + 20);
   await page.mouse.down();
   // The shade is there in the same moment, without any delay.
   assert.equal(await tile.evaluate((e) => getComputedStyle(e).filter), "brightness(0.9)");
   await page.mouse.up();
-  assert.equal(await page.evaluate(() => window.afterTap), 1, "still pressed in after the finger has left");
-  await page.waitForTimeout(SETTLED);
-  assert.equal(await rest(page), 0, "and back");
-  await tile.dispatchEvent("pointerdown", { button: 0, bubbles: true });
-  await tile.dispatchEvent("pointercancel", { bubbles: true });
-  await page.waitForTimeout(30);
-  assert.equal(await page.locator("[data-pressed]").count(), 0);
+  assert.equal(await settled(page), true, "and back");
+
+  // The shortest possible tap: the finger goes down and up within one moment, so no look can be
+  // shown by the time it ends. The look must still be there at once, and last at least HOLD from the press.
+  const tap = await tile.evaluate((el) => new Promise((done) => {
+    const r = el.getBoundingClientRect();
+    const at = { bubbles: true, cancelable: true, button: 0, pointerId: 9, pointerType: "mouse", isPrimary: true, clientX: r.left + 20, clientY: r.top + 20 };
+    const downAt = performance.now();
+    el.dispatchEvent(new PointerEvent("pointerdown", at));
+    el.dispatchEvent(new PointerEvent("pointerup", at));
+    const seen = el.hasAttribute("data-pressed");
+    new MutationObserver((_, mo) => {
+      if (el.hasAttribute("data-pressed")) return;
+      mo.disconnect();
+      done({ seen, heldMs: performance.now() - downAt });
+    }).observe(el, { attributes: true, attributeFilter: ["data-pressed"] });
+  }));
+  assert.equal(tap.seen, true, "the shortest tap is seen");
+  assert.ok(tap.heldMs >= HOLD - 5, `the look went after ${tap.heldMs} ms`);
+
+  // A scroll is not a press: the look is taken back the moment the browser takes the finger.
+  const scroll = await tile.evaluate((el) => {
+    const at = { bubbles: true, cancelable: true, button: 0, pointerId: 10, pointerType: "touch", isPrimary: true };
+    el.dispatchEvent(new PointerEvent("pointerdown", at));
+    const during = el.hasAttribute("data-pressed");
+    el.dispatchEvent(new PointerEvent("pointercancel", at));
+    return [during, el.hasAttribute("data-pressed")];
+  });
+  assert.deepEqual(scroll, [true, false]);
   assert.deepEqual(c.errors, []);
 });
 
-// Where the highlight ends must be exactly where the chosen button is.
-const lands = (page, box) => page.evaluate((sel) => {
-  const el = document.querySelector(sel), hl = el.querySelector(".slide-hl"), on = el.querySelector(".on, .selected:not(.slide-hl)");
-  if (!hl) return "no highlight";
-  hl.getAnimations().forEach((a) => { a.pause(); a.currentTime = 459.9; });
-  // The button itself may still be springing back: its centre does not move.
-  const a = hl.getBoundingClientRect(), b = on.getBoundingClientRect();
-  const off = Math.max(Math.abs(a.left + a.right - b.left - b.right), Math.abs(a.top + a.bottom - b.top - b.bottom)) / 2;
-  const size = Math.abs(hl.offsetWidth - on.offsetWidth);
-  hl.getAnimations().forEach((x) => x.play());
-  return off < 1 && size <= 1 ? "ok" : `off by ${off} px, size by ${size} px`;
-}, box);
+// Where the highlight ends must be exactly where the chosen button is. It is measured in the same moment
+// the highlight appears, because a slide lasts 460 ms and a round trip to the test can take longer than that.
+const landing = (sel) => {
+  window.landing = undefined;
+  const el = document.querySelector(sel);
+  const watch = new MutationObserver(() => {
+    const hl = el.querySelector(".slide-hl");
+    if (!hl || window.landing !== undefined) return;
+    watch.disconnect();
+    const on = el.querySelector(".on, .selected:not(.slide-hl)");
+    hl.getAnimations().forEach((a) => { a.pause(); a.currentTime = 459.9; });
+    // The button itself may still be springing back: its centre does not move.
+    const a = hl.getBoundingClientRect(), b = on.getBoundingClientRect();
+    const off = Math.max(Math.abs(a.left + a.right - b.left - b.right), Math.abs(a.top + a.bottom - b.top - b.bottom)) / 2;
+    const size = Math.abs(hl.offsetWidth - on.offsetWidth);
+    hl.getAnimations().forEach((x) => x.play());
+    window.landing = off < 1 && size <= 1 ? "ok" : `off by ${off} px, size by ${size} px`;
+  });
+  watch.observe(el, { childList: true, subtree: true });
+};
 
 test("the highlight slides in goods groups, payment, discount, flags and settings", async () => {
   const c = await openCashier(app);
   const { page } = c;
   const slides = async (box, button) => {
+    await page.evaluate(landing, box);
     await page.click(button);
-    assert.equal(await lands(page, box), "ok", `${box} -> ${button}`);
-    await page.waitForTimeout(SETTLED);
-    assert.equal(await rest(page), 0, `${box}: nothing is left behind`);
+    await page.waitForFunction(() => window.landing !== undefined);
+    assert.equal(await page.evaluate(() => window.landing), "ok", `${box} -> ${button}`);
+    assert.equal(await settled(page), true, `${box}: nothing is left behind`);
   };
   await slides("#groups", "#groups button:nth-child(4)");
   await slides("#groups", "#groups button:nth-child(2)");
@@ -125,7 +158,7 @@ test("the highlight slides in goods groups, payment, discount, flags and setting
   await slides(".checkout-methods", "#pm-card");
   await slides(".checkout-methods", "#pm-cash");
   await page.goto(app.url + "/admin#firma");
-  await page.waitForTimeout(400);
+  await page.waitForSelector("#firma-tabs .on");
   await slides("#firma-tabs", "#tab-dph");
   await slides("#firma-tabs", "#tab-company");
   assert.deepEqual(c.errors, []);
