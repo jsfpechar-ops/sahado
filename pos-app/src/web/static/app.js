@@ -2926,6 +2926,92 @@ let stornoReceiptNo = null;
 let stornoReceipt = null;
 let stornoCheckoutId = null;
 
+// The on-screen keypad of the storno window writes into the field that was tapped.
+// On a wide screen it is always there, beside the receipt; on a narrow one it opens under the field.
+const stornoWide = window.matchMedia("(min-width: 720px)");
+let stornoPadInput = null;
+let stornoPadReplace = false; // the first key after a tap replaces what was there
+let stornoPadLocked = false;
+
+// Which field the keys go to; with none they are greyed out.
+function targetStornoKeypad(input) {
+  stornoPadInput?.classList.remove("pad-target");
+  stornoPadInput = input;
+  stornoPadReplace = !!input && input.value !== "";
+  input?.classList.add("pad-target");
+  $("storno-keypad").classList.toggle("whole", input === $("storno-input"));
+  syncStornoKeypad();
+}
+
+function syncStornoKeypad() {
+  for (const b of document.querySelectorAll("#storno-keypad button")) b.disabled = stornoPadLocked || !stornoPadInput;
+}
+
+function showStornoKeypad(input) {
+  const pad = $("storno-keypad");
+  const number = input.id === "storno-input";
+  const appears = !stornoWide.matches
+    && (pad.classList.contains("hidden") || (stornoPadInput === $("storno-input")) !== number);
+  targetStornoKeypad(input);
+  if (stornoPadReplace) input.select(); // shows that the next key replaces it
+  if (stornoWide.matches) return;
+  (number ? input : $("storno-items")).after(pad);
+  pad.classList.remove("hidden");
+  if (appears) {
+    blockTaps(pad, 300); // a double tap on the field must not type
+    // For a number, the button that shows the receipt must come into view too.
+    (number ? $("storno-show") : pad).scrollIntoView({ block: "nearest" });
+  }
+}
+
+function hideStornoKeypad() {
+  targetStornoKeypad(null);
+  if (!stornoWide.matches) $("storno-keypad").classList.add("hidden");
+}
+
+// Puts the keypad where this screen size wants it, ready for the receipt number.
+function placeStornoKeypad() {
+  const pad = $("storno-keypad");
+  if (stornoWide.matches) {
+    document.querySelector(".storno-side").append(pad);
+    pad.classList.remove("hidden");
+    targetStornoKeypad(stornoReceipt ? null : $("storno-input"));
+  } else {
+    hideStornoKeypad();
+  }
+}
+stornoWide.addEventListener("change", placeStornoKeypad);
+
+function pressStornoKey(k) {
+  const input = stornoPadInput;
+  if (!input || input.disabled) return;
+  let val = stornoPadReplace ? "" : input.value;
+  if (k === "back") val = val.slice(0, -1);
+  else if (k === ",") val = /[.,]/.test(val) ? val : (val || "0") + ",";
+  else if (!/[.,]\d\d$/.test(val)) val = (val + k).slice(0, 10);
+  stornoPadReplace = false;
+  input.value = val;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+$("storno-keypad").addEventListener("mousedown", (e) => e.preventDefault()); // the field keeps the cursor
+$("storno-keypad").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-sk]");
+  if (b) pressStornoKey(b.dataset.sk);
+});
+$("storno-modal").addEventListener("click", (e) => {
+  const input = e.target.closest("#storno-input, #storno-items input");
+  if (input && !input.disabled) showStornoKeypad(input);
+});
+// Moving between fields with the Tab key takes the keypad along.
+$("storno-modal").addEventListener("focusin", (e) => {
+  const input = e.target.closest("#storno-input, #storno-items input");
+  if (input && (stornoWide.matches || (stornoPadInput && stornoPadInput !== $("storno-input") && input.id !== "storno-input"))) {
+    showStornoKeypad(input);
+  }
+});
+$("storno-modal").addEventListener("keydown", () => { stornoPadReplace = false; });
+
 // Amounts to return per line, in haléře; null when something typed is invalid.
 function stornoParts() {
   // Closed "part" section = everything that is still left on the receipt.
@@ -2935,7 +3021,7 @@ function stornoParts() {
   }
   const parts = [];
   for (const inp of document.querySelectorAll("#storno-items input")) {
-    const raw = inp.value.trim().replace(/\s/g, "");
+    const raw = inp.value.trim().replace(/\s/g, "").replace(/[.,]$/, ""); // "45," is still being typed
     const hale = raw === "" ? 0 : czkToHale(raw);
     if (hale === null || hale > Number(inp.dataset.max)) return null;
     if (hale > 0) parts.push({ item_id: Number(inp.dataset.id), amount_hale: hale });
@@ -2998,7 +3084,7 @@ function renderStornoItems(items) {
     name.dataset.noi18n = "";
     name.textContent = it.label;
     const inp = document.createElement("input");
-    inp.inputMode = "decimal";
+    inp.inputMode = "none"; // our keypad, not the one of Windows on top of it
     inp.placeholder = "0,00"; // starts empty: only what is picked goes back
     inp.dataset.id = it.item_id;
     inp.dataset.max = it.remaining_hale;
@@ -3008,7 +3094,7 @@ function renderStornoItems(items) {
     all.type = "button";
     all.className = "ghost";
     all.textContent = `Celé ${fmtCzk(it.remaining_hale)}`;
-    all.onclick = () => { inp.value = fmtPriceInput(it.remaining_hale); updateStornoButton(); };
+    all.onclick = () => { inp.value = fmtPriceInput(it.remaining_hale); stornoPadReplace = true; updateStornoButton(); };
     row.append(name, all, inp, "Kč");
     box.appendChild(row);
   }
@@ -3051,6 +3137,8 @@ function setStornoInputsLocked(locked) {
   for (const el of document.querySelectorAll("#storno-items input, #storno-items button")) {
     el.disabled = !!locked;
   }
+  stornoPadLocked = !!locked;
+  syncStornoKeypad();
   $("storno-reason").disabled = !!locked;
   $("storno-account").disabled = !!locked;
   $("storno-input").disabled = !!locked;
@@ -3123,6 +3211,11 @@ function resetStornoPreview() {
   stornoPreviewSeq++;
   stornoPreview = null;
   setStornoInputsLocked(false);
+  // The amount fields go away; on a wide screen the keypad goes back to the receipt number.
+  if (stornoPadInput !== $("storno-input")) {
+    if (stornoWide.matches) targetStornoKeypad($("storno-input"));
+    else hideStornoKeypad();
+  }
   $("storno-items").innerHTML = "";
   $("storno-part").classList.add("hidden");
   $("storno-bank").classList.add("hidden");
@@ -3153,13 +3246,21 @@ async function showStornoPreview(no) {
     stornoReceiptNo = d.receipt_no;
     stornoCheckoutId = makeCheckoutId();
     renderStornoItems(d.items);
+    hideStornoKeypad(); // nothing to type until only a part is returned
     updateStornoButton();
   } catch (e) {
     if (loadSeq !== stornoLoadSeq) return;
     toast("Pokladna neodpovídá. Počkejte chvilku a zkuste to znovu.", true);
   }
 }
-$("storno-part").ontoggle = () => { if (!stornoSubmittedPayload) updateStornoButton(); };
+$("storno-part").ontoggle = () => {
+  if (!$("storno-part").open) {
+    if (stornoPadInput !== $("storno-input")) hideStornoKeypad();
+  } else if (stornoWide.matches && !stornoSubmittedPayload) {
+    $("storno-items").querySelector("input")?.focus(); // the keypad is beside it, ready
+  }
+  if (!stornoSubmittedPayload) updateStornoButton();
+};
 $("storno-input").oninput = () => { if (!stornoSubmittedPayload) resetStornoPreview(); };
 $("storno-show").onclick = () => { if (!stornoSubmittedPayload) showStornoPreview(parseInt($("storno-input").value, 10)); };
 
@@ -3167,6 +3268,8 @@ $("btn-storno").onclick = async () => {
   $("storno-input").value = "";
   $("storno-reason").selectedIndex = 0;
   resetStornoPreview();
+  placeStornoKeypad();
+  blockTaps($("storno-keypad"), 500); // a double tap on "Storno" must not type
   $("storno-modal").classList.remove("hidden");
   loadStornoDays();
 };

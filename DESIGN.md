@@ -165,6 +165,7 @@ if (out) setSay("x-result", out.ok, out.message);
 | A short note while selling | `toast(text, isError)` | a window |
 | A window in the settings | `.sui.layer > .dim > .sheet.glass` and `holdFocus(sheet, close)` | your own overlay |
 | A window on the sales screen | copy `#discount-modal`: `.modal > .modal-box` with `data-initial` and `data-back` | your own overlay |
+| Typing numbers beside long content (storno) | `.storno-box`: from 720 px two columns, content scrolls on the left, keypad stays on the right; greyed when there is nothing to type | a keypad that comes and goes and moves the window |
 | One of a few choices | `.seg.glass` with buttons, `.on` and `aria-pressed`, then `slideChoice(box)` | a select with 2 or 3 options |
 | An icon in the settings | `<i data-ic="name"></i>`, new ones from Lucide into `ICONS` in `settings-ui.js` | emojis, pictures, other icon sets |
 | An icon on the sales screen | inline SVG, 24 grid, `currentColor`, no fill, round ends | the same |

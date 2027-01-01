@@ -481,13 +481,13 @@ input[type="checkbox"] { width: 24px; height: 24px; cursor: pointer; vertical-al
   display: inline-flex; align-items: center; justify-content: center;
 }
 .qty-ic { width: 24px; height: 24px; display: block; flex: none; }
-.qty-sheet .disc-keypad { gap: var(--s1); }
-.qty-sheet .disc-keypad button {
+.qty-sheet .disc-keypad, .storno-keypad { gap: var(--s1); }
+.qty-sheet .disc-keypad button, .storno-keypad button {
   min-height: var(--s5); border-radius: var(--s2); font-size: 1.25rem; line-height: 1.2; font-weight: 600;
   border: 2px solid var(--border); background: var(--surface); color: var(--text-primary);
   display: inline-flex; align-items: center; justify-content: center;
 }
-.qty-sheet .disc-keypad button.disc-key-op { background: var(--surface-muted); }
+.qty-sheet .disc-keypad button.disc-key-op, .storno-keypad button.disc-key-op { background: var(--surface-muted); }
 .qty-sheet > .modal-actions { position: static; margin: 0; padding: 0; background: transparent; border-top: 0; gap: var(--s1); }
 .qty-sheet .modal-actions button { min-height: var(--s5); border-radius: var(--s2); font-weight: 600; }
 .qty-sheet .modal-actions button.ghost { border-color: var(--border); color: var(--text-primary); }
@@ -597,8 +597,40 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .parked-list { max-height: 50vh; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 .parked-row { display: flex; align-items: center; gap: 6px; }
 .parked-row .storno-row { flex: 1; min-width: 0; }
+/* One keypad for the receipt number and the amounts to return. */
+.storno-keypad { flex: none; }
+.storno-keypad.whole [data-sk=","] { visibility: hidden; }
+.storno-keypad button:disabled { opacity: .45; cursor: default; }
+.modal-box input.pad-target { border-color: var(--accent); outline: 3px solid var(--accent); outline-offset: 0; }
+.storno-cols, .storno-main { display: flex; flex-direction: column; gap: 12px; }
+.storno-side:empty { display: none; }
+/* Narrow: the keypad opens under the field and scrolls clear of the sticky buttons. */
+@media (max-width: 719px) {
+  .storno-keypad, #storno-show { scroll-margin-bottom: 96px; }
+  #storno-items + .storno-keypad { margin-top: var(--s1); }
+}
+/* Wide: the receipt on the left scrolls, the keypad on the right never moves. */
+@media (min-width: 720px) {
+  .modal-box.storno-box { width: min(880px, 96vw); height: min(720px, 96vh); overflow: hidden; }
+  .storno-cols { flex: 1; min-height: 0; flex-direction: row; gap: var(--s2); }
+  .storno-main { flex: 1; min-width: 0; overflow-y: auto; padding: 4px; }
+  .storno-main > * { flex: none; }
+  .storno-side { flex: none; width: clamp(264px, 38%, 336px); }
+  .storno-side .storno-keypad button { min-height: clamp(48px, 10vh, 72px); font-size: 1.5rem; }
+  .storno-box > .modal-actions { position: static; margin: 0; padding: 12px 0 0; }
+  /* The name wraps and the button takes two lines before "Kč" may fall to a line of its own. */
+  .storno-main .refund-row span { min-width: 100px; overflow-wrap: anywhere; }
+  .storno-main .refund-row input { flex: none; }
+  /* The paper takes what is left, so the reason under it stays in view. */
+  .storno-main #storno-preview { flex: 1 1 0; min-height: 120px; max-height: none; }
+}
 #storno-why { flex: none; display: flex; flex-direction: column; gap: 12px; }
 #storno-recent { max-height: max(180px, calc(96vh - 400px)); padding: var(--s1); }
+/* Wide: the list takes what is left, so the number and its button below it stay in view. */
+@media (min-width: 720px) {
+  .storno-main > #storno-pick { flex: 0 1 auto; min-height: 160px; }
+  .storno-main #storno-recent { flex: 0 1 auto; min-height: 0; max-height: none; }
+}
 /* Always drawn: it says there is more below, and a finger can drag it. */
 #storno-recent::-webkit-scrollbar { width: 16px; }
 #storno-recent::-webkit-scrollbar-track { background: var(--surface-muted); border-radius: 8px; }

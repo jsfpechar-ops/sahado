@@ -46,6 +46,18 @@ const GOODS = [["Tričko bavlněné", 21, "Oblečení"], ["Kalhoty pracovní", 2
         await page.click("#btn-pay");
         await shot("payment");
         await page.click("#pay-cancel");
+        if (!reference) {
+          await app.post("/api/sale", { checkout_id: `shot-${width}-${lang}`, items: [{ position: 1, price_czk: "45", vat_rate: 21 }, { position: 2, price_czk: "45", vat_rate: 21 }], payment_method: "card" });
+          await page.click("#btn-storno");
+          await page.waitForSelector("#storno-recent button");
+          await shot("storno");
+          await page.locator("#storno-recent button").first().click();
+          await page.waitForSelector("#storno-preview:not(.hidden)");
+          await shot("storno-receipt");
+          await page.click("#storno-part summary");
+          await shot("storno-part");
+          await page.click("#storno-cancel");
+        }
         for (const [name, hash] of [["settings", "nastaveni"], ["settings-form", "firma"], ["goods", "zbozi"], ["devices", "tiskarna"]]) {
           await page.goto(`${app.url}/admin#${hash}`);
           await page.waitForLoadState("networkidle").catch(() => {});
