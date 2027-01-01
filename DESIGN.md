@@ -161,6 +161,7 @@ if (out) setSay("x-result", out.ok, out.message);
 | A mistake in a field | `setFieldError(id, text)`: under the field, text kept, field in view | a toast, clearing the field |
 | A result | `setSay(id, ok, text)` in the bottom bar | a pop-up |
 | Putting things in order | `arrangeByHand(box, …)` in `reorder.js`: tap edits, hold moves, the order is saved on the drop | arrow buttons, number fields |
+| Choosing which day a list shows (sales) | `.storno-day`: a filled `--accent` bar with a calendar icon on top of a `--surface-muted` panel that holds the rows | a field that looks like one more row |
 | A short note while selling | `toast(text, isError)` | a window |
 | A window in the settings | `.sui.layer > .dim > .sheet.glass` and `holdFocus(sheet, close)` | your own overlay |
 | A window on the sales screen | copy `#discount-modal`: `.modal > .modal-box` with `data-initial` and `data-back` | your own overlay |

@@ -598,14 +598,20 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .parked-row { display: flex; align-items: center; gap: 6px; }
 .parked-row .storno-row { flex: 1; min-width: 0; }
 #storno-why { flex: none; display: flex; flex-direction: column; gap: 12px; }
-#storno-recent { max-height: max(180px, calc(96vh - 390px)); }
+#storno-recent { max-height: max(180px, calc(96vh - 400px)); padding: var(--s1); }
 /* Always drawn: it says there is more below, and a finger can drag it. */
 #storno-recent::-webkit-scrollbar { width: 16px; }
 #storno-recent::-webkit-scrollbar-track { background: var(--surface-muted); border-radius: 8px; }
 #storno-recent::-webkit-scrollbar-thumb { background: var(--border); border-radius: 8px; }
-#storno-pick { flex: none; display: flex; flex-direction: column; gap: var(--s1); }
-.storno-day { display: flex; align-items: center; gap: var(--s2); font-weight: 800; }
-.modal-box .storno-day select { flex: 1; min-width: 0; min-height: 56px; border: 2px solid var(--border); border-radius: 12px; background-color: var(--surface); font-size: 1.125rem; font-weight: 800; }
+/* The day is the heading of the list, not one more receipt: a filled bar over the panel that holds that day. */
+#storno-pick { flex: none; display: flex; flex-direction: column; overflow: hidden; border: 2px solid var(--accent); border-radius: 14px; background: var(--surface-muted); }
+.storno-day { position: relative; flex: none; background: var(--accent); color: #fff; }
+.modal-box .storno-day select { width: 100%; min-height: 56px; padding: 0 52px; appearance: none; border: 0; border-radius: 0; background: transparent; color: inherit; font-size: 1.25rem; font-weight: 800; text-align: center; cursor: pointer; }
+.modal-box .storno-day select:focus-visible { outline: 3px solid #fff; outline-offset: -6px; }
+.storno-day option { background: var(--surface); color: var(--text-primary); }
+.storno-day svg { position: absolute; top: 14px; width: 28px; height: 28px; pointer-events: none; }
+.storno-day-cal { left: 14px; }
+.storno-day-down { right: 14px; }
 .storno-recent { max-height: 40vh; flex: none; overflow-y: auto; display: flex; flex-direction: column; gap: var(--s1); }
 .storno-row { flex: none; text-align: left; padding: 8px 12px; min-height: 56px; border: 2px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text-primary); cursor: pointer; font-size: 1rem; font-weight: 700; }
 .storno-row:hover { background: var(--accent-tint); border-color: var(--accent); }
