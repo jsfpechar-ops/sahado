@@ -236,16 +236,25 @@
   <div class="modal-box">
     <h2 id="storno-title">Storno účtenky</h2>
     <p class="muted">Vyberte účtenku, nebo napište její číslo:</p>
-    <div id="storno-recent" class="storno-recent muted">načítám…</div>
+    <div id="storno-pick">
+      <div id="storno-day-row" class="storno-day hidden">
+        <svg class="storno-day-cal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v4"/><path d="M16 2v4"/><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M3 10h18"/></svg>
+        <select id="storno-day" aria-label="Den"></select>
+        <svg class="storno-day-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </div>
+      <div id="storno-recent" class="storno-recent muted">načítám…</div>
+    </div>
     <input id="storno-input" inputmode="numeric" placeholder="Číslo účtenky" aria-label="Číslo účtenky">
     <button id="storno-show" type="button" class="ghost">Zobrazit účtenku</button>
-    <pre id="storno-preview" class="receipt-preview hidden"></pre>
     <details id="storno-part" class="hidden">
-      <summary>Vrací jen něco</summary>
+      <summary><span>Vrací jen něco</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
       <div id="storno-items"></div>
     </details>
-    <label for="storno-reason">Důvod</label>
-    <select id="storno-reason"><option>Vrácení zboží</option><option>Reklamace</option><option>Chyba obsluhy</option></select>
+    <pre id="storno-preview" class="receipt-preview hidden"></pre>
+    <div id="storno-why" class="hidden">
+      <label for="storno-reason">Důvod</label>
+      <select id="storno-reason"><option>Vrácení zboží</option><option>Reklamace</option><option>Chyba obsluhy</option></select>
+    </div>
     <div id="storno-bank" class="hidden">
       <label for="storno-account">Číslo účtu zákazníka</label>
       <input id="storno-account" placeholder="najdete ho v bance u jeho platby">
@@ -258,7 +267,7 @@
 </div>
 
 <!-- After a refund (cash, card, or QR bank transfer): keep the payout visible until confirmed -->
-<div id="refund-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="refund-title">
+<div id="refund-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="refund-title" data-initial="refund-ok">
   <div class="modal-box">
     <h2 id="refund-title">Teď pošlete peníze z banky</h2>
     <div class="pr-line"><span>Částka:</span><b id="refund-amount"></b></div>
@@ -266,6 +275,7 @@
     <div class="pr-line" id="refund-vs-row"><span>Variabilní symbol:</span><b id="refund-vs"></b></div>
     <p class="muted" id="refund-note">Pokladna peníze sama neposílá. Údaje jsou i na vytištěném dokladu.</p>
     <div class="modal-actions">
+      <button id="refund-print" type="button" class="ghost"><svg class="btn-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6"/><rect x="6" y="14" width="12" height="8" rx="1"/></svg><span>Vytisknout účtenku</span></button>
       <button id="refund-ok" class="primary" data-back>Rozumím</button>
     </div>
   </div>
