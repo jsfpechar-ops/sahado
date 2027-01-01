@@ -1605,6 +1605,10 @@ function populateAddonSelect(sel, selectedId, emptyLabel) {
   for (const a of adminAddons) {
     opts.push(new Option(addonOptionText(a), String(a.id)));
   }
+  // The list did not load: saving the goods must not remove their add-on.
+  if (selectedId && !adminAddons.some((a) => a.id === selectedId)) {
+    opts.push(new Option("Ponechat nastavený příplatek", String(selectedId)));
+  }
   sel.replaceChildren(...opts);
   sel.value = selectedId ? String(selectedId) : "";
 }

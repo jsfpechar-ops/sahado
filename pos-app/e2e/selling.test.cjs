@@ -1754,3 +1754,116 @@ test("P1: a plain price typed before an unpriced scan sells that scan at the pri
     assert.match(await page.textContent("#pay-bar-total"), /50,00/);
   });
 });
+
+test("an add-on changed in the settings during an order: the message says what to do, and it works", async () => {
+  const own = await startApp({ scannerMode: "none" });
+  const d = await openCashier(own);
+  try {
+    const { page } = d;
+    const addon = (b) => own.post("/api/admin/addons", { vat_rate: 0, ...b });
+    const link = (id) => own.get("/api/admin/buttons").then(({ buttons }) => own.post("/api/admin/buttons", { buttons: [{ ...buttons[0], addon_id: id }] }));
+    const first = (await addon({ name: "Záloha láhev", price_czk: "3" })).addon;
+    await link(first.id);
+    await page.reload();
+    await page.waitForSelector("#grid button");
+    await page.waitForFunction(() => state.config);
+    const changes = [
+      [() => addon({ id: first.id, name: "Záloha láhev", price_czk: "4" }), 2900],
+      [() => fetch(`${own.url}/api/admin/addons/${first.id}`, { method: "DELETE", headers: { "X-Requested-With": "pos-ui" } }), 2500],
+      [async () => link((await addon({ name: "Nová záloha", price_czk: "5" })).addon.id), 3000],
+    ];
+    for (const [change, total] of changes) {
+      await d.add("25");
+      await change();
+      const before = (await own.receipts()).length;
+      await page.click("#btn-pay");
+      await page.waitForSelector("#pay-confirm:not(.no-tap)");
+      await page.click("#pay-confirm");
+      await page.waitForFunction(() => /Odeberte zboží křížkem a přidejte ho znovu/.test(document.getElementById("toast").textContent));
+      assert.equal((await own.receipts()).length, before, "nothing was sold");
+      await page.waitForFunction(() => !saleInFlight);
+      if (await d.visible("pay-modal")) await page.click("#pay-cancel");
+      await page.click(".row-del");
+      assert.deepEqual(await d.cart(), []);
+      await d.add("25");
+      assert.equal(await page.evaluate(() => cartTotalHale()), total);
+      await page.click("#btn-pay");
+      await d.pay("card");
+      assert.equal((await own.receipts())[0].total_hale ?? total, total);
+      await page.evaluate(() => { document.getElementById("toast").textContent = ""; });
+    }
+
+    // The list of add-ons does not load: saving another change keeps the add-on.
+    const linked = (await own.get("/api/admin/buttons")).buttons[0].addon_id;
+    assert.ok(linked);
+    await page.route("**/api/admin/addons", (r) => r.fulfill({ status: 500, json: { error: "x" } }));
+    await page.goto(own.url + "/admin#zbozi");
+    await page.click('#goods-list button[data-pos="1"]');
+    await page.fill("#g-label", "Nový název");
+    await page.click("#g-save");
+    await page.waitForFunction(() => /Uloženo/.test(document.getElementById("goods-result").textContent));
+    const saved = (await own.get("/api/admin/buttons")).buttons[0];
+    assert.deepEqual([saved.label, saved.addon_id], ["Nový název", linked]);
+    assert.deepEqual(d.errors, []);
+  } finally {
+    await d.browser.close();
+    await own.stop();
+  }
+});
+
+test("a storno keeps the VAT status of the receipt it corrects, whatever the shop is today", async () => {
+  const own = await startApp({ scannerMode: "none" });
+  const d = await openCashier(own);
+  try {
+    const shop = async (dic) => assert.equal((await own.post("/api/admin/shop", { name: "Obchod", address: "Hlavní 1, 110 00 Praha", ico: "12345679", dic })).status, 200);
+    const sell = async () => { await d.add("121"); await d.page.click("#btn-pay"); await d.pay("cash"); return (await own.receipts())[0].receipt_no; };
+    const storno = async (no) => { await d.pickStorno(no); await d.confirmStorno(); return own.lastText(); };
+    await shop("CZ12345679");
+    const asPayer = await sell();
+    await shop("");
+    const asNonPayer = await sell();
+    const late = await storno(asPayer);
+    assert.match(late, /OPRAVNÝ DAŇOVÝ DOKLAD/);
+    assert.match(late, /DIČ: CZ12345679/);
+    assert.match(late, /REKAPITULACE DPH/);
+    await shop("CZ12345679");
+    const early = await storno(asNonPayer);
+    assert.match(early, /STORNO DOKLADU O PRODEJI/);
+    assert.match(early, /Neplátce DPH/);
+    assert.doesNotMatch(early, /DAŇOVÝ|REKAPITULACE/);
+    assert.match(await own.get(`/api/receipts/${asPayer}`).then((r) => r.text), /DAŇOVÝ DOKLAD/);
+    assert.deepEqual(d.errors, []);
+  } finally { await d.browser.close(); await own.stop(); }
+});
+
+test("labels of goods with an add-on cover neither the name nor the VAT rate, at any screen size", async () => {
+  const own = await startApp({ scannerMode: "none" });
+  try {
+    const { buttons } = await own.get("/api/admin/buttons");
+    const ids = [];
+    for (const [price_czk, inc] of [["4", true], ["12,50", false]]) {
+      ids.push((await own.post("/api/admin/addons", { name: "Recyklační příspěvek", price_czk, vat_rate: 21, included_in_price: inc })).addon.id);
+    }
+    const names = ["Láhev sirup malinový", "Baterie AA", "Rychlovarná konvice", "Chléb"];
+    await own.post("/api/admin/buttons", { buttons: names.map((label, i) => ({ ...buttons[i], label, addon_id: ids[i % 2] })) });
+    for (const viewport of [{ width: 1280, height: 800 }, { width: 1024, height: 768 }, { width: 800, height: 600 }]) {
+      for (const lang of ["cs", "vi"]) {
+        const d = await openCashier(own, { viewport, lang });
+        const bad = await d.page.evaluate(() => [...document.querySelectorAll("#grid .sku-tile:has(.sku-addon)")].flatMap((tile) => {
+          const text = document.createRange();
+          text.selectNodeContents(tile.querySelector(".sku-lbl"));
+          const box = (e) => e.getBoundingClientRect(), name = [...text.getClientRects()];
+          const hit = (a, b) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 3 && b.top < a.bottom - 3;
+          const addon = box(tile.querySelector(".sku-addon")), vat = box(tile.querySelector(".sku-vat"));
+          const out = [];
+          if (hit(addon, vat)) out.push("add-on over VAT");
+          if (name.some((r) => hit(r, addon) || hit(r, vat))) out.push("label over name");
+          if (addon.left < box(tile).left || vat.right > box(tile).right) out.push("label outside");
+          return out.map((o) => `${tile.textContent}: ${o}`);
+        }));
+        assert.deepEqual(bad, [], `${viewport.width} ${lang}`);
+        await d.browser.close();
+      }
+    }
+  } finally { await own.stop(); }
+});

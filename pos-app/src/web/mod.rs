@@ -1074,14 +1074,14 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             let qty = it.qty.unwrap_or(1).clamp(1, 9999);
             let (position, label, vat_rate, unit_rp_hale, is_addon) = if let Some(aid) = it.addon_id {
                 let Some(a) = db::get_addon(&db, aid).ok().flatten() else {
-                    return Err((StatusCode::BAD_REQUEST, format!("neznámý příplatek {aid}")));
+                    return Err((StatusCode::BAD_REQUEST, format!("Příplatek už neexistuje (č. {aid}). Odeberte zboží křížkem a přidejte ho znovu.")));
                 };
                 let expected = a.price_hale.saturating_mul(qty);
                 if hale != expected {
                     return Err((
                         StatusCode::BAD_REQUEST,
                         format!(
-                            "Cena příplatku „{}“ neodpovídá ceníku (očekáváno {} Kč). Obnovte stránku a zkuste nákup znovu.",
+                            "Cena příplatku „{}“ neodpovídá ceníku (očekáváno {} Kč). Odeberte zboží křížkem a přidejte ho znovu.",
                             a.name,
                             crate::vat::fmt_czk_comma(expected)
                         ),
@@ -1180,9 +1180,9 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
                 .flatten()
                 .map_or_else(|| format!("#{aid}"), |a| a.name);
             let msg = match (need, have) {
-                (n, 0) => format!("K zboží chybí příplatek „{name}“ ({n}×). Obnovte stránku a zkuste nákup znovu."),
-                (0, h) => format!("Příplatek „{name}“ ({h}×) nemá v nákupu přiřazené zboží. Obnovte stránku a zkuste nákup znovu."),
-                (n, h) => format!("Množství příplatku „{name}“ nesouhlasí se zbožím (zboží {n}×, příplatek {h}×). Obnovte stránku a zkuste nákup znovu."),
+                (n, 0) => format!("K zboží chybí příplatek „{name}“ ({n}×). Odeberte zboží křížkem a přidejte ho znovu."),
+                (0, h) => format!("Příplatek „{name}“ ({h}×) nemá v nákupu přiřazené zboží. Odeberte zboží křížkem a přidejte ho znovu."),
+                (n, h) => format!("Množství příplatku „{name}“ nesouhlasí se zbožím (zboží {n}×, příplatek {h}×). Odeberte zboží křížkem a přidejte ho znovu."),
             };
             return Err((StatusCode::BAD_REQUEST, msg));
         }
@@ -1521,6 +1521,20 @@ async fn api_storno_preview(State(s): State<Arc<AppState>>, Json(req): Json<Stor
     }
 }
 
+/// The seller printed on a storno: today's shop, but with the VAT status (DIČ) of the receipt it
+/// corrects. A sale made by a VAT payer is corrected by a tax document with VAT even after the
+/// registration ended, and a sale made by a non-payer never gets VAT later (§ 42, § 42a ZDPH).
+/// Receipts without a snapshot (before schema v25) follow today's setting.
+fn storno_seller_json(shop: &crate::config::ShopCfg, original: Option<&str>) -> Option<String> {
+    let mut seller = shop.clone();
+    if let Some(booked) = original.and_then(|j| serde_json::from_str::<crate::config::ShopCfg>(j).ok()) {
+        if booked.dic.trim().is_empty() != seller.dic.trim().is_empty() {
+            seller.dic = booked.dic;
+        }
+    }
+    serde_json::to_string(&seller).ok()
+}
+
 async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoRequest>) -> Response {
     if let Some(resp) = settings_lost_response(&s) {
         return resp;
@@ -1648,7 +1662,7 @@ async fn api_storno(State(s): State<Arc<AppState>>, Json(req): Json<StornoReques
             checkout_id: Some(checkout_id),
             request_fingerprint: Some(fingerprint),
             qr_vs: None,
-            seller_json: serde_json::to_string(&cfg.shop).ok(),
+            seller_json: storno_seller_json(&cfg.shop, original.seller_json.as_deref()),
         };
         let print_spec = db::PrintJobSpec {
             should_print: cfg.server.printer_enabled,
