@@ -1374,6 +1374,13 @@ function consumePendingScanQty() {
   return n;
 }
 
+// An unpriced scan has no price yet, so its N× goes back on the keypad for the price typed next.
+function restoreScanQty(qty) {
+  if (qty <= 1 || state.price.includes("×")) return;
+  state.price = `${qty}×${state.price}`;
+  syncPriceInput();
+}
+
 function adjustCartItemQty(index, delta) {
   if (!isScannerEnabled()) return;
   const it = state.cart[index];
@@ -1514,8 +1521,11 @@ async function handleBarcodeScan(code) {
   const clean = String(code || "").trim();
   if (clean.length < 3) return;
   const gen = checkoutGen;
+  // Taken before the lookup starts: a slower answer must not hand this scan's N× to a later scan.
+  const qty = consumePendingScanQty();
   try {
     const r = await fetch(`/api/barcode/${encodeURIComponent(clean)}`);
+    if (!r.ok) throw new Error(`barcode lookup ${r.status}`);
     const d = await r.json();
     if (gen !== checkoutGen || !$("pay-modal").classList.contains("hidden")) {
       dropLateScan();
@@ -1524,13 +1534,13 @@ async function handleBarcodeScan(code) {
     if (d.found && d.item) {
       const it = d.item;
       if (it.price_hale && it.price_hale > 0) {
-        const qty = consumePendingScanQty();
         addScannedItemToCart(it.button_position, it.label, it.vat_rate, it.price_hale, qty, it.code, it.addon || null);
       } else {
         const b = state.buttons.find((x) => x.position === it.button_position) || state.buttons[0];
         if (b) {
           // Keep the barcode: the server takes the label and VAT rate from it.
           const scannedBtn = { ...b, label: it.label, vat_rate: it.vat_rate, barcode: it.code, addon: it.addon || b.addon || null };
+          restoreScanQty(qty);
           if (state.price && parsePriceInput(state.price).ok) {
             selectButton(scannedBtn);
             return;
@@ -1545,7 +1555,7 @@ async function handleBarcodeScan(code) {
       return;
     }
     pendingUnknownCode = clean;
-    pendingScanQtyValue = consumePendingScanQty();
+    pendingScanQtyValue = qty;
     $("bc-code").textContent = clean;
     $("bc-label").value = "";
     $("bc-price").value = "";
@@ -2755,6 +2765,7 @@ document.addEventListener("keydown", (e) => {
       if ((e.key === "Enter" || e.key === "Tab") && isScanBurst(inField ? 5 : 3)) {
         const code = scanBuf;
         scanBuf = "";
+        scanLastTs = 0;
         e.preventDefault();
         if (inField) {
           $("qty-value").value = qtyValueBeforeScan;
@@ -2782,6 +2793,7 @@ document.addEventListener("keydown", (e) => {
       e.preventDefault();
     }
     scanBuf = "";
+    scanLastTs = 0;
     return;
   }
 
@@ -2796,6 +2808,8 @@ document.addEventListener("keydown", (e) => {
     if (scanBuf.length >= 3 && duration < 1000 && avgGap < 70) {
       const code = scanBuf;
       scanBuf = "";
+      // A key right after this Enter starts a new scan and must take its own keypad snapshot.
+      scanLastTs = 0;
       e.preventDefault();
       state.price = priceBeforeScan;
       syncPriceInput();
@@ -2808,6 +2822,7 @@ document.addEventListener("keydown", (e) => {
       return;
     }
     scanBuf = "";
+    scanLastTs = 0;
   } else if (scannerEnabled && e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.altKey && !e.metaKey) {
     if (now - scanLastTs > 85) {
       scanBuf = e.key;

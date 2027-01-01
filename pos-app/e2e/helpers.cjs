@@ -138,15 +138,23 @@ async function openCashier(app, { ares = true, lang = "cs", viewport = { width: 
   page.setDefaultTimeout(8000);
   await page.goto(app.url);
   await page.waitForSelector("#grid button");
+  // The grid can appear before the config: a scan before that is ignored as "scanner off".
+  await page.waitForFunction(() => !!state.config);
   const visible = (id) => page.evaluate((i) => !document.getElementById(i).classList.contains("hidden"), id);
   const shown = (id) => page.waitForSelector(`#${id}:not(.hidden)`);
   return {
     browser, context, page, errors, visible, shown,
     // A scanner types very fast and ends with Enter; a person types slowly.
     scan: async (code) => {
+      // A scan that is refused at once never asks for a barcode, so waiting for one only costs the timeout.
+      const target = `/api/barcode/${encodeURIComponent(String(code).trim())}`;
+      const lookup = page.waitForResponse((r) => r.url().endsWith(target), { timeout: 1000 }).catch(() => null);
       await page.keyboard.type(code, { delay: 0 });
       await page.keyboard.press("Enter");
-      await page.waitForTimeout(350);
+      const answer = await lookup;
+      if (answer) await answer.finished();
+      // The page reads the answer and draws the cart a moment after the response ends.
+      await page.evaluate(() => new Promise((done) => setTimeout(done, 0)));
     },
     type: async (text) => {
       await page.keyboard.type(text, { delay: 110 });
