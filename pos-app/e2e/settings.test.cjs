@@ -666,3 +666,32 @@ test("add-ons are fully Vietnamese, in the list and where they are chosen", asyn
     await s.close();
   } finally { await other.stop(); }
 });
+
+test("long goods names stay inside the page, and a shop without DIČ sees no VAT before paying", async () => {
+  const other = await startApp({ scannerMode: "none" });
+  try {
+    const { buttons } = await other.get("/api/admin/buttons");
+    await other.post("/api/admin/buttons", { buttons: buttons.slice(0, 4).map((b) => ({ ...b, label: "Bunda zimní s kapucí a kožíškem velká" })) });
+    for (const width of [1280, 1024, 800, 390]) {
+      const s = await open("/admin#zbozi", { on: other, viewport: { width, height: 800 } });
+      await s.page.waitForSelector("#goods-list button[data-pos]");
+      const out = await s.page.evaluate(() => {
+        const edge = document.getElementById("goods-list").getBoundingClientRect().right;
+        return [...document.querySelectorAll("#goods-list .g")].filter((g) => g.getBoundingClientRect().right > edge + 1).length;
+      });
+      assert.equal(out, 0, `${width}: goods stick out of the page`);
+      await s.close();
+    }
+    for (const [dic, rows] of [["", 0], ["CZ12345679", 1]]) {
+      assert.equal((await other.post("/api/admin/shop", { name: "Obchod", address: "Hlavní 1, 110 00 Praha", ico: "12345679", dic })).status, 200);
+      const c = await openCashier(other);
+      await c.add("121");
+      await c.page.click("#btn-pay");
+      await c.shown("pay-modal");
+      await c.page.waitForTimeout(500);
+      assert.equal(await c.page.locator(".pr-vat-tbl").count(), rows, `DIČ "${dic}"`);
+      assert.equal(/DPH/.test(await c.page.textContent("#pay-receipt-items")), rows === 1);
+      await c.browser.close();
+    }
+  } finally { await other.stop(); }
+});
