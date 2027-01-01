@@ -1863,6 +1863,120 @@ pub fn should_apply_auto_update(
     !matches!(last_sale_age_secs, Some(age) if age < AUTO_UPDATE_IDLE_SECS)
 }
 
+/// Countdown shown on the register screen before an automatic morning update
+/// restarts the program while the shop already has the window open.
+pub const MORNING_UPDATE_COUNTDOWN_SECS: i64 = 30;
+const PENDING_AUTO_UPDATE_AT_META: &str = "pending_auto_update_at";
+const PENDING_AUTO_UPDATE_TAG_META: &str = "pending_auto_update_tag";
+const MORNING_UPDATE_ATTEMPT_META: &str = "morning_update_attempt";
+/// Drop a pending countdown marker that outlived its scheduled time by more than
+/// this (e.g. the ops worker crashed mid-countdown).
+const PENDING_AUTO_UPDATE_STALE_SECS: i64 = 120;
+
+/// Clear any scheduled morning auto-update countdown marker.
+pub fn clear_pending_auto_update(db: &rusqlite::Connection) {
+    let _ = db.execute(
+        "DELETE FROM app_meta WHERE key IN (?1, ?2)",
+        [PENDING_AUTO_UPDATE_AT_META, PENDING_AUTO_UPDATE_TAG_META],
+    );
+}
+
+/// Pure evaluation of whether a scheduled morning auto-update countdown is active
+/// right now. Returns `(tag, seconds_left)` when the cashier should be warned.
+fn pending_auto_update_from_meta(
+    now_unix: i64,
+    at_unix: Option<i64>,
+    tag: Option<&str>,
+    staged_tag: Option<&str>,
+    today: &str,
+    last_sale_day: Option<&str>,
+    restore_active: bool,
+) -> Option<(String, i64)> {
+    if restore_active || last_sale_day == Some(today) {
+        return None;
+    }
+    let at = at_unix?;
+    if now_unix > at + PENDING_AUTO_UPDATE_STALE_SECS {
+        return None;
+    }
+    let tag = tag.filter(|t| !t.is_empty())?;
+    let staged = staged_tag.filter(|t| !t.is_empty())?;
+    if tag != staged {
+        return None;
+    }
+    Some((tag.to_string(), (at - now_unix).max(0)))
+}
+
+/// Active morning auto-update countdown exposed via `/api/admin/ops` so the
+/// cashier screen can warn the user instead of restarting by surprise.
+pub fn pending_auto_update(state: &AppState) -> Option<Value> {
+    let staged = crate::updater::staged_tag()?;
+    let restore_active = crate::cloud::is_restore_preview_active(state);
+    let today = crate::db::prague_today_ymd();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let Ok(db) = state.lock_db() else {
+        return None;
+    };
+    let at_unix = crate::db::get_meta(&db, PENDING_AUTO_UPDATE_AT_META)
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<i64>().ok());
+    let tag = crate::db::get_meta(&db, PENDING_AUTO_UPDATE_TAG_META)
+        .ok()
+        .flatten();
+    let last_sale_day: Option<String> = db
+        .query_row("SELECT MAX(substr(ts, 1, 10)) FROM sales", [], |r| r.get(0))
+        .unwrap_or(None);
+    if at_unix.is_some() && (restore_active || last_sale_day.as_deref() == Some(today.as_str())) {
+        clear_pending_auto_update(&db);
+        return None;
+    }
+    let (tag, seconds_left) = pending_auto_update_from_meta(
+        now,
+        at_unix,
+        tag.as_deref(),
+        Some(staged.as_str()),
+        &today,
+        last_sale_day.as_deref(),
+        restore_active,
+    )?;
+    Some(json!({
+        "tag": tag,
+        "seconds_left": seconds_left,
+        "at_unix": at_unix.unwrap_or(now),
+    }))
+}
+
+/// Postpone today's automatic morning update (cashier tapped "Ne teď" or started
+/// ringing up a customer). Manual installation from the top bar stays available.
+pub fn postpone_auto_update(state: &AppState) -> Result<String, String> {
+    let today = crate::db::prague_today_ymd();
+    let staged = crate::updater::staged_tag();
+    let postponed_tag = {
+        let db = state.lock_db()?;
+        let pending = crate::db::get_meta(&db, PENDING_AUTO_UPDATE_TAG_META)
+            .ok()
+            .flatten();
+        clear_pending_auto_update(&db);
+        let tag = pending.or(staged).unwrap_or_default();
+        if !tag.is_empty() {
+            crate::db::set_meta(&db, MORNING_UPDATE_ATTEMPT_META, &format!("{today} {tag}"))
+                .map_err(|e| e.to_string())?;
+        }
+        tag
+    };
+    if !postponed_tag.is_empty() {
+        record(
+            state,
+            "info",
+            "UPDATE_POSTPONED",
+            "update",
+            &format!("automatická aktualizace {postponed_tag} odložena obsluhou"),
+        );
+    }
+    Ok(postponed_tag)
+}
+
 /// May a waiting update be installed now, at the start of the shop's day?
 /// Only before the first sale, and only once a day for each version: if a slow PC
 /// needs longer than the watchdog allows, the shop must open with the old version.
@@ -1894,14 +2008,15 @@ pub async fn update_before_opening(state: &Arc<AppState>) {
         let last_sale_day: Option<String> = db
             .query_row("SELECT MAX(substr(ts, 1, 10)) FROM sales", [], |r| r.get(0))
             .unwrap_or(None);
-        let last_attempt = crate::db::get_meta(&db, "morning_update_attempt").ok().flatten();
+        let last_attempt = crate::db::get_meta(&db, MORNING_UPDATE_ATTEMPT_META).ok().flatten();
         if !may_update_before_opening(&today, &tag, last_sale_day.as_deref(), last_attempt.as_deref()) {
             return;
         }
         // Written first: a failed or interrupted attempt must not repeat today.
-        if crate::db::set_meta(&db, "morning_update_attempt", &format!("{today} {tag}")).is_err() {
+        if crate::db::set_meta(&db, MORNING_UPDATE_ATTEMPT_META, &format!("{today} {tag}")).is_err() {
             return;
         }
+        clear_pending_auto_update(&db);
     }
     tracing::info!("installing the waiting update {tag} before opening");
     match crate::updater::apply_staged(state).await {
@@ -1918,6 +2033,78 @@ pub async fn update_before_opening(state: &Arc<AppState>) {
             tracing::error!("morning update failed: {e}");
             record(state, "error", Code::UpdateApplyFail.as_str(), "update", &format!("aplikace aktualizace selhala: {e}"));
         }
+    }
+}
+
+/// Announce a morning update for `MORNING_UPDATE_COUNTDOWN_SECS` seconds before
+/// restarting, so a cashier looking at an already-open screen is never surprised
+/// and can postpone with one tap (or by ringing up a customer).
+pub async fn schedule_morning_update_countdown(state: &Arc<AppState>, tag: &str) {
+    let may_run = state
+        .read_cfg()
+        .is_ok_and(|c| c.cloud.auto_update && !c.settings_lost);
+    if !std::env::args().any(|a| a == "--service") || !may_run {
+        return;
+    }
+    if crate::cloud::is_restore_preview_active(state) {
+        return;
+    }
+    let today = crate::db::prague_today_ymd();
+    let at_unix = OffsetDateTime::now_utc().unix_timestamp() + MORNING_UPDATE_COUNTDOWN_SECS;
+    {
+        let Ok(db) = state.lock_db() else {
+            return;
+        };
+        let last_sale_day: Option<String> = db
+            .query_row("SELECT MAX(substr(ts, 1, 10)) FROM sales", [], |r| r.get(0))
+            .unwrap_or(None);
+        let last_attempt = crate::db::get_meta(&db, MORNING_UPDATE_ATTEMPT_META).ok().flatten();
+        if !may_update_before_opening(&today, tag, last_sale_day.as_deref(), last_attempt.as_deref()) {
+            return;
+        }
+        if crate::db::set_meta(&db, PENDING_AUTO_UPDATE_AT_META, &at_unix.to_string()).is_err()
+            || crate::db::set_meta(&db, PENDING_AUTO_UPDATE_TAG_META, tag).is_err()
+        {
+            clear_pending_auto_update(&db);
+            return;
+        }
+    }
+    tracing::info!(
+        "scheduled morning update {tag} in {MORNING_UPDATE_COUNTDOWN_SECS}s (cancelable on screen)"
+    );
+    loop {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        if now >= at_unix {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if crate::cloud::is_restore_preview_active(state)
+            || crate::updater::staged_tag().as_deref() != Some(tag)
+        {
+            if let Ok(db) = state.lock_db() {
+                clear_pending_auto_update(&db);
+            }
+            return;
+        }
+        let Ok(db) = state.lock_db() else {
+            return;
+        };
+        let still_pending = crate::db::get_meta(&db, PENDING_AUTO_UPDATE_AT_META)
+            .ok()
+            .flatten()
+            .is_some();
+        let last_sale_day: Option<String> = db
+            .query_row("SELECT MAX(substr(ts, 1, 10)) FROM sales", [], |r| r.get(0))
+            .unwrap_or(None);
+        if !still_pending || last_sale_day.as_deref() == Some(today.as_str()) {
+            clear_pending_auto_update(&db);
+            tracing::info!("morning update {tag} canceled before restart");
+            return;
+        }
+    }
+    update_before_opening(state).await;
+    if let Ok(db) = state.lock_db() {
+        clear_pending_auto_update(&db);
     }
 }
 
@@ -1941,7 +2128,9 @@ pub async fn watch_for_morning_wake(state: Arc<AppState>) {
         let today = crate::db::prague_today_ymd();
         if is_morning_wake(now - last, &last_day, &today) {
             tracing::info!("the PC slept overnight for {} min", (now - last) / 60);
-            update_before_opening(&state).await;
+            if let Some(tag) = crate::updater::staged_tag() {
+                schedule_morning_update_countdown(&state, &tag).await;
+            }
         }
         last = OffsetDateTime::now_utc().unix_timestamp();
         last_day = today;
@@ -2088,6 +2277,12 @@ pub async fn run_ops_loop(state: Arc<AppState>) {
                             None,
                             &format!("nová verze {tag} je připravená k instalaci"),
                         );
+                        // If a release came out after yesterday's closing and no sale
+                        // has happened yet today, offer a 30 s countdown instead of
+                        // waiting until tomorrow morning.
+                        if let Some(staged) = crate::updater::staged_tag() {
+                            schedule_morning_update_countdown(&state, &staged).await;
+                        }
                     }
                 }
                 Err(e) => {
@@ -3000,6 +3195,63 @@ mod tests {
         assert!(may(Some("2026-12-22"), Some("2026-12-23 v0.3.9")), "another version");
         assert!(!may(Some("2026-12-23"), None), "already selling today");
         assert!(!may(Some("2026-12-22"), Some("2026-12-23 v0.4.0")), "never twice in one day");
+    }
+
+    #[test]
+    fn pending_auto_update_meta_checks_countdown_sale_and_staleness() {
+        let now = 1_800_000_000i64;
+        assert_eq!(
+            pending_auto_update_from_meta(now, Some(now + 24), Some("v0.5.7"), Some("v0.5.7"), "2027-01-02", Some("2027-01-01"), false),
+            Some(("v0.5.7".to_string(), 24))
+        );
+        // Zero seconds left while swap is imminent stays visible briefly.
+        assert_eq!(
+            pending_auto_update_from_meta(now, Some(now - 5), Some("v0.5.7"), Some("v0.5.7"), "2027-01-02", None, false),
+            Some(("v0.5.7".to_string(), 0))
+        );
+        // Stale marker (>120s overdue) is ignored.
+        assert_eq!(
+            pending_auto_update_from_meta(now, Some(now - 121), Some("v0.5.7"), Some("v0.5.7"), "2027-01-02", None, false),
+            None
+        );
+        // Any sale today cancels the pending notice.
+        assert_eq!(
+            pending_auto_update_from_meta(now, Some(now + 20), Some("v0.5.7"), Some("v0.5.7"), "2027-01-02", Some("2027-01-02"), false),
+            None
+        );
+        // Restore preview cancels it too.
+        assert_eq!(
+            pending_auto_update_from_meta(now, Some(now + 20), Some("v0.5.7"), Some("v0.5.7"), "2027-01-02", None, true),
+            None
+        );
+        // Mismatched or missing staged tag is ignored.
+        assert_eq!(
+            pending_auto_update_from_meta(now, Some(now + 20), Some("v0.5.7"), Some("v0.5.8"), "2027-01-02", None, false),
+            None
+        );
+        assert_eq!(
+            pending_auto_update_from_meta(now, Some(now + 20), Some("v0.5.7"), None, "2027-01-02", None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn postpone_auto_update_clears_countdown_and_blocks_repeat_today() {
+        let state = test_state();
+        let today = crate::db::prague_today_ymd();
+        {
+            let db = state.lock_db().unwrap();
+            crate::db::set_meta(&db, PENDING_AUTO_UPDATE_AT_META, "1900000000").unwrap();
+            crate::db::set_meta(&db, PENDING_AUTO_UPDATE_TAG_META, "v0.5.7").unwrap();
+        }
+        let tag = postpone_auto_update(&state).unwrap();
+        assert_eq!(tag, "v0.5.7");
+        let db = state.lock_db().unwrap();
+        assert_eq!(crate::db::get_meta(&db, PENDING_AUTO_UPDATE_AT_META).unwrap(), None);
+        assert_eq!(crate::db::get_meta(&db, PENDING_AUTO_UPDATE_TAG_META).unwrap(), None);
+        let attempt = crate::db::get_meta(&db, MORNING_UPDATE_ATTEMPT_META).unwrap();
+        assert_eq!(attempt.as_deref(), Some(format!("{today} v0.5.7").as_str()));
+        assert!(!may_update_before_opening(&today, "v0.5.7", None, attempt.as_deref()));
     }
 
     #[test]

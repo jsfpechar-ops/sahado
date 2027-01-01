@@ -100,6 +100,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/restore-latest", post(api_restore_latest))
         .route("/api/admin/update", get(api_update_check))
         .route("/api/admin/update/apply", post(api_update_apply))
+        .route("/api/admin/update/postpone", post(api_update_postpone))
         .route("/api/admin/rollback", post(api_rollback))
         .route("/api/admin/mailset", get(api_mail_get).post(api_mail_post))
         .route("/api/admin/mail/test", post(api_mail_test))
@@ -2894,6 +2895,7 @@ async fn api_ops(State(s): State<Arc<AppState>>) -> Json<Value> {
         "ram_avail_mb": ram_avail_mb,
         "has_rollback": crate::updater::has_rollback(),
         "staged_version": crate::updater::staged_tag(),
+        "pending_auto_update": crate::ops::pending_auto_update(&s),
     }))
 }
 
@@ -3186,6 +3188,9 @@ fn schedule_watchdog_restart(s: &AppState, reason: &str, exe_before_swap: Option
 }
 
 async fn api_update_apply(State(s): State<Arc<AppState>>) -> Response {
+    if let Ok(db) = s.lock_db() {
+        crate::ops::clear_pending_auto_update(&db);
+    }
     let exe_before = std::env::current_exe().ok();
     let result = if crate::updater::has_staged() {
         match crate::updater::apply_staged(&s).await {
@@ -3213,6 +3218,13 @@ async fn api_update_apply(State(s): State<Arc<AppState>>) -> Response {
             .into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    }
+}
+
+async fn api_update_postpone(State(s): State<Arc<AppState>>) -> Response {
+    match crate::ops::postpone_auto_update(&s) {
+        Ok(tag) => Json(json!({"ok": true, "postponed": tag})).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
     }
 }
 

@@ -481,6 +481,7 @@ input[type="checkbox"] { width: 24px; height: 24px; cursor: pointer; vertical-al
 .modal-box button, .modal-box a.primary, .modal-box a.ghost { min-height: 44px; }
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .modal-actions button, .modal-actions a { min-height: 44px; }
+.auto-upd-body { margin: 0; font-size: 1.05rem; line-height: 1.45; color: var(--text-primary); }
 .qty-sheet {
   padding: var(--s3); gap: var(--s2); border-radius: var(--s3);
   background: rgba(255, 255, 255, .88);

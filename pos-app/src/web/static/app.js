@@ -2820,6 +2820,11 @@ window.posHasActiveSale = () =>
   state.cart.length > 0 ||
   !$("pay-modal").classList.contains("hidden") ||
   !$("storno-modal").classList.contains("hidden");
+window.posIsBusyForAutoUpdate = () =>
+  window.posHasActiveSale() ||
+  state.price !== "" ||
+  openDialogs().some((d) => d.id !== "auto-update-modal");
+window.posBlockTaps = blockTaps;
 window.posToast = toast;
 
 // Dialogs: focus moves in on open, Tab stays inside, the page behind is inert,
@@ -2976,8 +2981,8 @@ document.addEventListener("keydown", (e) => {
         return;
       }
     }
-    // A scanner's Enter, or Enter on the question window, must not press a focused button.
-    if (e.key === "Enter" && (topDialog?.id === "modal" || (isScannerEnabled() && !inField && msSincePrintable < 150))) {
+    // A scanner's Enter, or Enter on the question/update window, must not press a focused button.
+    if (e.key === "Enter" && (topDialog?.id === "modal" || topDialog?.id === "auto-update-modal" || (isScannerEnabled() && !inField && msSincePrintable < 150))) {
       e.preventDefault();
     }
     scanBuf = "";

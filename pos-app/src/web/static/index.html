@@ -484,19 +484,175 @@
   </div>
 </div>
 
+<!-- Automatic morning update countdown + calm restarting screen -->
+<div id="auto-update-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="auto-upd-title" data-initial="auto-upd-postpone">
+  <div class="modal-box">
+    <h2 id="auto-upd-title">Aktualizace pokladny</h2>
+    <p id="auto-upd-body" class="auto-upd-body"></p>
+    <div class="modal-actions" id="auto-upd-actions">
+      <button type="button" id="auto-upd-postpone" class="ghost" data-back>Ne teď</button>
+      <button type="button" id="auto-upd-now" class="primary">Aktualizovat hned</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast hidden"></div>
 <script src="/app.js"></script>
 <script>
+let autoUpdTimer = null;
+let autoUpdTag = "";
+let autoUpdDeadline = 0;
+let autoUpdPostponedTag = "";
+let versionNoticed = false;
+
+function formatVersionTag(ver) {
+  const clean = String(ver || "").trim();
+  if (!clean) return "";
+  return clean.startsWith("v") || clean.startsWith("V") ? clean : `v${clean}`;
+}
+
+function noticeVersionUpdate(ver) {
+  if (versionNoticed || !ver) return;
+  versionNoticed = true;
+  try {
+    const prev = localStorage.getItem("pos_last_seen_version");
+    localStorage.setItem("pos_last_seen_version", ver);
+    if (prev && prev !== ver && typeof window.posToast === "function") {
+      window.posToast(`Pokladna byla aktualizována na verzi ${formatVersionTag(ver)}.`);
+    }
+  } catch (_) {}
+}
+
+function stopAutoUpdateCountdown() {
+  if (autoUpdTimer) {
+    clearInterval(autoUpdTimer);
+    autoUpdTimer = null;
+  }
+}
+
+function showAutoUpdatingScreen(oldVersion) {
+  stopAutoUpdateCountdown();
+  window.__posUpdating = true;
+  const modal = document.getElementById("auto-update-modal");
+  document.getElementById("auto-upd-title").textContent = "Aktualizuji pokladnu…";
+  document.getElementById("auto-upd-body").textContent = "Chvilku počkejte, za pár sekund bude zase připravená.";
+  document.getElementById("auto-upd-actions").classList.add("hidden");
+  modal.classList.remove("hidden");
+  const pill = document.getElementById("pos-signal");
+  const txt = document.getElementById("pos-signal-text");
+  if (pill && txt) {
+    pill.className = "signal-pill ok";
+    txt.textContent = "Aktualizuji pokladnu…";
+  }
+  waitForRestartAndReload(oldVersion);
+}
+
+function renderAutoUpdateCountdown() {
+  if (window.__posUpdating) return;
+  if (typeof window.posIsBusyForAutoUpdate === "function" && window.posIsBusyForAutoUpdate()) {
+    postponePendingAutoUpdate();
+    return;
+  }
+  const secs = Math.max(0, Math.ceil((autoUpdDeadline - Date.now()) / 1000));
+  if (secs <= 0) {
+    showAutoUpdatingScreen(window.__posVersion || "");
+    return;
+  }
+  document.getElementById("auto-upd-title").textContent = "Aktualizace pokladny";
+  document.getElementById("auto-upd-body").textContent =
+    `Pokladna se za ${secs} s sama aktualizuje na verzi ${autoUpdTag}. Chvilku nebude reagovat a pak se sama znovu otevře.`;
+  document.getElementById("auto-upd-actions").classList.remove("hidden");
+  document.getElementById("auto-upd-postpone").disabled = false;
+  document.getElementById("auto-upd-now").disabled = false;
+}
+
+function openAutoUpdateCountdown(tag, secondsLeft) {
+  if (window.__posUpdating) return;
+  if (autoUpdPostponedTag && autoUpdPostponedTag === tag) return;
+  if (typeof window.posIsBusyForAutoUpdate === "function" && window.posIsBusyForAutoUpdate()) {
+    autoUpdTag = tag;
+    postponePendingAutoUpdate();
+    return;
+  }
+  const modal = document.getElementById("auto-update-modal");
+  const wasHidden = modal.classList.contains("hidden");
+  autoUpdTag = tag;
+  autoUpdDeadline = Date.now() + Math.max(0, Number(secondsLeft) || 0) * 1000;
+  renderAutoUpdateCountdown();
+  if (window.__posUpdating) return;
+  if (wasHidden) {
+    if (typeof window.posBlockTaps === "function") window.posBlockTaps(modal, 500);
+    modal.classList.remove("hidden");
+  }
+  if (!autoUpdTimer) {
+    autoUpdTimer = setInterval(renderAutoUpdateCountdown, 1000);
+  }
+}
+
+function postponePendingAutoUpdate() {
+  stopAutoUpdateCountdown();
+  if (autoUpdTag) autoUpdPostponedTag = autoUpdTag;
+  const modal = document.getElementById("auto-update-modal");
+  if (!window.__posUpdating) modal.classList.add("hidden");
+  fetch("/api/admin/update/postpone", {
+    method: "POST",
+    headers: { "X-Requested-With": "pos-ui" },
+  }).catch(() => {});
+}
+
+document.getElementById("auto-upd-postpone").onclick = () => {
+  postponePendingAutoUpdate();
+};
+
+document.getElementById("auto-upd-now").onclick = async () => {
+  if (typeof window.posHasActiveSale === "function" && window.posHasActiveSale()) {
+    postponePendingAutoUpdate();
+    if (typeof window.posToast === "function") {
+      window.posToast("Nejdřív dokončete rozdělaný nákup, pak spusťte aktualizaci.", true);
+    }
+    return;
+  }
+  stopAutoUpdateCountdown();
+  window.__posUpdating = true;
+  document.getElementById("auto-upd-title").textContent = "Aktualizuji pokladnu…";
+  document.getElementById("auto-upd-body").textContent = "Chvilku počkejte, za pár sekund bude zase připravená.";
+  document.getElementById("auto-upd-actions").classList.add("hidden");
+  try {
+    const r = await fetch("/api/admin/update/apply", { method: "POST", headers: { "X-Requested-With": "pos-ui" } });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.restarting) {
+      showAutoUpdatingScreen(window.__posVersion || "");
+      return;
+    }
+    window.__posUpdating = false;
+    if (r.ok) {
+      document.getElementById("auto-update-modal").classList.add("hidden");
+      if (typeof window.posToast === "function") window.posToast(d.msg || "Pokladna je aktuální.");
+    } else {
+      document.getElementById("auto-upd-title").textContent = "Aktualizace pokladny";
+      document.getElementById("auto-upd-body").textContent = `Aktualizace selhala: ${d.error || "zkuste to znovu"}`;
+      document.getElementById("auto-upd-actions").classList.remove("hidden");
+      document.getElementById("auto-upd-postpone").disabled = false;
+      document.getElementById("auto-upd-now").disabled = false;
+    }
+  } catch (_) {
+    showAutoUpdatingScreen(window.__posVersion || "");
+  }
+};
+
 async function checkOpsHealth() {
   const pill = document.getElementById("pos-signal");
   const txt = document.getElementById("pos-signal-text");
   try {
     const o = await (await fetch("/api/admin/ops")).json();
     window.__posVersion = o.version || window.__posVersion || "";
+    noticeVersionUpdate(window.__posVersion);
     const sig = o.signal || { level: o.health || "ok", label: "Vše v pořádku", detail: "" };
-    pill.className = "signal-pill " + (sig.level === "error" ? "err" : sig.level === "warn" ? "warn" : "ok");
-    txt.textContent = sig.label || "Vše v pořádku";
-    pill.dataset.detail = sig.detail || "";
+    if (!window.__posUpdating) {
+      pill.className = "signal-pill " + (sig.level === "error" ? "err" : sig.level === "warn" ? "warn" : "ok");
+      txt.textContent = sig.label || "Vše v pořádku";
+      pill.dataset.detail = sig.detail || "";
+    }
     const hw = document.getElementById("hw-alert");
     const alertMsg = sig.hardware_alert || "";
     hw.dataset.alert = alertMsg;
@@ -527,17 +683,30 @@ async function checkOpsHealth() {
         upd.classList.toggle("hidden", dismissedUpd);
       }
     }
+    const pendingAuto = o.pending_auto_update;
+    if (pendingAuto && pendingAuto.tag) {
+      openAutoUpdateCountdown(pendingAuto.tag, pendingAuto.seconds_left);
+    } else if (!window.__posUpdating && autoUpdTimer) {
+      stopAutoUpdateCountdown();
+      document.getElementById("auto-update-modal").classList.add("hidden");
+    }
     if (typeof window.reconcilePendingCheckout === "function") {
       window.reconcilePendingCheckout();
     }
   } catch (e) {
+    if (window.__posUpdating) {
+      pill.className = "signal-pill ok";
+      txt.textContent = "Aktualizuji pokladnu…";
+      pill.dataset.detail = "";
+      return;
+    }
     pill.className = "signal-pill err";
     txt.textContent = "Pokladna neodpovídá";
     pill.dataset.detail = "Počkejte minutu. Když to nepomůže, vypněte počítač a znovu ho zapněte.";
   }
 }
 checkOpsHealth();
-setInterval(checkOpsHealth, 10000);
+setInterval(checkOpsHealth, 5000);
 
 (async function checkSetup() {
   try {
@@ -599,7 +768,10 @@ document.getElementById("update-bar-close").onclick = () => {
   if (upd.dataset.ver) sessionStorage.setItem("updateBarDismissed", upd.dataset.ver);
   upd.classList.add("hidden");
 };
+let waitingForRestart = false;
 async function waitForRestartAndReload(oldVersion) {
+  if (waitingForRestart) return;
+  waitingForRestart = true;
   let sawDown = false;
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
@@ -640,7 +812,7 @@ document.getElementById("update-bar-apply").onclick = async () => {
     const d = await r.json().catch(() => ({}));
     if (r.ok && d.restarting) {
       txt.textContent = "Pokladna se restartuje, chvilku počkejte…";
-      waitForRestartAndReload(window.__posVersion || "");
+      showAutoUpdatingScreen(window.__posVersion || "");
       return;
     }
     if (r.ok) {
@@ -655,7 +827,7 @@ document.getElementById("update-bar-apply").onclick = async () => {
     }
   } catch (e) {
     txt.textContent = "Pokladna se restartuje, chvilku počkejte…";
-    waitForRestartAndReload(window.__posVersion || "");
+    showAutoUpdatingScreen(window.__posVersion || "");
   }
 };
 document.getElementById("setup-notice-dismiss").onclick = () =>
