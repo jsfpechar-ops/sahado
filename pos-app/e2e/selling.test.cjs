@@ -1754,3 +1754,59 @@ test("P1: a plain price typed before an unpriced scan sells that scan at the pri
     assert.match(await page.textContent("#pay-bar-total"), /50,00/);
   });
 });
+
+test("an add-on changed in the settings during an order: the message says what to do, and it works", async () => {
+  const own = await startApp({ scannerMode: "none" });
+  const d = await openCashier(own);
+  try {
+    const { page } = d;
+    const addon = (b) => own.post("/api/admin/addons", { vat_rate: 0, ...b });
+    const link = (id) => own.get("/api/admin/buttons").then(({ buttons }) => own.post("/api/admin/buttons", { buttons: [{ ...buttons[0], addon_id: id }] }));
+    const first = (await addon({ name: "Záloha láhev", price_czk: "3" })).addon;
+    await link(first.id);
+    await page.reload();
+    await page.waitForSelector("#grid button");
+    await page.waitForFunction(() => state.config);
+    const changes = [
+      [() => addon({ id: first.id, name: "Záloha láhev", price_czk: "4" }), 2900],
+      [() => fetch(`${own.url}/api/admin/addons/${first.id}`, { method: "DELETE", headers: { "X-Requested-With": "pos-ui" } }), 2500],
+      [async () => link((await addon({ name: "Nová záloha", price_czk: "5" })).addon.id), 3000],
+    ];
+    for (const [change, total] of changes) {
+      await d.add("25");
+      await change();
+      const before = (await own.receipts()).length;
+      await page.click("#btn-pay");
+      await page.waitForSelector("#pay-confirm:not(.no-tap)");
+      await page.click("#pay-confirm");
+      await page.waitForFunction(() => /Odeberte zboží křížkem a přidejte ho znovu/.test(document.getElementById("toast").textContent));
+      assert.equal((await own.receipts()).length, before, "nothing was sold");
+      await page.waitForFunction(() => !saleInFlight);
+      if (await d.visible("pay-modal")) await page.click("#pay-cancel");
+      await page.click(".row-del");
+      assert.deepEqual(await d.cart(), []);
+      await d.add("25");
+      assert.equal(await page.evaluate(() => cartTotalHale()), total);
+      await page.click("#btn-pay");
+      await d.pay("card");
+      assert.equal((await own.receipts())[0].total_hale ?? total, total);
+      await page.evaluate(() => { document.getElementById("toast").textContent = ""; });
+    }
+
+    // The list of add-ons does not load: saving another change keeps the add-on.
+    const linked = (await own.get("/api/admin/buttons")).buttons[0].addon_id;
+    assert.ok(linked);
+    await page.route("**/api/admin/addons", (r) => r.fulfill({ status: 500, json: { error: "x" } }));
+    await page.goto(own.url + "/admin#zbozi");
+    await page.click('#goods-list button[data-pos="1"]');
+    await page.fill("#g-label", "Nový název");
+    await page.click("#g-save");
+    await page.waitForFunction(() => /Uloženo/.test(document.getElementById("goods-result").textContent));
+    const saved = (await own.get("/api/admin/buttons")).buttons[0];
+    assert.deepEqual([saved.label, saved.addon_id], ["Nový název", linked]);
+    assert.deepEqual(d.errors, []);
+  } finally {
+    await d.browser.close();
+    await own.stop();
+  }
+});

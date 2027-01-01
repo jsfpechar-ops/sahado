@@ -272,6 +272,15 @@ async function loadButtons() {
   showFirstGroup();
 }
 
+// The same goods again after a change in the settings, without leaving the open group.
+async function refreshGoods() {
+  const group = state.group;
+  try {
+    await loadButtons();
+    if (state.buttons.some((b) => b.group === group)) showGroup(group);
+  } catch (e) {} // the old goods stay
+}
+
 // A tap on a group shows its goods from the top. The goods themselves are never animated:
 // a fade on the scrolling grid once left them visible but deaf to touch in Chromium.
 function openGroup(group) {
@@ -2556,6 +2565,8 @@ async function commitSale() {
     if (!resp.ok) {
       if (resp.status !== 409) clearPendingCheckoutById(checkout_id);
       toast(data.error || "Chyba prodeje", true);
+      // Goods or add-ons may have changed in the settings: take the new ones, so adding the goods again works.
+      if (resp.status === 400) await refreshGoods();
       return;
     }
     showCompletedSale(data, !!data.duplicate, checkout_id, pendingRecord);

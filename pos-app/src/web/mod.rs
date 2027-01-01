@@ -1074,14 +1074,14 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
             let qty = it.qty.unwrap_or(1).clamp(1, 9999);
             let (position, label, vat_rate, unit_rp_hale, is_addon) = if let Some(aid) = it.addon_id {
                 let Some(a) = db::get_addon(&db, aid).ok().flatten() else {
-                    return Err((StatusCode::BAD_REQUEST, format!("neznámý příplatek {aid}")));
+                    return Err((StatusCode::BAD_REQUEST, format!("Příplatek už neexistuje (č. {aid}). Odeberte zboží křížkem a přidejte ho znovu.")));
                 };
                 let expected = a.price_hale.saturating_mul(qty);
                 if hale != expected {
                     return Err((
                         StatusCode::BAD_REQUEST,
                         format!(
-                            "Cena příplatku „{}“ neodpovídá ceníku (očekáváno {} Kč). Obnovte stránku a zkuste nákup znovu.",
+                            "Cena příplatku „{}“ neodpovídá ceníku (očekáváno {} Kč). Odeberte zboží křížkem a přidejte ho znovu.",
                             a.name,
                             crate::vat::fmt_czk_comma(expected)
                         ),
@@ -1180,9 +1180,9 @@ async fn api_sale(State(s): State<Arc<AppState>>, Json(req): Json<SaleRequest>) 
                 .flatten()
                 .map_or_else(|| format!("#{aid}"), |a| a.name);
             let msg = match (need, have) {
-                (n, 0) => format!("K zboží chybí příplatek „{name}“ ({n}×). Obnovte stránku a zkuste nákup znovu."),
-                (0, h) => format!("Příplatek „{name}“ ({h}×) nemá v nákupu přiřazené zboží. Obnovte stránku a zkuste nákup znovu."),
-                (n, h) => format!("Množství příplatku „{name}“ nesouhlasí se zbožím (zboží {n}×, příplatek {h}×). Obnovte stránku a zkuste nákup znovu."),
+                (n, 0) => format!("K zboží chybí příplatek „{name}“ ({n}×). Odeberte zboží křížkem a přidejte ho znovu."),
+                (0, h) => format!("Příplatek „{name}“ ({h}×) nemá v nákupu přiřazené zboží. Odeberte zboží křížkem a přidejte ho znovu."),
+                (n, h) => format!("Množství příplatku „{name}“ nesouhlasí se zbožím (zboží {n}×, příplatek {h}×). Odeberte zboží křížkem a přidejte ho znovu."),
             };
             return Err((StatusCode::BAD_REQUEST, msg));
         }
