@@ -49,6 +49,9 @@ const GOODS = [["Tričko bavlněné", 21, "Oblečení"], ["Kalhoty pracovní", 2
         if (!reference) {
           await page.click("#btn-clear-cart");
           await page.click("#modal-yes");
+          await page.evaluate(() => openAutoUpdateCountdown("v0.5.7", 28));
+          await shot("auto-update-notice");
+          await page.click("#auto-upd-postpone");
           await page.click('.gk-keypad button[data-k="-"]');
           for (const k of ["1", "0", "0"]) await page.click(`.gk-keypad button[data-k="${k}"]`);
           await page.click('#grid button[data-pos="1"]');

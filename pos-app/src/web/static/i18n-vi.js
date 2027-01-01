@@ -1666,4 +1666,13 @@ window.POS_VI = {
 "celková částka prodeje musí být kladná": "tổng tiền bán hàng phải là số dương",
 "zápornou položku lze stornovat jen při celém stornu účtenky": "chỉ hủy được dòng tiền âm khi hủy toàn bộ hóa đơn",
 "U této účtenky došlo v historii k nesouladu při vrácení. Vrácení je zablokováno — vyřešte s účetní.": "Hóa đơn này có sai lệch trong lịch sử trả hàng. Đã khóa việc trả lại — hãy kiểm tra với kế toán.",
+// Automatic morning update countdown, calm restarting screen, and post-update confirmation.
+"Aktualizace pokladny": "Cập nhật máy tính tiền",
+"Pokladna se za {0} s sama aktualizuje na verzi {1}. Chvilku nebude reagovat a pak se sama znovu otevře.": "Máy sẽ tự cập nhật lên phiên bản {1} sau {0} giây. Máy sẽ tạm dừng vài giây rồi tự mở lại.",
+"Ne teď": "Để sau",
+"Aktualizovat hned": "Cập nhật ngay",
+"Aktualizuji pokladnu…": "Đang cập nhật máy tính tiền…",
+"Chvilku počkejte, za pár sekund bude zase připravená.": "Vui lòng chờ một chút, vài giây nữa máy sẽ sẵn sàng lại.",
+"Pokladna byla aktualizována na verzi {0}.": "Máy tính tiền đã được cập nhật lên phiên bản {0}.",
+"automatická aktualizace {0} odložena obsluhou": "cập nhật tự động {0} đã được nhân viên hoãn lại",
 };
