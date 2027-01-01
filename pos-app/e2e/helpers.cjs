@@ -144,8 +144,14 @@ async function openCashier(app, { ares = true, lang = "cs", viewport = { width: 
     browser, context, page, errors, visible, shown,
     // A scanner types very fast and ends with Enter; a person types slowly.
     scan: async (code) => {
-      await page.keyboard.type(code, { delay: 0 });
-      await page.keyboard.press("Enter");
+      // A scanner sends its keys as one burst. Sent one round trip at a time, a busy machine can
+      // stall between two keys, and the register then takes the burst for typing and drops a character.
+      await page.evaluate((keys) => {
+        const target = document.activeElement || document.body;
+        for (const key of [...keys, "Enter"]) {
+          target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+        }
+      }, code);
       await page.waitForTimeout(350);
     },
     type: async (text) => {
@@ -192,4 +198,17 @@ async function openCashier(app, { ares = true, lang = "cs", viewport = { width: 
   };
 }
 
-module.exports = { APP, binary, configFor, freePort, startApp, fakeEet, openCashier, sleep, OFFICIAL_TEST_EET };
+// The register looks for lost answers every 10 s and retries 2 s after one. A check that finds
+// a saved sale clears the cart on screen, so a test that loses an answer holds the checks from
+// before the loss until its own steps are done.
+async function holdRecoveryChecks(page) {
+  await page.evaluate(() => {
+    window.realRecoveryCheck = window.reconcilePendingCheckout;
+    window.reconcilePendingCheckout = async () => {};
+  });
+  return {
+    release: () => page.evaluate(() => { window.reconcilePendingCheckout = window.realRecoveryCheck; }),
+  };
+}
+
+module.exports = { APP, binary, configFor, freePort, startApp, fakeEet, openCashier, holdRecoveryChecks, sleep, OFFICIAL_TEST_EET };
