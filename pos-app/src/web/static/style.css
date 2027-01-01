@@ -945,3 +945,13 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   #cart .row:has(.row-vat-col) .row-left { flex: 1 1 100%; }
   #cart .row:has(.row-vat-col) .row-right { flex: 1 1 100%; justify-content: flex-end; }
 }
+
+/* Goods with an add-on carry two labels on top: the name starts below them, and they never cover each other. */
+#grid .sku-tile:has(.sku-addon) .sku-lbl { padding-top: 34px; margin-bottom: 4px; }
+#grid .sku-addon { white-space: nowrap; }
+@media (max-width: 1100px) {
+  #grid .sku-tile:has(.sku-addon) :is(.sku-addon, .sku-vat) { font-size: .64rem; padding: 2px 3px; }
+  #grid .sku-tile:has(.sku-addon) .sku-addon { left: 3px; }
+  #grid .sku-tile:has(.sku-addon) .sku-vat { right: 3px; }
+  #grid .sku-tile:has(.sku-addon) .sku-lbl { padding: 26px 3px 0; font-size: .95rem; overflow-wrap: anywhere; }
+}

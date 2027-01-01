@@ -1357,4 +1357,5 @@ window.POS_VI = {
 "{0} ({1} v ceně, DPH {2} %)": "{0} ({1} đã gồm trong giá, VAT {2} %)",
 "{0} (+{1}, DPH {2} %)": "{0} (+{1}, VAT {2} %)",
 "Sleva musí být větší než 0 % a menší než 100 %.": "Giảm giá phải lớn hơn 0 % và nhỏ hơn 100 %.",
+"vč. {0} Kč": "gồm {0} Kč",
 };

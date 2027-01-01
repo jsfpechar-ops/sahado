@@ -1835,3 +1835,35 @@ test("a storno keeps the VAT status of the receipt it corrects, whatever the sho
     assert.deepEqual(d.errors, []);
   } finally { await d.browser.close(); await own.stop(); }
 });
+
+test("labels of goods with an add-on cover neither the name nor the VAT rate, at any screen size", async () => {
+  const own = await startApp({ scannerMode: "none" });
+  try {
+    const { buttons } = await own.get("/api/admin/buttons");
+    const ids = [];
+    for (const [price_czk, inc] of [["4", true], ["12,50", false]]) {
+      ids.push((await own.post("/api/admin/addons", { name: "Recyklační příspěvek", price_czk, vat_rate: 21, included_in_price: inc })).addon.id);
+    }
+    const names = ["Láhev sirup malinový", "Baterie AA", "Rychlovarná konvice", "Chléb"];
+    await own.post("/api/admin/buttons", { buttons: names.map((label, i) => ({ ...buttons[i], label, addon_id: ids[i % 2] })) });
+    for (const viewport of [{ width: 1280, height: 800 }, { width: 1024, height: 768 }, { width: 800, height: 600 }]) {
+      for (const lang of ["cs", "vi"]) {
+        const d = await openCashier(own, { viewport, lang });
+        const bad = await d.page.evaluate(() => [...document.querySelectorAll("#grid .sku-tile:has(.sku-addon)")].flatMap((tile) => {
+          const text = document.createRange();
+          text.selectNodeContents(tile.querySelector(".sku-lbl"));
+          const box = (e) => e.getBoundingClientRect(), name = [...text.getClientRects()];
+          const hit = (a, b) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 3 && b.top < a.bottom - 3;
+          const addon = box(tile.querySelector(".sku-addon")), vat = box(tile.querySelector(".sku-vat"));
+          const out = [];
+          if (hit(addon, vat)) out.push("add-on over VAT");
+          if (name.some((r) => hit(r, addon) || hit(r, vat))) out.push("label over name");
+          if (addon.left < box(tile).left || vat.right > box(tile).right) out.push("label outside");
+          return out.map((o) => `${tile.textContent}: ${o}`);
+        }));
+        assert.deepEqual(bad, [], `${viewport.width} ${lang}`);
+        await d.browser.close();
+      }
+    }
+  } finally { await own.stop(); }
+});
