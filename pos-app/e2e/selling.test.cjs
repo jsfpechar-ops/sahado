@@ -668,6 +668,50 @@ test("a refund and a sale whose answer got lost are finished by themselves, once
   assert.equal((await app.receipts()).filter((r) => r.storno_of === receiptNo).length, 1);
 });
 
+test("a refund can be typed entirely on the screen keypad: receipt number and amount", async () => {
+  await c.add("100");
+  await c.page.click("#btn-pay");
+  await c.pay("cash");
+  const receiptNo = (await app.receipts())[0].receipt_no;
+  const pad = c.page.locator("#storno-keypad");
+  const press = async (keys) => { for (const k of keys) await pad.locator(`[data-sk="${k}"]`).click(); };
+
+  await c.page.click("#btn-storno");
+  await c.shown("storno-modal");
+  assert.equal(await pad.isVisible(), false, "the list of receipts has the room until a number is wanted");
+  await c.page.click("#storno-input");
+  assert.equal(await pad.locator('[data-sk=","]').isVisible(), false, "a receipt number has no comma");
+  await press(String(receiptNo));
+  assert.equal(await c.page.inputValue("#storno-input"), String(receiptNo));
+  const size = c.page.viewportSize();
+  await c.page.setViewportSize({ width: 800, height: 600 });
+  await c.page.click("#storno-cancel");
+  await c.page.click("#btn-storno");
+  await c.page.click("#storno-input");
+  await press(String(receiptNo));
+  const uncovered = await c.page.evaluate(() => {
+    const show = document.getElementById("storno-show").getBoundingClientRect();
+    return show.bottom <= document.querySelector("#storno-modal .modal-actions").getBoundingClientRect().top;
+  });
+  assert.equal(uncovered, true, "the next button is not left under the bottom buttons on a small screen");
+  await c.page.click("#storno-show");
+  await c.shown("storno-preview");
+  assert.equal(await pad.isVisible(), false);
+
+  await c.page.click("#storno-part summary");
+  await c.page.click("#storno-items input");
+  await press(["4", "0", ",", "5", "5", "9", "back"]); // the third decimal is not taken
+  assert.equal(await c.page.inputValue("#storno-items input"), "40,5");
+  await c.page.waitForFunction(() => stornoPreview && stornoPreview.received_hale === -4100);
+  await c.page.locator("#storno-items button").click(); // the whole line
+  await press(["7"]); // the first key replaces it
+  assert.equal(await c.page.inputValue("#storno-items input"), "7");
+  await c.page.click("#storno-part summary");
+  assert.equal(await pad.isVisible(), false);
+  await c.page.click("#storno-cancel");
+  await c.page.setViewportSize(size);
+});
+
 test("P0: lost refund response locks edits and renders payout from saved server result", async () => {
   await c.add("100");
   await c.page.click("#btn-pay");

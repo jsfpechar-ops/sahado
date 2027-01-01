@@ -481,13 +481,13 @@ input[type="checkbox"] { width: 24px; height: 24px; cursor: pointer; vertical-al
   display: inline-flex; align-items: center; justify-content: center;
 }
 .qty-ic { width: 24px; height: 24px; display: block; flex: none; }
-.qty-sheet .disc-keypad { gap: var(--s1); }
-.qty-sheet .disc-keypad button {
+.qty-sheet .disc-keypad, .storno-keypad { gap: var(--s1); }
+.qty-sheet .disc-keypad button, .storno-keypad button {
   min-height: var(--s5); border-radius: var(--s2); font-size: 1.25rem; line-height: 1.2; font-weight: 600;
   border: 2px solid var(--border); background: var(--surface); color: var(--text-primary);
   display: inline-flex; align-items: center; justify-content: center;
 }
-.qty-sheet .disc-keypad button.disc-key-op { background: var(--surface-muted); }
+.qty-sheet .disc-keypad button.disc-key-op, .storno-keypad button.disc-key-op { background: var(--surface-muted); }
 .qty-sheet > .modal-actions { position: static; margin: 0; padding: 0; background: transparent; border-top: 0; gap: var(--s1); }
 .qty-sheet .modal-actions button { min-height: var(--s5); border-radius: var(--s2); font-weight: 600; }
 .qty-sheet .modal-actions button.ghost { border-color: var(--border); color: var(--text-primary); }
@@ -597,6 +597,11 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .parked-list { max-height: 50vh; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 .parked-row { display: flex; align-items: center; gap: 6px; }
 .parked-row .storno-row { flex: 1; min-width: 0; }
+/* One keypad for the receipt number and the amounts to return; it scrolls clear of the sticky buttons. */
+.storno-keypad { flex: none; }
+.storno-keypad, #storno-show { scroll-margin-bottom: 96px; }
+#storno-items + .storno-keypad { margin-top: var(--s1); }
+.storno-keypad.whole [data-sk=","] { visibility: hidden; }
 #storno-why { flex: none; display: flex; flex-direction: column; gap: 12px; }
 #storno-recent { max-height: max(180px, calc(96vh - 400px)); padding: var(--s1); }
 /* Always drawn: it says there is more below, and a finger can drag it. */

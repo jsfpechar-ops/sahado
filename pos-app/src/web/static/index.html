@@ -244,7 +244,23 @@
       </div>
       <div id="storno-recent" class="storno-recent muted">načítám…</div>
     </div>
-    <input id="storno-input" inputmode="numeric" placeholder="Číslo účtenky" aria-label="Číslo účtenky">
+    <input id="storno-input" inputmode="none" placeholder="Číslo účtenky" aria-label="Číslo účtenky">
+    <div class="disc-keypad storno-keypad hidden" id="storno-keypad">
+      <button type="button" data-sk="7">7</button>
+      <button type="button" data-sk="8">8</button>
+      <button type="button" data-sk="9">9</button>
+      <button type="button" data-sk="4">4</button>
+      <button type="button" data-sk="5">5</button>
+      <button type="button" data-sk="6">6</button>
+      <button type="button" data-sk="1">1</button>
+      <button type="button" data-sk="2">2</button>
+      <button type="button" data-sk="3">3</button>
+      <button type="button" data-sk=",">,</button>
+      <button type="button" data-sk="0">0</button>
+      <button type="button" data-sk="back" class="disc-key-op" aria-label="Smazat znak">
+        <svg class="qty-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"/><path d="m12 9 6 6"/><path d="m18 9-6 6"/></svg>
+      </button>
+    </div>
     <button id="storno-show" type="button" class="ghost">Zobrazit účtenku</button>
     <details id="storno-part" class="hidden">
       <summary><span>Vrací jen něco</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
