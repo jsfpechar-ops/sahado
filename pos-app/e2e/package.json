@@ -3,7 +3,7 @@
   "private": true,
   "description": "Browser tests of the register (cashier screen, storno, documents, accounting CSV)",
   "scripts": {
-    "test": "node --test --test-concurrency=4 selling.test.cjs keyboard.test.cjs accountant.test.cjs archive-periods.test.cjs morning.test.cjs language.test.cjs translation.test.cjs storno-days.test.cjs restore.test.cjs recovery.test.cjs price-input.test.cjs catalog.test.cjs ux-readiness.test.cjs ares.test.cjs settings.test.cjs arrange.test.cjs motion.test.cjs design.test.cjs sweep.test.cjs",
+    "test": "node --test --test-concurrency=4 selling.test.cjs keyboard.test.cjs accountant.test.cjs archive-periods.test.cjs morning.test.cjs language.test.cjs translation.test.cjs storno-days.test.cjs restore.test.cjs recovery.test.cjs price-input.test.cjs catalog.test.cjs ux-readiness.test.cjs ares.test.cjs settings.test.cjs arrange.test.cjs motion.test.cjs design.test.cjs test-mode-cert.test.cjs sweep.test.cjs",
     "test:online": "node --test online.cjs"
   },
   "devDependencies": {

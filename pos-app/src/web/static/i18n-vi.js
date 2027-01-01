@@ -533,6 +533,7 @@ window.POS_VI = {
 "(čeká {1} h, od {2})": "(chờ {0} giờ, từ {1})",
 "Ostrý provoz": "Bán thật",
 "Zkušební režim": "Chế độ thử",
+"Účtenky se posílají se zkušebním certifikátem. Váš ostrý certifikát zůstává uložený.": "Hóa đơn được gửi bằng chứng thư thử. Chứng thư thật của bạn vẫn được lưu.",
 "Chybí platný certifikát EET, účtenky se neodesílají": "Thiếu chứng thư EET hợp lệ, hóa đơn không được gửi",
 "čeká na odeslání: {0} · úřad odmítl: {1}": "chờ gửi: {0} · sở thuế từ chối: {1}",
 "poslední potvrzení od úřadu: {0}": "sở thuế xác nhận lần cuối: {0}",

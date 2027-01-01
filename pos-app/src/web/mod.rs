@@ -1765,7 +1765,13 @@ async fn api_outbox(State(s): State<Arc<AppState>>) -> Json<Value> {
         let oldest_unconfirmed = eet_worker::oldest_unconfirmed_receipt(&db);
         (pending, retry, waiting, failed, last_pok, cert, days_left, oldest_unconfirmed)
     };
-    let signer_loaded = s.read_signer().is_ok_and(|g| g.is_some());
+    let signer = s.read_signer().ok().and_then(|g| g.clone());
+    let signer_loaded = signer.is_some();
+    // Test mode with the shop's live certificate: receipts go out under the practice one.
+    let practice_cert = signer.as_ref().is_some_and(|signer| {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        s.read_cfg().is_ok_and(|cfg| eet_worker::practice_signer(&cfg, signer, now).is_some())
+    });
     let (has_prev_cert, mode, endpoint) = s
         .read_cfg()
         .map(|c| (!c.eet.prev_cert_path.is_empty(), c.server.mode.clone(), c.eet_endpoint().to_string()))
@@ -1775,6 +1781,7 @@ async fn api_outbox(State(s): State<Arc<AppState>>) -> Json<Value> {
         "oldest_unconfirmed": oldest_unconfirmed,
         "last_pok": last_pok, "cert": cert, "cert_days_left": days_left,
         "signer_loaded": signer_loaded,
+        "practice_cert": practice_cert,
         "has_prev_cert": has_prev_cert,
         "mode": mode, "endpoint": endpoint,
     }))
