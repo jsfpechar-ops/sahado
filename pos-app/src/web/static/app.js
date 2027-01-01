@@ -621,6 +621,11 @@ function renderCart() {
         disc.setAttribute("aria-label", "Sleva na položku");
         disc.onclick = () => openDiscountModal(i);
         right.appendChild(disc);
+      } else if (!it.is_addon && lineNeg) {
+        const slot = document.createElement("span");
+        slot.className = "row-disc-slot";
+        slot.setAttribute("aria-hidden", "true");
+        right.appendChild(slot);
       }
       const del = document.createElement("button");
       del.type = "button";

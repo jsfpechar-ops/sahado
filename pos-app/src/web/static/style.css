@@ -193,7 +193,7 @@ a.topbar-icon-btn { text-decoration: none; }
   padding: 6px 12px; background: #fef3c7; border-top: 2px solid #d97706; font-size: .92rem; font-weight: 600; color: #0f172a;
 }
 .undo-row button { min-height: 44px; padding: 6px 14px; font-weight: 700; color: #0f172a; border: 2px solid #92400e; background: #fff; }
-.row-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.row-left { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-width: 0; }
 .row-label {
   font-weight: 700; color: #0f172a; overflow: hidden; line-height: 1.2;
   white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
@@ -227,6 +227,7 @@ a.topbar-icon-btn { text-decoration: none; }
   min-width: 64px; margin-right: 0;
   display: inline-flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 2px;
 }
+.row-right:has(.row-vat-col) .row-price { min-width: 82px; margin-right: 0; white-space: nowrap; }
 .row-price.discounted { display: flex; flex-direction: column; align-items: flex-end; }
 .row-price-orig { font-size: .78rem; font-weight: 600; color: #475569; text-decoration: line-through; }
 .row-price-new { font-weight: 800; color: #b91c1c; }
@@ -235,6 +236,7 @@ a.topbar-icon-btn { text-decoration: none; }
   font-size: .92rem; font-weight: 800; cursor: pointer; border-radius: 6px;
   min-width: 44px; min-height: 44px; padding: 2px 6px;
 }
+.row-disc-slot { width: 44px; flex: none; }
 .row-disc:hover { background: #e2e8f0; }
 .row-disc.discounted { background: #dbeafe; border-color: #1d4ed8; color: #1e3a8a; }
 .row-del { border: none; background: none; color: #b91c1c; font-size: 1.2rem; font-weight: 800; cursor: pointer; padding: 2px 4px; min-width: 44px; min-height: 44px; margin-right: -8px; }
@@ -293,7 +295,7 @@ a.topbar-icon-btn { text-decoration: none; }
   border-left: 4px solid var(--danger);
   border-bottom-color: #fca5a5;
   border-radius: 0 4px 4px 0;
-  padding: 4px 6px 4px var(--s1);
+  padding: 4px 0 4px var(--s1);
 }
 .cart .row.is-return .row-label,
 .cart .row.is-return .row-price,

@@ -161,6 +161,12 @@ test("Unified minus key: inline Kč discount (200-100), mixed exchange (+300 -10
   await c.page.click('#grid button[data-pos="1"]');
   assert.deepEqual(await c.page.evaluate(() => state.cart.map((x) => x.price_czk)), ["300,00", "-100,00"]);
   assert.equal(await c.page.textContent("#display-line2"), "200,00 Kč");
+  const aligned = await c.page.evaluate(() => [...document.querySelectorAll("#cart .row")].map((r) => ({
+    priceRight: Math.round(r.querySelector(".row-price").getBoundingClientRect().right),
+    delLeft: Math.round(r.querySelector(".row-del").getBoundingClientRect().left),
+  })));
+  assert.equal(aligned[0].priceRight, aligned[1].priceRight, "positive and negative prices must align");
+  assert.equal(aligned[0].delLeft, aligned[1].delLeft, "positive and negative delete buttons must align");
   await c.page.click("#btn-pay");
   await c.shown("pay-modal");
   await c.page.waitForSelector("#pay-confirm:not(.no-tap)");
