@@ -596,6 +596,7 @@ test("automatic daily Z-report toggle, inline owner email, and hour picker persi
       a.click("#z-auto-owner-save"),
     ]);
     assert.equal(saveResp.status(), 200);
+    await a.waitForFunction(() => document.getElementById("z-auto-status").textContent !== "ukládám…");
 
     // Reload and verify all 3 toggles, hour, and inline owner email persisted
     await a.reload();
@@ -1534,5 +1535,222 @@ test("a failed QR picture is fetched again after Card and back to QR for the sam
     assert.equal(await page.evaluate(() => document.getElementById("qr-code").naturalWidth > 0), true);
     assert.equal(await c.visible("qr-retry"), false);
     await page.unroute(/\/api\/qr-payment\?/);
+  });
+});
+
+// Barcodes for the quantity-race tests: two priced goods, one sold without a price.
+const RACE_A = { code: "8594003412101", label: "Pivo A", price: "25" };
+const RACE_B = { code: "8594003412102", label: "Kofola B", price: "10" };
+const RACE_U = { code: "8594003412103", label: "Tisk bez ceny", price: null };
+
+async function raceShop(run) {
+  const eetOk = await fakeEet();
+  const shop = await startApp({ eetUrl: eetOk.url, scannerMode: "keyboard_wedge" });
+  try {
+    const vat = (await shop.get("/api/admin/buttons")).buttons.find((x) => x.position === 1).vat_rate;
+    for (const item of [RACE_A, RACE_B, RACE_U]) {
+      const res = await shop.post("/api/admin/barcodes", { code: item.code, label: item.label, price_czk: item.price, vat_rate: vat, button_position: 1 });
+      assert.equal(res.status, 200);
+    }
+    const cashier = await openCashier(shop);
+    try {
+      await run(cashier, shop, eetOk);
+      assert.deepEqual(cashier.errors, [], "JavaScript errors");
+    } finally {
+      await cashier.browser.close();
+    }
+  } finally {
+    await shop.stop();
+    await eetOk.stop();
+  }
+}
+
+// The browser holds the lookup of one barcode until release(), so its answer comes back late.
+async function holdLookup(page, code) {
+  let arrive;
+  let release;
+  const arrived = new Promise((r) => (arrive = r));
+  const held = new Promise((r) => (release = r));
+  await page.route(`**/api/barcode/${code}`, async (route) => {
+    arrive();
+    await held;
+    await route.continue();
+  });
+  return { arrived, release };
+}
+
+const cartQty = (page) => page.evaluate(() => Object.fromEntries(state.cart.map((r) => [r.barcode, r.qty || 1])));
+const cartHas = (page, code) => page.waitForFunction((c) => state.cart.some((r) => r.barcode === c), code);
+const toastHas = (page, text) => page.waitForFunction((t) => (document.getElementById("toast")?.textContent || "").includes(t), text);
+
+// Types the code like a scanner but does not wait for its lookup, so the test decides when the answer arrives.
+async function scanNow(page, code) {
+  await page.keyboard.type(code, { delay: 0 });
+  await page.keyboard.press("Enter");
+}
+
+async function bookCardAndCheck(c, shop, eetOk) {
+  const { page } = c;
+  await page.click("#btn-pay");
+  await c.shown("pay-modal");
+  await page.click("#pm-card");
+  assert.equal(await page.textContent("#pay-total"), "85,00 Kč");
+  await page.click("#pay-confirm");
+  assert.match(await c.finish(), /85,00/);
+  assert.equal((await shop.receipts())[0].total_hale, 8500);
+  for (let i = 0; i < 50 && !eetOk.messages.length; i++) await sleep(100);
+  assert.deepEqual(eetOk.messages.map((m) => m.amount), ["85.00"]);
+}
+
+async function overlappingScans(c, shop, eetOk, { inOrder }) {
+  const { page } = c;
+  const slowA = await holdLookup(page, RACE_A.code);
+  try {
+    await c.type("3*");
+    assert.match(await page.textContent("#price-display"), /3\s*×/);
+    await scanNow(page, RACE_A.code);
+    await slowA.arrived;
+    if (inOrder) {
+      slowA.release();
+      await cartHas(page, RACE_A.code);
+      await c.scan(RACE_B.code);
+    } else {
+      await c.scan(RACE_B.code);
+      slowA.release();
+      await cartHas(page, RACE_A.code);
+    }
+  } finally {
+    slowA.release();
+  }
+  assert.deepEqual(await cartQty(page), { [RACE_A.code]: 3, [RACE_B.code]: 1 });
+  await bookCardAndCheck(c, shop, eetOk);
+}
+
+test("P1: 3× typed before two overlapping scans stays with the first scan when its answer comes back last", async () => {
+  await raceShop((c, shop, eetOk) => overlappingScans(c, shop, eetOk, { inOrder: false }));
+});
+
+test("P1: 3× typed before two overlapping scans books 85 Kč when the answers come back in order", async () => {
+  await raceShop((c, shop, eetOk) => overlappingScans(c, shop, eetOk, { inOrder: true }));
+});
+
+test("P1: a failed lookup (network error) does not pass its 3× on to the next scan", async () => {
+  await raceShop(async (c) => {
+    const { page } = c;
+    await c.type("3*");
+    await page.route(`**/api/barcode/${RACE_A.code}`, (route) => route.abort());
+    await c.scan(RACE_A.code);
+    await toastHas(page, "Zboží se nenačetlo");
+    await page.unroute(`**/api/barcode/${RACE_A.code}`);
+    await c.scan(RACE_B.code);
+    assert.deepEqual(await cartQty(page), { [RACE_B.code]: 1 });
+  });
+});
+
+test("P1: a lookup answered with an HTTP error does not open the register dialog or pass on its 3×", async () => {
+  await raceShop(async (c) => {
+    const { page } = c;
+    await c.type("3*");
+    await page.route(`**/api/barcode/${RACE_A.code}`, (route) => route.fulfill({ status: 500, json: { error: "boom" } }));
+    await c.scan(RACE_A.code);
+    await toastHas(page, "Zboží se nenačetlo");
+    assert.equal(await c.visible("barcode-modal"), false);
+    await page.unroute(`**/api/barcode/${RACE_A.code}`);
+    await c.scan(RACE_B.code);
+    assert.deepEqual(await cartQty(page), { [RACE_B.code]: 1 });
+  });
+});
+
+test("P1: an unknown barcode cancelled from its dialog does not pass its 3× on to the next scan", async () => {
+  await raceShop(async (c) => {
+    const { page } = c;
+    await c.type("3*");
+    await c.scan("8594003499999");
+    await c.shown("barcode-modal");
+    await page.click("#bc-cancel");
+    await page.waitForSelector("#barcode-modal", { state: "hidden" });
+    await c.scan(RACE_B.code);
+    assert.deepEqual(await cartQty(page), { [RACE_B.code]: 1 });
+  });
+});
+
+test("P1: an unknown barcode saved with 3× is added three times, and the next scan is one piece", async () => {
+  await raceShop(async (c) => {
+    const { page } = c;
+    const code = "8594003499998";
+    await c.type("3*");
+    await c.scan(code);
+    await c.shown("barcode-modal");
+    await page.fill("#bc-label", "Novinka");
+    await page.fill("#bc-price", "5");
+    const button = await page.$eval("#bc-button", (s) => [...s.options].find((o) => o.value)?.value);
+    await page.selectOption("#bc-button", button);
+    await page.click("#bc-save-add");
+    await page.waitForSelector("#barcode-modal", { state: "hidden" });
+    await c.scan(RACE_B.code);
+    assert.deepEqual(await cartQty(page), { [code]: 3, [RACE_B.code]: 1 });
+  });
+});
+
+test("P1: a lookup still in flight when Pay opens and is cancelled is dropped, and the next scan is one piece", async () => {
+  await raceShop(async (c) => {
+    const { page } = c;
+    await c.scan(RACE_B.code);
+    await c.type("3*");
+    const slowA = await holdLookup(page, RACE_A.code);
+    try {
+      await scanNow(page, RACE_A.code);
+      await slowA.arrived;
+      await page.click("#btn-pay");
+      await c.shown("pay-modal");
+      await page.click("#pay-cancel");
+      await page.waitForSelector("#pay-modal", { state: "hidden" });
+    } finally {
+      slowA.release();
+    }
+    await toastHas(page, "NEBYLO přidáno");
+    assert.deepEqual(await cartQty(page), { [RACE_B.code]: 1 });
+    await c.scan(RACE_B.code);
+    assert.deepEqual(await cartQty(page), { [RACE_B.code]: 2 });
+  });
+});
+
+test("P1: a scan refused while Pay is open leaves the next 2× scan at two pieces", async () => {
+  await raceShop(async (c) => {
+    const { page } = c;
+    await c.scan(RACE_B.code);
+    await page.click("#btn-pay");
+    await c.shown("pay-modal");
+    await c.scan(RACE_A.code);
+    await toastHas(page, "NEBYLO přidáno");
+    await page.click("#pay-cancel");
+    await page.waitForSelector("#pay-modal", { state: "hidden" });
+    await c.type("2*");
+    await c.scan(RACE_A.code);
+    assert.deepEqual(await cartQty(page), { [RACE_B.code]: 1, [RACE_A.code]: 2 });
+  });
+});
+
+test("P1: 3× typed before an unpriced scan is the quantity of the price typed next, and the scan after it is one piece", async () => {
+  await raceShop(async (c) => {
+    const { page } = c;
+    await c.type("3*");
+    await c.scan(RACE_U.code);
+    assert.match(await page.textContent("#price-display"), /^3\s*×$/);
+    await c.type("25");
+    await page.keyboard.press("Enter");
+    await c.scan(RACE_B.code);
+    assert.deepEqual(await cartQty(page), { [RACE_U.code]: 3, [RACE_B.code]: 1 });
+  });
+});
+
+test("P1: a plain price typed before an unpriced scan sells that scan at the price at once", async () => {
+  await raceShop(async (c) => {
+    const { page } = c;
+    await c.type("50");
+    await c.scan(RACE_U.code);
+    assert.deepEqual(await cartQty(page), { [RACE_U.code]: 1 });
+    assert.equal(await page.textContent("#price-display"), "0,00");
+    assert.match(await page.textContent("#pay-bar-total"), /50,00/);
   });
 });
