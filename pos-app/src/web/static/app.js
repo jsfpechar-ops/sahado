@@ -683,7 +683,7 @@ function computeItemDiscount(origHale, mode, raw) {
   if (mode === "pct") {
     const p = decimalToScaled(s, 2);
     if (!p.ok || p.value <= 0n || p.value >= 10000n) {
-      return { ok: false, msg: "Zadejte slevu mezi 0 a 100 %." };
+      return { ok: false, msg: "Sleva musí být větší než 0 % a menší než 100 %." };
     }
     const discHale = Number((BigInt(origHale) * p.value + 5000n) / 10000n);
     const newHale = origHale - discHale;

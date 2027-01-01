@@ -646,3 +646,23 @@ test("a mistyped e-mail address is refused, shown at its field, and nothing is s
   assert.deepEqual(s.errors, []);
   await s.close();
 });
+
+test("add-ons are fully Vietnamese, in the list and where they are chosen", async () => {
+  const other = await startApp({ scannerMode: "keyboard_wedge" });
+  try {
+    for (const [name, inc] of [["Coc A", false], ["Phi B", true]]) {
+      assert.equal((await other.post("/api/admin/addons", { name, price_czk: "3", vat_rate: 21, included_in_price: inc })).status, 200);
+    }
+    const s = await open("/admin#priplatky", { on: other, lang: "vi" });
+    await s.page.waitForSelector("#addons-list .btn");
+    assert.deepEqual(await s.page.locator("#addons-list .it .cap").allTextContents(),
+      ["3,00 Kč · VAT 21 % · cộng thêm vào giá", "3,00 Kč · VAT 21 % · đã gồm trong giá hàng"]);
+    await s.page.goto(other.url + "/admin#zbozi");
+    await s.page.click('#goods-list button[data-pos="1"]');
+    const options = await s.page.locator("#g-addon option").allTextContents();
+    assert.ok(options.includes("Coc A (+3,00 Kč, VAT 21 %)"), options.join("; "));
+    assert.ok(options.includes("Phi B (3,00 Kč đã gồm trong giá, VAT 21 %)"), options.join("; "));
+    assert.deepEqual(s.errors, []);
+    await s.close();
+  } finally { await other.stop(); }
+});

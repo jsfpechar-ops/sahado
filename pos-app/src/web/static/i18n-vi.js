@@ -1352,4 +1352,9 @@ window.POS_VI = {
 "ovladač selhal při příkazu": "trình điều khiển lỗi khi thực hiện lệnh",
 "neodpovídá do {timeout} s — zkontrolujte kabel, papír a zapnutí": "không phản hồi sau {0} s — kiểm tra cáp, giấy và nguồn",
 "Ponechat nastavený příplatek": "Giữ phụ phí đã cài",
+"v ceně zboží": "đã gồm trong giá hàng",
+"přičte se k ceně": "cộng thêm vào giá",
+"{0} ({1} v ceně, DPH {2} %)": "{0} ({1} đã gồm trong giá, VAT {2} %)",
+"{0} (+{1}, DPH {2} %)": "{0} (+{1}, VAT {2} %)",
+"Sleva musí být větší než 0 % a menší než 100 %.": "Giảm giá phải lớn hơn 0 % và nhỏ hơn 100 %.",
 };

@@ -938,3 +938,10 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   #groups:has(button:nth-child(4)) { display: grid; grid-template-columns: 1fr 1fr; height: auto; }
   #groups:has(button:nth-child(4)) button { height: 48px; }
 }
+
+/* With a scanner the numbers take most of a narrow order: the name gets its own line, so it can be read. */
+@media (max-width: 1100px) {
+  #cart .row:has(.row-vat-col) { flex-wrap: wrap; row-gap: 2px; }
+  #cart .row:has(.row-vat-col) .row-left { flex: 1 1 100%; }
+  #cart .row:has(.row-vat-col) .row-right { flex: 1 1 100%; justify-content: flex-end; }
+}
