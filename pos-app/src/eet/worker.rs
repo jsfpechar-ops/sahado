@@ -11,7 +11,10 @@
 //! - Each queued sale retains the original registered EET identity (`eic`,
 //!   `evidencni_jednotka`, `pokladni_zarizeni`) captured at sale commit time.
 
+use crate::config::Config;
 use crate::db::{format_utc_iso, get_sale_by_id, now_utc_iso};
+use crate::eet::p12val::{CertTrust, TrustAnchors};
+use crate::eet::signer::Signer;
 use crate::{eet::xml, AppState};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
@@ -584,6 +587,32 @@ pub fn mark_outbox_failed(
     Ok(())
 }
 
+/// The tax office's public practice certificate (valid until May 2027). It is built into the
+/// program because an update replaces only `pos.exe`.
+const PRACTICE_P12: &[u8] = include_bytes!("../../certs/CA_EET-Playground-CZ00000019.p12");
+const PRACTICE_PASSWORD: &str = "aaaa1111";
+
+/// The test server refuses a receipt signed with a live certificate (error 4). A register put
+/// back into test mode therefore signs with the practice certificate. The shop's own certificate
+/// stays loaded and saved, and is used again in production.
+pub fn practice_signer(cfg: &Config, signer: &Signer, now_unix: i64) -> Option<Signer> {
+    practice_signer_with_anchors(cfg, signer, now_unix, &TrustAnchors::for_config(cfg))
+}
+
+fn practice_signer_with_anchors(
+    cfg: &Config,
+    signer: &Signer,
+    now_unix: i64,
+    anchors: &TrustAnchors,
+) -> Option<Signer> {
+    if !cfg.is_playground() || signer.cert_trust_with_anchors(now_unix, anchors) != CertTrust::Production {
+        return None;
+    }
+    Signer::from_p12(PRACTICE_P12, PRACTICE_PASSWORD)
+        .ok()
+        .filter(|practice| practice.is_valid_at(now_unix))
+}
+
 /// Send one outbox row and own its ENTIRE status state machine.
 /// Returns the POK code on success.
 pub async fn send_outbox_row(
@@ -674,12 +703,14 @@ pub async fn send_outbox_row(
 
     // 3. Build the v4 message using the original registered EET identity stored
     //    with the queued sale (falling back to live config only for pre-v7 rows).
-    let (endpoint, data) = {
+    let (endpoint, data, signer) = {
         let cfg = state.read_cfg().map_err(crate::eet::EetError::Http)?;
-        let eic_popl = claimed
-            .eic
-            .clone()
-            .filter(|v| !v.trim().is_empty())
+        let practice = practice_signer(&cfg, &signer, OffsetDateTime::now_utc().unix_timestamp());
+        // The EIČ in the message has to be the one of the certificate that signs it.
+        let eic_popl = practice
+            .as_ref()
+            .and_then(Signer::subject_cn)
+            .or_else(|| claimed.eic.clone().filter(|v| !v.trim().is_empty()))
             .unwrap_or_else(|| cfg.eet.eic.clone());
         let id_jednotky = claimed
             .evidencni_jednotka
@@ -702,7 +733,7 @@ pub async fn send_outbox_row(
             porad_cis: sale.receipt_no.to_string(),
             celk_trzba_hale: sale.received_hale(),
         };
-        (cfg.eet_endpoint().to_string(), data)
+        (cfg.eet_endpoint().to_string(), data, practice.unwrap_or(signer))
     };
 
     let body_id_hex = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
@@ -1007,6 +1038,30 @@ mod tests {
         assert!(!checkout_may_wait_for_eet());
         note_eet_network_result(true);
         assert!(checkout_may_wait_for_eet());
+    }
+
+    #[test]
+    fn only_test_mode_with_a_live_certificate_signs_with_the_practice_one() {
+        let anchors = TrustAnchors {
+            prod_roots: crate::eet::p12val::parse_pem_certs(include_bytes!("../../testdata/renewal-ca.pem")),
+            prod_intermediates: vec![],
+            playground_roots: TrustAnchors::official().playground_roots,
+            playground_intermediates: TrustAnchors::official().playground_intermediates,
+        };
+        let live = Signer::from_p12(include_bytes!("../../testdata/renewal-old.p12"), "oldPass1").unwrap();
+        let practice = Signer::from_p12(PRACTICE_P12, PRACTICE_PASSWORD).unwrap();
+        let mut cfg: Config = toml::from_str(include_str!("../../config.toml")).unwrap();
+        let now = 1_798_761_600; // 2027-01-01
+
+        cfg.server.mode = "playground".into();
+        let chosen = practice_signer_with_anchors(&cfg, &live, now, &anchors).unwrap();
+        assert_eq!(chosen.subject_cn().as_deref(), Some("CZ00000019"));
+        assert!(chosen.is_playground_cert());
+        // A practice certificate the shop loaded itself is used as it is.
+        assert!(practice_signer_with_anchors(&cfg, &practice, now, &anchors).is_none());
+
+        cfg.server.mode = "production".into();
+        assert!(practice_signer_with_anchors(&cfg, &live, now, &anchors).is_none());
     }
 
     #[test]

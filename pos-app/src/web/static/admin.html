@@ -839,6 +839,7 @@ async function refreshLive() {
   $("outbox").innerHTML =
     `<b>${o.mode === "production" ? "Ostrý provoz" : "Zkušební režim"}</b>` +
     (o.signer_loaded ? "" : ` · <b style="color:#a11220">Chybí platný certifikát EET, účtenky se neodesílají</b>`) + `<br>` +
+    (o.practice_cert ? `Účtenky se posílají se zkušebním certifikátem. Váš ostrý certifikát zůstává uložený.<br>` : "") +
     `čeká na odeslání: ${Number(o.pending + o.retry + o.waiting_for_cert) || 0} · úřad odmítl: ${Number(o.failed ?? 0) || 0}<br>` +
     oldestHtml +
     `poslední potvrzení od úřadu: ${escHtml(o.last_pok || "—")}<br>` +

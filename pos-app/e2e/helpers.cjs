@@ -32,7 +32,7 @@ function binary() {
 }
 
 // The shop's config.toml, but with EET addresses that cannot reach the real EET.
-function configFor({ port, eetUrl = NOWHERE, eetTimeoutMs = 2000, autoUpdate = false, scannerMode, polePort }) {
+function configFor({ port, eetUrl = NOWHERE, eetTimeoutMs = 2000, autoUpdate = false, scannerMode, polePort, liveCert }) {
   const set = (text, key, value) => {
     const re = new RegExp(`^${key}\\s*=.*$`, "m");
     assert.match(text, re, `config.toml has no "${key}"`);
@@ -45,19 +45,30 @@ function configFor({ port, eetUrl = NOWHERE, eetTimeoutMs = 2000, autoUpdate = f
   cfg = set(cfg, "send_timeout_ms", eetTimeoutMs);
   if (scannerMode !== undefined) cfg = set(cfg, "scanner_mode", JSON.stringify(scannerMode));
   if (polePort !== undefined) cfg = set(cfg, "pole_port", JSON.stringify(polePort));
+  if (liveCert) {
+    cfg = set(cfg, "eic", JSON.stringify("CZ12345678"));
+    cfg = set(cfg, "cert_path", JSON.stringify("certs/live.p12"));
+    cfg = set(cfg, "cert_password", JSON.stringify("oldPass1"));
+  }
   return set(cfg, "auto_update", String(autoUpdate));
 }
 
-async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000, aresUrl, scannerMode, polePort } = {}) {
+// liveCert: the register holds a certificate it takes for a real one (a throwaway test CA, which
+// the program trusts only while production_url points to this computer).
+async function startApp({ eetUrl = NOWHERE, eetTimeoutMs = 2000, aresUrl, scannerMode, polePort, liveCert } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pos-e2e-"));
   const port = await freePort();
-  fs.writeFileSync(path.join(dir, "config.toml"), configFor({ port, eetUrl, eetTimeoutMs, scannerMode, polePort }));
+  fs.writeFileSync(path.join(dir, "config.toml"), configFor({ port, eetUrl, eetTimeoutMs, scannerMode, polePort, liveCert }));
   fs.cpSync(path.join(APP, "certs"), path.join(dir, "certs"), { recursive: true });
   const exe = path.join(dir, path.basename(binary()));
   fs.copyFileSync(binary(), exe);
   fs.chmodSync(exe, 0o755);
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("POS_")));
   if (aresUrl) env.POS_ARES_URL = aresUrl;
+  if (liveCert) {
+    fs.copyFileSync(path.join(APP, "testdata", "renewal-old.p12"), path.join(dir, "certs", "live.p12"));
+    env.POS_TEST_EET_PROD_CA_PEM = path.join(APP, "testdata", "renewal-ca.pem");
+  }
   const child = spawn(exe, [], { cwd: dir, stdio: "ignore", env });
   const url = `http://127.0.0.1:${port}`;
   const get = (u) => fetch(url + u).then((r) => r.json());
@@ -97,7 +108,7 @@ async function fakeEet(mode = "ok") {
         req.on("data", (d) => (body += d));
         req.on("end", () => {
           const attr = (n) => (body.match(new RegExp(`${n}="([^"]+)"`)) || [])[1];
-          messages.push({ no: attr("porad_cis"), amount: attr("celk_trzba") });
+          messages.push({ no: attr("porad_cis"), amount: attr("celk_trzba"), body });
           if (mode === "hang") return;
           res.end(`<Odpoved><Potvrzeni pok="${`POK-${attr("porad_cis")}-`.padEnd(39, "0")}"/></Odpoved>`);
         });
