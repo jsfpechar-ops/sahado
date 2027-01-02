@@ -253,3 +253,92 @@ test("Unified minus key: inline Kč discount (200-100), mixed exchange (+300 -10
     await admPage.close();
   }
 });
+
+test("closing the partial-refund section keeps the typed amount; clearing it restores the full refund", async () => {
+  const { page } = c;
+  await c.add("100");
+  await page.click("#btn-pay");
+  await c.pay("cash");
+  const no = (await app.receipts())[0].receipt_no;
+
+  await c.pickStorno(no);
+  await page.click("#storno-part summary");
+  await page.fill("#storno-items input", "20");
+  await page.waitForFunction(() => stornoPreview && stornoPreview.received_hale === -2000);
+  assert.equal(await page.textContent("#storno-confirm"), "Stornovat a vrátit 20,00 Kč v hotovosti");
+
+  await page.click("#storno-part summary");
+  await page.waitForTimeout(300);
+  assert.equal(await page.textContent("#storno-confirm"), "Stornovat a vrátit 20,00 Kč v hotovosti", "collapsing must not restore the full refund");
+  assert.deepEqual(await page.evaluate(() => stornoParts().map((p) => p.amount_hale)), [2000]);
+  await c.confirmStorno();
+  assert.match(await app.lastText(), /VRÁCENO:\s+-20,00 Kč/);
+
+  await c.pickStorno(no);
+  await page.click("#storno-part summary");
+  await page.fill("#storno-items input", "30");
+  await page.waitForFunction(() => stornoPreview && stornoPreview.received_hale === -3000);
+  await page.fill("#storno-items input", "");
+  await page.click("#storno-part summary");
+  await page.waitForFunction(() => stornoPreview && stornoPreview.received_hale === -8000);
+  assert.equal(await page.textContent("#storno-confirm"), "Stornovat a vrátit 80,00 Kč v hotovosti");
+  await page.click("#storno-cancel");
+  await page.waitForSelector("#storno-modal", { state: "hidden" });
+});
+
+test("a no-receipt return says it is a payout before and after confirmation", async () => {
+  const { page } = c;
+  await page.click('.gk-keypad button[data-k="-"]');
+  for (const k of ["1", "0", "0"]) await page.click(`.gk-keypad button[data-k="${k}"]`);
+  await page.click('#grid button[data-pos="1"]');
+  await page.click("#btn-pay");
+  await c.shown("pay-modal");
+  assert.equal(await page.textContent("#pay-title"), "Vrácení peněz");
+  assert.equal(await page.textContent("#pay-total"), "-100,00 Kč");
+  assert.equal(await page.textContent("#pay-confirm"), "Vrátit 100,00 Kč v hotovosti");
+  await page.click("#pm-card");
+  assert.equal(await page.textContent("#pay-confirm"), "Vrátit 100,00 Kč na kartu");
+  await page.click("#pm-cash");
+  assert.equal(await page.textContent("#pay-confirm"), "Vrátit 100,00 Kč v hotovosti");
+  await page.waitForSelector("#pay-confirm:not(.no-tap)");
+  await page.click("#pay-confirm");
+  await c.shown("sale-done");
+  assert.equal(await page.textContent("#done-total"), "-100,00 Kč");
+  assert.equal(await c.visible("done-change"), false);
+  assert.equal(await page.textContent("#done-payout"), "Vraťte zákazníkovi 100,00 Kč v hotovosti.");
+  assert.equal(await c.visible("done-payout"), true);
+  await page.waitForSelector("#pay-modal:not(.no-tap)");
+  await page.click("#done-ok");
+  assert.equal(await c.visible("done-payout"), false);
+});
+
+test("the no-receipt return reads as a payout in Vietnamese, with no Czech word left", async () => {
+  const veet = await fakeEet("ok");
+  const vapp = await startApp({ eetUrl: veet.url });
+  const v = await openCashier(vapp, { lang: "vi" });
+  try {
+    const { page } = v;
+    await page.click('.gk-keypad button[data-k="-"]');
+    for (const k of ["1", "0", "0"]) await page.click(`.gk-keypad button[data-k="${k}"]`);
+    await page.click('#grid button[data-pos="1"]');
+    await page.click("#btn-pay");
+    await v.shown("pay-modal");
+    assert.equal(await page.textContent("#pay-title"), "Hoàn tiền");
+    assert.equal(await page.textContent("#pay-confirm"), "Trả lại 100,00 Kč bằng tiền mặt");
+    await page.click("#pm-card");
+    assert.equal(await page.textContent("#pay-confirm"), "Trả lại 100,00 Kč vào thẻ");
+    await page.click("#pm-cash");
+    await page.waitForSelector("#pay-confirm:not(.no-tap)");
+    await page.click("#pay-confirm");
+    await v.shown("sale-done");
+    const payout = await page.textContent("#done-payout");
+    assert.equal(payout, "Trả lại khách 100,00 Kč tiền mặt.");
+    assert.doesNotMatch(payout.replace(/Kč/g, ""), /[ěščřžůťďňĚŠČŘŽŮŤĎŇ]/, "Czech-only letters");
+    await page.waitForSelector("#pay-modal:not(.no-tap)");
+    await page.click("#done-ok");
+  } finally {
+    await v.browser.close();
+    await vapp.stop();
+    await veet.stop();
+  }
+});
