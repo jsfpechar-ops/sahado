@@ -866,9 +866,10 @@ async function refreshLive() {
       const items = fl.items || [];
       $("outbox-failed-wrap").classList.toggle("hidden", items.length === 0);
       $("outbox-failed-list").innerHTML = items.map((it) =>
-        `<div style="margin:6px 0;padding:6px;background:#fff;border:1px solid #fecaca;border-radius:6px">` +
+        `<div style="margin:6px 0;padding:8px;background:#fff;border:1px solid #fecaca;border-radius:6px">` +
           `<b>Účtenka č. ${it.receipt_no}</b> (${(it.total_hale / 100).toFixed(2).replace(".", ",")} Kč · ${it.sale_ts}) — pokusy: ${it.attempts}<br>` +
-          `<span class="muted">${String(it.last_error || "").replace(/[<>&]/g, (c) => ({"<":"&lt;",">":"&gt;","&":"&amp;"}[c]))}</span><br>` +
+          (it.eet_reason ? `<div>${escHtml(it.eet_reason)}</div>` : "") +
+          `<span class="muted" data-noi18n>${escHtml(it.last_error || "")}</span><br>` +
           `<button type="button" class="btn sm" onclick="resolveOutbox(${it.outbox_id}, 'retry', false)">Zkusit znovu odeslat</button> ` +
           `<button type="button" class="btn sm" onclick="resolveOutbox(${it.outbox_id}, 'retry', true)">Odeslat s aktuálním EET</button> ` +
           `<button type="button" class="btn sm" onclick="resolveOutbox(${it.outbox_id}, 'resolve', false)">Označit jako vyřešené</button>` +
@@ -2381,7 +2382,7 @@ async function loadDailyReport() {
     const label = it.is_storno
       ? (it.storno_of ? `STORNO č. ${it.storno_of} (${it.item_summary})` : `VRÁCENÍ (${it.item_summary})`)
       : it.item_summary;
-    const eetOk = Boolean(it.pok_code);
+    const eetStatus = it.eet_status || (it.pok_code ? "sent" : "pending");
 
     const info = document.createElement("div");
     info.className = "z-rcpt-info";
@@ -2398,8 +2399,19 @@ async function loadDailyReport() {
     payEl.className = "z-badge";
     payEl.textContent = pay;
     const eetEl = document.createElement("span");
-    eetEl.className = "z-badge " + (eetOk ? "ok" : "warn");
-    eetEl.textContent = eetOk ? "odesláno" : "čeká";
+    if (eetStatus === "sent") {
+      eetEl.className = "z-badge ok";
+      eetEl.textContent = "odesláno";
+    } else if (eetStatus === "failed") {
+      eetEl.className = "z-badge err";
+      eetEl.textContent = "odmítnuto";
+    } else if (eetStatus === "resolved") {
+      eetEl.className = "z-badge";
+      eetEl.textContent = "vyřešeno";
+    } else {
+      eetEl.className = "z-badge warn";
+      eetEl.textContent = "čeká";
+    }
     meta.append(noEl, timeEl, payEl, eetEl);
 
     const itemsEl = document.createElement("div");
@@ -2407,7 +2419,9 @@ async function loadDailyReport() {
     itemsEl.textContent = label;
     itemsEl.title = label;
     info.append(meta, itemsEl);
-    card.appendChild(info);
+    const mainRow = document.createElement("div");
+    mainRow.className = "z-rcpt-main";
+    mainRow.appendChild(info);
 
     const right = document.createElement("div");
     right.className = "z-rcpt-right";
@@ -2468,7 +2482,49 @@ async function loadDailyReport() {
     }
 
     right.appendChild(actions);
-    card.appendChild(right);
+    mainRow.appendChild(right);
+    card.appendChild(mainRow);
+
+    if (it.eet_reason && (eetStatus === "failed" || eetStatus === "pending")) {
+      const reasonBox = document.createElement("div");
+      reasonBox.className = "z-eet-reason " + (eetStatus === "failed" ? "err" : "warn");
+      const reasonText = document.createElement("span");
+      reasonText.className = "z-eet-reason-text";
+      reasonText.textContent = it.eet_reason;
+      reasonBox.appendChild(reasonText);
+      if (eetStatus === "failed" && it.eet_outbox_id) {
+        const btnRetry = document.createElement("button");
+        btnRetry.type = "button";
+        btnRetry.className = "primary z-eet-resend";
+        btnRetry.textContent = "Odeslat znovu";
+        btnRetry.onclick = async () => {
+          const out = await posAction(btnRetry, { busy: "Odesílám…", fallback: "Pokladna neodpovídá." }, async (signal) => {
+            const { ok, data } = await posJson(`/api/admin/outbox/${it.eet_outbox_id}/resolve`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Requested-With": "pos-ui" },
+              body: JSON.stringify({ action: "retry", note: "", use_current_identity: true }),
+            }, signal);
+            return {
+              ok,
+              message: ok
+                ? `Účtenka č. ${it.receipt_no} se znovu odesílá na úřad.`
+                : (data.error || "Účtenku se nepodařilo zařadit k odeslání."),
+            };
+          });
+          if (out) {
+            $("z-result").className = out.ok ? "ok" : "err";
+            $("z-result").textContent = out.message;
+            if (out.ok) {
+              await loadDailyReport(rep.date);
+              refreshLive();
+            }
+          }
+        };
+        reasonBox.appendChild(btnRetry);
+      }
+      card.appendChild(reasonBox);
+    }
+
     wrap.appendChild(card);
   }
   box.innerHTML = "";

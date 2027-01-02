@@ -718,7 +718,7 @@ pub fn evaluate_traffic_light(
         return (
             "error",
             format!("EET odmítlo účtenky: {failed_count}"),
-            "Prodávat můžete dál. Finanční úřad některé účtenky nepřijal. Zavolejte technika.".into(),
+            "Prodávat můžete dál. Finanční úřad některé účtenky nepřijal. Důvod a tlačítko Odeslat znovu najdete v Dnešním přehledu.".into(),
         );
     }
     if let Some(h) = hours_left_48h {
