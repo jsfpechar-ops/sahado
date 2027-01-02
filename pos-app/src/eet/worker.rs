@@ -109,10 +109,31 @@ pub struct FailedOutboxItem {
     pub total_hale: i64,
     pub attempts: i64,
     pub last_error: String,
+    pub eet_reason: String,
     pub created_at: String,
     pub eic: Option<String>,
     pub evidencni_jednotka: Option<String>,
     pub pokladni_zarizeni: Option<String>,
+}
+
+/// Plain Czech explanation of a stored EET outbox error for the shopkeeper
+/// (never exposes raw codes or English; translated 1-to-1 in `i18n-vi.js`).
+pub fn operator_reason(last_error: &str) -> String {
+    let raw = last_error.trim();
+    if raw.eq_ignore_ascii_case("no certificate loaded") {
+        return "Chybí certifikát EET. Nahrajte ho v Nastavení → Firma a EET.".into();
+    }
+    let code = raw
+        .strip_prefix("EET chyba ")
+        .and_then(|rest| rest.split([':', ' ']).next())
+        .and_then(|tok| tok.parse::<i64>().ok());
+    match code {
+        Some(4) => "Úřad nepřijal certifikát EET. V Nastavení → Firma a EET nahrajte platný ostrý certifikát a pak účtenku odešlete znovu.".into(),
+        Some(6) => "Špatně zadané EIČ. Opravte ho v Nastavení → Firma a EET a pak účtenku odešlete znovu.".into(),
+        Some(3) => "Údaje pro EET nesedí (EIČ, číslo provozovny nebo pokladny). Zkontrolujte je v Nastavení → Firma a EET a pak účtenku odešlete znovu.".into(),
+        Some(8) => "Úřad účtenku nezpracoval. Zkuste ji odeslat znovu, a když to nepůjde, zavolejte technika.".into(),
+        _ => "Úřad účtenku odmítl. Zkontrolujte certifikát a údaje v Nastavení → Firma a EET, případně zavolejte technika.".into(),
+    }
 }
 
 /// Find the oldest unconfirmed receipt (`pending` / `retry` / `waiting_for_cert`).
@@ -164,6 +185,8 @@ pub fn list_failed_outbox(conn: &Connection) -> Result<Vec<FailedOutboxItem>, St
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
+            let last_error: String = r.get(6)?;
+            let eet_reason = operator_reason(&last_error);
             Ok(FailedOutboxItem {
                 outbox_id: r.get(0)?,
                 sale_id: r.get(1)?,
@@ -171,7 +194,8 @@ pub fn list_failed_outbox(conn: &Connection) -> Result<Vec<FailedOutboxItem>, St
                 sale_ts: r.get(3)?,
                 total_hale: r.get(4)?,
                 attempts: r.get(5)?,
-                last_error: r.get(6)?,
+                last_error,
+                eet_reason,
                 created_at: r.get(7)?,
                 eic: r.get(8)?,
                 evidencni_jednotka: r.get(9)?,
@@ -1467,5 +1491,29 @@ mod tests {
         assert_eq!(batches, (300_000 + DUE_BATCH as usize - 1) / DUE_BATCH as usize);
         conn.execute_batch("ANALYZE").unwrap();
         println!("after ANALYZE, due plan: {}", plan(&conn, DUE_OUTBOX_SQL, params![now, DUE_BATCH]));
+    }
+
+    #[test]
+    fn operator_reason_maps_all_eet_codes_to_plain_czech() {
+        assert!(operator_reason("EET chyba 4: Neplatny podpis SOAP zpravy").contains("certifikát"));
+        assert!(operator_reason("EET chyba 6: EIC poplatnika ma chybnou strukturu").contains("EIČ"));
+        assert!(operator_reason("EET chyba 3: XML zprava nevyhovela kontrole XML schematu").contains("Údaje pro EET"));
+        assert!(operator_reason("EET chyba 8: Technicka chyba").contains("nezpracoval"));
+        assert!(operator_reason("EET chyba 2: Kodovani XML").contains("odmítl"));
+        assert!(operator_reason("no certificate loaded").contains("Chybí certifikát"));
+        assert!(operator_reason("").contains("odmítl"));
+        for raw in [
+            "EET chyba 4: Neplatny podpis SOAP zpravy",
+            "EET chyba 6: EIC",
+            "EET chyba 3: XML",
+            "EET chyba 8: Chyba",
+            "EET chyba 7: Moc velke",
+            "no certificate loaded",
+        ] {
+            let msg = operator_reason(raw);
+            assert!(!msg.contains("SOAP"), "must not leak jargon: {msg}");
+            assert!(!msg.contains("XML"), "must not leak jargon: {msg}");
+            assert!(!msg.contains("chyba "), "must not leak raw code: {msg}");
+        }
     }
 }

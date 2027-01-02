@@ -3674,6 +3674,9 @@ pub struct ReceiptSummary {
     pub storno_of: Option<i64>,
     pub already_stornoed: bool,
     pub pok_code: Option<String>,
+    pub eet_status: String,
+    pub eet_outbox_id: Option<i64>,
+    pub eet_reason: Option<String>,
     pub item_summary: String,
 }
 
@@ -3838,6 +3841,30 @@ pub fn list_receipts(
     }
     let lim = limit.clamp(1, 10_000) as i64;
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ReceiptSummary> {
+        let pok_code: Option<String> = r.get(7)?;
+        let outbox_id: Option<i64> = r.get(9)?;
+        let outbox_status: Option<String> = r.get(10)?;
+        let outbox_error: Option<String> = r.get(11)?;
+        let has_pok = pok_code.as_deref().is_some_and(|p| !p.trim().is_empty());
+        let eet_status = if has_pok || outbox_status.as_deref() == Some("sent") {
+            "sent"
+        } else {
+            match outbox_status.as_deref() {
+                Some("failed") => "failed",
+                Some("resolved") => "resolved",
+                _ => "pending",
+            }
+        }
+        .to_string();
+        let eet_reason = match (eet_status.as_str(), outbox_status.as_deref()) {
+            ("failed", _) => Some(crate::eet::worker::operator_reason(
+                outbox_error.as_deref().unwrap_or(""),
+            )),
+            ("pending", Some("waiting_for_cert")) => Some(crate::eet::worker::operator_reason(
+                "no certificate loaded",
+            )),
+            _ => None,
+        };
         Ok(ReceiptSummary {
             receipt_no: r.get(0)?,
             ts: r.get(1)?,
@@ -3846,7 +3873,10 @@ pub fn list_receipts(
             is_storno: r.get::<_, i64>(4)? != 0,
             storno_of: r.get(5)?,
             already_stornoed: r.get::<_, i64>(6)? != 0,
-            pok_code: r.get(7)?,
+            pok_code,
+            eet_status,
+            eet_outbox_id: outbox_id,
+            eet_reason,
             item_summary: r.get(8)?,
         })
     };
@@ -3856,8 +3886,10 @@ pub fn list_receipts(
                       COALESCE(s.storno_of, s.storno_of_archived),
                       (s.is_storno = 0 AND s.total_hale + COALESCE((SELECT SUM(s2.total_hale) FROM sales s2 WHERE s2.storno_of = s.receipt_no), 0) <= 0),
                       s.pok_code,
-                      COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), '')
+                      COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), ''),
+                      o.id, o.status, o.last_error
                FROM sales s
+               LEFT JOIN eet_outbox o ON o.id = (SELECT o2.id FROM eet_outbox o2 WHERE o2.sale_id = s.id ORDER BY o2.id DESC LIMIT 1)
                WHERE substr(s.ts, 1, 10) = ?1
                ORDER BY s.receipt_no DESC
                LIMIT ?2"#,
@@ -3870,8 +3902,10 @@ pub fn list_receipts(
                       COALESCE(s.storno_of, s.storno_of_archived),
                       (s.is_storno = 0 AND s.total_hale + COALESCE((SELECT SUM(s2.total_hale) FROM sales s2 WHERE s2.storno_of = s.receipt_no), 0) <= 0),
                       s.pok_code,
-                      COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), '')
+                      COALESCE((SELECT GROUP_CONCAT(label, ', ') FROM sale_items WHERE sale_id = s.id), ''),
+                      o.id, o.status, o.last_error
                FROM sales s
+               LEFT JOIN eet_outbox o ON o.id = (SELECT o2.id FROM eet_outbox o2 WHERE o2.sale_id = s.id ORDER BY o2.id DESC LIMIT 1)
                ORDER BY s.receipt_no DESC
                LIMIT ?1"#,
         ))?;
@@ -4970,6 +5004,47 @@ mod tests {
         assert!(list[2].already_stornoed);
         assert!(!list[1].already_stornoed);
         assert_eq!(list[1].item_summary, "Káva");
+    }
+
+    #[test]
+    fn list_receipts_reports_eet_status_and_plain_reason_per_receipt() {
+        let mut conn = test_conn();
+        let rates = VatRates::default();
+        let s1 = commit_sale(&mut conn, &sale_input(10_000), &rates).unwrap();
+        let s2 = commit_sale(&mut conn, &sale_input(20_000), &rates).unwrap();
+        let s3 = commit_sale(&mut conn, &sale_input(30_000), &rates).unwrap();
+        let s4 = commit_sale(&mut conn, &sale_input(40_000), &rates).unwrap();
+
+        conn.execute("UPDATE sales SET pok_code = 'pok-ok-1' WHERE id = ?1", params![s1.id]).unwrap();
+        conn.execute("UPDATE eet_outbox SET status = 'sent', pok_code = 'pok-ok-1' WHERE sale_id = ?1", params![s1.id]).unwrap();
+        conn.execute(
+            "UPDATE eet_outbox SET status = 'failed', last_error = 'EET chyba 4: Neplatny podpis SOAP zpravy' WHERE sale_id = ?1",
+            params![s2.id],
+        ).unwrap();
+        conn.execute(
+            "UPDATE eet_outbox SET status = 'waiting_for_cert', last_error = 'no certificate loaded' WHERE sale_id = ?1",
+            params![s3.id],
+        ).unwrap();
+        conn.execute(
+            "UPDATE eet_outbox SET status = 'resolved', last_error = 'RESOLVED: účetní' WHERE sale_id = ?1",
+            params![s4.id],
+        ).unwrap();
+
+        let list = list_receipts(&conn, None, 20).unwrap();
+        let by_no = |no: i64| list.iter().find(|r| r.receipt_no == no).unwrap();
+
+        assert_eq!(by_no(s1.receipt_no).eet_status, "sent");
+        assert_eq!(by_no(s1.receipt_no).eet_reason, None);
+
+        assert_eq!(by_no(s2.receipt_no).eet_status, "failed");
+        assert!(by_no(s2.receipt_no).eet_outbox_id.is_some());
+        assert!(by_no(s2.receipt_no).eet_reason.as_deref().unwrap().contains("certifikát"));
+
+        assert_eq!(by_no(s3.receipt_no).eet_status, "pending");
+        assert!(by_no(s3.receipt_no).eet_reason.as_deref().unwrap().contains("Chybí certifikát"));
+
+        assert_eq!(by_no(s4.receipt_no).eet_status, "resolved");
+        assert_eq!(by_no(s4.receipt_no).eet_reason, None);
     }
 
     #[test]
