@@ -375,12 +375,18 @@ test("an unfinished order survives a reload and a trip to settings, and is never
 
     // The sale is saved, but the answer is lost and the page is reloaded: one receipt, empty order.
     const before = (await app.receipts()).length;
-    await page.route("**/api/sale", async (r) => { await r.fetch(); await r.abort(); });
+    let markLost;
+    const lost = new Promise((resolve) => { markLost = resolve; });
+    await page.route("**/api/sale", async (r) => {
+      await r.fetch();
+      await r.abort();
+      markLost();
+    });
     await page.click("#btn-pay");
     await c.shown("pay-modal");
     await page.click("#pm-card");
     await page.click("#pay-confirm");
-    await page.waitForTimeout(300);
+    await lost;
     await page.unroute("**/api/sale");
     await page.reload();
     await c.shown("sale-done");
