@@ -1884,11 +1884,12 @@ function addCashDenom(czk) {
     p.parts = [];
   }
   if (p.typed !== null) {
+    // Keep breakdown only when starting from 0; a custom typed base + bill must never show a partial sum.
+    p.parts = p.received === 0 ? [] : null;
     p.typed = null;
-    p.parts = [];
   }
   p.received = Math.min(MAX_AMOUNT_HALE, p.received + czk * 100);
-  p.parts.push(czk);
+  if (Array.isArray(p.parts)) p.parts.push(czk);
   p.replaceNext = true;
   updatePayModal();
 }
@@ -2195,13 +2196,17 @@ function updatePayModal() {
   $("cash-denominations").classList.toggle("hidden", showPad);
   $("cash-keypad").classList.toggle("hidden", !showPad);
   const modeBtn = $("btn-rcv-keypad");
-  modeBtn.classList.toggle("on", showPad);
-  modeBtn.setAttribute("aria-pressed", String(showPad));
-  const modeLabel = showPad ? "Zpět na bankovky a mince" : "Zadat částku čísly";
-  modeBtn.title = modeLabel;
-  modeBtn.setAttribute("aria-label", modeLabel);
-  modeBtn.querySelector(".rcv-ic-pad").classList.toggle("hidden", showPad);
-  modeBtn.querySelector(".rcv-ic-notes").classList.toggle("hidden", !showPad);
+  const modeKey = String(showPad);
+  if (modeBtn.dataset.mode !== modeKey) {
+    modeBtn.dataset.mode = modeKey;
+    modeBtn.classList.toggle("on", showPad);
+    modeBtn.setAttribute("aria-pressed", modeKey);
+    const modeLabel = showPad ? "Zpět na bankovky a mince" : "Zadat částku čísly";
+    modeBtn.title = modeLabel;
+    modeBtn.setAttribute("aria-label", modeLabel);
+    modeBtn.querySelector(".rcv-ic-pad").classList.toggle("hidden", showPad);
+    modeBtn.querySelector(".rcv-ic-notes").classList.toggle("hidden", !showPad);
+  }
   $("received").value = p.typed !== null ? (p.typed || "0,00") : fmtPriceInput(p.received);
   const partsText = formatCashParts(p.parts);
   $("received-parts").textContent = partsText;
@@ -3175,7 +3180,7 @@ document.addEventListener("keydown", (e) => {
         ? {
             received: state.pendingPay.received,
             tapped: state.pendingPay.tapped,
-            parts: [...(state.pendingPay.parts || [])],
+            parts: Array.isArray(state.pendingPay.parts) ? [...state.pendingPay.parts] : null,
             typed: state.pendingPay.typed,
             replaceNext: state.pendingPay.replaceNext,
           }
