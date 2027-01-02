@@ -397,6 +397,7 @@ a.topbar-icon-btn { text-decoration: none; }
 .checkout-cash { display: flex; flex-direction: column; gap: 14px; }
 .cash-denominations { display: flex; flex-direction: column; gap: 14px; }
 .cash-keypad { gap: 6px; }
+.cash-keypad button { display: flex; align-items: center; justify-content: center; }
 .czk-coins { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; justify-items: center; }
 .czk-coin {
   width: 58px; height: 58px; border-radius: 50%; cursor: pointer;
