@@ -576,8 +576,11 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .z-receipt-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .z-receipt-card {
   background: #fff; border: 2px solid #334155; border-radius: 10px; padding: 8px 12px 8px 16px;
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  display: flex; flex-direction: column; gap: 8px;
   box-shadow: 0 1px 2px rgba(15,23,42,.08);
+}
+.z-rcpt-main {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0;
 }
 .z-receipt-card.is-storno { box-shadow: inset 6px 0 0 #b91c1c, 0 1px 2px rgba(15,23,42,.08); background: #fef2f2; }
 .z-rcpt-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
@@ -592,7 +595,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .z-badge.warn { background: #fef3c7; border-color: #b45309; color: #78350f; }
 .z-badge.err { background: #fee2e2; border-color: #a11220; color: #7f1d1d; }
 .z-eet-reason {
-  flex: 1 0 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   padding: 8px 12px; border-radius: 8px; font-size: .94rem; font-weight: 600; line-height: 1.35;
 }
 .z-eet-reason.err { background: #fef2f2; border: 2px solid #a11220; color: #7f1d1d; }
@@ -620,7 +623,7 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 }
 .z-storno-spacer { width: 100%; }
 @media (max-width: 900px) {
-  .z-receipt-card { flex-direction: column; align-items: stretch; gap: 8px; }
+  .z-rcpt-main { flex-direction: column; align-items: stretch; gap: 8px; }
   .z-rcpt-meta { display: flex; flex-wrap: wrap; gap: 6px 8px; }
   .z-badge { width: auto; padding: 2px 8px; }
   .z-rcpt-right { justify-content: space-between; flex-wrap: wrap; padding-top: 6px; border-top: 1.5px solid #cbd5e1; }

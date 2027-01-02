@@ -2419,7 +2419,9 @@ async function loadDailyReport() {
     itemsEl.textContent = label;
     itemsEl.title = label;
     info.append(meta, itemsEl);
-    card.appendChild(info);
+    const mainRow = document.createElement("div");
+    mainRow.className = "z-rcpt-main";
+    mainRow.appendChild(info);
 
     const right = document.createElement("div");
     right.className = "z-rcpt-right";
@@ -2480,7 +2482,8 @@ async function loadDailyReport() {
     }
 
     right.appendChild(actions);
-    card.appendChild(right);
+    mainRow.appendChild(right);
+    card.appendChild(mainRow);
 
     if (it.eet_reason && (eetStatus === "failed" || eetStatus === "pending")) {
       const reasonBox = document.createElement("div");
