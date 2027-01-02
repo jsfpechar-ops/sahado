@@ -310,12 +310,13 @@ async function handleHealth(request, env, deviceId, ctx) {
   await env.DB.prepare(
     `INSERT INTO health
        (device_id, version, mode, outbox_pending, outbox_retry,
-        outbox_waiting_for_cert, last_pok, cert_days_left, ts, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        outbox_waiting_for_cert, outbox_failed, last_pok, cert_days_left, ts, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(device_id) DO UPDATE SET
        version = excluded.version, mode = excluded.mode,
        outbox_pending = excluded.outbox_pending, outbox_retry = excluded.outbox_retry,
        outbox_waiting_for_cert = excluded.outbox_waiting_for_cert,
+       outbox_failed = excluded.outbox_failed,
        last_pok = excluded.last_pok, cert_days_left = excluded.cert_days_left,
        ts = excluded.ts, updated_at = excluded.updated_at`
   ).bind(
@@ -325,6 +326,7 @@ async function handleHealth(request, env, deviceId, ctx) {
     body.outbox_pending ?? 0,
     body.outbox_retry ?? 0,
     body.outbox_waiting_for_cert ?? 0,
+    body.outbox_failed ?? 0,
     body.last_pok ?? null,
     body.cert_days_left ?? null,
     typeof body.ts === "string" ? body.ts : now,
@@ -1302,6 +1304,80 @@ function formatUptime(secs) {
   return `${m}m`;
 }
 
+function formatAge(iso, nowMs = Date.now()) {
+  if (typeof iso !== "string" || !iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const secs = Math.floor((nowMs - ms) / 1000);
+  if (secs < 60) return "just now";
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+function formatCzk(hale) {
+  if (typeof hale !== "number" || !Number.isFinite(hale)) return "—";
+  return hale % 100 === 0 ? `${hale / 100} Kč` : `${(hale / 100).toFixed(2)} Kč`;
+}
+
+function parseEetReceipt(row) {
+  let rec = null;
+  try {
+    rec = JSON.parse(row.record || "{}");
+  } catch {
+    rec = null;
+  }
+  const sale = Array.isArray(rec?.sales) && rec.sales.length > 0 ? rec.sales[0] : null;
+  const outboxes = Array.isArray(rec?.eet_outbox) ? rec.eet_outbox : [];
+  const outbox = outboxes.length > 0 ? outboxes[outboxes.length - 1] : null;
+  const pok = String(outbox?.pok_code || sale?.pok_code || "").trim();
+  const status = typeof outbox?.status === "string" && outbox.status.trim()
+    ? outbox.status.trim()
+    : (pok ? "sent" : "pending");
+  const sentAt = typeof outbox?.sent_at === "string" ? outbox.sent_at.trim() : "";
+  const saleTs = typeof sale?.ts === "string" ? sale.ts.trim() : "";
+  const totalHale = typeof sale?.total_hale === "number" && Number.isFinite(sale.total_hale) ? sale.total_hale : null;
+  const isStorno = Number(sale?.is_storno || 0) === 1;
+  const attempts = typeof outbox?.attempts === "number" && Number.isFinite(outbox.attempts) ? outbox.attempts : null;
+  const lastError = typeof outbox?.last_error === "string" ? outbox.last_error.trim() : "";
+  const resolutionNote = typeof outbox?.resolution_note === "string" ? outbox.resolution_note.trim() : "";
+  return {
+    device_id: row.device_id,
+    mode: row.mode || "",
+    receipt_no: row.receipt_no,
+    uploaded_at: row.uploaded_at || "",
+    sale_ts: saleTs,
+    total_hale: totalHale,
+    is_storno: isStorno,
+    status,
+    sent_at: sentAt,
+    pok_code: pok,
+    attempts,
+    last_error: lastError,
+    resolution_note: resolutionNote,
+  };
+}
+
+function eetReceiptStatusMeta(status) {
+  switch (status) {
+    case "sent": return { label: "sent (confirmed)", cls: "ok" };
+    case "pending": return { label: "pending", cls: "warn" };
+    case "retry": return { label: "retrying", cls: "warn" };
+    case "waiting_for_cert": return { label: "waiting_for_cert", cls: "err" };
+    case "failed": return { label: "failed (rejected)", cls: "err" };
+    case "resolved": return { label: "resolved", cls: "muted" };
+    default: return { label: status || "—", cls: "muted" };
+  }
+}
+
+function formatTsWithAge(iso, nowMs) {
+  if (!iso) return '<span class="muted">—</span>';
+  const age = formatAge(iso, nowMs);
+  return age ? `${esc(iso)} <span class="muted">(${esc(age)})</span>` : esc(iso);
+}
+
 function renderSparkline(values, { min = 0, max = null, color = "#60a5fa", width = 140, height = 26 } = {}) {
   const pts = values.filter((v) => typeof v === "number" && Number.isFinite(v));
   if (pts.length < 2) return '<span class="muted">—</span>';
@@ -1318,12 +1394,15 @@ function renderSparkline(values, { min = 0, max = null, color = "#60a5fa", width
 }
 
 async function handleDashboard(env, url) {
+  const nowMs = Date.now();
   const filterDevice = url?.searchParams?.get("device")?.trim() || "";
   const filterLevel = url?.searchParams?.get("level")?.trim() || "";
+  const filterEet = url?.searchParams?.get("eet")?.trim() || "";
   const [devices, sales, backups, alerts] = await Promise.all([
     env.DB.prepare(
       `SELECT d.device_id, d.last_seen, h.version, h.mode, h.cert_days_left,
-              h.outbox_pending, h.outbox_retry, h.outbox_waiting_for_cert
+              h.outbox_pending, h.outbox_retry, h.outbox_waiting_for_cert,
+              h.outbox_failed, h.last_pok, h.updated_at AS health_updated_at
        FROM devices d LEFT JOIN health h ON h.device_id = d.device_id
        ORDER BY d.last_seen DESC`
     ).all(),
@@ -1350,9 +1429,11 @@ async function handleDashboard(env, url) {
   // Per register, not per fleet: a global row cap would cut off the newest hours of every
   // register. The chart keeps at most one sample per 5 minutes (288 in 24 h) and the latest
   // reading is queried on its own, so it is always the register's actual newest sample.
-  const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const since24hMs = nowMs - 24 * 3600 * 1000;
+  const since24h = new Date(since24hMs).toISOString();
   const METRIC_BUCKET_SECS = 300;
   const metricsByDevice = new Map();
+  const eetReceiptsByDevice = new Map();
   for (const d of devices.results ?? []) {
     try {
       const series = await env.DB.prepare(
@@ -1370,7 +1451,35 @@ async function handleDashboard(env, url) {
       ).bind(d.device_id, since24h).first();
       metricsByDevice.set(d.device_id, { series: series.results ?? [], latest: latest ?? null });
     } catch (_) {}
+    try {
+      const eetRes = d.mode
+        ? await env.DB.prepare(
+            `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log
+             WHERE device_id = ? AND mode = ? ORDER BY uploaded_at DESC, receipt_no DESC LIMIT 50`
+          ).bind(d.device_id, d.mode).all()
+        : await env.DB.prepare(
+            `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log
+             WHERE device_id = ? ORDER BY uploaded_at DESC, receipt_no DESC LIMIT 50`
+          ).bind(d.device_id).all();
+      eetReceiptsByDevice.set(d.device_id, (eetRes.results ?? []).map(parseEetReceipt));
+    } catch (_) {}
   }
+
+  let recentEetReceipts = [];
+  try {
+    const eetLimit = filterEet === "unconfirmed" ? 200 : 50;
+    const eetSql =
+      `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log` +
+      (filterDevice ? ` WHERE device_id = ?` : "") +
+      ` ORDER BY uploaded_at DESC, receipt_no DESC LIMIT ${eetLimit}`;
+    const eetQuery = filterDevice
+      ? env.DB.prepare(eetSql).bind(filterDevice)
+      : env.DB.prepare(eetSql);
+    const parsed = ((await eetQuery.all()).results ?? []).map(parseEetReceipt);
+    recentEetReceipts = filterEet === "unconfirmed"
+      ? parsed.filter((r) => r.status !== "sent" && r.status !== "resolved").slice(0, 50)
+      : parsed;
+  } catch (_) {}
 
   let historyEvents = [];
   try {
@@ -1423,13 +1532,139 @@ async function handleDashboard(env, url) {
   }
 
   const deviceIds = (devices.results ?? []).map((d) => d.device_id);
+  const qs = (params) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) if (v) p.set(k, v);
+    const s = p.toString();
+    return s ? `/?${s}` : "/";
+  };
   const filterLinks = [
-    `<a href="/" class="${!filterDevice && !filterLevel ? "active" : ""}">All</a>`,
-    `<a href="/?level=error${filterDevice ? `&device=${encodeURIComponent(filterDevice)}` : ""}" class="${filterLevel === "error" ? "active" : ""}">Errors only</a>`,
+    `<a href="${esc(qs({ eet: filterEet }))}" class="${!filterDevice && !filterLevel ? "active" : ""}">All</a>`,
+    `<a href="${esc(qs({ device: filterDevice, level: "error", eet: filterEet }))}" class="${filterLevel === "error" ? "active" : ""}">Errors only</a>`,
     ...deviceIds.map((id) =>
-      `<a href="/?device=${encodeURIComponent(id)}${filterLevel ? `&level=${encodeURIComponent(filterLevel)}` : ""}" class="${filterDevice === id ? "active" : ""}">${esc(id)}</a>`
+      `<a href="${esc(qs({ device: id, level: filterLevel, eet: filterEet }))}" class="${filterDevice === id ? "active" : ""}">${esc(id)}</a>`
     ),
   ].join(" ");
+  const eetFilterLinks = [
+    `<a href="${esc(qs({ level: filterLevel }))}" class="${!filterDevice && !filterEet ? "active" : ""}">All</a>`,
+    `<a href="${esc(qs({ device: filterDevice, level: filterLevel, eet: "unconfirmed" }))}" class="${filterEet === "unconfirmed" ? "active" : ""}">Unconfirmed only</a>`,
+    ...deviceIds.map((id) =>
+      `<a href="${esc(qs({ device: id, level: filterLevel, eet: filterEet }))}" class="${filterDevice === id ? "active" : ""}">${esc(id)}</a>`
+    ),
+  ].join(" ");
+
+  const eetDeviceRows = (devices.results ?? []).map((d) => {
+    const dg = diagById.get(d.device_id);
+    const statuses = parseArr(dg?.statuses_json);
+    const byKey = (k) => statuses.find((s) => s && s.key === k) ?? null;
+    const signerSt = byKey("eet_signer");
+    const warningSt = byKey("eet_warning");
+    const oldestSt = byKey("eet_oldest_unconfirmed");
+    const failedSt = byKey("eet_failed");
+
+    const pending = d.outbox_pending ?? 0;
+    const retry = d.outbox_retry ?? 0;
+    const waiting = d.outbox_waiting_for_cert ?? 0;
+    const failed = d.outbox_failed ?? 0;
+    const list = eetReceiptsByDevice.get(d.device_id) ?? [];
+    const confirmed = list.filter((r) => r.status === "sent");
+    const confirmed24h = confirmed.filter((r) => {
+      const t = Date.parse(r.sent_at || r.uploaded_at);
+      return Number.isFinite(t) && t >= since24hMs;
+    }).length;
+    const tsMs = (s) => {
+      const t = Date.parse(s || "");
+      return Number.isFinite(t) ? t : -Infinity;
+    };
+    const latestConfirmed = confirmed.reduce((best, r) => {
+      if (!best) return r;
+      const a = tsMs(r.sent_at || r.uploaded_at);
+      const b = tsMs(best.sent_at || best.uploaded_at);
+      return a > b ? r : best;
+    }, null);
+
+    const healthPok = typeof d.last_pok === "string" ? d.last_pok.trim() : "";
+    const healthNewer = healthPok && (!latestConfirmed?.pok_code ||
+      (healthPok !== latestConfirmed.pok_code && tsMs(d.health_updated_at) > tsMs(latestConfirmed.uploaded_at)));
+    const effectivePok = healthNewer ? healthPok : (latestConfirmed?.pok_code || healthPok);
+    const lastConfirmedAt = healthNewer ? "" : (latestConfirmed?.sent_at || latestConfirmed?.uploaded_at || "");
+
+    let stateText = "—";
+    let stateCls = "muted";
+    const hasSignal = d.version != null || d.mode != null || Boolean(effectivePok) || list.length > 0;
+    if (hasSignal) {
+      if (failed > 0 || failedSt?.level === "error") {
+        stateText = failed > 0 ? `BLOCKED (${failed} rejected)` : "BLOCKED (rejected)";
+        stateCls = "err";
+      } else if (waiting > 0) {
+        stateText = `BLOCKED (${waiting} waiting for cert)`;
+        stateCls = "err";
+      } else if (signerSt?.level === "error") {
+        stateText = "BLOCKED (cert error)";
+        stateCls = "err";
+      } else if (oldestSt?.level === "error") {
+        stateText = "DELAYED (>42h unconfirmed)";
+        stateCls = "err";
+      } else if (retry > 0) {
+        stateText = `RETRYING (${retry} retrying)`;
+        stateCls = "warn";
+      } else if (pending > 0) {
+        stateText = `SENDING (${pending} pending)`;
+        stateCls = "warn";
+      } else if (warningSt?.level && warningSt.level !== "ok") {
+        stateText = d.mode === "playground" ? "RECEIVING (test · warning)" : "RECEIVING (warning)";
+        stateCls = "warn";
+      } else if (effectivePok) {
+        stateText = d.mode === "playground" ? "RECEIVING (test)" : "RECEIVING";
+        stateCls = "ok";
+      } else {
+        stateText = d.mode === "playground" ? "READY (test · no receipts yet)" : "READY (no receipts yet)";
+        stateCls = "ok";
+      }
+    }
+
+    const modeCls = d.mode === "playground" ? "warn" : "";
+    const confirmedCell = list.length > 0
+      ? esc(`${confirmed24h} in 24h (${confirmed.length}/${list.length} recent)`)
+      : '<span class="muted">—</span>';
+    const notes = [];
+    if (d.cert_days_left != null) notes.push(`cert ${d.cert_days_left}d left`);
+    if (signerSt?.message) notes.push(signerSt.message);
+    if (oldestSt?.message && oldestSt.level !== "ok") notes.push(oldestSt.message);
+    if (warningSt?.message && warningSt.level !== "ok") notes.push(warningSt.message);
+    const numCell = (n, cls) => n > 0 ? `<td class="${cls}"><b>${n}</b></td>` : `<td>${n}</td>`;
+
+    return `<tr><td>${esc(d.device_id)}</td>` +
+      `<td class="${modeCls}">${esc(d.mode || "—")}</td>` +
+      `<td class="${stateCls}"><b>${esc(stateText)}</b></td>` +
+      `<td>${confirmedCell}</td>` +
+      numCell(pending, "warn") +
+      numCell(retry, "warn") +
+      numCell(failed, "err") +
+      numCell(waiting, "err") +
+      `<td>${formatTsWithAge(lastConfirmedAt, nowMs)}</td>` +
+      `<td class="mono">${effectivePok ? esc(effectivePok) : '<span class="muted">—</span>'}</td>` +
+      `<td>${notes.length ? esc(notes.join(" · ")) : '<span class="muted">—</span>'}</td></tr>`;
+  });
+
+  const eetReceiptRows = recentEetReceipts.map((r) => {
+    const st = eetReceiptStatusMeta(r.status);
+    const receiptLabel = r.is_storno ? `#${r.receipt_no} (storno)` : `#${r.receipt_no}`;
+    const detail = r.status === "resolved"
+      ? (r.resolution_note || "resolved")
+      : (r.last_error || (r.status === "pending" ? "queued to send" : ""));
+    const modeCls = r.mode === "playground" ? "warn" : "";
+    return `<tr><td>${esc(r.device_id)}</td>` +
+      `<td class="${modeCls}">${esc(r.mode || "—")}</td>` +
+      `<td>${esc(receiptLabel)}</td>` +
+      `<td>${esc(r.sale_ts || r.uploaded_at || "—")}</td>` +
+      `<td>${esc(formatCzk(r.total_hale))}</td>` +
+      `<td class="${st.cls}"><b>${esc(st.label)}</b></td>` +
+      `<td>${formatTsWithAge(r.sent_at, nowMs)}</td>` +
+      `<td class="mono">${r.pok_code ? esc(r.pok_code) : '<span class="muted">—</span>'}</td>` +
+      `<td>${r.attempts != null ? esc(r.attempts) : '<span class="muted">—</span>'}</td>` +
+      `<td>${detail ? esc(detail) : '<span class="muted">—</span>'}</td></tr>`;
+  });
 
   const perfRows = deviceIds.map((id) => {
     const { series: arr = [], latest } = metricsByDevice.get(id) ?? {};
@@ -1485,6 +1720,7 @@ async function handleDashboard(env, url) {
  td,th{border:1px solid #334155;padding:.3rem .5rem;font-size:.8rem;text-align:left}
  th{background:#1e293b}
  .muted{color:#64748b;font-size:.75rem}
+ .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.75rem;word-break:break-all}
  .ok{color:#4ade80} .warn{color:#facc15} .err{color:#f87171}
  .filters{margin:.3rem 0 .6rem;font-size:.78rem}
  .filters a{color:#93c5fd;margin-right:.6rem;text-decoration:none;padding:.15rem .4rem;border:1px solid #334155;border-radius:4px}
@@ -1495,7 +1731,7 @@ async function handleDashboard(env, url) {
 
 <h2>Devices</h2>
 <table><tr><th>device_id</th><th>health</th><th>last_seen</th><th>version</th><th>mode</th>
-<th>ram / lowspec</th><th>pos.exe rss</th><th>uptime</th><th>rollback</th><th>cert_days_left</th><th>outbox_pending</th><th>outbox_retry</th><th>waiting_for_cert</th></tr>
+<th>ram / lowspec</th><th>pos.exe rss</th><th>uptime</th><th>rollback</th><th>cert_days_left</th><th>outbox_pending</th><th>outbox_retry</th><th>waiting_for_cert</th><th>outbox_failed</th></tr>
 ${(devices.results ?? []).map((d) => {
   const dg = diagById.get(d.device_id);
   const lm = metricsByDevice.get(d.device_id)?.latest ?? null;
@@ -1510,9 +1746,20 @@ ${(devices.results ?? []).map((d) => {
   const up = formatUptime(lm?.uptime_secs);
   const rb = dg ? (dg.has_rollback ? "yes" : "no") : "—";
   return `<tr><td>${esc(d.device_id)}</td><td class="${lvlCls(h)}"><b>${esc(h)}</b></td>` +
-    [d.last_seen, d.version, d.mode, ram, rss, up, rb, d.cert_days_left, d.outbox_pending, d.outbox_retry, d.outbox_waiting_for_cert]
+    [d.last_seen, d.version, d.mode, ram, rss, up, rb, d.cert_days_left, d.outbox_pending, d.outbox_retry, d.outbox_waiting_for_cert, d.outbox_failed]
       .map((c) => `<td>${esc(c)}</td>`).join("") + `</tr>`;
 }).join("\n")}
+</table>
+
+<h2>EET sending &amp; receiving</h2>
+<table><tr><th>device_id</th><th>mode</th><th>eet_status</th><th>confirmed (24h / recent)</th><th>pending</th><th>retry</th><th>failed</th><th>no cert</th><th>last_confirmed_at</th><th>last_pok</th><th>certificate &amp; notes</th></tr>
+${eetDeviceRows.join("\n") || '<tr><td colspan="11" class="muted">No devices yet</td></tr>'}
+</table>
+
+<h2>Recent EET receipts</h2>
+<div class="filters">${eetFilterLinks}</div>
+<table><tr><th>device_id</th><th>mode</th><th>receipt</th><th>sale_time</th><th>amount</th><th>eet_status</th><th>confirmed_at</th><th>pok_code</th><th>attempts</th><th>detail</th></tr>
+${eetReceiptRows.join("\n") || '<tr><td colspan="10" class="muted">No matching EET receipts yet</td></tr>'}
 </table>
 
 <h2>PC &amp; app performance history (last 24h)</h2>

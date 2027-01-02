@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS health (
   outbox_pending         INTEGER NOT NULL DEFAULT 0,
   outbox_retry           INTEGER NOT NULL DEFAULT 0,
   outbox_waiting_for_cert INTEGER NOT NULL DEFAULT 0,
+  outbox_failed          INTEGER NOT NULL DEFAULT 0,
   last_pok               TEXT,
   cert_days_left         INTEGER,
   ts                     TEXT,
@@ -160,3 +161,4 @@ CREATE TABLE IF NOT EXISTS sales_log (
   PRIMARY KEY (device_id, mode, install_id, receipt_no)
 );
 CREATE INDEX IF NOT EXISTS idx_sales_log_uploaded ON sales_log (device_id, uploaded_at);
+CREATE INDEX IF NOT EXISTS idx_sales_log_uploaded_at ON sales_log (uploaded_at DESC, receipt_no DESC);

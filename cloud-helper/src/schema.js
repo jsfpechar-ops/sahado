@@ -18,6 +18,7 @@ export const CREATE_TABLES = [
      outbox_pending          INTEGER NOT NULL DEFAULT 0,
      outbox_retry            INTEGER NOT NULL DEFAULT 0,
      outbox_waiting_for_cert INTEGER NOT NULL DEFAULT 0,
+     outbox_failed           INTEGER NOT NULL DEFAULT 0,
      last_pok                TEXT,
      cert_days_left          INTEGER,
      ts                      TEXT,
@@ -135,6 +136,7 @@ export const CREATE_TABLES = [
 
 // Step 2: columns that older databases lack. Each is added only when missing.
 export const ADD_COLUMNS = [
+  { table: "health", column: "outbox_failed", definition: "INTEGER NOT NULL DEFAULT 0" },
   { table: "backups", column: "mode", definition: "TEXT" },
   { table: "backups", column: "format", definition: "TEXT NOT NULL DEFAULT 'object'" },
   { table: "backups", column: "upload_id", definition: "TEXT" },
@@ -171,13 +173,14 @@ export const CREATE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS idx_device_metrics_device_ts ON device_metrics (device_id, ts DESC)",
   "CREATE INDEX IF NOT EXISTS idx_device_metrics_ts ON device_metrics (ts)",
   "CREATE INDEX IF NOT EXISTS idx_sales_log_uploaded ON sales_log (device_id, uploaded_at)",
+  "CREATE INDEX IF NOT EXISTS idx_sales_log_uploaded_at ON sales_log (uploaded_at DESC, receipt_no DESC)",
 ];
 
 // Step 5: the schema every query of the Worker relies on. Checked after the upgrade.
 export const REQUIRED_COLUMNS = {
   devices: ["device_id", "created_at", "last_seen"],
   health: ["device_id", "version", "mode", "outbox_pending", "outbox_retry", "outbox_waiting_for_cert",
-    "last_pok", "cert_days_left", "ts", "updated_at"],
+    "outbox_failed", "last_pok", "cert_days_left", "ts", "updated_at"],
   sales_summary: ["device_id", "date", "receipts", "gross_czk", "cash_czk", "card_czk", "storno_czk", "vat_czk"],
   backups: ["id", "device_id", "name", "size_bytes", "sha256", "uploaded_at", "mode", "format", "upload_id",
     "manifest_json"],
