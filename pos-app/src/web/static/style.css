@@ -372,6 +372,7 @@ a.topbar-icon-btn { text-decoration: none; }
 #done-print { min-height: 56px; font-size: 1.1rem; font-weight: 700; }
 #sale-done .change-lbl { font-size: 1.5rem; }
 #sale-done .change-val { font-size: 2.4rem; }
+.done-payout { margin: 0; padding: 2px 4px; font-size: 1.25rem; font-weight: 700; line-height: 1.35; color: var(--danger); }
 .no-tap { pointer-events: none; }
 .checkout-total-row {
   display: flex; justify-content: space-between; align-items: baseline;

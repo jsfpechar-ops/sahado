@@ -48,6 +48,8 @@ for (const [name, key] of [["Enter", "Enter"], ["Space", " "]]) {
     const { page } = c;
     await c.add("20");
     await page.click("#btn-sound");
+    // A focused button now keeps its own Enter and Space, so the focus leaves it before paying.
+    await page.evaluate(() => document.activeElement?.blur());
     const sound = await page.getAttribute("#btn-sound", "class");
     for (const shown of ["pay-modal", "sale-done"]) { await page.keyboard.press(key); await c.shown(shown); }
     await tapsAllowed(page);
@@ -59,3 +61,44 @@ for (const [name, key] of [["Enter", "Enter"], ["Space", " "]]) {
     assert.deepEqual(c.errors, [], "JavaScript errors");
   });
 }
+
+test("a focused discount % button keeps Enter and Space: its own dialog opens, Pay does not", async () => {
+  const { page } = c;
+  await c.add("200");
+  for (const key of ["Enter", " "]) {
+    await page.focus("#cart .row-disc");
+    await page.keyboard.press(key);
+    await c.shown("discount-modal");
+    assert.equal(await c.visible("pay-modal"), false, `${key} must not open Pay`);
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#discount-modal", { state: "hidden" });
+  }
+  await page.click("#btn-clear-cart");
+  await page.click("#modal-yes");
+});
+
+test("a focused Storno button keeps Enter: Storno opens, Pay does not", async () => {
+  const { page } = c;
+  await c.add("50");
+  await page.focus("#btn-storno");
+  await page.keyboard.press("Enter");
+  await c.shown("storno-modal");
+  assert.equal(await c.visible("pay-modal"), false, "Enter must not open Pay");
+  await page.click("#storno-cancel");
+  await page.waitForSelector("#storno-modal", { state: "hidden" });
+  await page.click("#btn-clear-cart");
+  await page.click("#modal-yes");
+});
+
+test("with nothing focused, Space on a filled cart still opens Pay", async () => {
+  const { page } = c;
+  await c.add("30");
+  await page.evaluate(() => document.activeElement?.blur());
+  await page.keyboard.press(" ");
+  await c.shown("pay-modal");
+  assert.equal(await page.textContent("#pay-total"), "30,00 Kč");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#pay-modal", { state: "hidden" });
+  await page.click("#btn-clear-cart");
+  await page.click("#modal-yes");
+});

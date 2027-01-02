@@ -2064,7 +2064,6 @@ function showPayModal(method) {
   // Default received = exact total so cashier can tap Confirm immediately for exact cash,
   // or tap any coin/banknote (first tap starts counting from 0).
   state.pendingPay = { method: chosen, received: payableHale(chosen), tapped: false };
-  $("pay-title").textContent = "Platba";
   $("pay-total").classList.toggle("is-return", isPayout);
   $("pay-modal").classList.remove("hidden");
   if (!$("toast").classList.contains("err")) $("toast").classList.add("hidden"); // an old note must not cover the amount
@@ -2088,6 +2087,7 @@ function updatePayModal() {
   if (!p.tapped) p.received = total;
   p.shownCartHale = cartTotalHale();
   p.shownTotalHale = total;
+  $("pay-title").textContent = isPayout ? "Vrácení peněz" : "Platba";
   $("pay-total").textContent = fmtCzk(total);
   $("pay-total").classList.toggle("is-return", total < 0);
   $("cash-pad").classList.toggle("hidden", isPayout || p.method !== "cash");
@@ -2107,7 +2107,10 @@ function updatePayModal() {
     qrWaiting && !qrReserveFailed,
     qrReserveFailed
   );
-  $("pay-confirm").textContent = p.method === "qr" ? "PENÍZE PŘIŠLY, POTVRDIT" : "POTVRDIT PLATBU";
+  const payoutAmount = fmtCzk(Math.abs(total));
+  $("pay-confirm").textContent = p.method === "qr" ? "PENÍZE PŘIŠLY, POTVRDIT"
+    : isPayout ? (p.method === "card" ? `Vrátit ${payoutAmount} na kartu` : `Vrátit ${payoutAmount} v hotovosti`)
+    : "POTVRDIT PLATBU";
   $("received").textContent = fmtPriceInput(p.received);
   const ch = p.received - total;
   $("change-lbl").textContent = ch < 0 ? "JEŠTĚ CHYBÍ" : "VRÁTIT";
@@ -2279,6 +2282,7 @@ function closePay() {
   // The next Enter belongs to the next customer, not to the button used before the payment.
   dialogReturn.delete($("pay-modal"));
   $("sale-done").classList.add("hidden");
+  $("done-payout").classList.add("hidden");
   $("pay-form").classList.remove("hidden");
   document.querySelector(".checkout-left").style.visibility = "";
   if (!state.cart.length) showPoleIdle();
@@ -2518,6 +2522,8 @@ function showPaidScreen(data, pending) {
   $("done-total").classList.toggle("is-return", isPayout);
   $("done-change-val").textContent = fmtCzk(pending?.change_hale || 0);
   $("done-change").classList.toggle("hidden", isPayout || data.payment_method !== "cash");
+  $("done-payout").textContent = isPayout ? formatPayoutSentence(data) : "";
+  $("done-payout").classList.toggle("hidden", !isPayout);
   $("done-print").dataset.receiptNo = String(data.receipt_no);
   $("pay-form").classList.add("hidden");
   $("sale-done").classList.remove("hidden");
@@ -2922,6 +2928,11 @@ function isScanBurst(minLen) {
   return duration < 1000 && avgGap < 70;
 }
 
+// Goods and keypad keys are the price-entry context: Enter and Space there still mean Pay.
+function isFocusedControl(el) {
+  return !!el && (el.tagName === "BUTTON" || el.tagName === "A") && !el.closest(".gk-keypad, #grid");
+}
+
 document.addEventListener("keydown", (e) => {
   const ae = document.activeElement;
   const inField = ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT");
@@ -3088,6 +3099,8 @@ document.addEventListener("keydown", (e) => {
     if (state.selected && state.price) {
       addItemForButton(state.selected);
       e.preventDefault();
+    } else if (isFocusedControl(ae)) {
+      // The focused button keeps its own Enter and Space (discount %, Storno, ...).
     } else if (state.cart.length > 0) {
       openPayModal("cash");
       e.preventDefault();
@@ -3190,10 +3203,15 @@ $("storno-modal").addEventListener("focusin", (e) => {
 });
 $("storno-modal").addEventListener("keydown", () => { stornoPadReplace = false; });
 
+// Closing the "part" section must not turn a typed partial refund into a full one.
+function hasPartialStornoInput() {
+  return [...document.querySelectorAll("#storno-items input")].some((inp) => inp.value.trim() !== "");
+}
+
 // Amounts to return per line, in haléře; null when something typed is invalid.
 function stornoParts() {
   // Closed "part" section = everything that is still left on the receipt.
-  if (stornoReceipt && !$("storno-part").open) {
+  if (stornoReceipt && !$("storno-part").open && !hasPartialStornoInput()) {
     return stornoReceipt.items.filter((i) => i.remaining_hale !== 0)
       .map((i) => ({ item_id: i.item_id, amount_hale: i.remaining_hale }));
   }
@@ -3432,12 +3450,14 @@ async function showStornoPreview(no) {
   }
 }
 $("storno-part").ontoggle = () => {
+  const partialTyped = hasPartialStornoInput();
   if (!$("storno-part").open) {
     if (stornoPadInput !== $("storno-input")) hideStornoKeypad();
   } else if (stornoWide.matches && !stornoSubmittedPayload) {
     $("storno-items").querySelector("input")?.focus(); // the keypad is beside it, ready
   }
-  if (!stornoSubmittedPayload) updateStornoButton();
+  // The button already shows the typed partial amount (every key updates it): no recount.
+  if (!stornoSubmittedPayload && (!partialTyped || $("storno-part").open)) updateStornoButton();
 };
 $("storno-input").oninput = () => { if (!stornoSubmittedPayload) resetStornoPreview(); };
 $("storno-show").onclick = () => { if (!stornoSubmittedPayload) showStornoPreview(parseInt($("storno-input").value, 10)); };

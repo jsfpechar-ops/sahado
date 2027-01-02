@@ -1250,8 +1250,13 @@ test("tapping a goods group presses in, switches at once and never delays or los
       }
     }
 
-    // Enter after a group was tapped still pays; it does not press the group again.
+    // A focused group button keeps its own Enter: it does not open Pay.
     await tab("Boty").click();
+    await page.keyboard.press("Enter");
+    assert.equal(await oc.visible("pay-modal"), false, "Enter on a focused group must not open Pay");
+    assert.equal(await page.textContent("#groups .on"), "Boty");
+    // Enter still pays once the focus is off the buttons.
+    await page.evaluate(() => document.activeElement?.blur());
     await page.keyboard.press("Enter");
     await oc.shown("pay-modal");
     await page.keyboard.press("Escape");
