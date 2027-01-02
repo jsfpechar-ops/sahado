@@ -246,7 +246,7 @@ test("dashboard shows live today sales, month-to-date totals, hardware, backup r
   assert.ok(html.includes("čas v počítači je mimo o 6 min"), "surfaces PC clock drift warning in Shop overview");
 });
 
-test("dashboard distinguishes blocked, retrying, waiting-for-cert, and playground EET states and filters unconfirmed receipts", async () => {
+test("dashboard distinguishes blocked, retrying, and waiting-for-cert EET states and filters unconfirmed receipts", async () => {
   const env = fakeEnv({ DASHBOARD_KEY: "dash-pass" });
   const now = new Date().toISOString();
 
@@ -280,10 +280,6 @@ test("dashboard distinguishes blocked, retrying, waiting-for-cert, and playgroun
     })],
   });
 
-  await postJson(env, "shop-04", "/api/health", {
-    version: "0.5.6", mode: "playground", health: "ok", last_pok: "POK-PLAY-1",
-  });
-
   await postJson(env, "shop-05", "/api/health", {
     version: "0.5.6", mode: "production", health: "error", outbox_waiting_for_cert: 1,
   });
@@ -295,7 +291,6 @@ test("dashboard distinguishes blocked, retrying, waiting-for-cert, and playgroun
   assert.ok(allHtml.includes("RETRYING (1 retrying)"), "surfaces retrying queue on shop-03");
   assert.ok(allHtml.includes("connection timed out"), "shows retry error detail");
   assert.ok(allHtml.includes("150.50 Kč"), "formats fractional CZK amounts");
-  assert.ok(allHtml.includes("RECEIVING (test)"), "clearly marks playground mode as test EET");
   assert.ok(allHtml.includes("BLOCKED (1 waiting for cert)"), "surfaces missing cert block on shop-05");
 
   const unconfirmedHtml = await (await getDashboard(env, "?eet=unconfirmed")).text();
@@ -314,6 +309,73 @@ test("dashboard distinguishes blocked, retrying, waiting-for-cert, and playgroun
   );
   assert.ok(shop2Receipts.includes("#7"), "device filter keeps shop-02 receipt");
   assert.ok(!shop2Receipts.includes("#9"), "device filter excludes shop-03 receipt");
+});
+
+test("playground health pings, metrics, alerts, receipts, and backups are completely excluded from production monitoring", async (t) => {
+  const grafanaCalls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    grafanaCalls.push({ url: String(url), body: init.body });
+    return new Response(null, { status: 204 });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const env = fakeEnv({
+    DASHBOARD_KEY: "dash-pass",
+    GRAFANA_API_KEY: "glc_test",
+    GRAFANA_LOKI_URL: "https://logs.grafana.net",
+    GRAFANA_OTLP_URL: "https://otlp.grafana.net/otlp",
+  });
+  const now = new Date().toISOString();
+
+  // Production shop-01 reports healthy state.
+  await postJson(env, "shop-01", "/api/health", {
+    version: "0.5.6", mode: "production", health: "ok", last_pok: "POK-PROD-1",
+    cpu_pct: 12, ram_mb: 8192, ram_avail_mb: 4000, process_rss_mb: 40, sales_today: 5,
+  });
+  grafanaCalls.length = 0;
+
+  // Playground ping on shop-01 must NOT overwrite production health/metrics/alerts or forward to Grafana.
+  const r1 = await postJson(env, "shop-01", "/api/health", {
+    version: "0.5.6", mode: "playground", health: "error",
+    outbox_failed: 9, last_pok: "POK-PLAY-OVERWRITE", sales_today: 99,
+    statuses: [{ key: "last_mail", level: "ok", message: "odeslán report monthly_2026-12" }],
+    recent_events: [{ ts: now, level: "error", code: "PLAY_ERR", subsystem: "eet", message: "playground boom" }],
+  });
+  assert.equal(r1.status, 200);
+  assert.deepEqual(await r1.json(), { ok: true, skipped: "non-production" });
+
+  // Playground-only shop-04 must NOT create any device/health/metrics/events/alerts rows.
+  const r2 = await postJson(env, "shop-04", "/api/health", {
+    version: "0.5.6", mode: "playground", health: "error", outbox_failed: 3, last_pok: "POK-PLAY-4",
+  });
+  assert.equal(r2.status, 200);
+  assert.deepEqual(await r2.json(), { ok: true, skipped: "non-production" });
+
+  assert.equal(grafanaCalls.length, 0, "playground heartbeats are never forwarded to Grafana");
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM devices WHERE device_id = 'shop-04'").get().n), 0);
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM device_metrics").get().n), 1, "only the production metric row exists");
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM device_events").get().n), 0, "playground events are not recorded");
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM alerts").get().n), 0, "playground alerts are not raised");
+  assert.equal(env.db.prepare("SELECT last_pok, outbox_failed FROM health WHERE device_id = 'shop-01'").get().last_pok, "POK-PROD-1");
+
+  // Playground sales_log and playground backups stay isolated for restore, but never appear on the dashboard.
+  await postJson(env, "shop-01", "/api/saleslog", {
+    mode: "playground", install: "inst01",
+    sales: [makeSaleCopy({ receiptNo: 777, ts: now, totalHale: 88800, status: "sent", pok: "POK-PLAY-RECEIPT", sentAt: now })],
+  });
+  env.db.prepare(
+    `INSERT INTO backups (device_id, name, size_bytes, sha256, uploaded_at, mode, format)
+     VALUES ('shop-01', 'shop-01_playground_2027-01-02_inst01.zip', 12345, 'abc', ?, 'playground', 'object')`
+  ).run(now);
+
+  const html = await (await getDashboard(env)).text();
+  assert.ok(html.includes("POK-PROD-1"), "keeps production POK on dashboard");
+  assert.ok(!html.includes("POK-PLAY-OVERWRITE"), "playground POK never appears");
+  assert.ok(!html.includes("POK-PLAY-RECEIPT"), "playground receipts never appear in Recent EET receipts");
+  assert.ok(!html.includes("shop-01_playground_2027-01-02"), "playground backups never appear on dashboard");
+  assert.ok(!html.includes("monthly_2026-12"), "playground mail status never overwrites production diagnostics");
+  assert.ok(!html.includes("playground boom"), "playground events never appear");
 });
 
 test("dashboard escapes HTML in EET fields and tolerates malformed sales_log rows", async () => {

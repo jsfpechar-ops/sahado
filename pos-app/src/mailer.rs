@@ -1116,7 +1116,7 @@ pub async fn catch_up(state: &Arc<crate::AppState>) {
     let Ok(cfg) = state.read_cfg().map(|c| c.clone()) else {
         return;
     };
-    if !cfg.mail.enabled {
+    if !cfg.mail.enabled || cfg.is_playground() {
         return;
     }
     let today = crate::db::prague_now().date();

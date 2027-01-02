@@ -1749,7 +1749,7 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
         };
         let today = ymd(db::prague_now().date());
 
-        if now - last_health >= cfg.cloud.health_interval_secs as i64 {
+        if !cfg.is_playground() && now - last_health >= cfg.cloud.health_interval_secs as i64 {
             last_health = now;
             match push_health(&state).await {
                 Ok(()) => {
@@ -1766,7 +1766,7 @@ pub async fn run_cloud_loop(state: Arc<AppState>) {
             }
         }
 
-        if cfg.cloud.push_sales && last_sales_date != today && now - last_sales_attempt >= 900 {
+        if !cfg.is_playground() && cfg.cloud.push_sales && last_sales_date != today && now - last_sales_attempt >= 900 {
             last_sales_attempt = now;
             let dates: Result<Vec<String>, String> = (|| {
                 let db = state.lock_db()?;

@@ -306,6 +306,12 @@ async function handleHealth(request, env, deviceId, ctx) {
   } catch {
     return err(400, "invalid JSON body");
   }
+  // Playground/training mode must never write metrics, health, diagnostics, logs,
+  // alerts, or Grafana telemetry alongside real production shops.
+  if (body.mode && body.mode !== "production") {
+    return json({ ok: true, skipped: "non-production" });
+  }
+  await ensureDevice(env, deviceId);
   const now = nowIso();
   await env.DB.prepare(
     `INSERT INTO health
@@ -509,6 +515,7 @@ async function handleSalesSummaryPost(request, env, deviceId) {
   if (body.mode && body.mode !== "production") {
     return json({ ok: true, skipped: "non-production" });
   }
+  await ensureDevice(env, deviceId);
   // H-13: pos-app sends exact haléře in *_hale AND whole korunas in *_czk.
   // Prefer *_hale (converted) so old 100×-inflated payloads can't poison totals.
   const toCzk = (hale, czk) =>
@@ -1479,7 +1486,7 @@ async function handleDashboard(env, url) {
     ).all(),
     env.DB.prepare(
       `SELECT device_id, name, size_bytes, uploaded_at, mode, manifest_json
-       FROM backups ORDER BY uploaded_at DESC LIMIT 50`
+       FROM backups WHERE mode = 'production' ORDER BY uploaded_at DESC LIMIT 50`
     ).all(),
     env.DB.prepare(
       "SELECT device_id, kind, detail, created_at FROM alerts WHERE acknowledged = 0 ORDER BY created_at DESC LIMIT 50"
@@ -1517,7 +1524,7 @@ async function handleDashboard(env, url) {
     const lb = await env.DB.prepare(
       `SELECT b.device_id, b.name, b.size_bytes, b.uploaded_at, b.mode, b.manifest_json
        FROM backups b
-       INNER JOIN (SELECT device_id, MAX(id) AS max_id FROM backups GROUP BY device_id) latest
+       INNER JOIN (SELECT device_id, MAX(id) AS max_id FROM backups WHERE mode = 'production' GROUP BY device_id) latest
          ON latest.max_id = b.id`
     ).all();
     latestBackupRows = lb.results ?? [];
@@ -1565,15 +1572,10 @@ async function handleDashboard(env, url) {
       metricsByDevice.set(d.device_id, { series: series.results ?? [], latest: latest ?? null });
     } catch (_) {}
     try {
-      const eetRes = d.mode
-        ? await env.DB.prepare(
-            `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log
-             WHERE device_id = ? AND mode = ? ORDER BY uploaded_at DESC, receipt_no DESC LIMIT 50`
-          ).bind(d.device_id, d.mode).all()
-        : await env.DB.prepare(
-            `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log
-             WHERE device_id = ? ORDER BY uploaded_at DESC, receipt_no DESC LIMIT 50`
-          ).bind(d.device_id).all();
+      const eetRes = await env.DB.prepare(
+        `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log
+         WHERE device_id = ? AND mode = 'production' ORDER BY uploaded_at DESC, receipt_no DESC LIMIT 50`
+      ).bind(d.device_id).all();
       eetReceiptsByDevice.set(d.device_id, (eetRes.results ?? []).map(parseEetReceipt));
     } catch (_) {}
   }
@@ -1582,8 +1584,8 @@ async function handleDashboard(env, url) {
   try {
     const eetLimit = filterEet === "unconfirmed" ? 200 : 50;
     const eetSql =
-      `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log` +
-      (filterDevice ? ` WHERE device_id = ?` : "") +
+      `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log WHERE mode = 'production'` +
+      (filterDevice ? ` AND device_id = ?` : "") +
       ` ORDER BY uploaded_at DESC, receipt_no DESC LIMIT ${eetLimit}`;
     const eetQuery = filterDevice
       ? env.DB.prepare(eetSql).bind(filterDevice)
@@ -2050,7 +2052,7 @@ async function handleDashboard(env, url) {
  .filters a.active{background:#1e293b;color:#fff;border-color:#60a5fa}
 </style></head><body>
 <h1>pos-helper dashboard</h1>
-<p class="muted">Read-only remote ops view (30-day D1 logs &amp; metrics${grafanaNote}). Refreshed on each load (${esc(formatPragueTs(new Date(nowMs).toISOString()))}). Times are Europe/Prague (CET/CEST).</p>
+<p class="muted">Read-only remote ops view — production only, playground/test mode excluded (30-day D1 logs &amp; metrics${grafanaNote}). Refreshed on each load (${esc(formatPragueTs(new Date(nowMs).toISOString()))}). Times are Europe/Prague (CET/CEST).</p>
 <nav class="jump">
   <a href="#overview">Shop overview</a>
   <a href="#alerts">Alerts (${alertRows.length})</a>
@@ -2183,7 +2185,9 @@ export default {
       if (auth.response) return auth.response;
       const deviceId = auth.deviceId;
       try {
-        await ensureDevice(env, deviceId);
+        if (path !== "/api/health" && path !== "/api/sales/summary") {
+          await ensureDevice(env, deviceId);
+        }
         switch (`${method} ${path}`) {
           case "POST /api/health":
             return await handleHealth(request, env, deviceId, ctx);
