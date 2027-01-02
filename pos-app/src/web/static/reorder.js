@@ -25,7 +25,7 @@
 
     // Whatever `change` does to the page, the other boxes glide from where they were to where they are.
     function glide(change) {
-      const others = [...box.querySelectorAll(item)];
+      const others = [...box.querySelectorAll(item)].filter((el) => el !== d?.item);
       const centre = (el) => { const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; };
       const before = others.map(centre);
       change();
@@ -33,7 +33,7 @@
       if (still.matches) return;
       others.forEach((el, i) => {
         const now = centre(el), dx = before[i][0] - now[0], dy = before[i][1] - now[1];
-        if (dx || dy) el._glide = el.animate([{ translate: `${dx}px ${dy}px` }, { translate: "0px 0px" }], SETTLE);
+        if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) el._glide = el.animate([{ translate: `${dx}px ${dy}px` }, { translate: "0px 0px" }], SETTLE);
       });
     }
 
@@ -51,8 +51,9 @@
       const left = r.left + (r.width - w) / 2, top = r.top + (r.height - h) / 2;
       Object.assign(ghost.style, { width: w + "px", height: h + "px", left: left + "px", top: top + "px" });
       box.parentElement.append(ghost);
-      Object.assign(d, { lifted: true, ghost, w, h, gx: d.x - left, gy: d.y - top,
-        x0: d.x, y0: d.y, moved: false, home: el.parentElement, next: el.nextElementSibling });
+      Object.assign(d, { lifted: true, ghost, w, h, gx: d.x0 - left, gy: d.y0 - top,
+        moved: Math.hypot(d.x - d.x0, d.y - d.y0) > SLIP, home: el.parentElement, next: el.nextElementSibling });
+      try { el.setPointerCapture?.(d.id); } catch {}
       el.classList.add("lifted");
       box.classList.add("arranging");
       ghost.getBoundingClientRect(); // the ghost is drawn flat first, so the lift is seen
@@ -68,11 +69,12 @@
         if (cx < r.left - 8 || cx > r.right + 8 || cy < r.top - 8 || cy > r.bottom + 8) continue;
         // offsetLeft/Top: where the boxes belong, not where they are on their way there.
         const x = cx - r.left, y = cy - r.top;
-        const boxes = [...target.querySelectorAll(item)];
-        const hit = boxes.find((b) => x >= b.offsetLeft - 8 && x <= b.offsetLeft + b.offsetWidth + 8 &&
-          y >= b.offsetTop - 8 && y <= b.offsetTop + b.offsetHeight + 8);
         const el = d.item;
-        if (hit === el) return;
+        if (el.parentElement === target && x >= el.offsetLeft && x <= el.offsetLeft + el.offsetWidth &&
+          y >= el.offsetTop && y <= el.offsetTop + el.offsetHeight) return;
+        const boxes = [...target.querySelectorAll(item)];
+        const hit = boxes.find((b) => x >= b.offsetLeft && x <= b.offsetLeft + b.offsetWidth &&
+          y >= b.offsetTop && y <= b.offsetTop + b.offsetHeight);
         let ref = null;
         if (hit) {
           const later = target === el.parentElement && el.compareDocumentPosition(hit) & Node.DOCUMENT_POSITION_FOLLOWING;
@@ -112,6 +114,7 @@
       d = { settling: true };
       cancelAnimationFrame(held.raf);
       const el = held.item;
+      try { el.releasePointerCapture?.(held.id); } catch {}
       if (cancelled) glide(() => held.home.insertBefore(el, held.next));
       quietUntil = performance.now() + 400;
       const changed = !cancelled && (el.parentElement !== held.home || el.nextElementSibling !== held.next);
@@ -128,11 +131,14 @@
       d.land = finish;
       el._glide?.cancel();
       if (atOnce || still.matches || !el.isConnected) return finish();
+      box.classList.remove("arranging");
       const r = el.getBoundingClientRect(), g = held.ghost;
+      const left = r.left + (r.width - held.w) / 2, top = r.top + (r.height - held.h) / 2;
+      g.style.transition = "none";
       g.classList.remove("up");
       g.animate([
         { left: g.style.left, top: g.style.top, scale: 1.08 },
-        { left: r.left + "px", top: r.top + "px", scale: 1 },
+        { left: left + "px", top: top + "px", scale: 1 },
       ], { ...SETTLE, fill: "forwards" }).onfinish = finish;
       setTimeout(finish, SETTLE.duration + 200);
     }

@@ -169,6 +169,7 @@ body { margin: 0; }
 .sui .g { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .sui .goods { position: relative; }
 .sui .arranging .goods { min-height: 96px; }
+.sui .arranging, .sui .arranging .g { touch-action: none; }
 .sui .g.lifted { visibility: hidden; }
 .sui .arranging .g { animation: arranging .28s ease-in-out infinite alternate; }
 .sui .arranging .g:nth-child(2n) { animation-delay: -.14s; animation-direction: alternate-reverse; }

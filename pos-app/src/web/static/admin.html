@@ -1778,7 +1778,7 @@ async function loadGoods(opts) {
     fetch("/api/admin/buttons").then((r) => r.json()),
     loadAddons(),
   ]);
-  if (opts?.unlessHeld && arranging.busy()) return; // redrawing would tear the box from the finger
+  if (opts?.unlessHeld && (arranging.busy() || unsaved.length)) return; // redrawing would tear a box from the finger or undo a move not yet saved
   const addonById = new Map(adminAddons.map((a) => [a.id, a]));
   const all = d.buttons || [];
   maxButtonPos = all.reduce((m, b) => Math.max(m, b.position), 0);
@@ -1840,7 +1840,10 @@ const arranging = arrangeByHand($("goods-list"), {
   refused: (tile, grid) => {
     const name = grid.dataset.group, b = goodsAt(tile);
     const full = !!name && name !== b.group && b.active && groupFull(name);
-    if (full) setSay("goods-result", false, `Ve skupině „${name}“ může být nejvýš 15 druhů zboží.`);
+    if (full) {
+      const msg = `Ve skupině „${name}“ může být nejvýš 15 druhů zboží.`;
+      if ($("goods-result").textContent.trim() !== msg) setSay("goods-result", false, msg);
+    }
     return full;
   },
   dropped: saveOrder,
@@ -1865,12 +1868,17 @@ async function sendOrder(move) {
   });
   if (out.ok) {
     unsaved.shift();
-    if (unsaved.length) return; // the last one redraws and says it is saved
+    if (unsaved.length) return; // the last one says it is saved
+    const posOrder = new Map(move.body.order.map((p, i) => [p, i]));
+    goods.sort((a, b) => (posOrder.get(a.position) ?? 9999) - (posOrder.get(b.position) ?? 9999));
+    const emptied = [...$("goods-list").querySelectorAll(".goods")].some((grid) => !grid.querySelector(".g"));
+    if (emptied) await loadGoods({ unlessHeld: true }).catch(() => {}); // an emptied group loses its heading
   } else {
     arranging.cancel();
     unsaved.splice(0).reverse().forEach((m) => m.undo());
+    await loadGoods({ unlessHeld: true }).catch(() => {});
   }
-  await loadGoods({ unlessHeld: true }).catch(() => {});
+  if (out.ok && unsaved.length) return; // a move made meanwhile is still being saved
   adminButtons = [];
   loadBarcodesAdmin();
   setSay("goods-result", out.ok, out.message);

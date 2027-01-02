@@ -19,10 +19,11 @@ const shown = (page) => page.locator("#goods-list .g").evaluateAll((els) => els.
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Every test starts from the same goods: 1-6 in Boty, 7-10 in Textil, in their first order.
-async function open() {
+// solo: box 7 is alone in a group of its own, below Boty, so moving it empties that group.
+async function open({ solo = false } = {}) {
   const { buttons } = await app.get("/api/admin/buttons");
   const sorted = buttons.sort((a, b) => a.position - b.position);
-  const saved = await app.post("/api/admin/buttons", { buttons: sorted.map((b, i) => ({ ...b, active: i < 10, group: i < 6 ? "Boty" : i < 10 ? "Textil" : "" })) });
+  const saved = await app.post("/api/admin/buttons", { buttons: sorted.map((b, i) => ({ ...b, active: i < 10, group: solo && b.position === 7 ? "Solo" : i < 6 ? "Boty" : i < 10 ? "Textil" : "" })) });
   assert.equal(saved.status, 200);
   const all = [...sorted.slice(0, 10), ...sorted.slice(10)].map((b) => b.position);
   assert.equal((await app.post("/api/admin/buttons/order", { order: all })).status, 200);
@@ -146,5 +147,105 @@ test("moving a box changes nothing but its place", async () => {
   await s.drag(1, 5);
   await s.saidSaved();
   assert.deepEqual((await app.get("/api/admin/buttons")).buttons.find((b) => b.position === 1), before);
+  await s.close();
+});
+
+const groupShown = (page, name) => page.locator(`#goods-list .goods[data-group="${name}"] .g`).evaluateAll((els) => els.map((e) => Number(e.dataset.pos)));
+const within = (promise, what) => Promise.race([promise, sleep(8000).then(() => assert.fail(`timed out: ${what}`))]);
+const untilOrder = async (expected) => {
+  for (let i = 0; i < 160; i++) {
+    if (JSON.stringify((await order()).slice(0, expected.length)) === JSON.stringify(expected)) return;
+    await sleep(50);
+  }
+  assert.fail(`the register never saved ${expected}`);
+};
+
+test("a swapped pair does not flip back when the finger trembles in the gap between them", async () => {
+  const s = await open();
+  const t1 = await s.page.locator('#goods-list .g[data-pos="1"]').boundingBox();
+  const t2 = await s.page.locator('#goods-list .g[data-pos="2"]').boundingBox();
+  const a = await s.centre(1), b = await s.centre(2);
+  const gapX = (t1.x + t1.width + t2.x) / 2;
+  await s.touch("touchStart", a);
+  await sleep(450);
+  for (let i = 1; i <= 12; i++) {
+    await s.touch("touchMove", { x: a.x + ((b.x - a.x) * i) / 12, y: a.y });
+    await sleep(16);
+  }
+  assert.deepEqual((await shown(s.page)).slice(0, 4), [2, 1, 3, 4], "the pair swapped");
+  for (let i = 0; i < 10; i++) {
+    await s.touch("touchMove", { x: i % 2 ? gapX + 3 : gapX - 3, y: a.y });
+    await sleep(16);
+    assert.deepEqual((await shown(s.page)).slice(0, 4), [2, 1, 3, 4], `the pair flipped back on trembling ${i}`);
+  }
+  await s.touch("touchEnd");
+  await s.saidSaved();
+  assert.deepEqual((await order()).slice(0, 4), [2, 1, 3, 4]);
+  assert.equal(await s.editing(), false);
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("a mouse drag lifts at once, the ghost follows the pointer, and the new order is saved", async () => {
+  const s = await open();
+  const a = await s.centre(1), c = await s.centre(3);
+  await s.page.mouse.move(a.x, a.y);
+  await s.page.mouse.down();
+  await s.page.mouse.move(a.x + 20, a.y, { steps: 2 });
+  await s.page.waitForSelector(".g.ghost");
+  await s.page.mouse.move(c.x, c.y, { steps: 12 });
+  const ghost = await s.page.locator(".g.ghost").boundingBox();
+  const centre = { x: ghost.x + ghost.width / 2, y: ghost.y + ghost.height / 2 };
+  assert.ok(Math.abs(centre.x - c.x) < 2 && Math.abs(centre.y - c.y) < 2, `the ghost is at ${centre.x}, ${centre.y}, the pointer at ${c.x}, ${c.y}`);
+  assert.deepEqual((await shown(s.page)).slice(0, 6), [2, 3, 1, 4, 5, 6]);
+  await s.page.mouse.up();
+  await s.saidSaved();
+  assert.equal(await s.page.locator(".g.ghost, .g.lifted").count(), 0);
+  assert.equal(await s.editing(), false, "letting go is not a click");
+  assert.deepEqual((await order()).slice(0, 6), [2, 3, 1, 4, 5, 6]);
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("a second drop made while the register reloads its goods is not undone by that reload", async () => {
+  const s = await open({ solo: true });
+  let release, reloading;
+  const slow = new Promise((r) => (release = r));
+  const reloadStarted = new Promise((r) => (reloading = r));
+  await s.page.route("**/api/admin/buttons", async (route) => {
+    const stale = await route.fetch();
+    reloading();
+    await slow;
+    await route.fulfill({ response: stale });
+  });
+  await s.drag(7, 3);
+  await within(reloadStarted, "the emptied group never reloaded");
+  await s.page.waitForFunction(() => !document.querySelector(".g.ghost"));
+  const firstMove = await groupShown(s.page, "Boty");
+  await s.drag(2, 4);
+  await s.page.waitForFunction(() => !document.querySelector(".g.ghost"));
+  const before = await groupShown(s.page, "Boty");
+  assert.notDeepEqual(before, firstMove, "the second drop did not move anything");
+  release();
+  await s.saidSaved();
+  assert.deepEqual(await groupShown(s.page, "Boty"), before, "the second drop snapped back");
+  const serverBoty = (await app.get("/api/buttons")).filter((b) => b.group === "Boty").map((b) => b.position);
+  assert.deepEqual(serverBoty, before);
+  assert.equal((await app.get("/api/buttons")).find((b) => b.position === 7).group, "Boty");
+  assert.deepEqual(s.errors, []);
+  await s.close();
+});
+
+test("a normal drop keeps the boxes on screen: no rebuild of the list", async () => {
+  const s = await open();
+  await s.page.evaluate(() => document.querySelectorAll("#goods-list .g").forEach((el) => { el.dataset.kept = "1"; }));
+  await s.drag(1, 3);
+  await untilOrder([2, 3, 1, 4, 5, 6]);
+  await s.drag(5, 2);
+  await untilOrder([5, 2, 3, 1, 4, 6]);
+  assert.deepEqual((await shown(s.page)).slice(0, 6), [5, 2, 3, 1, 4, 6]);
+  assert.deepEqual((await order()).slice(0, 6), [5, 2, 3, 1, 4, 6]);
+  assert.equal(await s.page.locator("#goods-list .g:not([data-kept])").count(), 0, "the list was drawn anew");
+  assert.deepEqual(s.errors, []);
   await s.close();
 });
