@@ -1291,6 +1291,9 @@ async function handleMailSend(request, env, deviceId) {
        ON CONFLICT(device_id, day) DO UPDATE SET sent = sent + 1`
     ).bind(deviceId, day).run();
   }
+  await env.DB.prepare(
+    "INSERT INTO mail_log (device_id, recipient, subject, provider, sent_at) VALUES (?, ?, ?, ?, ?)"
+  ).bind(deviceId, to, subject, provider, nowIso()).run().catch(() => {});
   return json({ ok: true, provider });
 }
 
@@ -1497,6 +1500,7 @@ async function handleDashboard(env, url) {
   let mtdSummaryRows = [];
   let latestBackupRows = [];
   let mailQuotaRows = [];
+  let mailLogRows = [];
   let todaySalesRows = [];
   try {
     const diag = await env.DB.prepare(
@@ -1534,6 +1538,12 @@ async function handleDashboard(env, url) {
       "SELECT device_id, day, sent FROM mail_quota ORDER BY day DESC, device_id LIMIT 30"
     ).all();
     mailQuotaRows = mq.results ?? [];
+  } catch (_) {}
+  try {
+    const ml = await env.DB.prepare(
+      "SELECT device_id, recipient, subject, provider, sent_at FROM mail_log ORDER BY sent_at DESC LIMIT 30"
+    ).all();
+    mailLogRows = ml.results ?? [];
   } catch (_) {}
   try {
     // 30h lookback comfortably covers the entire Prague calendar day across DST transitions.
@@ -1616,6 +1626,10 @@ async function handleDashboard(env, url) {
   const latestMailById = new Map();
   for (const m of mailQuotaRows) {
     if (!latestMailById.has(m.device_id)) latestMailById.set(m.device_id, m);
+  }
+  const latestMailLogById = new Map();
+  for (const m of mailLogRows) {
+    if (!latestMailLogById.has(m.device_id)) latestMailLogById.set(m.device_id, m);
   }
 
   // Live running totals for today (Prague local date) in production mode per shop.
@@ -1876,9 +1890,10 @@ async function handleDashboard(env, url) {
     }
     const backupCell = backupParts.length ? backupParts.join("<br>") : '<span class="muted">—</span>';
 
-    // Accountant email status (last_mail + mail_queue + cloud relay quota)
+    // Accountant email status (last_mail + mail_queue + cloud relay log/quota)
     const mailQueueSt = byKey("mail_queue");
     const lastMailSt = byKey("last_mail");
+    const lastMailLog = latestMailLogById.get(d.device_id);
     const lastMailQuota = latestMailById.get(d.device_id);
     const mailParts = [];
     if (mailQueueSt && mailQueueSt.level !== "ok") {
@@ -1890,7 +1905,9 @@ async function handleDashboard(env, url) {
     } else if (mailQueueSt && mailQueueSt.level === "ok") {
       mailParts.push(`<span class="ok">${esc(mailQueueSt.message)}</span>`);
     }
-    if (lastMailQuota) {
+    if (lastMailLog) {
+      mailParts.push(`<span class="muted">to ${esc(lastMailLog.recipient)} · ${esc(formatPragueTs(lastMailLog.sent_at))}</span>`);
+    } else if (lastMailQuota) {
       mailParts.push(`<span class="muted">relay: ${esc(lastMailQuota.sent)} sent on ${esc(lastMailQuota.day)}</span>`);
     }
     const mailCell = mailParts.length ? mailParts.join("<br>") : '<span class="muted">—</span>';
@@ -2027,6 +2044,21 @@ async function handleDashboard(env, url) {
       `<td>${formatTsWithAge(b.uploaded_at, nowMs)}</td></tr>`;
   });
 
+  const loggedMailDays = new Set(mailLogRows.map((m) => `${m.device_id}\0${String(m.sent_at || "").slice(0, 10)}`));
+  const mailRows = [
+    ...mailLogRows.map((m) =>
+      `<tr><td>${esc(m.device_id)}</td><td>${formatTsWithAge(m.sent_at, nowMs)}</td>` +
+      `<td>${esc(m.recipient)}</td><td>${esc(m.subject)}</td><td>${esc(m.provider)}</td></tr>`
+    ),
+    ...mailQuotaRows
+      .filter((m) => !loggedMailDays.has(`${m.device_id}\0${m.day}`))
+      .map((m) =>
+        `<tr><td>${esc(m.device_id)}</td><td>${esc(m.day)}</td>` +
+        `<td class="muted">— (before recipient logging)</td>` +
+        `<td class="muted">${esc(m.sent)} email(s) sent</td><td class="muted">—</td></tr>`
+      ),
+  ];
+
   const grafanaNote = env.GRAFANA_API_KEY && (env.GRAFANA_LOKI_URL || env.GRAFANA_OTLP_URL)
     ? " · Grafana Cloud forwarding active"
     : "";
@@ -2104,8 +2136,8 @@ ${backupRows.join("\n") || '<tr><td colspan="6" class="muted">No backups yet</td
 </table>
 
 <h2>Recent accountant emails (cloud relay)</h2>
-<table><tr><th>device_id</th><th>day</th><th>emails_sent</th></tr>
-${mailQuotaRows.map((m) => row([m.device_id, m.day, m.sent])).join("\n") || '<tr><td colspan="3" class="muted">No relayed emails recorded yet</td></tr>'}
+<table><tr><th>device_id</th><th>sent_at</th><th>recipient</th><th>subject</th><th>provider</th></tr>
+${mailRows.join("\n") || '<tr><td colspan="5" class="muted">No relayed emails recorded yet</td></tr>'}
 </table>
 
 <h2 id="perf">PC &amp; app performance history (last 24h)</h2>
@@ -2298,10 +2330,12 @@ export default {
         }
       }
 
-      // Prune 30-day log & performance metric history so D1 stays tiny.
+      // Prune 30-day log & performance metric history so D1 stays tiny; keep 400 days of mail_log.
       const cutoff30d = new Date(now - 30 * 86400 * 1000).toISOString();
+      const cutoff400d = new Date(now - 400 * 86400 * 1000).toISOString();
       await env.DB.prepare("DELETE FROM device_events WHERE received_at < ?").bind(cutoff30d).run().catch(() => {});
       await env.DB.prepare("DELETE FROM device_metrics WHERE ts < ?").bind(cutoff30d).run().catch(() => {});
+      await env.DB.prepare("DELETE FROM mail_log WHERE sent_at < ?").bind(cutoff400d).run().catch(() => {});
     })());
   },
 };

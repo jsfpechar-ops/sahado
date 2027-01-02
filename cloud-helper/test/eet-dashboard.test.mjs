@@ -420,3 +420,54 @@ test("dashboard stays within Cloudflare D1 free-tier 50-query limit even with 10
   assert.equal(resp.status, 200);
   assert.ok(queries <= 45, `expected <= 45 D1 queries for 10 shops, got ${queries}`);
 });
+
+test("cloud mail relay records recipient, subject, and time on the dashboard and preserves older quota rows", async (t) => {
+  const originalFetch = globalThis.fetch;
+  let nextStatus = 201;
+  globalThis.fetch = async () => new Response(JSON.stringify({ id: "ok" }), { status: nextStatus });
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const env = fakeEnv({
+    DASHBOARD_KEY: "dash-pass",
+    MAIL_FROM: "SAHADO POS <pokladna@seznam.cz>",
+    BREVO_API_KEY: "xkeysib-test",
+  });
+
+  await postJson(env, "shop-01", "/api/health", { version: "0.5.6", mode: "production", health: "ok" });
+  // Historical quota row from an earlier day before mail_log existed.
+  env.db.prepare("INSERT INTO mail_quota (device_id, day, sent) VALUES ('shop-01', '2026-12-01', 1)").run();
+
+  // Failed relay must not be logged as sent.
+  nextStatus = 500;
+  assert.equal((await postJson(env, "shop-01", "/api/mail/send", {
+    to: "ucetni@example.cz",
+    subject: "Failed <report>",
+    text: "body",
+  })).status, 502);
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM mail_log").get().n), 0);
+
+  // Successful relay records recipient, subject, provider, and timestamp.
+  nextStatus = 201;
+  assert.equal((await postJson(env, "shop-01", "/api/mail/send", {
+    to: "ucetni@example.cz",
+    subject: "POS měsíční balíček <2026-12>",
+    text: "body",
+  })).status, 200);
+
+  const html = await (await getDashboard(env)).text();
+  assert.ok(html.includes("to ucetni@example.cz"), "shows latest recipient in Shop overview");
+  assert.ok(html.includes("ucetni@example.cz"), "shows recipient in Recent accountant emails");
+  assert.ok(html.includes("POS měsíční balíček &lt;2026-12&gt;"), "shows escaped subject in Recent accountant emails");
+  assert.ok(html.includes(">brevo<"), "shows email provider");
+  assert.ok(html.includes("2026-12-01") && html.includes("before recipient logging"), "keeps earlier quota-only days");
+
+  // Cron prunes mail_log entries older than 400 days while keeping recent entries.
+  env.db.prepare(
+    "INSERT INTO mail_log (device_id, recipient, subject, provider, sent_at) VALUES ('shop-01', 'old@example.cz', 'Old', 'brevo', '2020-01-01T00:00:00Z')"
+  ).run();
+  const jobs = [];
+  await worker.scheduled({}, env, { waitUntil: (p) => jobs.push(p) });
+  await Promise.all(jobs);
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM mail_log WHERE recipient = 'old@example.cz'").get().n), 0);
+  assert.equal(Number(env.db.prepare("SELECT COUNT(*) AS n FROM mail_log WHERE recipient = 'ucetni@example.cz'").get().n), 1);
+});

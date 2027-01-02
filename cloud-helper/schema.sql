@@ -93,6 +93,15 @@ CREATE TABLE IF NOT EXISTS mail_quota (
   PRIMARY KEY (device_id, day)
 );
 
+CREATE TABLE IF NOT EXISTS mail_log (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  subject   TEXT NOT NULL,
+  provider  TEXT NOT NULL,
+  sent_at   TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS device_diagnostics (
   device_id     TEXT PRIMARY KEY,
   health_level  TEXT NOT NULL DEFAULT 'ok',
@@ -162,3 +171,4 @@ CREATE TABLE IF NOT EXISTS sales_log (
 );
 CREATE INDEX IF NOT EXISTS idx_sales_log_uploaded ON sales_log (device_id, uploaded_at);
 CREATE INDEX IF NOT EXISTS idx_sales_log_uploaded_at ON sales_log (uploaded_at DESC, receipt_no DESC);
+CREATE INDEX IF NOT EXISTS idx_mail_log_sent ON mail_log (sent_at DESC);
