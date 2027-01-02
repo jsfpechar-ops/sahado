@@ -395,6 +395,8 @@ a.topbar-icon-btn { text-decoration: none; }
 .price-error { color: #b00020 !important; font-weight: 700; }
 
 .checkout-cash { display: flex; flex-direction: column; gap: 14px; }
+.cash-denominations { display: flex; flex-direction: column; gap: 14px; }
+.cash-keypad { gap: 6px; }
 .czk-coins { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; justify-items: center; }
 .czk-coin {
   width: 58px; height: 58px; border-radius: 50%; cursor: pointer;
@@ -430,15 +432,30 @@ a.topbar-icon-btn { text-decoration: none; }
 .qr-pad .qr-status.err { color: #b00020; }
 
 .received-bar {
-  display: flex; align-items: center; justify-content: space-between;
-  border-top: 2px solid #cbd5e1; border-bottom: 2px solid #cbd5e1; padding: 10px 4px;
+  display: flex; align-items: center; gap: 8px;
+  border-top: 2px solid #cbd5e1; border-bottom: 2px solid #cbd5e1; padding: 8px 4px;
 }
 .rcv-tool {
   background: #e2e8f0; border: 2px solid #64748b; border-radius: 6px;
-  padding: 7px 14px; min-height: 44px; font-size: .95rem; font-weight: 700; color: #0f172a; cursor: pointer;
+  padding: 7px 12px; min-height: 44px; min-width: 44px; font-size: .95rem; font-weight: 700; color: #0f172a; cursor: pointer; flex: none;
 }
 .rcv-tool:hover { background: #cbd5e1; }
-.rcv-amount { font-size: 2.2rem; font-weight: 800; font-variant-numeric: tabular-nums; color: #0f172a; }
+.rcv-mode-btn { display: inline-flex; align-items: center; justify-content: center; padding: 7px 10px; }
+.rcv-mode-btn.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.rcv-mode-btn.on:hover { background: var(--accent); }
+.rcv-ic { width: 22px; height: 22px; flex: none; }
+.rcv-mid { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: stretch; }
+.rcv-amount {
+  width: 100%; min-width: 80px; min-height: 48px; padding: 2px 8px;
+  border: 2px solid #94a3b8; border-radius: 8px; background: var(--surface);
+  font-size: 2rem; font-weight: 800; font-variant-numeric: tabular-nums; color: #0f172a;
+  text-align: center; box-sizing: border-box;
+}
+.rcv-amount:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px rgba(10, 86, 176, .18); }
+.rcv-parts {
+  font-size: .82rem; font-weight: 700; color: var(--text-secondary);
+  text-align: center; margin-top: 2px; font-variant-numeric: tabular-nums;
+}
 
 .change-strip { display: flex; justify-content: space-between; align-items: baseline; padding: 2px 4px; }
 .change-lbl { font-size: 1.25rem; font-weight: 700; color: #0f172a; letter-spacing: .5px; }
@@ -1054,6 +1071,9 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
 .admin .lang-switch button { width: 48px; height: 44px; padding: 8px 6px; }
 .admin #resend-ym { min-height: 44px; }
 /* Payment on a phone: everything stays inside the screen. */
+@media (max-height: 660px), (max-width: 860px) {
+  .cash-keypad button { min-height: 46px; }
+}
 @media (max-width: 700px) {
   .checkout-body { padding-left: 12px; padding-right: 12px; }
   .checkout-right, .checkout-step { min-width: 0; width: 100%; }
@@ -1062,6 +1082,8 @@ pre.preview { background: #111; color: #7fff9e; padding: 10px; border-radius: 8p
   .czk-coins { gap: 6px; }
   .czk-coin { width: 48px; height: 48px; font-size: 1rem; }
   .czk-notes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .rcv-tool { padding: 6px 8px; }
+  .rcv-amount { font-size: 1.5rem; }
   .checkout-total-lbl { font-size: 1.4rem; }
   .checkout-total-val { font-size: 1.8rem; }
   #qr-pad { flex-wrap: wrap; }

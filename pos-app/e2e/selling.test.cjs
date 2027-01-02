@@ -1937,3 +1937,71 @@ test("labels of goods with an add-on cover neither the name nor the VAT rate, at
     }
   } finally { await own.stop(); }
 });
+
+test("cash payment combines coins and banknotes, lets staff type any amount on keypad or keyboard, and disables Confirm while short", async () => {
+  const { page } = c;
+  await c.add("520");
+  await page.click("#btn-pay");
+  await c.shown("pay-modal");
+  await page.waitForSelector("#pay-confirm:not(.no-tap)");
+
+  // Default: exact amount is prefilled and Confirm is enabled (green).
+  assert.equal(await page.inputValue("#received"), "520,00");
+  assert.equal(await page.isDisabled("#pay-confirm"), false);
+
+  // Tapping 500 is below 520: Confirm becomes disabled (grey), then tapping 50 combines to 550 and re-enables Confirm.
+  await page.click(".note-500");
+  assert.equal(await page.inputValue("#received"), "500,00");
+  assert.equal(await page.isDisabled("#pay-confirm"), true);
+  assert.equal(await page.textContent("#change-lbl"), "JEŠTĚ CHYBÍ");
+  assert.equal(await page.textContent("#change"), "20,00 Kč");
+
+  await page.click(".coin-bi"); // 50 Kč
+  assert.equal(await page.inputValue("#received"), "550,00");
+  assert.equal(await page.textContent("#received-parts"), "500 + 50");
+  assert.equal(await page.isDisabled("#pay-confirm"), false);
+  assert.equal(await page.textContent("#change-lbl"), "VRÁTIT");
+  assert.equal(await page.textContent("#change"), "30,00 Kč");
+
+  // Clear resets to 0 and disables Confirm; tapping 200 twice + 200 again shows 3×200.
+  await page.click("#btn-rcv-clear");
+  assert.equal(await page.inputValue("#received"), "0,00");
+  assert.equal(await page.isDisabled("#pay-confirm"), true);
+  await page.click(".note-200");
+  await page.click(".note-200");
+  await page.click(".note-200");
+  assert.equal(await page.inputValue("#received"), "600,00");
+  assert.equal(await page.textContent("#received-parts"), "3×200");
+  assert.equal(await page.textContent("#change"), "80,00 Kč");
+
+  // Tapping the received field opens the on-screen number keypad so touchscreens can type any custom amount.
+  await page.click("#received");
+  assert.equal(await c.visible("cash-keypad"), true);
+  assert.equal(await c.visible("cash-denominations"), false);
+  for (const k of ["5", "4", "5"]) await page.click(`#cash-keypad button[data-ck="${k}"]`);
+  assert.equal(await page.inputValue("#received"), "545");
+  assert.equal(await page.isDisabled("#pay-confirm"), false);
+  assert.equal(await page.textContent("#change"), "25,00 Kč");
+  await page.click('#cash-keypad button[data-ck="back"]');
+  assert.equal(await page.inputValue("#received"), "54");
+  assert.equal(await page.isDisabled("#pay-confirm"), true);
+
+  // Toggling back to banknotes keeps the typed 54 Kč and lets a 500 banknote add onto it (554 Kč).
+  await page.click("#btn-rcv-keypad");
+  assert.equal(await c.visible("cash-denominations"), true);
+  await page.click(".note-500");
+  assert.equal(await page.inputValue("#received"), "554,00");
+  assert.equal(await page.isDisabled("#pay-confirm"), false);
+  assert.equal(await page.textContent("#change"), "34,00 Kč");
+
+  // Physical keyboard digits also enter a custom amount directly and Enter confirms with the exact change.
+  await page.keyboard.type("600", { delay: 110 });
+  assert.equal(await page.inputValue("#received"), "600");
+  assert.equal(await page.textContent("#change"), "80,00 Kč");
+  await page.keyboard.press("Enter");
+  await c.shown("sale-done");
+  assert.equal(await page.textContent("#done-change-val"), "80,00 Kč");
+  await page.waitForSelector("#pay-modal:not(.no-tap)");
+  await page.click("#done-ok");
+  await page.waitForSelector("#pay-modal", { state: "hidden" });
+});
