@@ -1840,21 +1840,102 @@ const NOTES = [
   { v: 5000, cls: "note-5000" },
 ];
 
+function sanitizeCashInput(raw) {
+  let s = String(raw ?? "").replace(/\./g, ",").replace(/[^\d,]/g, "");
+  const idx = s.indexOf(",");
+  if (idx >= 0) {
+    const intPart = s.slice(0, idx).slice(0, 8);
+    const decPart = s.slice(idx + 1).replace(/,/g, "").slice(0, 2);
+    return `${intPart || "0"},${decPart}`;
+  }
+  return s.replace(/^0+(?=\d)/, "").slice(0, 8);
+}
+
+function parseCashInputHale(raw) {
+  const s = sanitizeCashInput(raw);
+  if (!s) return 0;
+  const [intStr, decStr = ""] = s.split(",");
+  const whole = parseInt(intStr || "0", 10) || 0;
+  const dec = parseInt((decStr + "00").slice(0, 2), 10) || 0;
+  return Math.min(MAX_AMOUNT_HALE, whole * 100 + dec);
+}
+
+function fmtCashEditable(hale) {
+  if (!hale) return "";
+  return hale % 100 === 0 ? String(hale / 100) : fmtPriceInput(hale);
+}
+
+function formatCashParts(parts) {
+  if (!parts || parts.length < 2) return "";
+  const counts = new Map();
+  for (const v of parts) counts.set(v, (counts.get(v) || 0) + 1);
+  return [...counts.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([v, c]) => (c > 1 ? `${c}×${v}` : String(v)))
+    .join(" + ");
+}
+
+function addCashDenom(czk) {
+  const p = state.pendingPay;
+  if (!p || p.method !== "cash" || cartTotalHale() < 0) return;
+  if (!p.tapped) {
+    p.received = 0;
+    p.tapped = true;
+    p.parts = [];
+  }
+  if (p.typed !== null) {
+    // Keep breakdown only when starting from 0; a custom typed base + bill must never show a partial sum.
+    p.parts = p.received === 0 ? [] : null;
+    p.typed = null;
+  }
+  p.received = Math.min(MAX_AMOUNT_HALE, p.received + czk * 100);
+  if (Array.isArray(p.parts)) p.parts.push(czk);
+  p.replaceNext = true;
+  updatePayModal();
+}
+
+function appendCashKey(k) {
+  const p = state.pendingPay;
+  if (!p || p.method !== "cash" || cartTotalHale() < 0) return;
+  let s = p.typed !== null ? p.typed : (p.tapped && p.received > 0 ? fmtCashEditable(p.received) : "");
+  if (k === "back") {
+    s = p.tapped ? s.slice(0, -1) : "";
+    p.replaceNext = false;
+  } else if (k === ",") {
+    if (!p.tapped || p.replaceNext) {
+      s = "0,";
+      p.replaceNext = false;
+    } else if (!s.includes(",")) {
+      s = (s || "0") + ",";
+    }
+  } else if (k >= "0" && k <= "9") {
+    if (!p.tapped || p.replaceNext) {
+      s = k;
+      p.replaceNext = false;
+    } else if (s.includes(",")) {
+      const dec = s.split(",")[1];
+      if (dec.length >= 2) return;
+      s += k;
+    } else {
+      if (s === "0") s = k;
+      else if (s.length < 8) s += k;
+      else return;
+    }
+  }
+  p.tapped = true;
+  p.parts = [];
+  p.typed = s;
+  p.received = parseCashInputHale(s);
+  updatePayModal();
+}
+
 for (const c of COINS) {
   const b = document.createElement("button");
   b.type = "button";
   b.className = "czk-coin " + c.cls;
   b.textContent = String(c.v);
   b.title = `+${c.v} Kč`;
-  b.onclick = () => {
-    if (!state.pendingPay) return;
-    if (!state.pendingPay.tapped) {
-      state.pendingPay.received = 0;
-      state.pendingPay.tapped = true;
-    }
-    state.pendingPay.received += c.v * 100;
-    updatePayModal();
-  };
+  b.onclick = () => addCashDenom(c.v);
   $("czk-coins").appendChild(b);
 }
 for (const n of NOTES) {
@@ -1870,15 +1951,7 @@ for (const n of NOTES) {
   b.appendChild(val);
   b.appendChild(cur);
   b.title = `+${n.v} Kč`;
-  b.onclick = () => {
-    if (!state.pendingPay) return;
-    if (!state.pendingPay.tapped) {
-      state.pendingPay.received = 0;
-      state.pendingPay.tapped = true;
-    }
-    state.pendingPay.received += n.v * 100;
-    updatePayModal();
-  };
+  b.onclick = () => addCashDenom(n.v);
   $("czk-notes").appendChild(b);
 }
 
@@ -2062,8 +2135,16 @@ function showPayModal(method) {
   const chosen = isPayout ? (wanted === "card" ? "card" : "cash") : (wanted === "cash" && cartTotalHale() > CASH_LIMIT_HALE ? "card" : wanted);
   checkoutGen++;
   // Default received = exact total so cashier can tap Confirm immediately for exact cash,
-  // or tap any coin/banknote (first tap starts counting from 0).
-  state.pendingPay = { method: chosen, received: payableHale(chosen), tapped: false };
+  // tap coins/banknotes to add them together, or type their own amount.
+  state.pendingPay = {
+    method: chosen,
+    received: payableHale(chosen),
+    tapped: false,
+    parts: [],
+    typed: null,
+    replaceNext: true,
+    keypadOpen: false,
+  };
   $("pay-total").classList.toggle("is-return", isPayout);
   $("pay-modal").classList.remove("hidden");
   if (!$("toast").classList.contains("err")) $("toast").classList.add("hidden"); // an old note must not cover the amount
@@ -2111,7 +2192,25 @@ function updatePayModal() {
   $("pay-confirm").textContent = p.method === "qr" ? "PENÍZE PŘIŠLY, POTVRDIT"
     : isPayout ? (p.method === "card" ? `Vrátit ${payoutAmount} na kartu` : `Vrátit ${payoutAmount} v hotovosti`)
     : "POTVRDIT PLATBU";
-  $("received").textContent = fmtPriceInput(p.received);
+  const showPad = !!p.keypadOpen;
+  $("cash-denominations").classList.toggle("hidden", showPad);
+  $("cash-keypad").classList.toggle("hidden", !showPad);
+  const modeBtn = $("btn-rcv-keypad");
+  const modeKey = String(showPad);
+  if (modeBtn.dataset.mode !== modeKey) {
+    modeBtn.dataset.mode = modeKey;
+    modeBtn.classList.toggle("on", showPad);
+    modeBtn.setAttribute("aria-pressed", modeKey);
+    const modeLabel = showPad ? "Zpět na bankovky a mince" : "Zadat částku čísly";
+    modeBtn.title = modeLabel;
+    modeBtn.setAttribute("aria-label", modeLabel);
+    modeBtn.querySelector(".rcv-ic-pad").classList.toggle("hidden", showPad);
+    modeBtn.querySelector(".rcv-ic-notes").classList.toggle("hidden", !showPad);
+  }
+  $("received").value = p.typed !== null ? (p.typed || "0,00") : fmtPriceInput(p.received);
+  const partsText = formatCashParts(p.parts);
+  $("received-parts").textContent = partsText;
+  $("received-parts").classList.toggle("hidden", !partsText);
   const ch = p.received - total;
   $("change-lbl").textContent = ch < 0 ? "JEŠTĚ CHYBÍ" : "VRÁTIT";
   $("change").textContent = fmtCzk(Math.abs(ch));
@@ -2260,14 +2359,52 @@ $("btn-exact").onclick = () => {
   if (!state.pendingPay) return;
   state.pendingPay.received = payableHale(state.pendingPay.method);
   state.pendingPay.tapped = false;
+  state.pendingPay.parts = [];
+  state.pendingPay.typed = null;
+  state.pendingPay.replaceNext = true;
   updatePayModal();
 };
 $("btn-rcv-clear").onclick = () => {
   if (!state.pendingPay) return;
   state.pendingPay.received = 0;
   state.pendingPay.tapped = true;
+  state.pendingPay.parts = [];
+  state.pendingPay.typed = "";
+  state.pendingPay.replaceNext = false;
   updatePayModal();
 };
+$("btn-rcv-keypad").onclick = () => {
+  const p = state.pendingPay;
+  if (!p) return;
+  p.keypadOpen = !p.keypadOpen;
+  if (p.keypadOpen && p.typed === null) p.replaceNext = true;
+  updatePayModal();
+};
+$("cash-keypad").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-ck]");
+  if (!b) return;
+  appendCashKey(b.dataset.ck);
+});
+$("received").addEventListener("click", () => {
+  const p = state.pendingPay;
+  if (!p || p.method !== "cash" || cartTotalHale() < 0) return;
+  if (!p.keypadOpen) {
+    p.keypadOpen = true;
+    if (p.typed === null) p.replaceNext = true;
+    updatePayModal();
+  }
+});
+$("received").addEventListener("input", () => {
+  const p = state.pendingPay;
+  if (!p || p.method !== "cash" || cartTotalHale() < 0) return;
+  const clean = sanitizeCashInput($("received").value);
+  p.tapped = true;
+  p.parts = [];
+  p.typed = clean;
+  p.replaceNext = false;
+  p.received = parseCashInputHale(clean);
+  updatePayModal();
+});
 function closePay() {
   $("pay-modal").classList.add("hidden");
   state.pendingPay = null;
@@ -2289,7 +2426,11 @@ function closePay() {
   blockTaps(document.querySelector("main"), 500);
 }
 // A tapped note keeps no focus, so the next Enter or Space confirms instead of adding it again.
-$("cash-pad").addEventListener("mousedown", (e) => { e.preventDefault(); $("pm-cash").focus(); });
+$("cash-pad").addEventListener("mousedown", (e) => {
+  if (e.target.closest("#received")) return;
+  e.preventDefault();
+  $("pm-cash").focus();
+});
 $("pay-cancel").onclick = closePay;
 $("done-ok").onclick = closePay;
 $("pay-confirm").onclick = () => commitSale();
@@ -2918,6 +3059,7 @@ let scanFirstTs = 0;
 let scanLastTs = 0;
 let priceBeforeScan = "";
 let payMethodBeforeScan = null;
+let payReceivedBeforeScan = null;
 let qtyValueBeforeScan = "";
 let qtyReplaceBeforeScan = false;
 
@@ -3017,9 +3159,10 @@ document.addEventListener("keydown", (e) => {
       e.preventDefault();
       state.price = priceBeforeScan;
       syncPriceInput();
-      // Letters inside a barcode (C / K) may have switched the payment method.
-      if (payOpen && state.pendingPay && payMethodBeforeScan) {
-        state.pendingPay.method = payMethodBeforeScan;
+      // Letters or digits inside a barcode (C / K / 0-9) may have changed the payment state.
+      if (payOpen && state.pendingPay) {
+        if (payMethodBeforeScan) state.pendingPay.method = payMethodBeforeScan;
+        if (payReceivedBeforeScan) Object.assign(state.pendingPay, payReceivedBeforeScan);
         updatePayModal();
       }
       routeScan(code);
@@ -3033,13 +3176,22 @@ document.addEventListener("keydown", (e) => {
       scanFirstTs = now;
       priceBeforeScan = state.price;
       payMethodBeforeScan = state.pendingPay ? state.pendingPay.method : null;
+      payReceivedBeforeScan = state.pendingPay
+        ? {
+            received: state.pendingPay.received,
+            tapped: state.pendingPay.tapped,
+            parts: Array.isArray(state.pendingPay.parts) ? [...state.pendingPay.parts] : null,
+            typed: state.pendingPay.typed,
+            replaceNext: state.pendingPay.replaceNext,
+          }
+        : null;
     } else {
       scanBuf += e.key;
     }
     scanLastTs = now;
   }
 
-  // Shortcuts inside the full-screen Payment overlay (C=Cash, K=Card, Enter/Space=Confirm, Esc=Back)
+  // Shortcuts inside the full-screen Payment overlay (C=Cash, K=Card, 0-9/Backspace=cash amount, Enter/Space=Confirm, Esc=Back)
   if (payOpen && (paidSale || saleInFlight)) {
     if (isContinue && ae?.id === "done-print") return;
     if (isContinue || e.key === "Escape") {
@@ -3055,18 +3207,33 @@ document.addEventListener("keydown", (e) => {
       ae.id === "qr-print" ||
       ae.id === "qr-retry" ||
       ae.id === "btn-rcv-clear" ||
+      ae.id === "btn-rcv-keypad" ||
       ae.id === "btn-exact" ||
       ae.classList.contains("czk-coin") ||
       ae.classList.contains("czk-note") ||
+      !!ae.closest("#cash-keypad") ||
       isUnselectedPayMethod
     );
+    const cashTyping = state.pendingPay && state.pendingPay.method === "cash" && cartTotalHale() >= 0;
     if (e.key === "Escape") { $("pay-cancel").click(); e.preventDefault(); }
     else if (e.key === "c" || e.key === "C") { $("pm-cash").click(); $("pm-cash").focus(); e.preventDefault(); }
     else if (e.key === "k" || e.key === "K") { $("pm-card").click(); $("pm-card").focus(); e.preventDefault(); }
-    else if (isContinue && isOwnActionBtn) {
+    else if (cashTyping && !e.ctrlKey && !e.altKey && !e.metaKey && e.key >= "0" && e.key <= "9") {
+      appendCashKey(e.key);
+      e.preventDefault();
+    } else if (cashTyping && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "," || e.key === ".")) {
+      appendCashKey(",");
+      e.preventDefault();
+    } else if (cashTyping && !e.ctrlKey && !e.altKey && !e.metaKey && e.key === "Backspace") {
+      scanBuf = "";
+      appendCashKey("back");
+      e.preventDefault();
+    } else if (isContinue && isOwnActionBtn) {
       // Enter/Space on Zavřít, QR print, cash tender keys, or an unselected payment tab keeps its own button action.
     } else if (isContinue) {
       if (!$("pay-confirm").disabled) $("pay-confirm").click();
+      e.preventDefault();
+    } else if (ae && ae.id === "received" && e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
       e.preventDefault();
     }
     return;

@@ -417,13 +417,38 @@
       <p id="pm-cash-limit" class="pm-cash-limit hidden">Nad 270 000 Kč nelze platit hotově (zákon č. 254/2004 Sb.). Zvolte platbu kartou.</p>
 
       <div id="cash-pad" class="checkout-cash">
-        <div class="czk-coins" id="czk-coins"></div>
-        <div class="czk-notes" id="czk-notes"></div>
+        <div id="cash-denominations" class="cash-denominations">
+          <div class="czk-coins" id="czk-coins"></div>
+          <div class="czk-notes" id="czk-notes"></div>
+        </div>
+        <div class="disc-keypad cash-keypad hidden" id="cash-keypad">
+          <button type="button" data-ck="7">7</button>
+          <button type="button" data-ck="8">8</button>
+          <button type="button" data-ck="9">9</button>
+          <button type="button" data-ck="4">4</button>
+          <button type="button" data-ck="5">5</button>
+          <button type="button" data-ck="6">6</button>
+          <button type="button" data-ck="1">1</button>
+          <button type="button" data-ck="2">2</button>
+          <button type="button" data-ck="3">3</button>
+          <button type="button" data-ck="," class="disc-key-op">,</button>
+          <button type="button" data-ck="0">0</button>
+          <button type="button" data-ck="back" class="disc-key-op" aria-label="Smazat znak">
+            <svg class="qty-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"/><path d="m12 9 6 6"/><path d="m18 9-6 6"/></svg>
+          </button>
+        </div>
 
         <div class="received-bar">
-          <button type="button" id="btn-exact" class="rcv-tool" title="Přesná částka">Přesně</button>
-          <div class="rcv-amount" id="received">0,00</div>
-          <button type="button" id="btn-rcv-clear" class="rcv-tool" title="Vynulovat přijato">✕</button>
+          <div class="received-row">
+            <button type="button" id="btn-exact" class="rcv-tool" title="Přesná částka">Přesně</button>
+            <input type="text" inputmode="none" id="received" class="rcv-amount" value="0,00" aria-label="Přijato v hotovosti" autocomplete="off">
+            <button type="button" id="btn-rcv-keypad" class="rcv-tool rcv-mode-btn" aria-pressed="false" title="Zadat částku čísly" aria-label="Zadat částku čísly">
+              <svg class="rcv-ic rcv-ic-pad" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="3" height="3" rx="0.5"/><rect x="10.5" y="4" width="3" height="3" rx="0.5"/><rect x="17" y="4" width="3" height="3" rx="0.5"/><rect x="4" y="10.5" width="3" height="3" rx="0.5"/><rect x="10.5" y="10.5" width="3" height="3" rx="0.5"/><rect x="17" y="10.5" width="3" height="3" rx="0.5"/><rect x="4" y="17" width="3" height="3" rx="0.5"/><rect x="10.5" y="17" width="3" height="3" rx="0.5"/><rect x="17" y="17" width="3" height="3" rx="0.5"/></svg>
+              <svg class="rcv-ic rcv-ic-notes hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6 12h.01M18 12h.01"/></svg>
+            </button>
+            <button type="button" id="btn-rcv-clear" class="rcv-tool" title="Vynulovat přijato" aria-label="Vynulovat přijato">✕</button>
+          </div>
+          <div class="rcv-parts hidden" id="received-parts" data-noi18n></div>
         </div>
 
         <div class="change-strip">
