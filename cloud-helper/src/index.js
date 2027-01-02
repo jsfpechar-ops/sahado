@@ -310,12 +310,13 @@ async function handleHealth(request, env, deviceId, ctx) {
   await env.DB.prepare(
     `INSERT INTO health
        (device_id, version, mode, outbox_pending, outbox_retry,
-        outbox_waiting_for_cert, last_pok, cert_days_left, ts, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        outbox_waiting_for_cert, outbox_failed, last_pok, cert_days_left, ts, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(device_id) DO UPDATE SET
        version = excluded.version, mode = excluded.mode,
        outbox_pending = excluded.outbox_pending, outbox_retry = excluded.outbox_retry,
        outbox_waiting_for_cert = excluded.outbox_waiting_for_cert,
+       outbox_failed = excluded.outbox_failed,
        last_pok = excluded.last_pok, cert_days_left = excluded.cert_days_left,
        ts = excluded.ts, updated_at = excluded.updated_at`
   ).bind(
@@ -325,6 +326,7 @@ async function handleHealth(request, env, deviceId, ctx) {
     body.outbox_pending ?? 0,
     body.outbox_retry ?? 0,
     body.outbox_waiting_for_cert ?? 0,
+    body.outbox_failed ?? 0,
     body.last_pok ?? null,
     body.cert_days_left ?? null,
     typeof body.ts === "string" ? body.ts : now,
@@ -1302,6 +1304,143 @@ function formatUptime(secs) {
   return `${m}m`;
 }
 
+const PRAGUE_FMT = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Europe/Prague",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+const PRAGUE_DATE_FMT = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Europe/Prague",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+function pragueDateYmd(ms = Date.now()) {
+  if (!Number.isFinite(ms)) return "";
+  return PRAGUE_DATE_FMT.format(new Date(ms));
+}
+
+function formatPragueTs(iso) {
+  if (typeof iso !== "string" || !iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return PRAGUE_FMT.format(new Date(ms));
+}
+
+function formatAge(iso, nowMs = Date.now()) {
+  if (typeof iso !== "string" || !iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const secs = Math.floor((nowMs - ms) / 1000);
+  if (secs < 60) return "just now";
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+function formatCzk(hale) {
+  if (typeof hale !== "number" || !Number.isFinite(hale)) return "—";
+  return hale % 100 === 0 ? `${hale / 100} Kč` : `${(hale / 100).toFixed(2)} Kč`;
+}
+
+function formatBytes(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function parseEetReceipt(row) {
+  let rec = null;
+  try {
+    rec = JSON.parse(row.record || "{}");
+  } catch {
+    rec = null;
+  }
+  const sale = Array.isArray(rec?.sales) && rec.sales.length > 0 ? rec.sales[0] : null;
+  const outboxes = Array.isArray(rec?.eet_outbox) ? rec.eet_outbox : [];
+  const outbox = outboxes.length > 0 ? outboxes[outboxes.length - 1] : null;
+  const pok = String(outbox?.pok_code || sale?.pok_code || "").trim();
+  const status = typeof outbox?.status === "string" && outbox.status.trim()
+    ? outbox.status.trim()
+    : (pok ? "sent" : "pending");
+  const sentAt = typeof outbox?.sent_at === "string" ? outbox.sent_at.trim() : "";
+  const saleTs = typeof sale?.ts === "string" ? sale.ts.trim() : "";
+  const totalHale = typeof sale?.total_hale === "number" && Number.isFinite(sale.total_hale) ? sale.total_hale : null;
+  const dph21Hale = typeof sale?.dph21_hale === "number" && Number.isFinite(sale.dph21_hale) ? sale.dph21_hale : 0;
+  const dph12Hale = typeof sale?.dph12_hale === "number" && Number.isFinite(sale.dph12_hale) ? sale.dph12_hale : 0;
+  const isStorno = Number(sale?.is_storno || 0) === 1;
+  const isQr = Number(sale?.is_qr || 0) === 1;
+  const paymentMethod = typeof sale?.payment_method === "string" ? sale.payment_method.trim() : "";
+  const attempts = typeof outbox?.attempts === "number" && Number.isFinite(outbox.attempts) ? outbox.attempts : null;
+  const lastError = typeof outbox?.last_error === "string" ? outbox.last_error.trim() : "";
+  const resolutionNote = typeof outbox?.resolution_note === "string" ? outbox.resolution_note.trim() : "";
+  return {
+    device_id: row.device_id,
+    mode: row.mode || "",
+    receipt_no: row.receipt_no,
+    uploaded_at: row.uploaded_at || "",
+    sale_ts: saleTs,
+    total_hale: totalHale,
+    vat_hale: dph21Hale + dph12Hale,
+    payment_method: paymentMethod,
+    is_qr: isQr,
+    is_storno: isStorno,
+    status,
+    sent_at: sentAt,
+    pok_code: pok,
+    attempts,
+    last_error: lastError,
+    resolution_note: resolutionNote,
+  };
+}
+
+function eetReceiptStatusMeta(status) {
+  switch (status) {
+    case "sent": return { label: "sent (confirmed)", cls: "ok" };
+    case "pending": return { label: "pending", cls: "warn" };
+    case "retry": return { label: "retrying", cls: "warn" };
+    case "waiting_for_cert": return { label: "waiting_for_cert", cls: "err" };
+    case "failed": return { label: "failed (rejected)", cls: "err" };
+    case "resolved": return { label: "resolved", cls: "muted" };
+    default: return { label: status || "—", cls: "muted" };
+  }
+}
+
+function formatTsCell(iso) {
+  if (!iso) return '<span class="muted">—</span>';
+  const formatted = formatPragueTs(iso);
+  return `<span title="${esc(iso)}">${esc(formatted)}</span>`;
+}
+
+function formatTsWithAge(iso, nowMs) {
+  if (!iso) return '<span class="muted">—</span>';
+  const formatted = formatPragueTs(iso);
+  const age = formatAge(iso, nowMs);
+  return age
+    ? `<span title="${esc(iso)}">${esc(formatted)}</span> <span class="muted">(${esc(age)})</span>`
+    : `<span title="${esc(iso)}">${esc(formatted)}</span>`;
+}
+
+function backupLastReceipt(manifestJson) {
+  if (!manifestJson) return null;
+  try {
+    const m = JSON.parse(manifestJson);
+    return Number.isInteger(m?.last_receipt_no) ? m.last_receipt_no : null;
+  } catch {
+    return null;
+  }
+}
+
 function renderSparkline(values, { min = 0, max = null, color = "#60a5fa", width = 140, height = 26 } = {}) {
   const pts = values.filter((v) => typeof v === "number" && Number.isFinite(v));
   if (pts.length < 2) return '<span class="muted">—</span>';
@@ -1318,12 +1457,19 @@ function renderSparkline(values, { min = 0, max = null, color = "#60a5fa", width
 }
 
 async function handleDashboard(env, url) {
+  const nowMs = Date.now();
+  const todayPrague = pragueDateYmd(nowMs);
+  const monthPrefix = todayPrague.slice(0, 7);
+  const monthStart = `${monthPrefix}-01`;
   const filterDevice = url?.searchParams?.get("device")?.trim() || "";
   const filterLevel = url?.searchParams?.get("level")?.trim() || "";
+  const filterEet = url?.searchParams?.get("eet")?.trim() || "";
+
   const [devices, sales, backups, alerts] = await Promise.all([
     env.DB.prepare(
       `SELECT d.device_id, d.last_seen, h.version, h.mode, h.cert_days_left,
-              h.outbox_pending, h.outbox_retry, h.outbox_waiting_for_cert
+              h.outbox_pending, h.outbox_retry, h.outbox_waiting_for_cert,
+              h.outbox_failed, h.last_pok, h.updated_at AS health_updated_at
        FROM devices d LEFT JOIN health h ON h.device_id = d.device_id
        ORDER BY d.last_seen DESC`
     ).all(),
@@ -1332,13 +1478,19 @@ async function handleDashboard(env, url) {
        FROM sales_summary ORDER BY date DESC, device_id LIMIT 50`
     ).all(),
     env.DB.prepare(
-      "SELECT device_id, name, size_bytes, uploaded_at FROM backups ORDER BY uploaded_at DESC LIMIT 50"
+      `SELECT device_id, name, size_bytes, uploaded_at, mode, manifest_json
+       FROM backups ORDER BY uploaded_at DESC LIMIT 50`
     ).all(),
     env.DB.prepare(
       "SELECT device_id, kind, detail, created_at FROM alerts WHERE acknowledged = 0 ORDER BY created_at DESC LIMIT 50"
     ).all(),
   ]);
+
   let diagRows = [];
+  let mtdSummaryRows = [];
+  let latestBackupRows = [];
+  let mailQuotaRows = [];
+  let todaySalesRows = [];
   try {
     const diag = await env.DB.prepare(
       `SELECT device_id, health_level, lowspec, ram_mb, has_rollback, statuses_json, events_json, updated_at
@@ -1346,13 +1498,55 @@ async function handleDashboard(env, url) {
     ).all();
     diagRows = diag.results ?? [];
   } catch (_) {}
+  try {
+    const mtd = await env.DB.prepare(
+      `SELECT device_id,
+              COALESCE(SUM(receipts), 0) AS receipts,
+              COALESCE(SUM(gross_czk), 0) AS gross_czk,
+              COALESCE(SUM(cash_czk), 0) AS cash_czk,
+              COALESCE(SUM(card_czk), 0) AS card_czk,
+              COALESCE(SUM(storno_czk), 0) AS storno_czk,
+              COALESCE(SUM(vat_czk), 0) AS vat_czk
+       FROM sales_summary
+       WHERE date >= ? AND date < ?
+       GROUP BY device_id`
+    ).bind(monthStart, todayPrague).all();
+    mtdSummaryRows = mtd.results ?? [];
+  } catch (_) {}
+  try {
+    const lb = await env.DB.prepare(
+      `SELECT b.device_id, b.name, b.size_bytes, b.uploaded_at, b.mode, b.manifest_json
+       FROM backups b
+       INNER JOIN (SELECT device_id, MAX(id) AS max_id FROM backups GROUP BY device_id) latest
+         ON latest.max_id = b.id`
+    ).all();
+    latestBackupRows = lb.results ?? [];
+  } catch (_) {}
+  try {
+    const mq = await env.DB.prepare(
+      "SELECT device_id, day, sent FROM mail_quota ORDER BY day DESC, device_id LIMIT 30"
+    ).all();
+    mailQuotaRows = mq.results ?? [];
+  } catch (_) {}
+  try {
+    // 30h lookback comfortably covers the entire Prague calendar day across DST transitions.
+    const since30h = new Date(nowMs - 30 * 3600 * 1000).toISOString();
+    const tsRows = await env.DB.prepare(
+      `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log
+       WHERE mode = 'production' AND uploaded_at >= ?
+       ORDER BY uploaded_at DESC, receipt_no DESC LIMIT 1000`
+    ).bind(since30h).all();
+    todaySalesRows = (tsRows.results ?? []).map(parseEetReceipt);
+  } catch (_) {}
 
   // Per register, not per fleet: a global row cap would cut off the newest hours of every
   // register. The chart keeps at most one sample per 5 minutes (288 in 24 h) and the latest
   // reading is queried on its own, so it is always the register's actual newest sample.
-  const since24h = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const since24hMs = nowMs - 24 * 3600 * 1000;
+  const since24h = new Date(since24hMs).toISOString();
   const METRIC_BUCKET_SECS = 300;
   const metricsByDevice = new Map();
+  const eetReceiptsByDevice = new Map();
   for (const d of devices.results ?? []) {
     try {
       const series = await env.DB.prepare(
@@ -1370,7 +1564,35 @@ async function handleDashboard(env, url) {
       ).bind(d.device_id, since24h).first();
       metricsByDevice.set(d.device_id, { series: series.results ?? [], latest: latest ?? null });
     } catch (_) {}
+    try {
+      const eetRes = d.mode
+        ? await env.DB.prepare(
+            `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log
+             WHERE device_id = ? AND mode = ? ORDER BY uploaded_at DESC, receipt_no DESC LIMIT 50`
+          ).bind(d.device_id, d.mode).all()
+        : await env.DB.prepare(
+            `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log
+             WHERE device_id = ? ORDER BY uploaded_at DESC, receipt_no DESC LIMIT 50`
+          ).bind(d.device_id).all();
+      eetReceiptsByDevice.set(d.device_id, (eetRes.results ?? []).map(parseEetReceipt));
+    } catch (_) {}
   }
+
+  let recentEetReceipts = [];
+  try {
+    const eetLimit = filterEet === "unconfirmed" ? 200 : 50;
+    const eetSql =
+      `SELECT device_id, mode, receipt_no, record, uploaded_at FROM sales_log` +
+      (filterDevice ? ` WHERE device_id = ?` : "") +
+      ` ORDER BY uploaded_at DESC, receipt_no DESC LIMIT ${eetLimit}`;
+    const eetQuery = filterDevice
+      ? env.DB.prepare(eetSql).bind(filterDevice)
+      : env.DB.prepare(eetSql);
+    const parsed = ((await eetQuery.all()).results ?? []).map(parseEetReceipt);
+    recentEetReceipts = filterEet === "unconfirmed"
+      ? parsed.filter((r) => r.status !== "sent" && r.status !== "resolved").slice(0, 50)
+      : parsed;
+  } catch (_) {}
 
   let historyEvents = [];
   try {
@@ -1387,8 +1609,47 @@ async function handleDashboard(env, url) {
   } catch (_) {}
 
   const diagById = new Map(diagRows.map((r) => [r.device_id, r]));
+  const mtdById = new Map(mtdSummaryRows.map((r) => [r.device_id, r]));
+  const latestBackupById = new Map(latestBackupRows.map((r) => [r.device_id, r]));
+  const latestMailById = new Map();
+  for (const m of mailQuotaRows) {
+    if (!latestMailById.has(m.device_id)) latestMailById.set(m.device_id, m);
+  }
+
+  // Live running totals for today (Prague local date) in production mode per shop.
+  const todayById = new Map();
+  const tsMs = (s) => {
+    const t = Date.parse(s || "");
+    return Number.isFinite(t) ? t : -Infinity;
+  };
+  for (const r of todaySalesRows) {
+    const saleMs = Date.parse(r.sale_ts || r.uploaded_at || "");
+    if (!Number.isFinite(saleMs) || pragueDateYmd(saleMs) !== todayPrague) continue;
+    let t = todayById.get(r.device_id);
+    if (!t) {
+      t = {
+        receipts: 0, gross_hale: 0, cash_hale: 0, card_hale: 0, qr_hale: 0,
+        storno_hale: 0, vat_hale: 0, confirmed: 0, unconfirmed: 0, last_sale_ts: "",
+      };
+      todayById.set(r.device_id, t);
+    }
+    const hale = r.total_hale ?? 0;
+    t.receipts += 1;
+    t.gross_hale += hale;
+    if (r.payment_method === "cash") t.cash_hale += hale;
+    else if (r.payment_method === "card") t.card_hale += hale;
+    if (r.is_qr) t.qr_hale += hale;
+    if (r.is_storno) t.storno_hale += -hale;
+    t.vat_hale += r.vat_hale || 0;
+    if (r.status === "sent") t.confirmed += 1;
+    else if (r.status !== "resolved") t.unconfirmed += 1;
+    const candidateTs = r.sale_ts || r.uploaded_at;
+    if (tsMs(candidateTs) > tsMs(t.last_sale_ts)) t.last_sale_ts = candidateTs;
+  }
+
   const parseArr = (s) => { try { const v = JSON.parse(s || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
   const lvlCls = (l) => (l === "error" ? "err" : l === "warn" ? "warn" : "ok");
+  const toCzk = (hale) => Math.round((hale || 0) / 100);
 
   const row = (cells) => `<tr>${cells.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`;
   const statusRows = [];
@@ -1398,14 +1659,14 @@ async function handleDashboard(env, url) {
       statusRows.push(
         `<tr><td>${esc(r.device_id)}</td><td>${esc(s.key)}</td>` +
         `<td class="${lvlCls(s.level)}"><b>${esc(s.level)}</b></td>` +
-        `<td>${esc(s.code || "—")}</td><td>${esc(s.message)}</td><td>${esc(s.updated_at)}</td></tr>`
+        `<td>${esc(s.code || "—")}</td><td>${esc(s.message)}</td><td>${formatTsCell(s.updated_at)}</td></tr>`
       );
     }
   }
   if (historyEvents.length > 0) {
     for (const e of historyEvents) {
       logRows.push(
-        `<tr><td>${esc(e.device_id)}</td><td>${esc(e.ts)}</td>` +
+        `<tr><td>${esc(e.device_id)}</td><td>${formatTsCell(e.ts)}</td>` +
         `<td class="${lvlCls(e.level)}"><b>${esc(e.level)}</b></td>` +
         `<td>${esc(e.code)}</td><td>${esc(e.subsystem)}</td><td>${esc(e.message)}</td></tr>`
       );
@@ -1414,7 +1675,7 @@ async function handleDashboard(env, url) {
     for (const r of diagRows) {
       for (const e of parseArr(r.events_json)) {
         logRows.push(
-          `<tr><td>${esc(r.device_id)}</td><td>${esc(e.ts)}</td>` +
+          `<tr><td>${esc(r.device_id)}</td><td>${formatTsCell(e.ts)}</td>` +
           `<td class="${lvlCls(e.level)}"><b>${esc(e.level)}</b></td>` +
           `<td>${esc(e.code)}</td><td>${esc(e.subsystem)}</td><td>${esc(e.message)}</td></tr>`
         );
@@ -1423,13 +1684,295 @@ async function handleDashboard(env, url) {
   }
 
   const deviceIds = (devices.results ?? []).map((d) => d.device_id);
+  const qs = (params) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) if (v) p.set(k, v);
+    const s = p.toString();
+    return s ? `/?${s}` : "/";
+  };
   const filterLinks = [
-    `<a href="/" class="${!filterDevice && !filterLevel ? "active" : ""}">All</a>`,
-    `<a href="/?level=error${filterDevice ? `&device=${encodeURIComponent(filterDevice)}` : ""}" class="${filterLevel === "error" ? "active" : ""}">Errors only</a>`,
+    `<a href="${esc(qs({ eet: filterEet }))}" class="${!filterDevice && !filterLevel ? "active" : ""}">All</a>`,
+    `<a href="${esc(qs({ device: filterDevice, level: "error", eet: filterEet }))}" class="${filterLevel === "error" ? "active" : ""}">Errors only</a>`,
     ...deviceIds.map((id) =>
-      `<a href="/?device=${encodeURIComponent(id)}${filterLevel ? `&level=${encodeURIComponent(filterLevel)}` : ""}" class="${filterDevice === id ? "active" : ""}">${esc(id)}</a>`
+      `<a href="${esc(qs({ device: id, level: filterLevel, eet: filterEet }))}" class="${filterDevice === id ? "active" : ""}">${esc(id)}</a>`
     ),
   ].join(" ");
+  const eetFilterLinks = [
+    `<a href="${esc(qs({ level: filterLevel }))}" class="${!filterDevice && !filterEet ? "active" : ""}">All</a>`,
+    `<a href="${esc(qs({ device: filterDevice, level: filterLevel, eet: "unconfirmed" }))}" class="${filterEet === "unconfirmed" ? "active" : ""}">Unconfirmed only</a>`,
+    ...deviceIds.map((id) =>
+      `<a href="${esc(qs({ device: id, level: filterLevel, eet: filterEet }))}" class="${filterDevice === id ? "active" : ""}">${esc(id)}</a>`
+    ),
+  ].join(" ");
+
+  // Compute per-device EET summary once so both Shop overview and EET section stay consistent.
+  const eetSummaryById = new Map();
+  const eetDeviceRows = (devices.results ?? []).map((d) => {
+    const dg = diagById.get(d.device_id);
+    const statuses = parseArr(dg?.statuses_json);
+    const byKey = (k) => statuses.find((s) => s && s.key === k) ?? null;
+    const signerSt = byKey("eet_signer");
+    const warningSt = byKey("eet_warning");
+    const oldestSt = byKey("eet_oldest_unconfirmed");
+    const failedSt = byKey("eet_failed");
+    const renewalSt = byKey("eet_renewal");
+
+    const pending = d.outbox_pending ?? 0;
+    const retry = d.outbox_retry ?? 0;
+    const waiting = d.outbox_waiting_for_cert ?? 0;
+    const failed = d.outbox_failed ?? 0;
+    const list = eetReceiptsByDevice.get(d.device_id) ?? [];
+    const confirmed = list.filter((r) => r.status === "sent");
+    const confirmed24h = confirmed.filter((r) => {
+      const t = Date.parse(r.sent_at || r.uploaded_at);
+      return Number.isFinite(t) && t >= since24hMs;
+    }).length;
+    const latestConfirmed = confirmed.reduce((best, r) => {
+      if (!best) return r;
+      const a = tsMs(r.sent_at || r.uploaded_at);
+      const b = tsMs(best.sent_at || best.uploaded_at);
+      return a > b ? r : best;
+    }, null);
+
+    const healthPok = typeof d.last_pok === "string" ? d.last_pok.trim() : "";
+    const healthNewer = healthPok && (!latestConfirmed?.pok_code ||
+      (healthPok !== latestConfirmed.pok_code && tsMs(d.health_updated_at) > tsMs(latestConfirmed.uploaded_at)));
+    const effectivePok = healthNewer ? healthPok : (latestConfirmed?.pok_code || healthPok);
+    const lastConfirmedAt = healthNewer ? "" : (latestConfirmed?.sent_at || latestConfirmed?.uploaded_at || "");
+
+    let stateText = "—";
+    let stateCls = "muted";
+    const hasSignal = d.version != null || d.mode != null || Boolean(effectivePok) || list.length > 0;
+    if (hasSignal) {
+      if (failed > 0 || failedSt?.level === "error") {
+        stateText = failed > 0 ? `BLOCKED (${failed} rejected)` : "BLOCKED (rejected)";
+        stateCls = "err";
+      } else if (waiting > 0) {
+        stateText = `BLOCKED (${waiting} waiting for cert)`;
+        stateCls = "err";
+      } else if (signerSt?.level === "error") {
+        stateText = "BLOCKED (cert error)";
+        stateCls = "err";
+      } else if (oldestSt?.level === "error") {
+        stateText = "DELAYED (>42h unconfirmed)";
+        stateCls = "err";
+      } else if (retry > 0) {
+        stateText = `RETRYING (${retry} retrying)`;
+        stateCls = "warn";
+      } else if (pending > 0) {
+        stateText = `SENDING (${pending} pending)`;
+        stateCls = "warn";
+      } else if (warningSt?.level && warningSt.level !== "ok") {
+        stateText = d.mode === "playground" ? "RECEIVING (test · warning)" : "RECEIVING (warning)";
+        stateCls = "warn";
+      } else if (effectivePok) {
+        stateText = d.mode === "playground" ? "RECEIVING (test)" : "RECEIVING";
+        stateCls = "ok";
+      } else {
+        stateText = d.mode === "playground" ? "READY (test · no receipts yet)" : "READY (no receipts yet)";
+        stateCls = "ok";
+      }
+    }
+    eetSummaryById.set(d.device_id, { stateText, stateCls, effectivePok, lastConfirmedAt, pending, retry, failed, waiting });
+
+    const modeCls = d.mode === "playground" ? "warn" : "";
+    const confirmedCell = list.length > 0
+      ? esc(`${confirmed24h} in 24h (${confirmed.length}/${list.length} recent)`)
+      : '<span class="muted">—</span>';
+    const notes = [];
+    if (d.cert_days_left != null) notes.push(`cert ${d.cert_days_left}d left`);
+    if (signerSt?.message) notes.push(signerSt.message);
+    if (renewalSt?.message && renewalSt.level !== "ok") notes.push(renewalSt.message);
+    if (oldestSt?.message && oldestSt.level !== "ok") notes.push(oldestSt.message);
+    if (warningSt?.message && warningSt.level !== "ok") notes.push(warningSt.message);
+    const numCell = (n, cls) => n > 0 ? `<td class="${cls}"><b>${n}</b></td>` : `<td>${n}</td>`;
+
+    return `<tr><td>${esc(d.device_id)}</td>` +
+      `<td class="${modeCls}">${esc(d.mode || "—")}</td>` +
+      `<td class="${stateCls}"><b>${esc(stateText)}</b></td>` +
+      `<td>${confirmedCell}</td>` +
+      numCell(pending, "warn") +
+      numCell(retry, "warn") +
+      numCell(failed, "err") +
+      numCell(waiting, "err") +
+      `<td>${formatTsWithAge(lastConfirmedAt, nowMs)}</td>` +
+      `<td class="mono">${effectivePok ? esc(effectivePok) : '<span class="muted">—</span>'}</td>` +
+      `<td>${notes.length ? esc(notes.join(" · ")) : '<span class="muted">—</span>'}</td></tr>`;
+  });
+
+  const shopOverviewRows = (devices.results ?? []).map((d) => {
+    const dg = diagById.get(d.device_id);
+    const lm = metricsByDevice.get(d.device_id)?.latest ?? null;
+    const statuses = parseArr(dg?.statuses_json);
+    const byKey = (k) => statuses.find((s) => s && s.key === k) ?? null;
+
+    const h = dg?.health_level || "—";
+    const modeCls = d.mode === "playground" ? "warn" : "";
+    const rb = dg ? (dg.has_rollback ? "rollback ready" : "no rollback") : "";
+    const modeVersion = [
+      d.mode ? `<span class="${modeCls}"><b>${esc(d.mode)}</b></span>` : '<span class="muted">—</span>',
+      d.version ? `v${esc(d.version)}` : "",
+      rb ? `<span class="muted">${esc(rb)}</span>` : "",
+    ].filter(Boolean).join(" · ");
+
+    const eet = eetSummaryById.get(d.device_id) ?? { stateText: "—", stateCls: "muted" };
+    const certNote = d.cert_days_left != null
+      ? `<br><span class="${d.cert_days_left < 14 ? "err" : "muted"}">cert ${esc(d.cert_days_left)}d left</span>`
+      : "";
+
+    const today = todayById.get(d.device_id);
+    const todayCell = today
+      ? `<b>${esc(today.receipts)}</b> · ${esc(formatCzk(today.gross_hale))}` +
+        `<br><span class="muted">cash ${esc(toCzk(today.cash_hale))} · card ${esc(toCzk(today.card_hale))}` +
+        `${today.qr_hale ? ` (QR ${esc(toCzk(today.qr_hale))})` : ""} Kč</span>`
+      : (lm?.sales_today != null
+        ? `${esc(lm.sales_today)} receipts <span class="muted">(count only)</span>`
+        : '<span class="muted">0 receipts</span>');
+
+    // Hardware summary (printer, cash drawer, customer display)
+    const hwEntries = [
+      ["printer", byKey("hw_printer")],
+      ["drawer", byKey("hw_drawer")],
+      ["display", byKey("hw_pole")],
+      ["hardware", byKey("hardware")],
+    ].filter(([, s]) => s);
+    let hwCell = '<span class="muted">—</span>';
+    if (hwEntries.length > 0) {
+      const bad = hwEntries.filter(([, s]) => s.level && s.level !== "ok");
+      if (bad.length === 0) {
+        hwCell = `<span class="ok"><b>OK</b></span> <span class="muted">(${esc(hwEntries.map(([n]) => n).join(", "))})</span>`;
+      } else {
+        const cls = bad.some(([, s]) => s.level === "error") ? "err" : "warn";
+        hwCell = `<span class="${cls}"><b>${esc(bad.map(([n, s]) => `${n}: ${s.message || s.level}`).join(" · "))}</b></span>`;
+      }
+    }
+
+    // Backups & weekly restore test
+    const lb = latestBackupById.get(d.device_id);
+    const backupTestSt = byKey("backup_test");
+    const lastBackupSt = byKey("last_backup");
+    const backupSizeSt = byKey("backup_size");
+    const archiveSt = byKey("cloud_archive");
+    const backupParts = [];
+    if (lb) {
+      const age = formatAge(lb.uploaded_at, nowMs);
+      const stale = Number.isFinite(Date.parse(lb.uploaded_at)) && (nowMs - Date.parse(lb.uploaded_at)) > 36 * 3600 * 1000;
+      const modeTag = lb.mode === "playground" ? " (test)" : "";
+      backupParts.push(`<span class="${stale ? "warn" : ""}" title="${esc(lb.name)}">${esc(age || formatPragueTs(lb.uploaded_at))} · ${esc(formatBytes(lb.size_bytes))}${esc(modeTag)}</span>`);
+    }
+    if (lastBackupSt && lastBackupSt.level !== "ok") {
+      backupParts.push(`<span class="${lvlCls(lastBackupSt.level)}">${esc(lastBackupSt.message)}</span>`);
+    }
+    if (backupTestSt) {
+      backupParts.push(`<span class="${lvlCls(backupTestSt.level)}"><b>${backupTestSt.level === "ok" ? "restore OK" : "restore FAIL"}</b>${backupTestSt.level !== "ok" && backupTestSt.message ? `: ${esc(backupTestSt.message)}` : ""}</span>`);
+    }
+    if (backupSizeSt && backupSizeSt.level !== "ok") {
+      backupParts.push(`<span class="${lvlCls(backupSizeSt.level)}">${esc(backupSizeSt.message)}</span>`);
+    }
+    if (archiveSt && archiveSt.level !== "ok") {
+      backupParts.push(`<span class="${lvlCls(archiveSt.level)}">${esc(archiveSt.message)}</span>`);
+    }
+    const backupCell = backupParts.length ? backupParts.join("<br>") : '<span class="muted">—</span>';
+
+    // Accountant email status (last_mail + mail_queue + cloud relay quota)
+    const mailQueueSt = byKey("mail_queue");
+    const lastMailSt = byKey("last_mail");
+    const lastMailQuota = latestMailById.get(d.device_id);
+    const mailParts = [];
+    if (mailQueueSt && mailQueueSt.level !== "ok") {
+      mailParts.push(`<span class="${lvlCls(mailQueueSt.level)}"><b>${esc(mailQueueSt.message)}</b></span>`);
+    }
+    if (lastMailSt) {
+      const when = lastMailSt.updated_at ? ` (${formatPragueTs(lastMailSt.updated_at)})` : "";
+      mailParts.push(`<span class="${lvlCls(lastMailSt.level)}">${esc(lastMailSt.message)}${esc(when)}</span>`);
+    } else if (mailQueueSt && mailQueueSt.level === "ok") {
+      mailParts.push(`<span class="ok">${esc(mailQueueSt.message)}</span>`);
+    }
+    if (lastMailQuota) {
+      mailParts.push(`<span class="muted">relay: ${esc(lastMailQuota.sent)} sent on ${esc(lastMailQuota.day)}</span>`);
+    }
+    const mailCell = mailParts.length ? mailParts.join("<br>") : '<span class="muted">—</span>';
+
+    // Clock & PC health
+    const clockSt = byKey("clock");
+    const ramTotal = dg?.ram_mb ?? lm?.ram_total_mb;
+    const ram = ramTotal
+      ? (lm?.ram_avail_mb != null
+        ? `${lm.ram_avail_mb} MB free / ${(ramTotal / 1024).toFixed(1)} GB${dg?.lowspec ? " (low)" : ""}`
+        : `${(ramTotal / 1024).toFixed(1)} GB${dg?.lowspec ? " (low)" : ""}`)
+      : "";
+    const rss = lm?.process_rss_mb != null ? `RSS ${lm.process_rss_mb} MB` : "";
+    const up = lm?.uptime_secs != null ? `up ${formatUptime(lm.uptime_secs)}` : "";
+    const pcParts = [];
+    if (clockSt && clockSt.level !== "ok") {
+      pcParts.push(`<span class="${lvlCls(clockSt.level)}"><b>${esc(clockSt.message)}</b></span>`);
+    }
+    const pcMeta = [ram, rss, up].filter(Boolean).join(" · ");
+    if (pcMeta) pcParts.push(`<span class="muted">${esc(pcMeta)}</span>`);
+    const pcCell = pcParts.length ? pcParts.join("<br>") : '<span class="muted">—</span>';
+
+    return `<tr><td><b>${esc(d.device_id)}</b></td>` +
+      `<td><span class="${lvlCls(h)}"><b>${esc(h)}</b></span><br>${formatTsWithAge(d.last_seen, nowMs)}</td>` +
+      `<td>${modeVersion}</td>` +
+      `<td><span class="${eet.stateCls}"><b>${esc(eet.stateText)}</b></span>${certNote}</td>` +
+      `<td>${todayCell}</td>` +
+      `<td>${hwCell}</td>` +
+      `<td>${backupCell}</td>` +
+      `<td>${mailCell}</td>` +
+      `<td>${pcCell}</td></tr>`;
+  });
+
+  const eetReceiptRows = recentEetReceipts.map((r) => {
+    const st = eetReceiptStatusMeta(r.status);
+    const receiptLabel = r.is_storno ? `#${r.receipt_no} (storno)` : `#${r.receipt_no}`;
+    const payment = r.is_qr ? "QR" : (r.payment_method || "—");
+    const detail = r.status === "resolved"
+      ? (r.resolution_note || "resolved")
+      : (r.last_error || (r.status === "pending" ? "queued to send" : ""));
+    const modeCls = r.mode === "playground" ? "warn" : "";
+    return `<tr><td>${esc(r.device_id)}</td>` +
+      `<td class="${modeCls}">${esc(r.mode || "—")}</td>` +
+      `<td>${esc(receiptLabel)}</td>` +
+      `<td>${formatTsCell(r.sale_ts || r.uploaded_at)}</td>` +
+      `<td>${esc(payment)}</td>` +
+      `<td>${esc(formatCzk(r.total_hale))}</td>` +
+      `<td class="${st.cls}"><b>${esc(st.label)}</b></td>` +
+      `<td>${formatTsWithAge(r.sent_at, nowMs)}</td>` +
+      `<td class="mono">${r.pok_code ? esc(r.pok_code) : '<span class="muted">—</span>'}</td>` +
+      `<td>${r.attempts != null ? esc(r.attempts) : '<span class="muted">—</span>'}</td>` +
+      `<td>${detail ? esc(detail) : '<span class="muted">—</span>'}</td></tr>`;
+  });
+
+  const todayAndMonthRows = deviceIds.map((id) => {
+    const t = todayById.get(id);
+    const m = mtdById.get(id);
+    const todayReceipts = t?.receipts ?? 0;
+    const todayGross = toCzk(t?.gross_hale ?? 0);
+    const todayCash = toCzk(t?.cash_hale ?? 0);
+    const todayCard = toCzk(t?.card_hale ?? 0);
+    const todayStorno = toCzk(t?.storno_hale ?? 0);
+    const todayVat = toCzk(t?.vat_hale ?? 0);
+    const todayEet = t
+      ? (t.unconfirmed > 0
+        ? `<span class="warn"><b>${t.confirmed}/${t.receipts}</b> (${t.unconfirmed} unconfirmed)</span>`
+        : `<span class="ok"><b>${t.confirmed}/${t.receipts}</b></span>`)
+      : '<span class="muted">—</span>';
+
+    const mtdReceipts = (m?.receipts ?? 0) + todayReceipts;
+    const mtdGross = (m?.gross_czk ?? 0) + todayGross;
+    const mtdCash = (m?.cash_czk ?? 0) + todayCash;
+    const mtdCard = (m?.card_czk ?? 0) + todayCard;
+    const mtdStorno = (m?.storno_czk ?? 0) + todayStorno;
+    const mtdVat = (m?.vat_czk ?? 0) + todayVat;
+
+    return `<tr><td><b>${esc(id)}</b></td>` +
+      `<td>${esc(todayReceipts)}</td><td><b>${esc(todayGross)} Kč</b></td>` +
+      `<td>${esc(todayCash)} Kč</td><td>${esc(todayCard)} Kč${t?.qr_hale ? ` <span class="muted">(QR ${esc(toCzk(t.qr_hale))})</span>` : ""}</td>` +
+      `<td>${esc(todayStorno)} Kč</td><td>${esc(todayVat)} Kč</td>` +
+      `<td>${todayEet}</td><td>${formatTsWithAge(t?.last_sale_ts || "", nowMs)}</td>` +
+      `<td>${esc(mtdReceipts)}</td><td><b>${esc(mtdGross)} Kč</b></td>` +
+      `<td>${esc(mtdCash)} / ${esc(mtdCard)} Kč</td><td>${esc(mtdStorno)} Kč</td><td>${esc(mtdVat)} Kč</td></tr>`;
+  });
 
   const perfRows = deviceIds.map((id) => {
     const { series: arr = [], latest } = metricsByDevice.get(id) ?? {};
@@ -1470,6 +2013,18 @@ async function handleDashboard(env, url) {
       `<td>${esc(uptimes)} · ${esc(salesToday)} sales</td></tr>`;
   });
 
+  const alertRows = (alerts.results ?? []).map((a) =>
+    `<tr><td>${esc(a.device_id)}</td><td class="err"><b>${esc(a.kind)}</b></td><td>${esc(a.detail)}</td><td>${formatTsWithAge(a.created_at, nowMs)}</td></tr>`
+  );
+  const backupRows = (backups.results ?? []).map((b) => {
+    const lastNo = backupLastReceipt(b.manifest_json);
+    const modeCls = b.mode === "playground" ? "warn" : "";
+    return `<tr><td>${esc(b.device_id)}</td><td class="${modeCls}">${esc(b.mode || "—")}</td>` +
+      `<td>${esc(b.name)}</td><td>${esc(formatBytes(b.size_bytes))}</td>` +
+      `<td>${lastNo != null ? `#${esc(lastNo)}` : '<span class="muted">—</span>'}</td>` +
+      `<td>${formatTsWithAge(b.uploaded_at, nowMs)}</td></tr>`;
+  });
+
   const grafanaNote = env.GRAFANA_API_KEY && (env.GRAFANA_LOKI_URL || env.GRAFANA_OTLP_URL)
     ? " · Grafana Cloud forwarding active"
     : "";
@@ -1480,70 +2035,91 @@ async function handleDashboard(env, url) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
  body{font-family:system-ui,sans-serif;margin:2rem;background:#0f172a;color:#e2e8f0}
- h1{font-size:1.3rem} h2{font-size:1rem;margin-bottom:.4rem;color:#93c5fd}
+ h1{font-size:1.3rem;margin-bottom:.25rem} h2{font-size:1rem;margin-bottom:.4rem;color:#93c5fd}
  table{border-collapse:collapse;margin-bottom:2rem;width:100%}
- td,th{border:1px solid #334155;padding:.3rem .5rem;font-size:.8rem;text-align:left}
+ td,th{border:1px solid #334155;padding:.35rem .5rem;font-size:.8rem;text-align:left;vertical-align:top}
  th{background:#1e293b}
  .muted{color:#64748b;font-size:.75rem}
+ .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.75rem;word-break:break-all}
  .ok{color:#4ade80} .warn{color:#facc15} .err{color:#f87171}
+ .jump{margin:.5rem 0 1.2rem;font-size:.78rem}
+ .jump a{color:#93c5fd;margin-right:.8rem;text-decoration:none}
+ .jump a:hover{text-decoration:underline}
  .filters{margin:.3rem 0 .6rem;font-size:.78rem}
  .filters a{color:#93c5fd;margin-right:.6rem;text-decoration:none;padding:.15rem .4rem;border:1px solid #334155;border-radius:4px}
  .filters a.active{background:#1e293b;color:#fff;border-color:#60a5fa}
 </style></head><body>
 <h1>pos-helper dashboard</h1>
-<p class="muted">Read-only remote ops view (30-day D1 logs &amp; metrics${grafanaNote}). Refreshed on each load. Times are UTC ISO-8601.</p>
+<p class="muted">Read-only remote ops view (30-day D1 logs &amp; metrics${grafanaNote}). Refreshed on each load (${esc(formatPragueTs(new Date(nowMs).toISOString()))}). Times are Europe/Prague (CET/CEST).</p>
+<nav class="jump">
+  <a href="#overview">Shop overview</a>
+  <a href="#alerts">Alerts (${alertRows.length})</a>
+  <a href="#eet">EET status</a>
+  <a href="#receipts">Recent EET receipts</a>
+  <a href="#sales">Sales (today &amp; month)</a>
+  <a href="#backups">Backups &amp; emails</a>
+  <a href="#perf">Performance</a>
+  <a href="#subsystems">Subsystems</a>
+  <a href="#logs">Logs</a>
+</nav>
 
-<h2>Devices</h2>
-<table><tr><th>device_id</th><th>health</th><th>last_seen</th><th>version</th><th>mode</th>
-<th>ram / lowspec</th><th>pos.exe rss</th><th>uptime</th><th>rollback</th><th>cert_days_left</th><th>outbox_pending</th><th>outbox_retry</th><th>waiting_for_cert</th></tr>
-${(devices.results ?? []).map((d) => {
-  const dg = diagById.get(d.device_id);
-  const lm = metricsByDevice.get(d.device_id)?.latest ?? null;
-  const h = dg?.health_level || "—";
-  const ramTotal = dg?.ram_mb ?? lm?.ram_total_mb;
-  const ram = ramTotal
-    ? (lm?.ram_avail_mb != null
-      ? `${lm.ram_avail_mb} MB free / ${(ramTotal / 1024).toFixed(1)} GB${dg?.lowspec ? " (low)" : ""}`
-      : `${(ramTotal / 1024).toFixed(1)} GB${dg?.lowspec ? " (low)" : ""}`)
-    : "—";
-  const rss = lm?.process_rss_mb != null ? `${lm.process_rss_mb} MB` : "—";
-  const up = formatUptime(lm?.uptime_secs);
-  const rb = dg ? (dg.has_rollback ? "yes" : "no") : "—";
-  return `<tr><td>${esc(d.device_id)}</td><td class="${lvlCls(h)}"><b>${esc(h)}</b></td>` +
-    [d.last_seen, d.version, d.mode, ram, rss, up, rb, d.cert_days_left, d.outbox_pending, d.outbox_retry, d.outbox_waiting_for_cert]
-      .map((c) => `<td>${esc(c)}</td>`).join("") + `</tr>`;
-}).join("\n")}
+<h2 id="overview">Shop overview</h2>
+<table><tr><th>shop</th><th>health &amp; last seen</th><th>mode &amp; version</th><th>EET</th><th>today (live)</th><th>hardware</th><th>backups &amp; restore</th><th>accountant email</th><th>clock &amp; PC</th></tr>
+${shopOverviewRows.join("\n") || '<tr><td colspan="9" class="muted">No devices yet</td></tr>'}
 </table>
 
-<h2>PC &amp; app performance history (last 24h)</h2>
+<h2 id="alerts">Unacknowledged alerts</h2>
+<table><tr><th>device_id</th><th>kind</th><th>detail</th><th>created_at</th></tr>
+${alertRows.join("\n") || '<tr><td colspan="4" class="ok">No active alerts — all shops clear</td></tr>'}
+</table>
+
+<h2 id="eet">EET sending &amp; receiving</h2>
+<table><tr><th>device_id</th><th>mode</th><th>eet_status</th><th>confirmed (24h / recent)</th><th>pending</th><th>retry</th><th>failed</th><th>no cert</th><th>last_confirmed_at</th><th>last_pok</th><th>certificate &amp; notes</th></tr>
+${eetDeviceRows.join("\n") || '<tr><td colspan="11" class="muted">No devices yet</td></tr>'}
+</table>
+
+<h2 id="receipts">Recent EET receipts</h2>
+<div class="filters">${eetFilterLinks}</div>
+<table><tr><th>device_id</th><th>mode</th><th>receipt</th><th>sale_time</th><th>payment</th><th>amount</th><th>eet_status</th><th>confirmed_at</th><th>pok_code</th><th>attempts</th><th>detail</th></tr>
+${eetReceiptRows.join("\n") || '<tr><td colspan="11" class="muted">No matching EET receipts yet</td></tr>'}
+</table>
+
+<h2 id="sales">Sales — today (${esc(todayPrague)}, live) &amp; month-to-date (${esc(monthPrefix)})</h2>
+<table>
+<tr><th rowspan="2">shop</th><th colspan="8">Today (${esc(todayPrague)}, production live)</th><th colspan="5">Month-to-date (${esc(monthPrefix)})</th></tr>
+<tr><th>receipts</th><th>gross</th><th>cash</th><th>card / QR</th><th>storno</th><th>VAT</th><th>EET confirmed</th><th>last sale</th><th>receipts</th><th>gross</th><th>cash / card</th><th>storno</th><th>VAT</th></tr>
+${todayAndMonthRows.join("\n") || '<tr><td colspan="14" class="muted">No devices yet</td></tr>'}
+</table>
+
+<h2>Recent finished days (sales summaries)</h2>
+<table><tr><th>device_id</th><th>date</th><th>receipts</th><th>gross_czk</th><th>cash_czk</th><th>card_czk</th><th>storno_czk</th><th>vat_czk</th></tr>
+${(sales.results ?? []).map((s) => row([s.device_id, s.date, s.receipts, s.gross_czk, s.cash_czk, s.card_czk, s.storno_czk, s.vat_czk])).join("\n") || '<tr><td colspan="8" class="muted">No daily summaries yet</td></tr>'}
+</table>
+
+<h2 id="backups">Recent backups</h2>
+<table><tr><th>device_id</th><th>mode</th><th>name</th><th>size</th><th>last_receipt</th><th>uploaded_at</th></tr>
+${backupRows.join("\n") || '<tr><td colspan="6" class="muted">No backups yet</td></tr>'}
+</table>
+
+<h2>Recent accountant emails (cloud relay)</h2>
+<table><tr><th>device_id</th><th>day</th><th>emails_sent</th></tr>
+${mailQuotaRows.map((m) => row([m.device_id, m.day, m.sent])).join("\n") || '<tr><td colspan="3" class="muted">No relayed emails recorded yet</td></tr>'}
+</table>
+
+<h2 id="perf">PC &amp; app performance history (last 24h)</h2>
 <table><tr><th>device_id</th><th>CPU</th><th>CPU trend</th><th>free RAM (24h min)</th><th>RAM used % trend</th><th>pos.exe RSS / handles</th><th>RSS trend</th><th>disk</th><th>DB (+WAL)</th><th>app / PC uptime · sales</th></tr>
 ${perfRows.join("\n") || '<tr><td colspan="10" class="muted">No devices yet</td></tr>'}
 </table>
 
-<h2>Subsystem health (live snapshot)</h2>
+<h2 id="subsystems">Subsystem health (live snapshot)</h2>
 <table><tr><th>device_id</th><th>subsystem</th><th>level</th><th>code</th><th>message</th><th>updated_at</th></tr>
 ${statusRows.join("\n") || '<tr><td colspan="6" class="muted">No subsystem snapshots yet</td></tr>'}
 </table>
 
-<h2>Log history (30 days, warn &amp; error)</h2>
+<h2 id="logs">Log history (30 days, warn &amp; error)</h2>
 <div class="filters">${filterLinks}</div>
 <table><tr><th>device_id</th><th>ts</th><th>level</th><th>code</th><th>subsystem</th><th>message</th></tr>
 ${logRows.join("\n") || '<tr><td colspan="6" class="muted">No matching warnings or errors</td></tr>'}
-</table>
-
-<h2>Unacknowledged alerts</h2>
-<table><tr><th>device_id</th><th>kind</th><th>detail</th><th>created_at</th></tr>
-${(alerts.results ?? []).map((a) => row([a.device_id, a.kind, a.detail, a.created_at])).join("\n")}
-</table>
-
-<h2>Recent sales summaries</h2>
-<table><tr><th>device_id</th><th>date</th><th>receipts</th><th>gross_czk</th><th>cash_czk</th><th>card_czk</th><th>storno_czk</th><th>vat_czk</th></tr>
-${(sales.results ?? []).map((s) => row([s.device_id, s.date, s.receipts, s.gross_czk, s.cash_czk, s.card_czk, s.storno_czk, s.vat_czk])).join("\n")}
-</table>
-
-<h2>Recent backups</h2>
-<table><tr><th>device_id</th><th>name</th><th>size_bytes</th><th>uploaded_at</th></tr>
-${(backups.results ?? []).map((b) => row([b.device_id, b.name, b.size_bytes, b.uploaded_at])).join("\n")}
 </table>
 </body></html>`;
 
